@@ -113,6 +113,12 @@ const ALLOW_LIST = new Set([
   // person. Self-service, so no capability permission applies.
   "category.routes.ts POST /provider-specialties/suggestions",
 
+  // Private or public events (api#547). Both routes act only on a booking the
+  // session user made (BookingVisibilitySvc; anyone else gets 404). Ownership,
+  // not a capability, so no permission applies.
+  "booking.routes.ts GET /:id/visibility",
+  "booking.routes.ts PUT /:id/visibility",
+
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",
   // Achievements engine: self-service personal progress and rewards evaluation for authenticated user.
