@@ -3,8 +3,9 @@ import EventRequestRepo from "../event-request/event-request.repository";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import PricingSvc from "../pricing/pricing.service";
 import { commissionPctOf, lineSnapshot } from "../pricing/event-breakdown";
-import { TransactionStatus } from "@prisma/client";
+import { SupplierDeclineReason, TransactionStatus } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { bookingLink } from "../../utils/notification-links";
 import AvailabilitySvc from "../availability/availability.service";
 import TransactionStatusSvc from "../transaction-status/transaction-status.service";
 import NotificationSvc from "../notifications/user-notification.service";
@@ -14,6 +15,24 @@ import {
   TransactionKind,
   TransactionAction,
 } from "../transaction-status/transaction-status.types";
+import { hasAgreed } from "../event-template/template-partners";
+
+/** The Supplier's reason, as the Event Foxer reads it in a notification. */
+export const declineReasonText = (
+  kind: TransactionKind,
+  reason: SupplierDeclineReason,
+): string => {
+  switch (reason) {
+    case "already_booked":
+      return "already booked that day";
+    case "closed":
+      return kind === "venue" ? "closed that day" : "not available that day";
+    case "not_suitable":
+      return "the event doesn't suit them";
+    case "other":
+      return "another reason";
+  }
+};
 
 export default class EventTransactionSvc {
   static async getProviderDashboard(providerId: string) {
@@ -64,14 +83,21 @@ export default class EventTransactionSvc {
     bookingId: string,
     externalTx?: AppTransactionClient,
   ) {
-    const event = await EventRequestRepo.findById(eventId);
+    // Read through the caller's transaction when there is one: the match flow
+    // creates this Event (and maybe its template) in it, and the bare client
+    // can't see either until commit, so every match request failed (api#465).
+    const reader = externalTx ?? prisma;
+    const event = await EventRequestRepo.findById(eventId, reader);
     if (!event) throw new Error("Event not found");
     if (!event.templateId)
       throw new Error(
         "Event has no template — cannot create template-based transactions",
       );
 
-    const template = await EventTemplateRepo.findTemplateById(event.templateId);
+    const template = await EventTemplateRepo.findTemplateById(
+      event.templateId,
+      reader,
+    );
     if (!template) throw new Error("Template not found");
 
     // How each line is priced (#264 T7.1): with the rate stored on the Event
@@ -111,6 +137,15 @@ export default class EventTransactionSvc {
           dateRange,
           eventId: event.id,
         })),
+        // Venues too, as bookFromTemplate does: a match used to leave its
+        // venue free for the same dates (api#481).
+        ...template.templateVenues
+          .filter((item) => item.venue)
+          .map((item) => ({
+            kind: "venue" as const,
+            itemId: item.venueId!,
+            dateRange,
+          })),
       ]);
 
       const created: unknown[] = [];
@@ -162,7 +197,7 @@ export default class EventTransactionSvc {
               agreedPrice: item.venue.price,
               ...snapshots.get(item.id),
               currency: item.currency,
-              status: item.matched
+              status: hasAgreed(item)
                 ? TransactionStatus.approved
                 : TransactionStatus.pending,
             },
@@ -198,6 +233,8 @@ export default class EventTransactionSvc {
     action: TransactionAction,
     actorId: string,
     cause?: DeclineCause,
+    /** The Supplier's reason and note on reject or decline (api#476). */
+    answer?: { reason: SupplierDeclineReason; note?: string },
   ) {
     const updated = await prisma.$transaction((tx) =>
       TransactionStatusSvc.transition(tx, {
@@ -206,11 +243,14 @@ export default class EventTransactionSvc {
         action,
         actorId,
         cause,
+        reason: answer?.reason,
+        note: answer?.note,
       }),
     );
     if (action === "decline") {
-      await this.notifyDeclined(type, updated, cause).catch((err) =>
-        console.error(`Decline notification failed for ${type} ${id}`, err),
+      await this.notifyDeclined(type, updated, cause, answer?.reason).catch(
+        (err) =>
+          console.error(`Decline notification failed for ${type} ${id}`, err),
       );
     }
     return updated;
@@ -230,6 +270,7 @@ export default class EventTransactionSvc {
       providerId: string;
     },
     cause?: DeclineCause,
+    reason?: SupplierDeclineReason,
   ) {
     const [event, supplier, itemName, booking] = await Promise.all([
       prisma.event.findUnique({
@@ -255,7 +296,9 @@ export default class EventTransactionSvc {
       userId: event.organizerId,
       type: "SUPPLIER_DECLINED",
       title: "A Supplier declined your event",
-      message: `${supplier?.name ?? "A Supplier"} ${cause === "busy" ? "is busy with another booking and declined" : "declined"} ${itemName} for ${event.name}. Pick a replacement.`,
+      message: reason
+        ? `${supplier?.name ?? "A Supplier"} declined ${itemName} for ${event.name}: ${declineReasonText(kind, reason)}. Pick a replacement.`
+        : `${supplier?.name ?? "A Supplier"} ${cause === "busy" ? "is busy with another booking and declined" : "declined"} ${itemName} for ${event.name}. Pick a replacement.`,
       metadata: { ...metadata, link: eventLink(row.eventId) },
     });
 
@@ -268,7 +311,7 @@ export default class EventTransactionSvc {
         message: `${itemName} for ${event.name} was declined by its Supplier. The event host has been asked to replace it.`,
         metadata: {
           ...metadata,
-          ...(row.bookingId ? { link: `/bookings/${row.bookingId}` } : {}),
+          ...(row.bookingId ? { link: bookingLink(row.bookingId) } : {}),
         },
       });
     }

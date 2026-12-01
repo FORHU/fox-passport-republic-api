@@ -1,15 +1,26 @@
 ---
 domain: Fox Passport Republic
-updated: 2026-08-27
+updated: 2026-11-27
 ---
 
 # Fox Passport Republic
 
 An event-booking marketplace. Citizens book Events (and the Assets/Services attached to them) that EventFoxers assemble out of inventory supplied by VenueFoxers and Providers.
 
-This file mirrors the `RoleType` / `SystemRole` enums in `prisma/schema.prisma`.
+This file mirrors the `RoleType` / `SystemRole` enums in `prisma/schema/`.
 **When they disagree, the schema wins** — it is the source of truth, and this file
 is the source of truth for the app's copy at `fox-passport-republic-app/CONTEXT.md`.
+
+**Role model** (approved 27 Nov 2026, [ADR 0012](docs/adr/0012-investor-stays-its-own-role.md)): four separate things, never merged.
+
+| Concept | What it is | Grants permissions |
+|---|---|---|
+| Account | Every user is a **Citizen** | Citizen actions only |
+| **RoleType** | Marketplace roles: Provider Foxer, Venue Foxer, Event Foxer, Event Coordinator, Investor. Any combination on one account | Yes |
+| Provider **specialty** | What a Provider offers (Caterer, DJ, Photographer, Gear…). Several per Provider | No; a category tag |
+| **SystemRole** | Admin level: user, admin secretary, admin | Yes |
+
+Provider Foxer is the umbrella business-partner *experience*: Investor and Event Coordinator are shown under it, but each stays its own RoleType, because permissions come from RoleTypes, not specialties. One FoxPassport API, one database and one Better Auth sign-in serve the web, mobile and Partners apps (Republic Events, `fox-passport-republic-partners-app`), which add experiences, never a second copy of these rules.
 
 ## Language
 
@@ -18,18 +29,22 @@ A user with no approved RoleType yet (`roleType: []`). The default state for eve
 _Avoid_: Regular user, plain user
 
 **RoleType**:
-A supply-side capability a citizen can apply for and be approved to hold: `venueFoxer`, `eventFoxer`, `providerFoxer`, `organizer` or `investor`. A user may hold more than one simultaneously. Distinct from `SystemRole` (`user`/`admin`), which governs platform administration, not marketplace participation.
+A supply-side capability a citizen can apply for and be approved to hold: `venueFoxer`, `eventFoxer`, `providerFoxer`, `organizer` or `investor`. A user may hold more than one simultaneously. People see them as Venue Foxer, Event Foxer, Provider Foxer, Event Coordinator (`organizer`, shown under Provider Foxer) and Partner Foxer (`investor`, hidden from role selection in the web and mobile apps since 23 Nov 2026; offered under Provider Foxer in the Partners app). Distinct from `SystemRole`, which governs platform administration, not marketplace participation.
 _Avoid_: Role (ambiguous with SystemRole), permission
+
+**SystemRole**:
+Platform administration: `user` (everyone), `admin_secretary` (reviews the approval queues and moderates content, nothing else), and `admin` (everything: users and roles, categories, policies, fees, payments, refunds, disputes, promotions, rewards settings). Grants are in `src/types/permissions.ts`.
+_Avoid_: Role (for this)
 
 **Foxer**:
 Umbrella term for a supply-side role-holder: a Provider, VenueFoxer or EventFoxer.
 
 **Provider**:
-Role-holder (`providerFoxer`) who supplies physical Assets (equipment, furniture, decorations, sound systems) and Services (catering, design, staffing, and performer categories such as photography, DJ, live band, MC) into the marketplace, for standalone booking or attachment to Event Templates. One role covers all three kinds of supply; performer categories still need `performer:manage` and the rest `service:manage`, and a Provider holds both. Replaced GearFoxer, ServiceFoxer (Talent Foxer) and PerformerFoxer, which were folded into it and removed on 9 Nov 2026 — see `docs/adr/0008-retire-legacy-supply-roles.md`.
+Role-holder (`providerFoxer`) who supplies physical Assets (equipment, furniture, decorations, sound systems) and Services (catering, design, staffing, and performer categories such as photography, DJ, live band, MC) into the marketplace, for standalone booking or attachment to Event Templates. One role covers all three kinds of supply; performer categories still need `performer:manage` and the rest `service:manage`, and a Provider holds both. A Provider has at least one specialty (sub-category) and may have many, and is booked for one thing at a time. Fulfilling a service (photography, DJ, catering) never makes a Provider the **Event Owner**. Replaced GearFoxer, ServiceFoxer (Talent Foxer) and PerformerFoxer, which were folded into it and removed on 9 Nov 2026 — see `docs/adr/0008-retire-legacy-supply-roles.md`.
 _Avoid_: GearFoxer, ServiceFoxer, Talent Foxer, PerformerFoxer (retired roles)
 
 **VenueFoxer**:
-Role-holder who owns/operates Venues. VenueFoxers list Venues; they don't assemble Events. A Venue is bare space — unlike an Asset or Service, it isn't a sellable experience on its own, so (unlike Providers) VenueFoxers have no standalone booking path. A VenueFoxer only earns when an EventFoxer selects their Venue into an Event; this is intentional, not a gap.
+Role-holder who owns/operates Venues. VenueFoxers list Venues; they don't assemble Events. A Venue is bare space — unlike an Asset or Service, it isn't a sellable experience on its own. A VenueFoxer earns when an EventFoxer selects their Venue into an Event, or through a **direct venue booking**: a Citizen books the Venue itself from its page (`BookingSvc.createBooking` with a `venueId` and no package). Direct venue bookings are live and approved to stay (26 Nov 2026); any change to that flow is reviewed first.
 _Avoid_: Owner (for a venue — see **Mayor**)
 
 **EventFoxer**:
@@ -37,11 +52,32 @@ Role-holder who assembles Events: an Event Template attaches an existing Venue (
 _Avoid_: Host (old name)
 
 **Investor**:
-Role-holder who provides funding rather than operational supply. Application requires proof of funds and an investment range, unlike the other RoleTypes.
+Role-holder who provides funding rather than operational supply. Application requires proof of funds and an investment range, unlike the other RoleTypes. Its own `investor` RoleType with its own permissions (`partnership:propose`, `payouts:onboard`; registering an investment checks the role in `InvestmentSvc`). Shown to people under Provider Foxer, in the Partners app, never as a Provider specialty (27 Nov 2026, ADR 0012). Collecting investment money, limits on revenue shares and legal agreements are not built and are out of the initial Partners scope.
 
-**Organizer**:
-A RoleType a citizen applies for and is admin-approved to hold, which makes them eligible to be **Appointed** to help run a specific Event or Venue. Holding the role alone grants nothing over any Event or Venue — only an Appointment does.
-_Avoid_: Delegate, staff, co-host
+**Event Coordinator** (`organizer`):
+A role a citizen applies for and is admin-approved to hold, which makes them eligible to be **Appointed** to help run a specific Event or Venue. Holding the role alone grants nothing over any Event or Venue — only an Appointment does. Shown to people as **Event Coordinator** under Provider Foxer. In code it is still its own `organizer` RoleType. Approved on 26 Nov 2026, not built yet: Event Coordinator becomes a **specialty** of a Provider Foxer; existing Event Coordinators are migrated to Provider Foxers with that specialty, keeping their accounts, appointments and history. Not every Provider gets the specialty.
+_Avoid_: Organizer (in the UI), delegate, staff, co-host
+
+**Partner Foxer** (`investor`):
+Internal role for funding: equipment inventory hubs, venue equity, event sponsorships (`PartnerInvestment`, `PartnershipProposal`). Hidden from role selection; its data and API remain.
+
+**Venue**:
+A commercial event location listed by a VenueFoxer (its **Mayor**), with a price, availability and bookings through Events. Status: `draft` → `pending` → `available` once an admin approves; `rejected`; `archived` instead of deleted.
+
+**Event venue rule**:
+Every Event has a Venue (epic #477, built). A package can't be sent for review, published or booked without one that is taking bookings (`409 VENUE_REQUIRED`); the venue line is never optional. A Venue used by a package line or a stamp can't be deleted, and an account owning one can't be deleted (`409 VENUE_IN_USE`). Approved on 26 Nov 2026, not built yet: an Event has exactly one location, a **Venue or a Place**.
+
+**Place** (decided, not built):
+A non-commercial event location: a home, a garden, a park. Stores a name, full address, city, province or state, country, map pin, optional notes and its creator; saved to the Citizen or Provider Foxer who created it, private by default and reusable. No price (₱0), no Mayor, no bookings of its own. Others see only its name and city; the full address goes only to confirmed participants, the Event Coordinator, assigned Suppliers who need it, and admins, enforced by the API. After a booking is confirmed its location changes are recorded and guests are notified. Design pending review: library `requirements/places-match-requests-stamps.md`.
+
+**Passport Stamp**:
+A system-generated record of a Citizen's attended experience. Today: one per attended booking (`bookingId` unique), naming its Venue when there is one. Approved, not built: a stamp names a Venue or a Place (exactly one), shows only the name, city, date, event and location type (never a street address), is issued only after a verified check-in (an admin's financial review does not stamp), is one per Citizen per Event, and is never issued for cancelled, refunded, disputed or seeded/test activity.
+
+**Match Request**:
+A Citizen asking a Foxer directly from the Foxer's match page (`POST /matches`). Today it creates an Event and a pending Booking in one step, charges at once when the total is above ₱0, and the Foxer accepts or declines (a decline refunds); accepting needs a venue on the request. Decided, not built: every match request has a Venue (from a package, or picked by the Citizen) or a Place; a Mayor who isn't a partner has 72 hours to accept and the Citizen pays only after; an "Own idea" request gets an itemized **quotation** (services, prices, fees, conditions, expiry) from the Foxer receiving it, and the Citizen pays only after accepting it. A Citizen describes their idea but never builds a Provider package. When a Citizen asks for services at their own Place, the Citizen is the Event Owner and each Provider is a supplier.
+
+**Seeded data**:
+Records the seeders create for demos and tests. They never count as real bookings, attendance, stamps, Tokens, achievements, milestones, leaderboards or analytics, and are never deleted blindly. Today they're recognisable by a `seed-` id prefix (venues, packages, events, bookings, stamps) and, for users, by email domain; an explicit seed marker is approved, not built.
 
 **Mayor**:
 The VenueFoxer a Venue belongs to — exactly one per Venue. The only one who can make or revoke Appointments on that Venue, and the only one who sets its prices.

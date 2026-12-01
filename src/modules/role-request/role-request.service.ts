@@ -1,8 +1,26 @@
-import RoleRequestRepo from "./role-request.repository";
+import RoleRequestRepo, {
+  OPEN_REQUEST_STATUSES,
+} from "./role-request.repository";
 import UsersRepo from "../users/users.repository";
 import { RoleType, RequestStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
+import {
+  acceptedMimeTypes,
+  FILE_UNSUPPORTED,
+} from "../../utils/file-signature";
+import { badRequest, notFound } from "../../utils/errors";
 import NotificationService from "../notifications/user-notification.service";
+import {
+  BASE_MAX_YEARS_OF_EXPERIENCE,
+  EXPERIENCE_CV_PDF_MESSAGE,
+} from "../../utils/years-of-experience";
+
+/** How a closed request reads in "This application was already …". */
+const DECIDED_LABEL: Partial<Record<RequestStatus, string>> = {
+  [RequestStatus.approved]: "approved",
+  [RequestStatus.rejected]: "rejected",
+  [RequestStatus.withdrawn]: "withdrawn",
+};
 
 /**
  * Provider-specific application payload. Each RoleType supplies a different
@@ -80,6 +98,105 @@ async function assertOwnDocuments(userId: string, fileIds: unknown[]) {
   }
 }
 
+/**
+ * A portfolio / resume is a PDF or Word document (app#371). The upload route
+ * already checks the bytes when told it is a portfolio, but a file uploaded
+ * as an identity document (an image) could still be named as the portfolio,
+ * so the stored type is checked again here. Ownership is checked separately.
+ */
+async function assertPortfolioDocument(fileId: unknown) {
+  if (typeof fileId !== "string" || fileId === "") return;
+  const file = await prisma.file.findUnique({
+    where: { id: fileId },
+    select: { type: true },
+  });
+  if (!file?.type || !acceptedMimeTypes("portfolio").includes(file.type)) {
+    throw badRequest(FILE_UNSUPPORTED.portfolio);
+  }
+}
+
+/**
+ * The CV behind a claim of more than 30 years is a PDF only (api#423), so the
+ * admin checking it can read it in the browser. A plain portfolio may still
+ * be Word.
+ */
+async function assertPdfCv(fileId: unknown) {
+  if (typeof fileId !== "string" || fileId === "") return;
+  const file = await prisma.file.findUnique({
+    where: { id: fileId },
+    select: { type: true },
+  });
+  if (file?.type !== "application/pdf") {
+    throw badRequest(EXPERIENCE_CV_PDF_MESSAGE);
+  }
+}
+
+// What a portfolio may be but an identity document may not: Word files.
+const PORTFOLIO_ONLY_TYPES = acceptedMimeTypes("portfolio").filter(
+  (type) => !acceptedMimeTypes("document").includes(type),
+);
+
+/**
+ * The other way round: a Word file uploaded as a portfolio must not be named
+ * as an ID, clearance or proof of funds (app#371). Files stored before Word
+ * was accepted anywhere are unaffected.
+ */
+async function assertIdentityDocuments(fileIds: unknown[]) {
+  const ids = fileIds.filter(
+    (v): v is string => typeof v === "string" && v !== "",
+  );
+  if (ids.length === 0) return;
+  const files = await prisma.file.findMany({
+    where: { id: { in: ids } },
+    select: { type: true },
+  });
+  if (files.some((f) => f.type && PORTFOLIO_ONLY_TYPES.includes(f.type))) {
+    throw badRequest(FILE_UNSUPPORTED.document);
+  }
+}
+
+type SpecialtyDetail = {
+  slug: string;
+  description: string;
+  photoFileIds: string[];
+};
+
+/**
+ * A Provider's per-specialty details (api#440), checked for shape by the
+ * controller, become nested rows. Photos must be images the applicant
+ * uploaded themselves, like any document they name.
+ */
+async function providerSpecialtyRows(userId: string, details: unknown) {
+  if (!Array.isArray(details)) return undefined;
+  const list = details as SpecialtyDetail[];
+  const ids = list.flatMap((d) => d.photoFileIds);
+  await assertOwnDocuments(userId, ids);
+  if (ids.length > 0) {
+    const files = await prisma.file.findMany({
+      where: { id: { in: ids } },
+      select: { type: true },
+    });
+    if (files.some((f) => !f.type?.startsWith("image/"))) {
+      throw badRequest("Photos of your work must be images");
+    }
+  }
+  return {
+    create: list.map((d) => ({
+      slug: d.slug,
+      description: d.description,
+      photos: {
+        create: d.photoFileIds.map((fileId, position) => ({
+          fileId,
+          position,
+        })),
+      },
+    })),
+  };
+}
+
+/** How an admin settles a claim of more than 30 years (api#423). */
+export type ExperienceDecision = "base" | "claimed";
+
 export default class RoleRequestService {
   /**
    * Submit an application for a specific role
@@ -100,11 +217,15 @@ export default class RoleRequestService {
       throw new Error(`User already has the ${roleType} role`);
     }
 
-    // 2. Check for existing pending application for this role
+    // 2. Check for an open application for this role: pending, or sent back
+    // for document revision (api#367; it used to see pending only, so a sent
+    // back applicant could open a second application for the same role).
     const pending = await RoleRequestRepo.findPendingRequest(userId, roleType);
     if (pending) {
       throw new Error(
-        `An application for the ${roleType} role is already pending`,
+        pending.status === RequestStatus.revision_requested
+          ? `Your application for the ${roleType} role was sent back for document fixes. Resubmit those documents or withdraw it before applying again`
+          : `An application for the ${roleType} role is already pending`,
       );
     }
 
@@ -116,6 +237,25 @@ export default class RoleRequestService {
       userId,
       DOCUMENT_COLUMNS.map((column) => cleanedData[column]),
     );
+    await assertPortfolioDocument(cleanedData.portfolioFileId);
+    if (cleanedData.claimedExperience != null) {
+      await assertPdfCv(cleanedData.portfolioFileId);
+    }
+    await assertIdentityDocuments(
+      DOCUMENT_COLUMNS.filter((column) => column !== "portfolioFileId").map(
+        (column) => cleanedData[column],
+      ),
+    );
+    if (roleType === RoleType.providerFoxer) {
+      const rows = await providerSpecialtyRows(
+        userId,
+        cleanedData.specialtyDetails,
+      );
+      if (rows) cleanedData.specialtyDetails = rows;
+      else delete cleanedData.specialtyDetails;
+    } else {
+      delete cleanedData.specialtyDetails;
+    }
 
     return RoleRequestRepo.createRequest(
       userId,
@@ -131,6 +271,10 @@ export default class RoleRequestService {
    * matching DOCUMENT_FIELD_TO_DB_COLUMN) and `revisionNote` explains why —
    * everything else on the application stands, and the applicant fixes just
    * those documents via resubmitDocuments instead of reapplying from scratch.
+   *
+   * `experienceDecision` settles a claim of more than 30 years (api#423):
+   * "base" lowers `experience` to 30, as when the CV and its references don't
+   * bear it out; "claimed" restores the claim. The claim itself is kept.
    */
   static async reviewApplication(
     requestId: string,
@@ -139,6 +283,7 @@ export default class RoleRequestService {
     rejectionReason?: string,
     flaggedDocuments?: string[],
     revisionNote?: string,
+    experienceDecision?: ExperienceDecision,
   ) {
     const result = await prisma.$transaction(async (tx) => {
       // 1. Fetch request
@@ -146,6 +291,28 @@ export default class RoleRequestService {
       if (!request) throw new Error("Application not found");
       if (request.status !== RequestStatus.pending) {
         throw new Error("This application has already been processed");
+      }
+
+      if (experienceDecision) {
+        const app = request[
+          `${request.roleType}Application` as keyof typeof request
+        ] as { claimedExperience?: number | null } | null;
+        const claimed = app?.claimedExperience;
+        if (!claimed) {
+          throw new Error(
+            "This application doesn't claim more than 30 years of experience",
+          );
+        }
+        const years =
+          experienceDecision === "base"
+            ? BASE_MAX_YEARS_OF_EXPERIENCE
+            : claimed;
+        // The Event Foxer column is text.
+        await RoleRequestRepo.updateApplicationExperience(
+          APPLICATION_MODEL_BY_ROLE[request.roleType],
+          requestId,
+          request.roleType === RoleType.eventFoxer ? String(years) : years,
+        );
       }
 
       // 2. Update status
@@ -167,6 +334,11 @@ export default class RoleRequestService {
               : null,
         },
       );
+      // No longer pending: its applicant withdrew it after the read above
+      // (api#367). Nothing is granted for it.
+      if (!updatedRequest) {
+        throw new Error("This application has already been processed");
+      }
 
       // 3. If approved, grant the role and copy declared specializations
       if (status === RequestStatus.approved) {
@@ -274,6 +446,18 @@ export default class RoleRequestService {
     }
 
     await assertOwnDocuments(userId, Object.values(documents));
+    await assertPortfolioDocument(documents.portfolioFile);
+    const application = request[
+      `${request.roleType}Application` as keyof typeof request
+    ] as { claimedExperience?: number | null } | null | undefined;
+    if (application?.claimedExperience != null) {
+      await assertPdfCv(documents.portfolioFile);
+    }
+    await assertIdentityDocuments(
+      Object.entries(documents)
+        .filter(([key]) => key !== "portfolioFile")
+        .map(([, fileId]) => fileId),
+    );
 
     const fileColumns: Record<string, string> = {};
     for (const key of submittedKeys) {
@@ -298,6 +482,38 @@ export default class RoleRequestService {
     );
 
     return { updated, reopened: remainingFlagged.length === 0 };
+  }
+
+  /**
+   * The applicant withdraws their own application while no admin has decided
+   * it: pending, or sent back for document revision (api#367). Someone else's
+   * request answers as not found, so its existence isn't confirmed.
+   */
+  static async withdrawApplication(requestId: string, userId: string) {
+    const request = await RoleRequestRepo.findRequestStatus(requestId);
+    if (!request || request.userId !== userId) {
+      throw notFound("Application");
+    }
+    if (!OPEN_REQUEST_STATUSES.includes(request.status)) {
+      throw badRequest(
+        `This application was already ${DECIDED_LABEL[request.status] ?? request.status} and can't be withdrawn`,
+        "APPLICATION_DECIDED",
+      );
+    }
+    // Conditional on still being open: an admin decision that lands between
+    // the read above and this write wins, and the applicant is told.
+    const withdrawn = await RoleRequestRepo.withdrawRequest(requestId, userId);
+    if (withdrawn === 0) {
+      throw badRequest(
+        "This application was decided while you were withdrawing it",
+        "APPLICATION_DECIDED",
+      );
+    }
+    return {
+      id: request.id,
+      roleType: request.roleType,
+      status: RequestStatus.withdrawn,
+    };
   }
 
   /**

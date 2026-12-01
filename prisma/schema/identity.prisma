@@ -64,6 +64,7 @@ model User {
   organizerEventXp         OrganizerEventXp[]
   serviceTransactions      EventServiceTransaction[]    @relation("ServiceProvider")
   eventTemplates           EventTemplate[]
+  packageApplications      PackageApplication[]
   venueTransactions        EventVenueTransaction[]      @relation("VenueProvider")
   favorites                Favorite[]
   files                    File[]
@@ -76,6 +77,7 @@ model User {
   roleRequests             RoleRequest[]                @relation("Applicant")
   services                 Service[]
   venues                   Venue[]
+  places                   Place[]
   bookingAttendees         BookingAttendee[]
   invitedAttendees         BookingAttendee[]            @relation("Inviter")
   notifications            Notification[]
@@ -137,6 +139,8 @@ model User {
   perkRedemptions          PerkRedemption[]
   facebookConnection       FacebookConnection?
   facebookShares           FacebookShare[]
+  specialtySuggestions     ProviderSpecialtySuggestion[] @relation("SpecialtySuggester")
+  specialtyReviews         ProviderSpecialtySuggestion[] @relation("SpecialtyReviewer")
 
   @@map("users")
 }
@@ -281,6 +285,10 @@ model ProviderFoxerApplication {
   specializations      String[]    @default([])
   portfolioUrls        String[]    @default([])
   experience           Int?
+  // More than 30 years, as the applicant claimed it; they must attach a CV
+  // with references (portfolioFile). An admin who can't confirm it lowers
+  // `experience` to 30 and keeps this, so it can be restored (api#423).
+  claimedExperience    Int?
   nbiClearanceIdNumber String?
   tinNumber            String?
   // See VenueFoxerApplication.tinCountry.
@@ -290,16 +298,63 @@ model ProviderFoxerApplication {
   tinIdFileId          String?
   birPermitFileId      String?
   selfieFileId         String?
+  // The CV behind a claim of more than 30 years (api#423).
+  portfolioFileId      String?
   createdAt            DateTime    @default(now())
   updatedAt            DateTime    @updatedAt
   birPermitFile        File?       @relation("ProviderFoxerBirPermit", fields: [birPermitFileId], references: [id])
+  portfolioFile        File?       @relation("ProviderFoxerPortfolio", fields: [portfolioFileId], references: [id])
   nbiFile              File?       @relation("ProviderFoxerNBI", fields: [nbiFileId], references: [id])
   request              RoleRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
   selfieFile           File?       @relation("ProviderFoxerSelfie", fields: [selfieFileId], references: [id])
   tinIdFile            File?       @relation("ProviderFoxerTinId", fields: [tinIdFileId], references: [id])
   validId1             File?       @relation("ProviderFoxerValidId1", fields: [validId1FileId], references: [id])
+  // The Provider wizard (mobile#487, api#440). All optional, so applications
+  // sent before it, and from clients that do not ask, still save.
+  basedIn              String?
+  // Where the device was when the applicant tapped "use my location", for
+  // finding Providers near a venue later. Both or neither.
+  basedInLat           Float?
+  basedInLng           Float?
+  travelRange          ProviderTravelRange?
+  // One of `specializations`: the one they are known for.
+  mainSpecialty        String?
+  specialtyDetails     ProviderApplicationSpecialty[]
 
   @@map("provider_foxer_applications")
+}
+
+enum ProviderTravelRange {
+  city
+  province
+  anywhere
+}
+
+// What a Provider applicant wrote about one of their specialties, with photos
+// of their work, for the reviewer (api#440). The photos are private uploads.
+model ProviderApplicationSpecialty {
+  id            String                             @id @default(uuid())
+  applicationId String
+  application   ProviderFoxerApplication           @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  slug          String
+  description   String
+  photos        ProviderApplicationSpecialtyPhoto[]
+
+  @@unique([applicationId, slug])
+  @@map("provider_application_specialties")
+}
+
+model ProviderApplicationSpecialtyPhoto {
+  id          String                       @id @default(uuid())
+  specialtyId String
+  specialty   ProviderApplicationSpecialty @relation(fields: [specialtyId], references: [id], onDelete: Cascade)
+  fileId      String
+  file        File                         @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  position    Int
+
+  @@index([specialtyId])
+  @@index([fileId])
+  @@map("provider_application_specialty_photos")
 }
 
 model InvestorApplication {
@@ -322,8 +377,12 @@ model EventFoxerApplication {
   requestId       String      @unique
   bio             String?
   experience      String?
+  // See ProviderFoxerApplication.claimedExperience.
+  claimedExperience Int?
   location        String?
   specializations String[]
+  // Links to work hosted elsewhere, like ProviderFoxerApplication's (app#371).
+  portfolioUrls   String[]    @default([])
   validId1FileId  String?
   nbiFileId       String?
   tinIdFileId     String?
@@ -456,6 +515,8 @@ model OrganizerApplication {
   requestId                 String      @unique
   bio                       String
   experience                Int
+  // See ProviderFoxerApplication.claimedExperience.
+  claimedExperience         Int?
   location                  String
   // Values from EventCategory and VenueCategory — the kinds of events and
   // venues this person has helped run.
@@ -463,10 +524,13 @@ model OrganizerApplication {
   validId1FileId            String?
   backgroundClearanceFileId String?
   selfieFileId              String?
+  // The CV behind a claim of more than 30 years (api#423).
+  portfolioFileId           String?
   createdAt                 DateTime    @default(now())
   updatedAt                 DateTime    @updatedAt
   request                   RoleRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
   validId1                  File?       @relation("OrganizerValidId1", fields: [validId1FileId], references: [id])
+  portfolioFile             File?       @relation("OrganizerPortfolio", fields: [portfolioFileId], references: [id])
   backgroundClearanceFile   File?       @relation("OrganizerBackgroundClearance", fields: [backgroundClearanceFileId], references: [id])
   selfieFile                File?       @relation("OrganizerSelfie", fields: [selfieFileId], references: [id])
 

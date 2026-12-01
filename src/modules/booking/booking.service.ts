@@ -8,6 +8,12 @@ import EventRequestRepo from "../event-request/event-request.repository";
 import EventRequestSvc from "../event-request/event-request.service";
 import AppointmentAccess from "../appointment/appointment.access";
 import EventTemplateSvc from "../event-template/event-template.service";
+import {
+  hasLocation,
+  hasVenue,
+  VENUE_REQUIRED,
+  venueRequired,
+} from "../event-template/package-venue";
 import PaymentSvc from "../payment/payment.service";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
@@ -28,6 +34,7 @@ import {
   STRIPE_SECRET_KEY,
 } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
+import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import { prisma } from "../../utils/prisma";
@@ -58,6 +65,7 @@ import {
   announceToAdmins,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
+import { hasAgreed } from "../event-template/template-partners";
 
 /*
  * Every cached booking read hangs off one version counter, and every write
@@ -505,7 +513,10 @@ export default class BookingSvc {
     ];
   }
 
-  static async createBooking(data: CreateBookingInput) {
+  static async createBooking(
+    data: CreateBookingInput,
+    { venueChecked = false } = {},
+  ) {
     await this.requireVerifiedIdentity(data.userId);
 
     const {
@@ -691,6 +702,11 @@ export default class BookingSvc {
     if (!data.eventId) throw new AppError("eventId is required", 400);
     const event = await EventRequestRepo.findById(data.eventId);
     if (!event) throw notFound("Event");
+    if (!venueChecked && !(await EventRequestRepo.hasVenue(data.eventId))) {
+      throw venueRequired(
+        "This event has no venue or place yet, so it can't be booked.",
+      );
+    }
 
     // early_bird: if template has publicOpenAt in the future, only early_bird holders can book
     const { default: PassportSvc } =
@@ -1419,6 +1435,17 @@ export default class BookingSvc {
     if (!template) {
       throw new BookingError("Template not found or not approved", 404);
     }
+    if (
+      !hasLocation(template.templateVenues, template.place, excludedVenueIds)
+    ) {
+      throw new BookingError(
+        hasVenue(template.templateVenues)
+          ? "A package is booked with its venue. Keep the venue to continue."
+          : "This package has no venue or place yet, so it can't be booked.",
+        409,
+        VENUE_REQUIRED,
+      );
+    }
 
     if (template.maxAttendees) {
       const currentAttendees = await WaitlistSvc.getCurrentAttendees(
@@ -1551,12 +1578,16 @@ export default class BookingSvc {
       throw toPackageConflict(err);
     }
 
-    const booking = await this.createBooking({
-      userId: input.userId,
-      eventId: event.id,
-      guestCount: input.guestCount,
-      totalAmount,
-    });
+    const booking = await this.createBooking(
+      {
+        userId: input.userId,
+        eventId: event.id,
+        guestCount: input.guestCount,
+        totalAmount,
+      },
+      // Checked above; its venue line is made below, with the booking's id.
+      { venueChecked: true },
+    );
 
     // ADR 0010: with AUTO_BOOK_MATCHED_ONLY, a Supplier the Event Foxer is
     // not matched with is asked first: its line waits for its answer (24
@@ -1565,7 +1596,7 @@ export default class BookingSvc {
     const confirmationDeadline = new Date(
       Date.now() + this.CONFIRMATION_DEADLINE_HOURS * 60 * 60 * 1000,
     );
-    const askFirst = (matched: boolean) => AUTO_BOOK_MATCHED_ONLY && !matched;
+    const askFirst = (agreed: boolean) => AUTO_BOOK_MATCHED_ONLY && !agreed;
     const awaiting = {
       status: "pending_provider_confirmation" as const,
       confirmationDeadline,
@@ -1585,7 +1616,9 @@ export default class BookingSvc {
           // row has no line and keeps its old price; it is never paid.
           ...snapshotFor(ta.id, ta.agreedPrice),
           included: !excludedAssetIds.includes(ta.id),
-          ...(askFirst(ta.matched) ? awaiting : { status: "pending" as const }),
+          ...(askFirst(hasAgreed(ta))
+            ? awaiting
+            : { status: "pending" as const }),
         })),
       services: template.templateServices
         .filter((ts) => ts.serviceId && ts.service?.ownerId)
@@ -1596,7 +1629,9 @@ export default class BookingSvc {
           providerId: ts.service!.ownerId,
           ...snapshotFor(ts.id, ts.agreedPrice),
           included: !excludedServiceIds.includes(ts.id),
-          ...(askFirst(ts.matched) ? awaiting : { status: "pending" as const }),
+          ...(askFirst(hasAgreed(ts))
+            ? awaiting
+            : { status: "pending" as const }),
         })),
       venues: template.templateVenues
         .filter((tv) => tv.venueId && tv.venue?.mayorId)
@@ -1607,10 +1642,10 @@ export default class BookingSvc {
           providerId: tv.venue!.mayorId,
           ...snapshotFor(tv.id, tv.agreedPrice),
           included: !excludedVenueIds.includes(tv.id),
-          ...(askFirst(tv.matched)
+          ...(askFirst(hasAgreed(tv))
             ? awaiting
             : {
-                status: tv.matched
+                status: hasAgreed(tv)
                   ? ("approved" as const)
                   : ("pending" as const),
               }),
@@ -1656,7 +1691,7 @@ export default class BookingSvc {
             ta.assetId &&
             ta.asset?.ownerId &&
             !excludedAssetIds.includes(ta.id) &&
-            askFirst(ta.matched),
+            askFirst(hasAgreed(ta)),
         )
         .map((ta) => ({ to: ta.asset!.ownerId, item: ta.asset!.name })),
       ...template.templateServices
@@ -1665,7 +1700,7 @@ export default class BookingSvc {
             ts.serviceId &&
             ts.service?.ownerId &&
             !excludedServiceIds.includes(ts.id) &&
-            askFirst(ts.matched),
+            askFirst(hasAgreed(ts)),
         )
         .map((ts) => ({ to: ts.service!.ownerId, item: ts.service!.name })),
       ...template.templateVenues
@@ -1674,7 +1709,7 @@ export default class BookingSvc {
             tv.venueId &&
             tv.venue?.mayorId &&
             !excludedVenueIds.includes(tv.id) &&
-            askFirst(tv.matched),
+            askFirst(hasAgreed(tv)),
         )
         .map((tv) => ({ to: tv.venue!.mayorId, item: tv.venue!.name })),
     ];
@@ -2082,8 +2117,10 @@ export default class BookingSvc {
         reason: matchedRuleInfo,
       });
 
+      // By amount: a policy refund below 100% leaves the payment
+      // `partially_refunded`, not `refunded` (api#362).
       if (refundStatus === "succeeded") {
-        await BookingRepo.markPaymentRefunded(payment.id);
+        await PaymentRepo.markRefundStatusFromRefunds(payment.id);
       }
 
       refunds.push(refund);
@@ -2175,7 +2212,7 @@ export default class BookingSvc {
         type: "BOOKING_CANCELLED",
         title: "Booking cancelled",
         message: `Your booking for ${eventName} has been cancelled.`,
-        metadata: { link: `/bookings/${bookingId}` },
+        metadata: { link: bookingLink(bookingId) },
       }).catch((e) => console.error("Failed to create guest notification", e));
     }
 
@@ -2185,7 +2222,7 @@ export default class BookingSvc {
         type: "BOOKING_CANCELLED",
         title: "Booking cancelled",
         message: `The booking for ${eventName} has been cancelled.`,
-        metadata: { link: `/host/bookings/${bookingId}` },
+        metadata: { link: bookingLink(bookingId) },
       }).catch((e) => console.error("Failed to create host notification", e));
     }
   }
@@ -2370,7 +2407,7 @@ export default class BookingSvc {
         type: "BOOKING_CONFIRMED",
         title: "Booking confirmed",
         message: `Your booking for ${eventName} is confirmed.`,
-        metadata: { link: `/bookings/${bookingId}` },
+        metadata: { link: bookingLink(bookingId) },
       }).catch((e) => console.error("Failed to create guest notification", e));
 
       if (hostId && hostId !== guestId) {
@@ -2379,7 +2416,7 @@ export default class BookingSvc {
           type: "BOOKING_CONFIRMED",
           title: "New booking",
           message: `You have a new confirmed booking for ${eventName}.`,
-          metadata: { link: `/host/bookings/${bookingId}` },
+          metadata: { link: bookingLink(bookingId) },
         }).catch((e) => console.error("Failed to create host notification", e));
       }
     } catch (emailErr) {

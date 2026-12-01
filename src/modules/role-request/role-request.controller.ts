@@ -8,7 +8,16 @@ import {
   DEFAULT_TIN_COUNTRY,
   validateTin,
 } from "../../utils/tax-id-formats";
-import { normalizePhone } from "../../utils/phone";
+import {
+  MOBILE_ONLY,
+  normalizeContactPhone,
+  phoneCountry,
+} from "../../utils/phone";
+import { checkPortfolioUrls } from "../../utils/portfolio-urls";
+import {
+  applyExperienceClaim,
+  checkYearsOfExperience,
+} from "../../utils/years-of-experience";
 import {
   isPrismaError,
   sendFailure,
@@ -164,11 +173,12 @@ export function validateOrganizerApplication(
   if (typeof data.location !== "string" || data.location.trim().length === 0) {
     return "Location is required";
   }
-  const experience = Number(data.experience);
-  if (!Number.isInteger(experience) || experience < 0 || experience > 100) {
-    return "Years of experience must be between 0 and 100";
-  }
-  data.experience = experience;
+  const experience = checkYearsOfExperience(data.experience, true);
+  if (!experience.ok) return experience.message;
+  data.experience = experience.years;
+  // Called once any upload is stored, so the CV is in portfolioFileId.
+  const claimError = applyExperienceClaim(data, experience.years);
+  if (claimError) return claimError;
   const specializations = data.specializations ?? [];
   if (
     !Array.isArray(specializations) ||
@@ -217,11 +227,137 @@ export function checkTin(data: Record<string, unknown>): string | null {
   return null;
 }
 
+const TRAVEL_RANGES = new Set(["city", "province", "anywhere"]);
+export const MAX_SPECIALTY_PHOTOS = 6;
+const MAX_SPECIALTY_DESCRIPTION = 500;
+
 /**
- * Checks a Venue Foxer's contact number with the same rule as the profile
- * phone (utils/phone) and rewrites it as E.164 for storage. A number without
- * its `+code` is read as Philippine — what the mobile app sends. Returns the
- * message to show, or null.
+ * The Provider wizard's extra answers (mobile#487, api#440): where they are
+ * based, how far they travel, their main specialty, and per specialty a line
+ * and photos of their work. Every one is optional, so older clients still
+ * apply. Runs after the specialties are checked, so `data.specializations` is
+ * the clean list. Rewrites `data` in place for storage; returns the message to
+ * show, or null. Photo ownership and type are checked in the service.
+ */
+export function checkProviderDetails(
+  data: Record<string, unknown>,
+): string | null {
+  const picked = (data.specializations as string[] | undefined) ?? [];
+
+  if (
+    data.basedIn === undefined ||
+    data.basedIn === null ||
+    data.basedIn === ""
+  ) {
+    delete data.basedIn;
+  } else if (
+    typeof data.basedIn !== "string" ||
+    data.basedIn.trim().length > 120
+  ) {
+    return "Where you're based must be up to 120 characters";
+  } else {
+    data.basedIn = data.basedIn.trim();
+  }
+
+  // The device's position when "use my location" filled `basedIn`: both or
+  // neither, and on the globe.
+  const lat = data.basedInLat;
+  const lng = data.basedInLng;
+  const absent = (v: unknown) => v === undefined || v === null || v === "";
+  if (absent(lat) && absent(lng)) {
+    delete data.basedInLat;
+    delete data.basedInLng;
+  } else if (
+    typeof lat !== "number" ||
+    typeof lng !== "number" ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    return "Your location must be a latitude and longitude";
+  }
+
+  if (
+    data.travelRange === undefined ||
+    data.travelRange === null ||
+    data.travelRange === ""
+  ) {
+    delete data.travelRange;
+  } else if (!TRAVEL_RANGES.has(String(data.travelRange))) {
+    return "Travel range must be city, province or anywhere";
+  }
+
+  if (
+    data.mainSpecialty === undefined ||
+    data.mainSpecialty === null ||
+    data.mainSpecialty === ""
+  ) {
+    if (picked.length > 0) data.mainSpecialty = picked[0];
+    else delete data.mainSpecialty;
+  } else if (!picked.includes(String(data.mainSpecialty))) {
+    return "Your main specialty must be one of the specialties you picked";
+  }
+
+  if (data.specialtyDetails === undefined || data.specialtyDetails === null) {
+    delete data.specialtyDetails;
+    return null;
+  }
+  if (!Array.isArray(data.specialtyDetails)) {
+    return "Specialty details must be a list";
+  }
+  const seen = new Set<string>();
+  const details: {
+    slug: string;
+    description: string;
+    photoFileIds: string[];
+  }[] = [];
+  for (const raw of data.specialtyDetails) {
+    if (typeof raw !== "object" || raw === null) {
+      return "Each specialty detail must be an object";
+    }
+    const entry = raw as Record<string, unknown>;
+    const slug = String(entry.slug ?? "");
+    if (!picked.includes(slug)) {
+      return `Details were given for a specialty you did not pick: ${slug}`;
+    }
+    if (seen.has(slug)) return `Details for ${slug} were given twice`;
+    seen.add(slug);
+
+    const description =
+      typeof entry.description === "string" ? entry.description.trim() : "";
+    if (description.length === 0) {
+      return "Add a line about each specialty";
+    }
+    if (description.length > MAX_SPECIALTY_DESCRIPTION) {
+      return `Each specialty line must be up to ${MAX_SPECIALTY_DESCRIPTION} characters`;
+    }
+
+    const photos = entry.photoFileIds ?? [];
+    if (
+      !Array.isArray(photos) ||
+      photos.some((p) => typeof p !== "string" || p === "")
+    ) {
+      return "Photos must be a list of uploaded files";
+    }
+    const photoFileIds = [...new Set(photos as string[])];
+    if (photoFileIds.length > MAX_SPECIALTY_PHOTOS) {
+      return `Up to ${MAX_SPECIALTY_PHOTOS} photos per specialty`;
+    }
+    details.push({ slug, description, photoFileIds });
+  }
+  data.specialtyDetails = details;
+  return null;
+}
+
+/**
+ * Checks a Venue Foxer's contact number (utils/phone normalizeContactPhone:
+ * valid in its country, and a mobile number in the Philippines) and rewrites
+ * it as E.164 for storage. A number without its `+code` is read in the
+ * application's country (`tinCountry`, checked by checkTin first), else as
+ * Philippine — what the mobile app sends. Returns the message to show, or null.
  */
 export function checkContactNumber(
   data: Record<string, unknown>,
@@ -230,9 +366,15 @@ export function checkContactNumber(
   if (typeof raw !== "string" || raw.trim() === "") {
     return "Contact number is required";
   }
-  const e164 = normalizePhone(raw.trim());
+  const country =
+    typeof data.tinCountry === "string" && data.tinCountry
+      ? data.tinCountry
+      : DEFAULT_TIN_COUNTRY;
+  const e164 = normalizeContactPhone(raw.trim(), country);
   if (!e164) {
-    return "Enter a valid contact number with its country code, like +63 917 123 4567.";
+    return MOBILE_ONLY.has(phoneCountry(raw, country))
+      ? "Enter a valid Philippine mobile number, like +63 917 123 4567."
+      : "Enter a valid contact number with its country code, like +63 917 123 4567.";
   }
   data.contactNumber = e164;
   return null;
@@ -260,6 +402,8 @@ export default class RoleRequestController {
           message: "The application details could not be read.",
         });
       }
+      // Set only from a checked claim over 30 years, never by the client.
+      delete data.claimedExperience;
 
       // A retired role gets a pointer to Provider, not "Invalid role type".
       // Checked before any document is stored.
@@ -292,6 +436,12 @@ export default class RoleRequestController {
             .json({ success: false, message: specialties.message });
         }
         data.specializations = specialties.slugs;
+        const detailsError = checkProviderDetails(data);
+        if (detailsError) {
+          return res
+            .status(400)
+            .json({ success: false, message: detailsError });
+        }
       }
 
       // Also before any document is stored.
@@ -307,6 +457,39 @@ export default class RoleRequestController {
           return res.status(400).json({ success: false, message: phoneError });
         }
       }
+      if ([RoleType.eventFoxer, RoleType.providerFoxer].includes(roleType)) {
+        const links = checkPortfolioUrls(data.portfolioUrls);
+        if (!links.ok) {
+          return res
+            .status(400)
+            .json({ success: false, message: links.message });
+        }
+        data.portfolioUrls = links.urls;
+
+        // Optional for both. The Event Foxer column is text, the Provider's
+        // a number.
+        const experience = checkYearsOfExperience(data.experience);
+        if (!experience.ok) {
+          return res
+            .status(400)
+            .json({ success: false, message: experience.message });
+        }
+        if (experience.years !== undefined) {
+          data.experience =
+            roleType === RoleType.eventFoxer
+              ? String(experience.years)
+              : experience.years;
+        }
+        const claimError = applyExperienceClaim(
+          data,
+          experience.years,
+          !!(req.files as Record<string, unknown[]> | undefined)?.portfolioFile
+            ?.length,
+        );
+        if (claimError) {
+          return res.status(400).json({ success: false, message: claimError });
+        }
+      }
 
       // Store each uploaded document
       const files = req.files as
@@ -320,8 +503,13 @@ export default class RoleRequestController {
           const dbColumn = FILE_FIELD_TO_DB_COLUMN[fieldName];
           if (!dbColumn) continue;
 
-          // Identity documents go to the private bucket — no public URL.
-          const dbFile = await FileSvc.storePrivateDocument(userId, file);
+          // Identity documents go to the private bucket — no public URL. A
+          // portfolio is a PDF or Word document only (app#371).
+          const dbFile = await FileSvc.storePrivateDocument(
+            userId,
+            file,
+            fieldName === "portfolioFile" ? "portfolio" : "document",
+          );
 
           // Inject the file ID into application data
           data[dbColumn] = dbFile.id;
@@ -342,23 +530,6 @@ export default class RoleRequestController {
       }
 
       if (roleType === RoleType.providerFoxer) {
-        if (
-          data.experience !== undefined &&
-          data.experience !== null &&
-          data.experience !== ""
-        ) {
-          const experience = Number(data.experience);
-          if (
-            !Number.isInteger(experience) ||
-            experience < 0 ||
-            experience > 100
-          ) {
-            return res.status(400).json({
-              success: false,
-              message: "Years of experience must be between 0 and 100",
-            });
-          }
-        }
         if (
           typeof data.nbiClearanceIdNumber === "string" &&
           data.nbiClearanceIdNumber.length > 0 &&
@@ -451,8 +622,13 @@ export default class RoleRequestController {
           .status(401)
           .json({ success: false, message: "Unauthorized" });
       const { id } = req.params;
-      const { status, rejectionReason, flaggedDocuments, revisionNote } =
-        req.body;
+      const {
+        status,
+        rejectionReason,
+        flaggedDocuments,
+        revisionNote,
+        experienceDecision,
+      } = req.body;
 
       if (!id)
         return res
@@ -478,6 +654,16 @@ export default class RoleRequestController {
           message: "Flag at least one document to request revision",
         });
       }
+      if (
+        experienceDecision !== undefined &&
+        experienceDecision !== "base" &&
+        experienceDecision !== "claimed"
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'experienceDecision must be "base" or "claimed"',
+        });
+      }
 
       const updatedRequest = await RoleRequestService.reviewApplication(
         id,
@@ -486,6 +672,7 @@ export default class RoleRequestController {
         rejectionReason,
         flaggedDocuments,
         revisionNote,
+        experienceDecision,
       );
 
       announceAdminQueueChanged();
@@ -499,6 +686,40 @@ export default class RoleRequestController {
       const error = e as Error;
       console.error("Review error:", error);
       return res.status(400).json({ success: false, message: error.message });
+    }
+  }
+
+  /**
+   * Applicant: withdraw their own application while no admin has decided it
+   * (api#367). 404 for a missing request or someone else's, 400 for one
+   * already decided.
+   */
+  static async withdraw(req: Request, res: Response) {
+    try {
+      const userId = req.user?.userId;
+      if (!userId)
+        return res
+          .status(401)
+          .json({ success: false, message: "Unauthorized" });
+      const { id } = req.params;
+      if (!id)
+        return res
+          .status(400)
+          .json({ success: false, message: "Request ID required" });
+
+      const withdrawn = await RoleRequestService.withdrawApplication(
+        id,
+        userId,
+      );
+      // The admin Role Applications list drops it from the review queue.
+      announceAdminQueueChanged();
+      return res.status(200).json({
+        success: true,
+        message: "Application withdrawn",
+        data: withdrawn,
+      });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
     }
   }
 

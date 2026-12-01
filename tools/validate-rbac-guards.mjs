@@ -50,7 +50,9 @@ const REPORT_ONLY = process.argv.includes("--report");
 // 179: GET /milestones/me (RR-6), a read of the caller's own progress scoped by
 // the session user id, like achievements/me and rewards/me. Approved by the
 // task owner on 2026-11-12.
-const MAX_UNGUARDED_ROUTES = 179;
+// 173: routes guarded by `requirePermissionAny` are now counted as guarded
+// (api#460, 2026-11-24); they were miscounted before.
+const MAX_UNGUARDED_ROUTES = 173;
 
 /**
  * Routes that are `authenticate`d but deliberately have no `requirePermission`
@@ -91,6 +93,21 @@ const ALLOW_LIST = new Set([
   // permission applies.
   "referral.routes.ts GET /me",
   "referral.routes.ts POST /apply",
+
+  // Account setup (api#419). A Google account sets the username and password
+  // it lacks. Both act only on the session user: the availability check
+  // compares a username against everyone else's, and the setup refuses an
+  // account that needs none and never replaces a password (ProfileSvc).
+  // Self-service, so no capability permission applies.
+  "profile.routes.ts GET /username-availability",
+  "profile.routes.ts POST /credentials",
+
+  // Provider specialty suggestions (api#440). Any signed-in applicant may ask
+  // for a specialty the catalog lacks. The request is stored as pending under
+  // the session user and grants nothing: only `categories:manage` reviewers
+  // list, approve or reject it. SpecialtySuggestionSvc caps open requests per
+  // person. Self-service, so no capability permission applies.
+  "category.routes.ts POST /provider-specialties/suggestions",
 
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",
@@ -176,6 +193,10 @@ const ALLOW_LIST = new Set([
   // Foxer's own events, filtered by organizerId in the service.
   "event-transaction.routes.ts GET /needs-attention",
   "event-transaction.routes.ts GET /event/:eventId",
+  // Moving a booked event (ADR 0010 decision 6): EventRescheduleSvc reads and
+  // proposes only for the event's own organizer.
+  "event-transaction.routes.ts GET /event/:eventId/reschedule-preview",
+  "event-transaction.routes.ts POST /event/:eventId/reschedule",
   // Replacing a Supplier (ADR 0010): EventEditSvc lets only the event's
   // organizer list and propose, only the booking's citizen accept or decline,
   // only the proposer withdraw, and only those two read a booking's proposals.
@@ -193,6 +214,27 @@ const ALLOW_LIST = new Set([
   // The host leaves an unpaid booking (ADR 0011): the service allows only the
   // event's own organizer.
   "booking.routes.ts POST /:id/decline",
+  // The applicant withdraws their own open role application (api#367): the
+  // service answers 404 for anyone else's request. Self-service, so no
+  // capability permission applies.
+  "role-request.routes.ts PATCH /:id/withdraw",
+  // Places (api#518, api#519): any signed-in account may make one (every
+  // account is a Citizen). PlaceSvc lets only the creator list, edit and
+  // archive their own, and only the creator or an admin read one.
+  "place.routes.ts POST /",
+  "place.routes.ts GET /mine",
+  // An event's Place (api#520): PlaceSvc.getForEvent gives the full address
+  // only to the people taking part, name and city to anyone else.
+  "place.routes.ts GET /event/:eventId",
+  // Location changes (api#521): PlaceLocationSvc lets only the Event Owner
+  // or an appointed Event Coordinator change it, only people who may see the
+  // address read the history, and only a confirmed guest acknowledge.
+  "place.routes.ts POST /event/:eventId/location",
+  "place.routes.ts GET /event/:eventId/location-changes",
+  "place.routes.ts POST /location-changes/:id/acknowledge",
+  "place.routes.ts GET /:id",
+  "place.routes.ts PATCH /:id",
+  "place.routes.ts DELETE /:id",
   // Rewards & Wallet (Phase 2): self-service wallet overview, catalog browsing,
   // and coin redemption scoped to caller's own balance and passport
   "reward.routes.ts GET /me",
@@ -224,6 +266,10 @@ const ALLOW_LIST = new Set([
   // keyed by the session user id. FeedRepo.recordViews skips the caller's own
   // posts and posts they can't see; rate limited per account.
   "feed.routes.ts POST /views",
+  // Comment reactions (api#427): the signed-in user sets only their own
+  // reaction, keyed by the session user id. FeedService.setCommentReaction
+  // checks the comment belongs to the post and the caller can see the post.
+  "feed.routes.ts POST /:id/comments/:commentId/reaction",
 ]);
 
 const BANNED_GUARDS = ["requireRole", "requireAdmin", "requireHost"];
@@ -284,7 +330,9 @@ function scanFile(file) {
     }
     const isAuthed = fileWideAuth || /\bauthenticate\b/.test(call.args);
     if (!isAuthed) continue;
-    if (/\brequirePermission\s*\(/.test(call.args)) continue;
+    // `requirePermissionAny([...])` is the same capability check for "any of
+    // these" (api#460); it used to be missed and counted as unguarded.
+    if (/\brequirePermission(Any)?\s*\(/.test(call.args)) continue;
 
     const routePath = firstStringLiteral(call.args) ?? "(dynamic path)";
     const key = `${path.basename(file)} ${call.verb.toUpperCase()} ${routePath}`;

@@ -1,3 +1,4 @@
+import { PUBLIC_PLACE_SELECT } from "../place/place-view";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { eventTemplateCache } from "../../utils/cache-namespaces";
 import {
@@ -67,7 +68,7 @@ export default class EventTemplateRepo {
         },
         include: {
           owner: {
-            select: { id: true, name: true, email: true, commissionPct: true },
+            select: { id: true, name: true, commissionPct: true },
           },
           images: true,
         },
@@ -114,7 +115,7 @@ export default class EventTemplateRepo {
         where,
         include: {
           owner: {
-            select: { id: true, name: true, email: true, commissionPct: true },
+            select: { id: true, name: true, commissionPct: true },
           },
           templateAssets: {
             include: { asset: { include: { images: { take: 1 } } } },
@@ -125,6 +126,7 @@ export default class EventTemplateRepo {
           templateVenues: {
             include: { venue: { include: { images: { take: 1 } } } },
           },
+          place: { select: PUBLIC_PLACE_SELECT },
           images: true,
         },
         orderBy: { createdAt: "desc" },
@@ -254,6 +256,9 @@ export default class EventTemplateRepo {
               venue: {
                 select: {
                   id: true,
+                  // Cards name the venue with its city (api#511). Never the
+                  // street address.
+                  name: true,
                   city: true,
                   price: true,
                   category: true,
@@ -262,6 +267,7 @@ export default class EventTemplateRepo {
               },
             },
           },
+          place: { select: PUBLIC_PLACE_SELECT },
           owner: { select: { id: true, name: true, commissionPct: true } },
         },
         skip,
@@ -286,7 +292,7 @@ export default class EventTemplateRepo {
    */
   static async findPublicTemplateWithItemOwners(id: string) {
     return prisma.eventTemplate.findUnique({
-      where: { id, isPublic: true },
+      where: { id, isPublic: true, status: EventTemplateStatus.published },
       include: {
         // The EventFoxer's rate prices the booking (#264 T8).
         owner: { select: { id: true, commissionPct: true } },
@@ -295,6 +301,7 @@ export default class EventTemplateRepo {
           include: { service: { include: { owner: true } } },
         },
         templateVenues: { include: { venue: { include: { mayor: true } } } },
+        place: { select: PUBLIC_PLACE_SELECT },
       },
     });
   }
@@ -355,16 +362,25 @@ export default class EventTemplateRepo {
     };
   }
 
-  static async findTemplateById(id: string) {
-    return prisma.eventTemplate.findUnique({
+  // `tx`: inside a transaction that created this template, only that
+  // transaction's client can see it (the match flow, api#465).
+  static async findTemplateById(id: string, tx: AppTransactionClient = prisma) {
+    return tx.eventTemplate.findUnique({
       where: { id },
       include: {
         owner: {
-          select: { id: true, name: true, email: true, commissionPct: true },
+          select: {
+            id: true,
+            name: true,
+            commissionPct: true,
+            // The host card's "Verified" badge (app#382) — display only.
+            identityVerifiedAt: true,
+          },
         },
         templateAssets: { include: { asset: true } },
         templateServices: { include: { service: true } },
         templateVenues: { include: { venue: true } },
+        place: { select: PUBLIC_PLACE_SELECT },
         images: true,
       },
     });
@@ -384,7 +400,12 @@ export default class EventTemplateRepo {
         },
         include: {
           owner: {
-            select: { id: true, name: true, email: true, commissionPct: true },
+            select: {
+              id: true,
+              name: true,
+              commissionPct: true,
+              identityVerifiedAt: true,
+            },
           },
           // NOTE: must match findTemplateById's include: the price breakdown
           // (EventTemplateSvc.withBreakdown) needs every item and the owner's
@@ -393,6 +414,7 @@ export default class EventTemplateRepo {
           templateAssets: { include: { asset: true } },
           templateServices: { include: { service: true } },
           templateVenues: { include: { venue: true } },
+          place: { select: PUBLIC_PLACE_SELECT },
           images: true,
         },
       }),
@@ -483,6 +505,38 @@ export default class EventTemplateRepo {
       include: { owner: { select: { id: true, name: true } }, images: true },
       orderBy: { createdAt: "desc" },
     });
+  }
+
+  /** Sets one line's optional flag; the line and its answer stay (api#459). */
+  static async setLineOptional(
+    kind: "asset" | "service" | "venue",
+    templateId: string,
+    listingId: string,
+    isOptional: boolean,
+  ) {
+    const data = { isOptional };
+    if (kind === "asset") {
+      return this.retiring(
+        prisma.eventTemplateAsset.updateMany({
+          where: { templateId, assetId: listingId },
+          data,
+        }),
+      );
+    }
+    if (kind === "service") {
+      return this.retiring(
+        prisma.eventTemplateService.updateMany({
+          where: { templateId, serviceId: listingId },
+          data,
+        }),
+      );
+    }
+    return this.retiring(
+      prisma.eventTemplateVenue.updateMany({
+        where: { templateId, venueId: listingId },
+        data,
+      }),
+    );
   }
 
   static async removeAsset(templateId: string, assetId: string) {
@@ -632,6 +686,56 @@ export default class EventTemplateRepo {
     return this.retiring(
       prisma.eventTemplateVenue.deleteMany({
         where: { templateId, venueId },
+      }),
+    );
+  }
+
+  /** A published package left with no venue goes back to a draft. */
+  static async reopenIfNoVenue(id: string): Promise<boolean> {
+    const { count } = await this.retiring(
+      prisma.eventTemplate.updateMany({
+        where: {
+          id,
+          status: EventTemplateStatus.published,
+          templateVenues: { none: { venueId: { not: null } } },
+        },
+        data: { status: EventTemplateStatus.draft, isPublic: false },
+      }),
+    );
+    return count > 0;
+  }
+
+  /** A package's venue lines, as `hasVenue` reads them. */
+  static async findVenueLines(id: string) {
+    return prisma.eventTemplateVenue.findMany({
+      where: { templateId: id },
+      select: { id: true, venueId: true, venue: { select: { status: true } } },
+    });
+  }
+
+  /** A package's venue lines and Place, for the location rule (api#520). */
+  static async findLocation(id: string) {
+    const [lines, template] = await Promise.all([
+      this.findVenueLines(id),
+      prisma.eventTemplate.findUnique({
+        where: { id },
+        select: { place: { select: { archivedAt: true } } },
+      }),
+    ]);
+    return { lines, place: template?.place ?? null };
+  }
+
+  /** Puts a package at a Place, or clears it (api#520). */
+  static async setPlace(id: string, placeId: string | null) {
+    return this.retiring(
+      prisma.eventTemplate.update({
+        where: { id },
+        data: { placeId },
+        select: {
+          id: true,
+          placeId: true,
+          place: { select: PUBLIC_PLACE_SELECT },
+        },
       }),
     );
   }

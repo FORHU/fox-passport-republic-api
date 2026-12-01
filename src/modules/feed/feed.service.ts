@@ -22,12 +22,15 @@ import {
 } from "../../utils/feed-ranking";
 import PassportSvc from "../passport/passport.service";
 import NotificationService from "../notifications/user-notification.service";
+import { feedTargetMetadata } from "../notifications/feed-notification-target";
 import { prisma } from "../../utils/prisma";
 import { AuthenticatedUser } from "../../types/auth";
 import { can } from "../../types/permissions";
 import {
   announceNewPost,
   announcePostCommentsCount,
+  announcePostReactionsCount,
+  announceCommentReactionsCount,
 } from "../../infrastructure/socket/invalidate";
 
 /**
@@ -43,8 +46,14 @@ export interface GetFeedInput extends QueryFeedOptions {
 }
 
 /** Tells open feeds a public post exists. Best-effort, like the comment count. */
-function broadcastNewPost(post: { visibility: PostVisibility; tab: FeedTab }) {
-  if (post.visibility === PostVisibility.public) announceNewPost(post.tab);
+function broadcastNewPost(post: {
+  visibility: PostVisibility;
+  tab: FeedTab;
+  authorId: string;
+}) {
+  if (post.visibility === PostVisibility.public) {
+    announceNewPost(post.tab, post.authorId);
+  }
 }
 
 export interface MediaTagInput {
@@ -155,14 +164,15 @@ async function notifyMediaTags(
   );
   if (uniqueUserIds.length === 0) return;
 
+  const name = await actorName(actorId);
   await Promise.all(
     uniqueUserIds.map((userId) =>
       NotificationService.create({
         userId,
         type: "feed:media_tag",
         title: "You were tagged in a photo",
-        message: "Someone tagged you in a photo on the Republic feed.",
-        metadata: { postId },
+        message: `${name} tagged you in a photo on the Republic feed.`,
+        metadata: feedTargetMetadata({ postId }),
       }).catch((err) =>
         console.warn(
           "[FeedService] Best-effort media tag notification failed:",
@@ -562,7 +572,11 @@ export default class FeedService {
       pollOptions: trimmedPollOptions,
     });
 
-    notifyMentions(content, user.userId, { postId: post.id }).catch(() => {});
+    notifyMentions(
+      content,
+      user.userId,
+      feedTargetMetadata({ postId: post.id }),
+    ).catch(() => {});
     broadcastNewPost(post);
     if (mediaTags && mediaTags.length > 0) {
       notifyMediaTags(mediaTags, user.userId, post.id).catch(() => {});
@@ -707,12 +721,17 @@ export default class FeedService {
     broadcastNewPost(post);
 
     if (original.authorId !== user.userId) {
+      const name = await actorName(user.userId);
       NotificationService.create({
         userId: original.authorId,
         type: "feed:repost",
         title: "Your post was reposted",
-        message: `${user.email} reposted your post.`,
-        metadata: { postId, repostId: post.id, reposterId: user.userId },
+        message: `${name} reposted your post.`,
+        metadata: {
+          ...feedTargetMetadata({ postId }),
+          repostId: post.id,
+          reposterId: user.userId,
+        },
       }).catch(() => {});
     }
 
@@ -757,6 +776,12 @@ export default class FeedService {
 
     const result = await FeedRepo.setReaction(postId, user.userId, type);
 
+    // Live count for everyone else looking at the post (api#427). Public
+    // posts only, as for the comment count: the event reaches every socket.
+    if (post.visibility === PostVisibility.public) {
+      announcePostReactionsCount(postId, result.likesCount);
+    }
+
     if (type && !post.isLikedByMe && post.authorId !== user.userId) {
       const name = await actorName(user.userId);
       NotificationService.create({
@@ -764,7 +789,11 @@ export default class FeedService {
         type: "feed:like",
         title: "New Reaction on your Republic Post",
         message: `${name} reacted to your post.`,
-        metadata: { postId, reactorId: user.userId, reaction: type },
+        metadata: {
+          ...feedTargetMetadata({ postId }),
+          reactorId: user.userId,
+          reaction: type,
+        },
       }).catch((err) =>
         console.warn(
           "[FeedService] Best-effort reaction notification failed:",
@@ -859,10 +888,15 @@ export default class FeedService {
 
     broadcastCommentsCount(postId);
 
-    notifyMentions(trimmed, user.userId, {
+    // Every notification about this comment points at it, and at the comment
+    // it answers when it is a reply.
+    const target = feedTargetMetadata({
       postId,
       commentId: comment.id,
-    }).catch(() => {});
+      parentCommentId: parentId,
+    });
+
+    notifyMentions(trimmed, user.userId, target).catch(() => {});
 
     const name = await actorName(user.userId);
     const preview = `"${trimmed.slice(0, 60)}${trimmed.length > 60 ? "..." : ""}"`;
@@ -879,7 +913,7 @@ export default class FeedService {
         type: "feed:reply",
         title: "New reply to your comment",
         message: `${name} replied to your comment: ${preview}`,
-        metadata: { postId, commentId: comment.id, authorId: user.userId },
+        metadata: { ...target, authorId: user.userId },
       }).catch((err) =>
         console.warn(
           "[FeedService] Best-effort reply notification failed:",
@@ -895,11 +929,7 @@ export default class FeedService {
         type: "feed:comment",
         title: "New Comment on your Republic Post",
         message: `${name} commented on your post: ${preview}`,
-        metadata: {
-          postId,
-          commentId: comment.id,
-          authorId: user.userId,
-        },
+        metadata: { ...target, authorId: user.userId },
       }).catch((err) =>
         console.warn(
           "[FeedService] Best-effort comment notification failed:",
@@ -954,24 +984,98 @@ export default class FeedService {
     return deleted;
   }
 
+  /**
+   * Sets, swaps or (with `type: null`) removes the viewer's reaction on a
+   * comment — the same six reactions as a post (api#427). The comment must
+   * belong to `postId` and the post must be visible to the viewer, as for
+   * reading its comments.
+   */
+  static async setCommentReaction(
+    postId: string,
+    commentId: string,
+    user: AuthenticatedUser,
+    type: ReactionType | null,
+  ) {
+    const comment = await FeedRepo.findCommentById(commentId);
+    if (!comment || comment.postId !== postId) {
+      throw notFound("Comment");
+    }
+    return FeedService.applyCommentReaction(comment, user, type);
+  }
+
+  /**
+   * The original heart toggle, kept for clients that only know likes
+   * (mobile): no reaction becomes "like", any reaction is removed.
+   */
   static async toggleCommentLike(commentId: string, user: AuthenticatedUser) {
     const comment = await FeedRepo.findCommentById(commentId);
     if (!comment) {
       throw notFound("Comment");
     }
-    const result = await FeedRepo.toggleCommentLike(commentId, user.userId);
+    const current = await FeedRepo.findCommentReaction(commentId, user.userId);
+    const result = await FeedService.applyCommentReaction(
+      comment,
+      user,
+      current ? null : ReactionType.like,
+    );
+    return { liked: result.liked, likesCount: result.likesCount };
+  }
 
-    if (result.liked && comment.authorId !== user.userId) {
+  private static async applyCommentReaction(
+    comment: {
+      id: string;
+      postId: string;
+      authorId: string;
+      parentId: string | null;
+    },
+    user: AuthenticatedUser,
+    type: ReactionType | null,
+  ) {
+    const post = await FeedRepo.findPostById(comment.postId, user.userId);
+    if (!post) {
+      throw notFound("Post");
+    }
+
+    const { previous, ...result } = await FeedRepo.setCommentReaction(
+      comment.id,
+      user.userId,
+      type,
+    );
+
+    if (post.visibility === PostVisibility.public) {
+      announceCommentReactionsCount(
+        comment.postId,
+        comment.id,
+        result.likesCount,
+      );
+    }
+
+    // Only a new reaction notifies; swapping one emoji for another doesn't.
+    if (type && !previous && comment.authorId !== user.userId) {
+      const name = await actorName(user.userId);
       NotificationService.create({
         userId: comment.authorId,
         type: "feed:comment_like",
-        title: "New Like on your Comment",
-        message: `${user.email} liked your comment.`,
-        metadata: { commentId, likerId: user.userId },
-      }).catch(() => {});
+        title: "New Reaction on your Comment",
+        message: `${name} reacted to your comment.`,
+        metadata: {
+          ...feedTargetMetadata({
+            postId: comment.postId,
+            commentId: comment.id,
+            parentCommentId: comment.parentId,
+          }),
+          likerId: user.userId,
+          reaction: type,
+        },
+      }).catch((err) =>
+        console.warn(
+          "[FeedService] Best-effort comment reaction notification failed:",
+          err,
+        ),
+      );
     }
 
-    return result;
+    return { ...result, liked: result.reaction !== null };
   }
 
   static async addMediaTag(
@@ -995,12 +1099,17 @@ export default class FeedService {
     const tag = await FeedRepo.createMediaTag(postId, input);
 
     if (input.userId !== user.userId) {
+      const name = await actorName(user.userId);
       NotificationService.create({
         userId: input.userId,
         type: "feed:media_tag",
         title: "You were tagged in a photo",
-        message: `${user.email} tagged you in a photo on the Republic feed.`,
-        metadata: { postId, tagId: tag.id, taggerId: user.userId },
+        message: `${name} tagged you in a photo on the Republic feed.`,
+        metadata: {
+          ...feedTargetMetadata({ postId }),
+          tagId: tag.id,
+          taggerId: user.userId,
+        },
       }).catch((err) =>
         console.warn(
           "[FeedService] Best-effort media tag notification failed:",

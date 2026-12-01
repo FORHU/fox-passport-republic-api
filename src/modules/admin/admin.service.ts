@@ -23,6 +23,8 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents } from "../../utils/pricing";
 import IdempotencySvc from "../idempotency/idempotency.service";
 import { AppError } from "../../utils/errors";
+import VenueSvc from "../venue/venue.service";
+import PlaceSvc from "../place/place.service";
 import { recordAudit } from "../audit/audit.service";
 import { revokeAllSessions } from "../auth/sessions.service";
 import AppointmentService from "../appointment/appointment.service";
@@ -34,6 +36,8 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
 import { cached, invalidate, versionedCache } from "../../utils/cache.util";
 import { notifyDecision } from "../notifications/decision-notification";
 import { sendDecisionEmail } from "../notifications/decision-email";
+import { hasLocation, venueRequired } from "../event-template/package-venue";
+import EventTemplateRepo from "../event-template/event-template.repository";
 import {
   announceAdminQueueChanged,
   announceToAdmins,
@@ -847,6 +851,12 @@ export default class AdminSvc {
   }
 
   static async approveEventTemplate(id: string) {
+    const location = await EventTemplateRepo.findLocation(id);
+    if (!hasLocation(location.lines, location.place)) {
+      throw venueRequired(
+        "This package has no venue taking bookings and no place, so it can't be published.",
+      );
+    }
     const template = await AdminRepo.publishEventTemplate(id);
 
     await this.settled({
@@ -885,7 +895,12 @@ export default class AdminSvc {
 
     // Make the parent template publicly discoverable (skip for template-less
     // events)
-    if (event.templateId) {
+    if (
+      event.templateId &&
+      (await EventTemplateRepo.findLocation(event.templateId).then((l) =>
+        hasLocation(l.lines, l.place),
+      ))
+    ) {
       await AdminRepo.setTemplatePublic(event.templateId, true);
     }
 
@@ -997,6 +1012,11 @@ export default class AdminSvc {
         );
       }
     }
+
+    // Their venues go with them, unless something still uses one (api#482).
+    // Checked before anything is ended or revoked.
+    await VenueSvc.assertOwnerDeletable(target.id);
+    await PlaceSvc.assertCreatorDeletable(target.id);
 
     // End active appointments and teams if applicable
     if (target.roleType.includes(RoleType.organizer)) {

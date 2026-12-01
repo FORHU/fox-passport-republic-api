@@ -33,8 +33,14 @@ model EventTemplate {
   templateAssets       EventTemplateAsset[]
   templateServices     EventTemplateService[]
   templateVenues       EventTemplateVenue[]
+  /// Held at a Place instead of a Venue (epic #517, api#520): a package has
+  /// a venue line or a Place, never both and never neither.
+  placeId              String?
+  place                Place?               @relation(fields: [placeId], references: [id], onDelete: Restrict)
+  applications         PackageApplication[]
   waitlist             Waitlist[]
 
+  @@index([placeId])
   @@map("event_templates")
 }
 
@@ -54,6 +60,14 @@ model EventTemplateAsset {
   matchedAt          DateTime?
   matchConstraint    MatchConstraint    @default(NONE)
   matchRequestStatus MatchRequestStatus @default(pending)
+  // Why the Provider declined the invite (api#447); null until declined.
+  declineReason      MatchDeclineReason?
+  declineNote        String?
+  respondedAt        DateTime?
+  // When the Supplier was last asked, and reminded (api#462): a request
+  // not answered in 3 days expires.
+  requestedAt        DateTime           @default(now())
+  remindedAt         DateTime?
   asset              Asset?             @relation(fields: [assetId], references: [id])
   template           EventTemplate      @relation(fields: [templateId], references: [id], onDelete: Cascade)
   eventAssetBids     EventAssetBid[]
@@ -76,6 +90,14 @@ model EventTemplateService {
   matchedAt          DateTime?
   matchConstraint    MatchConstraint    @default(NONE)
   matchRequestStatus MatchRequestStatus @default(pending)
+  // Why the Provider declined the invite (api#447); null until declined.
+  declineReason      MatchDeclineReason?
+  declineNote        String?
+  respondedAt        DateTime?
+  // When the Supplier was last asked, and reminded (api#462): a request
+  // not answered in 3 days expires.
+  requestedAt        DateTime           @default(now())
+  remindedAt         DateTime?
   service            Service?           @relation(fields: [serviceId], references: [id])
   template           EventTemplate      @relation(fields: [templateId], references: [id], onDelete: Cascade)
   eventServiceBids   EventServiceBid[]
@@ -98,8 +120,18 @@ model EventTemplateVenue {
   matchedAt          DateTime?
   matchConstraint    MatchConstraint    @default(NONE)
   matchRequestStatus MatchRequestStatus @default(pending)
+  // Why the Provider declined the invite (api#447); null until declined.
+  declineReason      MatchDeclineReason?
+  declineNote        String?
+  respondedAt        DateTime?
+  // When the Supplier was last asked, and reminded (api#462): a request
+  // not answered in 3 days expires.
+  requestedAt        DateTime           @default(now())
+  remindedAt         DateTime?
   template           EventTemplate      @relation(fields: [templateId], references: [id], onDelete: Cascade)
-  venue              Venue?             @relation(fields: [venueId], references: [id])
+  // Null only on a match request line not filled yet. A venue in a package
+  // can't be deleted from under it (api#482).
+  venue              Venue?             @relation(fields: [venueId], references: [id], onDelete: Restrict)
 
   @@map("event_template_venues")
 }
@@ -150,6 +182,11 @@ model Event {
   template             EventTemplate?             @relation(fields: [templateId], references: [id])
   serviceTransactions  EventServiceTransaction[]
   venueTransactions    EventVenueTransaction[]
+  /// Held at a Place instead of a Venue (epic #517, api#520): exactly one of
+  /// a venue line or a Place. Public responses carry only its name and city.
+  placeId              String?
+  place                Place?                     @relation(fields: [placeId], references: [id], onDelete: Restrict)
+  locationChanges      EventLocationChange[]
   posts                Post[]
   partnerInvestments   PartnerInvestment[]
   partnershipProposals PartnershipProposal[]
@@ -166,6 +203,7 @@ model Event {
   eventServiceBids     EventServiceBid[]
   eventAssetBids       EventAssetBid[]
 
+  @@index([placeId])
   @@map("events")
 }
 
@@ -199,6 +237,10 @@ model EventAssetTransaction {
   rejectionReason      String?
   /// When this line started needing a replacement (ADR 0010); the 48-hour deadline runs from here.
   attentionSince       DateTime?
+  /// Why the Supplier turned this down or left it (api#476); null when not given.
+  declineReason        SupplierDeclineReason?
+  /// The Supplier's own words, shown to the Event Foxer (api#476).
+  declineNote          String?           @db.VarChar(300)
   createdAt            DateTime          @default(now())
   updatedAt            DateTime          @updatedAt
   asset                Asset             @relation(fields: [assetId], references: [id])
@@ -235,6 +277,10 @@ model EventServiceTransaction {
   rejectionReason      String?
   /// When this line started needing a replacement (ADR 0010); the 48-hour deadline runs from here.
   attentionSince       DateTime?
+  /// Why the Supplier turned this down or left it (api#476); null when not given.
+  declineReason        SupplierDeclineReason?
+  /// The Supplier's own words, shown to the Event Foxer (api#476).
+  declineNote          String?           @db.VarChar(300)
   createdAt            DateTime          @default(now())
   updatedAt            DateTime          @updatedAt
   event                Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -278,6 +324,10 @@ model EventVenueTransaction {
   rejectionReason      String?
   /// When this line started needing a replacement (ADR 0010); the 48-hour deadline runs from here.
   attentionSince       DateTime?
+  /// Why the Supplier turned this down or left it (api#476); null when not given.
+  declineReason        SupplierDeclineReason?
+  /// The Supplier's own words, shown to the Event Foxer (api#476).
+  declineNote          String?           @db.VarChar(300)
   createdAt            DateTime          @default(now())
   updatedAt            DateTime          @updatedAt
   event                Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -288,11 +338,72 @@ model EventVenueTransaction {
   @@map("event_venue_transactions")
 }
 
+/// A Mayor or Provider offering one of their listings for a spot in an open
+/// package (api#460). The Event Foxer accepts it (the listing joins as an
+/// accepted line) or declines it with a reason. One waiting application per
+/// listing and package.
+model PackageApplication {
+  id            String                   @id @default(uuid())
+  templateId    String
+  applicantId   String
+  kind          PackageLineKind
+  listingId     String
+  message       String?
+  status        PackageApplicationStatus @default(pending)
+  declineReason MatchDeclineReason?
+  declineNote   String?
+  respondedAt   DateTime?
+  createdAt     DateTime                 @default(now())
+  updatedAt     DateTime                 @updatedAt
+
+  template  EventTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  applicant User          @relation(fields: [applicantId], references: [id], onDelete: Cascade)
+
+  @@index([templateId, status])
+  @@index([applicantId])
+  @@map("package_applications")
+}
+
+/// What a package line holds.
+enum PackageLineKind {
+  asset
+  service
+  venue
+}
+
+enum PackageApplicationStatus {
+  pending
+  accepted
+  declined
+  withdrawn
+}
+
+/// Why a Provider declined a package invite (api#447). `other` needs a note.
+enum MatchDeclineReason {
+  unavailable_on_date
+  price_too_low
+  not_my_kind_of_event
+  too_far
+  no_capacity
+  other
+}
+
+/// Why a venue or Provider turns down a booking request or leaves a booked
+/// event (api#476). Shown to the Event Foxer.
+enum SupplierDeclineReason {
+  already_booked
+  closed
+  not_suitable
+  other
+}
+
 enum MatchRequestStatus {
   pending
   accepted
   declined
   secured
+  /// Not answered in 3 days (api#462). Frees the spot, like declined.
+  expired
 }
 
 enum MatchConstraint {
@@ -382,20 +493,28 @@ model EventAssetBid {
   @@map("event_asset_bids")
 }
 
-/// An Event Foxer's proposal to replace a Supplier on a booked event that
-/// lost one (ADR 0010). Stored, never applied on its own: it applies only once
-/// the citizen accepts, and the new Supplier then confirms like any added item.
+/// An Event Foxer's proposal to change a booked event (ADR 0010): replace a
+/// Supplier that was lost (`swap`), or move the whole event to another date
+/// (`reschedule`, decision 6). Stored, never applied on its own: it applies
+/// only once the citizen accepts.
 model EventEditProposal {
   id                    String                  @id @default(uuid())
   eventId               String
   bookingId             String
   proposedById          String
-  /// asset | service | venue: the same kind as the line it replaces.
-  kind                  String
-  /// The line being replaced (an asset, service or venue transaction id).
-  replacesTransactionId String
-  /// The replacement listing.
-  itemId                String
+  type                  EventEditProposalType   @default(swap)
+  /// Swap only. asset | service | venue: the same kind as the line it replaces.
+  kind                  String?
+  /// Swap only. The line being replaced (an asset, service or venue transaction id).
+  replacesTransactionId String?
+  /// Swap only. The replacement listing.
+  itemId                String?
+  /// Reschedule only: the new dates (the event keeps its length) and the
+  /// dates it was proposed against, so a stale proposal is caught on accept.
+  proposedStartAt       DateTime?
+  proposedEndAt         DateTime?
+  previousStartAt       DateTime?
+  previousEndAt         DateTime?
   quantity              Int                     @default(1)
   currentPrice          Decimal                 @db.Decimal(12, 2)
   proposedPrice         Decimal                 @db.Decimal(12, 2)
@@ -421,6 +540,11 @@ model EventEditProposal {
   @@index([bookingId, status])
   @@index([eventId])
   @@map("event_edit_proposals")
+}
+
+enum EventEditProposalType {
+  swap
+  reschedule
 }
 
 enum EventEditProposalStatus {

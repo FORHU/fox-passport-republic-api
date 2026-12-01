@@ -17,7 +17,7 @@ const LIVE_STATUSES: VenueStatus[] = [
 ];
 
 const mayorSelect = {
-  select: { id: true, name: true, email: true, imgId: true },
+  select: { id: true, name: true, imgId: true },
 } as const;
 
 export default class VenueRepo {
@@ -60,6 +60,7 @@ export default class VenueRepo {
     price: number;
     extraGuestRate?: number;
     billingRate: BillingRate;
+    cancellationPolicyId?: string;
 
     facilities: string[];
     recommendedCapacity?: number;
@@ -94,6 +95,9 @@ export default class VenueRepo {
           packages: true,
           recommendedAssets: true,
           recommendedServices: true,
+          cancellationPolicy: {
+            include: { rules: { orderBy: { hoursBeforeEvent: "desc" } } },
+          },
         },
       }),
     );
@@ -108,13 +112,15 @@ export default class VenueRepo {
           select: {
             id: true,
             name: true,
-            email: true,
             imgId: true,
             // The venue page's "Listed by" card shows it (BUG-27).
             bio: true,
           },
         },
         packages: true,
+        cancellationPolicy: {
+          include: { rules: { orderBy: { hoursBeforeEvent: "desc" } } },
+        },
         recommendedAssets: {
           include: { images: true },
         },
@@ -212,6 +218,9 @@ export default class VenueRepo {
         mayor: mayorSelect,
         images: true,
         packages: true,
+        cancellationPolicy: {
+          include: { rules: { orderBy: { hoursBeforeEvent: "desc" } } },
+        },
       };
     }
 
@@ -246,6 +255,9 @@ export default class VenueRepo {
         mayor: mayorSelect,
         images: true,
         packages: true,
+        cancellationPolicy: {
+          include: { rules: { orderBy: { hoursBeforeEvent: "desc" } } },
+        },
         recommendedAssets: {
           include: { images: true },
         },
@@ -284,6 +296,8 @@ export default class VenueRepo {
       policies: string[];
       status: VenueStatus;
       billingRate: BillingRate;
+      cancellationPolicyId: string;
+      operatingHours: Prisma.InputJsonValue;
     }>,
   ) {
     const { imgIds, ...rest } = data;
@@ -302,6 +316,9 @@ export default class VenueRepo {
           packages: true,
           recommendedAssets: true,
           recommendedServices: true,
+          cancellationPolicy: {
+            include: { rules: { orderBy: { hoursBeforeEvent: "desc" } } },
+          },
         },
       }),
     );
@@ -370,6 +387,20 @@ export default class VenueRepo {
         end: t.event.endAt,
       })),
     };
+  }
+
+  /**
+   * What still points at this Mayor's venues. None of it lets a venue be
+   * deleted (api#482), so neither can the account that would cascade to them.
+   */
+  static async countVenueUsesByMayor(mayorId: string) {
+    const venue = { mayorId: String(mayorId) };
+    const [packages, bookings, stamps] = await Promise.all([
+      prisma.eventTemplateVenue.count({ where: { venue } }),
+      prisma.eventVenueTransaction.count({ where: { venue } }),
+      prisma.passportStamp.count({ where: { venue } }),
+    ]);
+    return { packages, bookings, stamps };
   }
 
   static async archiveVenue(id: string) {

@@ -5,6 +5,7 @@ import { hashPassword } from "../../utils/password";
 import { userCache } from "../../utils/cache-namespaces";
 import { fingerprint } from "../../utils/cache.util";
 import AdminSvc from "../admin/admin.service";
+import { revokeAllSessions } from "../auth/sessions.service";
 import ProviderSpecialtySvc from "./provider-specialty.service";
 
 /**
@@ -17,6 +18,8 @@ import ProviderSpecialtySvc from "./provider-specialty.service";
  */
 const USER_TTL = 120;
 import { isOnline } from "../../infrastructure/socket/presence";
+import VenueSvc from "../venue/venue.service";
+import PlaceSvc from "../place/place.service";
 
 export default class UsersSvc {
   static async getPresence(userId: string) {
@@ -104,12 +107,24 @@ export default class UsersSvc {
    * the person themselves.
    */
   static async getPublicProfile(idOrUsername: string, viewerId?: string) {
-    const profile = await userCache.cached(
+    const cached = await userCache.cached(
       `publicProfile:${idOrUsername}`,
       USER_TTL,
       () => UsersRepo.findPublicCitizenProfile(idOrUsername),
     );
-    if (!profile) throw new Error("Citizen profile not found");
+    if (!cached) throw new Error("Citizen profile not found");
+
+    // Posts depend on who is looking (visibility, their own reactions), so
+    // they are loaded per request, outside the per-profile cache (api#427).
+    const { posts, count } = await UsersRepo.findProfilePosts(
+      cached.id,
+      viewerId,
+    );
+    const profile = {
+      ...cached,
+      posts,
+      _count: { ...cached._count, posts: count },
+    };
     if (viewerId === profile.id || !profile.passport) return profile;
 
     return {
@@ -179,11 +194,16 @@ export default class UsersSvc {
     const user = await UsersRepo.findUserById(id);
     if (!user) throw new Error("User not found");
 
+    const changesPassword = Boolean(data.password);
     if (data.password) {
       data.password = await hashPassword(data.password);
     }
 
-    return UsersRepo.updateUser(id, data);
+    const updated = await UsersRepo.updateUser(id, data);
+    // As a password reset does (`revokeSessionsOnPasswordReset`): whoever
+    // held the old password is signed out everywhere.
+    if (changesPassword) await revokeAllSessions(id);
+    return updated;
   }
 
   // BECOME HOST — adds "host" to roleType array
@@ -213,6 +233,9 @@ export default class UsersSvc {
     }
     const user = await UsersRepo.findUserById(id);
     if (!user) throw new Error("User not found");
+    // Their venues go with them, unless something still uses one (api#482).
+    await VenueSvc.assertOwnerDeletable(id);
+    await PlaceSvc.assertCreatorDeletable(id);
 
     return UsersRepo.deleteUser(id);
   }
