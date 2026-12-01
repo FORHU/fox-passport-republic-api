@@ -26,6 +26,7 @@ model Booking {
   event                 Event                     @relation(fields: [eventId], references: [id])
   user                  User                      @relation(fields: [userId], references: [id])
   attendees             BookingAttendee[]
+  publicListing         BookingPublicListing?
   assetTransactions     EventAssetTransaction[]
   serviceTransactions   EventServiceTransaction[]
   venueTransactions     EventVenueTransaction[]
@@ -41,6 +42,21 @@ model Booking {
   isSeed                Boolean                   @default(false)
 
   @@map("bookings")
+}
+
+/// The citizen wants this booked event public (api#547); no row is private.
+/// Its own table so that nothing including a booking or event shows it.
+/// Guest list + openSpots never exceed the booking's guestCount.
+model BookingPublicListing {
+  bookingId   String   @id
+  name        String   @db.VarChar(100)
+  description String   @db.VarChar(1000)
+  openSpots   Int
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  booking     Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@map("booking_public_listings")
 }
 
 model BookingAttendee {
