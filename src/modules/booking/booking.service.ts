@@ -2071,6 +2071,8 @@ export default class BookingSvc {
     const userEmail = booking.user?.email;
 
     if (completedPayments.length === 0) {
+      // Nothing was paid: its Suppliers' dates open again (api#539).
+      await BookingRepo.cancelUnpaid(id);
       const updated = await BookingRepo.cancel(id);
       await EventRequestSvc.syncStatusFromBookings(booking.eventId);
       await this.recordForPackage(

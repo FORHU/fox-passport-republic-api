@@ -367,6 +367,41 @@ export default class BookingRepo {
     );
   }
 
+  /**
+   * Cancels a booking that is still unpaid and frees what it holds: calendars
+   * follow its lines' status, not the booking's. False when it was paid or
+   * cancelled in the meantime, and then nothing changes.
+   */
+  static async cancelUnpaid(id: string): Promise<boolean> {
+    const notUnpaid = new Error("Booking is not unpaid");
+    return this.retiring(
+      prisma
+        .$transaction(async (tx) => {
+          // Lines before the booking, the order a Supplier's answer takes them
+          // in (TransactionStatusSvc), so the two can't deadlock.
+          const where = {
+            bookingId: id,
+            status: { in: [...RESERVING_TRANSACTION_STATUSES] },
+          };
+          const data = { status: "cancelled" as const };
+          await tx.eventAssetTransaction.updateMany({ where, data });
+          await tx.eventServiceTransaction.updateMany({ where, data });
+          await tx.eventVenueTransaction.updateMany({ where, data });
+          const { count } = await tx.booking.updateMany({
+            where: { id, status: BookingStatus.pending },
+            data: { status: BookingStatus.cancelled },
+          });
+          // Undoes the lines too.
+          if (count === 0) throw notUnpaid;
+          return true;
+        })
+        .catch((err) => {
+          if (err === notUnpaid) return false;
+          throw err;
+        }),
+    );
+  }
+
   static async markPaymentCancelled(paymentId: string) {
     return this.retiring(
       prisma.payment.update({
