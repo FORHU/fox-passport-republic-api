@@ -59,3 +59,9 @@ export class DeadlinePassedError extends AppError {
     super(message, 409, "DEADLINE_PASSED");
   }
 }
+
+/**
+ * How long a booking that waited for an owner or Supplier can be paid after
+ * the last answer (api#539). An ordinary booking has PENDING_PAYMENT_TTL_MS.
+ */
+export const ANSWERED_PAYMENT_WINDOW_MS = 24 * 60 * 60 * 1000;
