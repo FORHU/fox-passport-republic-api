@@ -26,6 +26,12 @@ function heldEvents(where: any) {
   );
 }
 
+// Every account here is real: seeded activity is tested in
+// seed-activity.integration.test.ts (api#524).
+vi.mock("../src/modules/seed/seed.repository", () => ({
+  default: { isRealActivity: vi.fn(async () => true) },
+}));
+
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
     rewardRule: {

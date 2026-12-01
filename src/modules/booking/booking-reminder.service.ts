@@ -90,7 +90,13 @@ export default class BookingReminderService {
 
       // Reaches the repository without passing through `BookingSvc`, which is
       // exactly the case the repository-level invalidation exists for.
-      await BookingRepo.updateStatus(booking.id, BookingStatus.cancelled);
+      // Nothing when it was paid or closed since it was found.
+      const cancelled = await BookingRepo.updateStatus(
+        booking.id,
+        BookingStatus.cancelled,
+        [BookingStatus.pending],
+      );
+      if (!cancelled) continue;
       await EventRequestSvc.syncStatusFromBookings(booking.eventId);
 
       await NotificationService.create({

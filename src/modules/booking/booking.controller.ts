@@ -451,8 +451,7 @@ export default class BookingCtrl {
         .status(200)
         .json({ success: true, data: bookingForViewer(booking, req.user) });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 

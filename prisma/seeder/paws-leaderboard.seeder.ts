@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { assertSchemaIsMigrated } from "../preflight";
+import { withSeedMarker } from "./seed-marker";
 
 /**
  * The Paws leaderboard scenario.
@@ -66,7 +67,9 @@ function assertSafeToSeed() {
 assertSafeToSeed();
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
+const prisma = withSeedMarker(
+  new PrismaClient({ adapter: new PrismaPg(pool) }),
+);
 
 const DAY = 24 * 60 * 60 * 1000;
 

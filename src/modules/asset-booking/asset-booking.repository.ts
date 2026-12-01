@@ -1,5 +1,6 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
-import { ItemBookingStatus, PaymentStatus } from "@prisma/client";
+import { Prisma, ItemBookingStatus, PaymentStatus } from "@prisma/client";
+import { ARRIVABLE_STATUSES, OPEN_STATUSES } from "../../utils/booking-status";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 
 export default class AssetBookingRepo {
@@ -91,10 +92,31 @@ export default class AssetBookingRepo {
     });
   }
 
-  static async updateStatus(id: string, status: ItemBookingStatus) {
-    return prisma.assetBooking.update({
+  /**
+   * Writes `data` only while the booking is still in one of `from`, as one
+   * step. False when it isn't, and then nothing changed (api#553).
+   */
+  private static async changeFrom(
+    id: string,
+    from: readonly ItemBookingStatus[],
+    data: Prisma.AssetBookingUncheckedUpdateManyInput,
+  ) {
+    const { count } = await prisma.assetBooking.updateMany({
+      where: { id, status: { in: [...from] } },
+      data,
+    });
+    return count === 1;
+  }
+
+  /** Null when the booking was no longer in one of `from`. */
+  static async updateStatus(
+    id: string,
+    status: ItemBookingStatus,
+    from: readonly ItemBookingStatus[],
+  ) {
+    if (!(await this.changeFrom(id, from, { status }))) return null;
+    return prisma.assetBooking.findUniqueOrThrow({
       where: { id },
-      data: { status },
       include: {
         asset: { include: { images: true } },
         user: { select: { id: true, name: true, email: true } },
@@ -107,14 +129,15 @@ export default class AssetBookingRepo {
     transactionId: string,
     method: string,
   ) {
-    return prisma.assetBooking.update({
+    const changed = await this.changeFrom(id, ["pending"], {
+      status: ItemBookingStatus.confirmed,
+      paymentStatus: PaymentStatus.paid,
+      paymentTransactionId: transactionId,
+      paymentMethod: method,
+    });
+    if (!changed) return null;
+    return prisma.assetBooking.findUniqueOrThrow({
       where: { id },
-      data: {
-        status: ItemBookingStatus.confirmed,
-        paymentStatus: PaymentStatus.paid,
-        paymentTransactionId: transactionId,
-        paymentMethod: method,
-      },
       include: {
         asset: {
           include: {
@@ -181,9 +204,12 @@ export default class AssetBookingRepo {
   }
 
   static async confirmArrival(id: string) {
-    return prisma.assetBooking.update({
+    const changed = await this.changeFrom(id, ARRIVABLE_STATUSES, {
+      status: ItemBookingStatus.active,
+    });
+    if (!changed) return null;
+    return prisma.assetBooking.findUniqueOrThrow({
       where: { id },
-      data: { status: ItemBookingStatus.active },
       include: {
         asset: {
           include: {
@@ -197,13 +223,14 @@ export default class AssetBookingRepo {
   }
 
   static async dispute(id: string, reason?: string) {
-    return prisma.assetBooking.update({
+    const changed = await this.changeFrom(id, OPEN_STATUSES, {
+      status: ItemBookingStatus.disputed,
+      disputeReason: reason ?? null,
+      disputeAt: new Date(),
+    });
+    if (!changed) return null;
+    return prisma.assetBooking.findUniqueOrThrow({
       where: { id },
-      data: {
-        status: ItemBookingStatus.disputed,
-        disputeReason: reason ?? null,
-        disputeAt: new Date(),
-      },
       include: {
         asset: {
           include: {
@@ -217,13 +244,14 @@ export default class AssetBookingRepo {
   }
 
   static async providerCancel(id: string, reason: string) {
-    return prisma.assetBooking.update({
+    const changed = await this.changeFrom(id, OPEN_STATUSES, {
+      status: ItemBookingStatus.cancelled,
+      providerCancelledAt: new Date(),
+      providerCancelReason: reason,
+    });
+    if (!changed) return null;
+    return prisma.assetBooking.findUniqueOrThrow({
       where: { id },
-      data: {
-        status: ItemBookingStatus.cancelled,
-        providerCancelledAt: new Date(),
-        providerCancelReason: reason,
-      },
       include: {
         asset: {
           include: {
@@ -238,9 +266,12 @@ export default class AssetBookingRepo {
 
   /** The citizen's own cancellation — see AssetBookingSvc.cancelWithRefund. */
   static async cancel(id: string) {
-    return prisma.assetBooking.update({
+    const changed = await this.changeFrom(id, OPEN_STATUSES, {
+      status: ItemBookingStatus.cancelled,
+    });
+    if (!changed) return null;
+    return prisma.assetBooking.findUniqueOrThrow({
       where: { id },
-      data: { status: ItemBookingStatus.cancelled },
       include: {
         asset: {
           include: {

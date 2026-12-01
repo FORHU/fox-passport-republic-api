@@ -39,6 +39,8 @@ model EventTemplate {
   place                Place?               @relation(fields: [placeId], references: [id], onDelete: Restrict)
   applications         PackageApplication[]
   waitlist             Waitlist[]
+  // Seeded demo/test package (api#524), set by the seeders.
+  isSeed               Boolean              @default(false)
 
   @@index([placeId])
   @@map("event_templates")
@@ -203,6 +205,8 @@ model Event {
   inboxConversations   Conversation[]
   eventServiceBids     EventServiceBid[]
   eventAssetBids       EventAssetBid[]
+  // Seeded demo/test event (api#524), set by the seeders.
+  isSeed               Boolean              @default(false)
 
   @@index([placeId])
   @@map("events")

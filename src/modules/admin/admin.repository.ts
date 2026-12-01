@@ -1,4 +1,5 @@
 import { prisma } from "../../utils/prisma";
+import { REAL_BOOKING } from "../../utils/seed-activity";
 import {
   venueCache,
   eventTemplateCache,
@@ -219,20 +220,26 @@ export default class AdminRepo {
       prisma.venue.count(),
       prisma.eventTemplate.count(),
       prisma.roleRequest.count({ where: { status: RequestStatus.pending } }),
+      // Booking totals count real bookings only: seeded ones never move
+      // analytics (api#524). The user and venue counts above stay unfiltered.
       prisma.booking.aggregate({
-        where: { status: { not: BookingStatus.cancelled } },
+        where: { status: { not: BookingStatus.cancelled }, ...REAL_BOOKING },
         _sum: { totalAmount: true },
         _count: { _all: true },
       }),
       // Day of week (0 = Sunday) against the last thirty days only. Raw
       // because Prisma's `groupBy` cannot group on an expression, and the
-      // expression - not the column - is the whole point.
+      // expression - not the column - is the whole point. Same real-booking
+      // rule as REAL_BOOKING.
       prisma.$queryRaw<{ dow: number; count: number }[]>`
-        SELECT EXTRACT(DOW FROM "createdAt")::int AS dow,
+        SELECT EXTRACT(DOW FROM b."createdAt")::int AS dow,
                COUNT(*)::int AS count
-          FROM "bookings"
-         WHERE "status"::text <> ${BookingStatus.cancelled}
-           AND "createdAt" >= ${thirtyDaysAgo}
+          FROM "bookings" b
+          JOIN "users" u ON u."id" = b."userId"
+         WHERE b."status"::text <> ${BookingStatus.cancelled}
+           AND b."createdAt" >= ${thirtyDaysAgo}
+           AND b."isSeed" = false
+           AND u."isSeed" = false
          GROUP BY 1
       `,
       prisma.serviceBooking.aggregate({ _sum: { totalAmount: true } }),

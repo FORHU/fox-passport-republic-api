@@ -5,7 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 vi.mock("../src/modules/booking/booking.repository", () => ({
   default: {
     findById: vi.fn(),
-    update: vi.fn(),
+    checkIn: vi.fn(),
   },
 }));
 
@@ -44,15 +44,15 @@ describe("BookingSvc.checkInAndSettle", () => {
     (BookingRepo.findById as any)
       .mockResolvedValueOnce(confirmed)
       .mockResolvedValueOnce(settled);
-    (BookingRepo.update as any).mockResolvedValue({});
-    const updateStatusSpy = vi
-      .spyOn(BookingSvc, "updateStatus")
-      .mockResolvedValue({} as any);
+    (BookingRepo.checkIn as any).mockResolvedValue(true);
+    const after = vi
+      .spyOn(BookingSvc as any, "afterStatusChange")
+      .mockResolvedValue(undefined as never);
 
     const result = await BookingSvc.checkInAndSettle("b1", "host1");
 
-    expect(BookingRepo.update).toHaveBeenCalledWith("b1", { checkedIn: true });
-    expect(updateStatusSpy).toHaveBeenCalledWith("b1", "completed", "host1");
+    expect(BookingRepo.checkIn).toHaveBeenCalledWith("b1");
+    expect(after).toHaveBeenCalledWith(confirmed, "completed");
     expect(result.payoutTriggered).toBe(true);
   });
 
@@ -92,17 +92,35 @@ describe("BookingSvc.checkInAndSettle", () => {
     );
   });
 
+  it("pays out nothing when another check-in settled it first", async () => {
+    const booking = {
+      id: "b1",
+      status: "confirmed",
+      event: { organizerId: "host1" },
+    };
+    (BookingRepo.findById as any)
+      .mockResolvedValueOnce(booking)
+      .mockResolvedValueOnce({ ...booking, status: "completed" });
+    (BookingRepo.checkIn as any).mockResolvedValue(false);
+    const after = vi.spyOn(BookingSvc as any, "afterStatusChange");
+
+    const result = await BookingSvc.checkInAndSettle("b1", "host1");
+
+    expect(after).not.toHaveBeenCalled();
+    expect(result.payoutTriggered).toBe(false);
+  });
+
   it("is idempotent for an already completed booking", async () => {
     (BookingRepo.findById as any).mockResolvedValue({
       id: "b1",
       status: "completed",
       event: { organizerId: "host1" },
     });
-    const updateStatusSpy = vi.spyOn(BookingSvc, "updateStatus");
+    const after = vi.spyOn(BookingSvc as any, "afterStatusChange");
 
     const result = await BookingSvc.checkInAndSettle("b1", "host1");
 
-    expect(updateStatusSpy).not.toHaveBeenCalled();
+    expect(after).not.toHaveBeenCalled();
     expect(result.payoutTriggered).toBe(false);
     expect(result.alreadySettled).toBe(true);
   });

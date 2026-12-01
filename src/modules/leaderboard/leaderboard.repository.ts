@@ -2,6 +2,7 @@ import { prisma } from "../../utils/prisma";
 import { Prisma, RoleType } from "@prisma/client";
 import { PERFORMER_SERVICE_CATEGORIES } from "../../types/permissions";
 import { toRoleTypes } from "../../utils/enums";
+import { REAL_USER } from "../../utils/seed-activity";
 
 export type ProviderBoard = "gear" | "services" | "performers";
 
@@ -59,6 +60,8 @@ class LeaderboardRepo {
 
     const users = await prisma.user.findMany({
       where: {
+        // Seeded accounts are never ranked (api#524).
+        ...REAL_USER,
         roleType: { hasSome: whereRole },
         ...(supplyKind ? PROVIDER_BOARD_WHERE[supplyKind] : {}),
         ...(city ? { city: { equals: city, mode: "insensitive" } } : {}),

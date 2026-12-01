@@ -4,6 +4,11 @@ import { BookingWithRelations } from "../../types/prisma.d";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { notFound } from "../../utils/errors";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
+import {
+  ARRIVABLE_STATUSES,
+  COMPLETABLE_STATUSES,
+  OPEN_STATUSES,
+} from "../../utils/booking-status";
 
 /**
  * What a ticket needs to say where its event is: the booked venue's spot, and
@@ -309,13 +314,15 @@ export default class BookingRepo {
     );
   }
 
+  /** A payment confirms only a booking still waiting for one (api#553). */
   static async markConfirmed(id: string) {
-    return this.retiring(
-      prisma.booking.update({
-        where: { id },
+    const { count } = await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, status: BookingStatus.pending },
         data: { status: BookingStatus.confirmed },
       }),
     );
+    return count === 1;
   }
 
   /**
@@ -358,12 +365,49 @@ export default class BookingRepo {
     return count === 1;
   }
 
+  /** Never a completed booking: that one has been paid out. */
   static async cancel(id: string) {
-    return this.retiring(
-      prisma.booking.update({
-        where: { id },
+    await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, status: { not: BookingStatus.completed } },
         data: { status: BookingStatus.cancelled },
       }),
+    );
+    return prisma.booking.findUniqueOrThrow({ where: { id } });
+  }
+
+  /**
+   * Cancels a booking that is still unpaid and frees what it holds: calendars
+   * follow its lines' status, not the booking's. False when it was paid or
+   * cancelled in the meantime, and then nothing changes.
+   */
+  static async cancelUnpaid(id: string): Promise<boolean> {
+    const notUnpaid = new Error("Booking is not unpaid");
+    return this.retiring(
+      prisma
+        .$transaction(async (tx) => {
+          // Lines before the booking, the order a Supplier's answer takes them
+          // in (TransactionStatusSvc), so the two can't deadlock.
+          const where = {
+            bookingId: id,
+            status: { in: [...RESERVING_TRANSACTION_STATUSES] },
+          };
+          const data = { status: "cancelled" as const };
+          await tx.eventAssetTransaction.updateMany({ where, data });
+          await tx.eventServiceTransaction.updateMany({ where, data });
+          await tx.eventVenueTransaction.updateMany({ where, data });
+          const { count } = await tx.booking.updateMany({
+            where: { id, status: BookingStatus.pending },
+            data: { status: BookingStatus.cancelled },
+          });
+          // Undoes the lines too.
+          if (count === 0) throw notUnpaid;
+          return true;
+        })
+        .catch((err) => {
+          if (err === notUnpaid) return false;
+          throw err;
+        }),
     );
   }
 
@@ -622,30 +666,47 @@ export default class BookingRepo {
     });
   }
 
-  // Mirrors asset-booking.repository.ts's updateStatus/confirmArrival/dispute exactly.
-  static async updateStatus(id: string, status: BookingStatus) {
-    return this.retiring(
-      prisma.booking.update({
-        where: { id },
+  /** A status change's answer: what the announcement and caller need. */
+  private static findChanged(id: string) {
+    return prisma.booking.findUniqueOrThrow({
+      where: { id },
+      include: {
+        event: true,
+        user: { select: { id: true, name: true, email: true } },
+      },
+    });
+  }
+
+  /**
+   * Changes the status only while it is still in one of `from`, in one write.
+   * Null when it isn't, and then nothing changed (api#553).
+   */
+  static async updateStatus(
+    id: string,
+    status: BookingStatus,
+    from: readonly BookingStatus[] = OPEN_STATUSES,
+  ) {
+    const { count } = await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, status: { in: [...from] } },
         data: { status },
-        include: {
-          event: true,
-          user: { select: { id: true, name: true, email: true } },
-        },
       }),
     );
+    return count === 1 ? this.findChanged(id) : null;
   }
 
   static async confirmArrival(id: string) {
-    return this.retiring(
-      prisma.booking.update({
-        where: { id },
-        data: { status: BookingStatus.active },
-        include: {
-          event: true,
-          user: { select: { id: true, name: true, email: true } },
-        },
+    return this.updateStatus(id, BookingStatus.active, ARRIVABLE_STATUSES);
+  }
+
+  /** Checks a paid booking in and completes it, once. False if it lost. */
+  static async checkIn(id: string) {
+    const { count } = await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, status: { in: [...COMPLETABLE_STATUSES] } },
+        data: { checkedIn: true, status: BookingStatus.completed },
       }),
     );
+    return count === 1;
   }
 }
