@@ -1,6 +1,11 @@
 import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
+import {
+  bookingForViewer,
+  guestForDoor,
+  seesWholeBooking,
+} from "./booking.view";
 import { withPlace } from "./booking.place";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import EventRepo from "../event/event.repository";
@@ -203,23 +208,6 @@ export interface CreateBookingInput {
   attendees?: AttendeeInput[];
   /** Direct venue booking only — see the `venueId && !eventId` branch. */
   voucherCode?: string;
-}
-
-/** What whoever checks guests in needs of one; never contacts or codes. */
-function guestForDoor(a: {
-  id: string;
-  firstName: string;
-  lastName: string;
-  inviteStatus: InviteStatus;
-  checkedIn: boolean;
-}) {
-  return {
-    id: a.id,
-    firstName: a.firstName,
-    lastName: a.lastName,
-    inviteStatus: a.inviteStatus,
-    checkedIn: a.checkedIn,
-  };
 }
 
 /** Caller identity used for role-based visibility filtering. */
@@ -887,6 +875,9 @@ export default class BookingSvc {
     await PaymentSvc.sweepExpiredPayments();
 
     const requested = this.buildFilters(query);
+    // Asking by ticket code answers only about one's own bookings, as the code
+    // is in no one else's answer (api#552).
+    const ownOnly = requested.ticketCode ? { userId: viewer?.userId } : {};
     // Asking for bookings on "my" events means every Event the viewer runs —
     // the ones they own and the ones they organise — not only `organizerId`,
     // which holds the Owner alone and would show an Organizer nothing.
@@ -903,6 +894,7 @@ export default class BookingSvc {
       where = {
         AND: [
           requested,
+          ownOnly,
           {
             OR: [
               { userId: viewer.userId },
@@ -937,11 +929,16 @@ export default class BookingSvc {
     // rather than spelled into the key. It already carries the viewer scope, so
     // two callers who share a key are entitled to the same rows - the hash is
     // the whole identity of the answer.
-    return bookingCache.cached(
+    const { bookings, total } = await bookingCache.cached(
       `list:${fingerprint(where)}:${page}:${limit}`,
       BOOKING_TTL,
       () => BookingRepo.findAll(where, skip, limit),
     );
+    // After the cache: whose ticket each row is depends on who asks.
+    return {
+      bookings: bookings.map((b) => bookingForViewer(b, viewer)),
+      total,
+    };
   }
 
   /**
@@ -1021,7 +1018,8 @@ export default class BookingSvc {
    * The guest list is narrower than the booking (api#550): all of it for the
    * citizen who booked and an admin; a guest's own entry for that guest; names,
    * answers and check-in state on a closed list for whoever may check guests
-   * in; for everyone else only how many (`attendeeCount`).
+   * in; for everyone else only how many (`attendeeCount`). The booking's own
+   * ticket and payment id are for the first two only (api#552).
    */
   static async getBookingForViewer(id: string, viewer?: BookingViewerContext) {
     const booking = await this.getBookingById(id);
@@ -1029,16 +1027,11 @@ export default class BookingSvc {
     if (!userId) throw notFound("Booking");
     const attendeeCount = booking.attendees.length;
 
-    if (
-      booking.userId === userId ||
-      can(viewer?.systemRole, "bookings:read:all")
-    ) {
-      return { ...booking, attendeeCount };
-    }
+    if (seesWholeBooking(booking, viewer)) return { ...booking, attendeeCount };
 
     const own = booking.attendees.filter((a) => a.userId === userId);
     const withGuests = (others: ReturnType<typeof guestForDoor>[]) => ({
-      ...booking,
+      ...bookingForViewer(booking, viewer),
       attendees: [...own, ...others],
       attendeeCount,
     });
