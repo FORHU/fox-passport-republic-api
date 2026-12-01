@@ -156,9 +156,68 @@ describe("the seeded milestones", () => {
         "venues",
         "reviews",
         "big_spender",
+        "private_places",
       ]),
     );
     for (const m of milestones) expect(m.tiers.length).toBeGreaterThan(0);
+  });
+
+  it("include private places visited, counting Places (api#523)", async () => {
+    const [m] = await MilestoneRepo.listMilestonesByKeys(["private_places"]);
+    expect(m.counter).toBe("places");
+    expect(m.tiers.map((t) => t.target)).toEqual([1, 5, 10, 25, 50]);
+  });
+});
+
+describe("MilestoneRepo.getCounters at Venues and Places (api#523)", () => {
+  it("counts cities across both, venues and places apart", async () => {
+    const user = await newUser("places");
+    const passport = await prisma.passport.upsert({
+      where: { userId: user.id },
+      create: { userId: user.id },
+      update: {},
+    });
+    const venueId = await stampVenue(user.id); // in Manila
+    const place = (name: string, city: string) =>
+      prisma.place.create({
+        data: {
+          creatorId: user.id,
+          name,
+          city,
+          addressLine: "1 Private Lane",
+          lat: 14.6,
+          lng: 121,
+        },
+      });
+    const garden = await place("Garden", "manila "); // same city as the venue
+    const beach = await place("Beach", "Cebu City");
+
+    const stampAt = async (at: object, city: string) => {
+      const event = await newEvent(user.id);
+      const booking = await newBooking(event.id, user.id);
+      return prisma.passportStamp.create({
+        data: {
+          passportId: passport.id,
+          bookingId: booking.id,
+          eventId: event.id,
+          eventName: "Somewhere",
+          eventDate: new Date(),
+          locationName: "Somewhere",
+          locationCity: city,
+          xpEarned: 0,
+          ...at,
+        },
+      });
+    };
+    await stampAt({ venueId, locationType: "venue" }, "Manila");
+    await stampAt({ placeId: garden.id, locationType: "place" }, "manila ");
+    await stampAt({ placeId: beach.id, locationType: "place" }, "Cebu City");
+
+    const c = await MilestoneRepo.getCounters(user.id);
+    expect(c.attendedEvents).toBe(3);
+    expect(c.distinctCities).toBe(2); // Manila (venue and garden), Cebu City
+    expect(c.distinctVenues).toBe(1);
+    expect(c.distinctPlaces).toBe(2);
   });
 });
 

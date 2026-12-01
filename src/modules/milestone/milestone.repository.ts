@@ -1,5 +1,7 @@
 import { BookingStatus, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
+import { distinctCityCount } from "../../utils/stamp-cities";
+import { REAL_BOOKING, REAL_STAMP } from "../../utils/seed-activity";
 
 /** Bookings whose payment is confirmed and that were not cancelled. */
 export const PAID_BOOKING_STATUSES: BookingStatus[] = [
@@ -29,8 +31,12 @@ const attendedOf = (r: {
 export interface MilestoneCounters {
   bookedEvents: number;
   attendedEvents: number;
+  /** Different cities across Venue and Place stamps. */
   distinctCities: number;
+  /** Different commercial Venues stamped. */
   distinctVenues: number;
+  /** Different private Places stamped (api#523). */
+  distinctPlaces: number;
   reviews: number;
   /** Whole pesos paid on attended bookings, minus successful refunds. */
   spendPhp: number;
@@ -85,26 +91,35 @@ export class MilestoneRepo {
     before?: Date,
   ): Promise<MilestoneCounters> {
     const earlier = before ? { createdAt: { lt: before } } : {};
+    // Seeded activity never moves a milestone (api#524).
     const [bookedEvents, stamps] = await Promise.all([
       prisma.booking.count({
-        where: { userId, status: { in: PAID_BOOKING_STATUSES }, ...earlier },
+        where: {
+          userId,
+          status: { in: PAID_BOOKING_STATUSES },
+          ...REAL_BOOKING,
+          ...earlier,
+        },
       }),
       prisma.passportStamp.findMany({
-        where: { passport: { userId }, ...earlier },
+        where: { passport: { userId }, ...REAL_STAMP, ...earlier },
         select: {
           bookingId: true,
           venueId: true,
-          venue: { select: { city: true } },
+          placeId: true,
+          locationCity: true,
         },
       }),
     ]);
 
+    // One stamp per experience, at a Venue or a Place (api#522, api#523):
+    // cities count both; venues count Venues only; places count Places only.
     const attendedBookingIds = stamps.map((s) => s.bookingId);
     const distinctVenues = new Set(stamps.map((s) => s.venueId).filter(Boolean))
       .size;
-    const distinctCities = new Set(
-      stamps.map((s) => s.venue?.city).filter(Boolean),
-    ).size;
+    const distinctPlaces = new Set(stamps.map((s) => s.placeId).filter(Boolean))
+      .size;
+    const distinctCities = distinctCityCount(stamps.map((s) => s.locationCity));
 
     if (attendedBookingIds.length === 0) {
       return {
@@ -112,6 +127,7 @@ export class MilestoneRepo {
         attendedEvents: 0,
         distinctCities,
         distinctVenues,
+        distinctPlaces,
         reviews: 0,
         spendPhp: 0,
       };
@@ -143,6 +159,7 @@ export class MilestoneRepo {
       attendedEvents: attendedBookingIds.length,
       distinctCities,
       distinctVenues,
+      distinctPlaces,
       reviews,
       spendPhp: Math.max(0, Math.floor(net)),
     };
@@ -157,7 +174,7 @@ export class MilestoneRepo {
     userId: string,
   ): Promise<{ id: string; attended: boolean }[]> {
     const rows = await prisma.booking.findMany({
-      where: { userId, status: { in: PAID_BOOKING_STATUSES } },
+      where: { userId, status: { in: PAID_BOOKING_STATUSES }, ...REAL_BOOKING },
       select: attendanceSelect,
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     });
@@ -178,6 +195,7 @@ export class MilestoneRepo {
       where: {
         userId,
         status: { in: PAID_BOOKING_STATUSES },
+        ...REAL_BOOKING,
         createdAt: { gte: from, lt: to },
       },
       select: attendanceSelect,
@@ -248,6 +266,7 @@ export class MilestoneRepo {
       where: {
         userId,
         status: { in: PAID_BOOKING_STATUSES },
+        ...REAL_BOOKING,
         createdAt: { gte: from, lt: to },
       },
     });

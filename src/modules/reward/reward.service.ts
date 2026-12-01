@@ -4,6 +4,7 @@ import { AppError, notFound } from "../../utils/errors";
 import RewardRepo from "./reward.repository";
 import PassportRepo from "../passport/passport.repository";
 import RankSvc from "../passport/rank.service";
+import SeedRepo from "../seed/seed.repository";
 import {
   GrantRewardParams,
   GrantRewardResult,
@@ -65,6 +66,16 @@ export default class RewardService {
       await RewardRepo.findEventByIdempotencyKey(idempotencyKey);
     if (existingEvent) {
       return { coinsAwarded: existingEvent.coins, isIdempotentReplay: true };
+    }
+
+    // 1b. Seeded activity never earns Tokens (api#524). Nothing is recorded,
+    // so nothing is held for it either.
+    const real = await SeedRepo.isRealActivity({
+      userId: params.userId,
+      bookingId: params.refType === "booking" ? params.refId : undefined,
+    });
+    if (!real) {
+      return { coinsAwarded: 0 };
     }
 
     // 2. Resolve Rule Configuration
