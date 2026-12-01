@@ -1,4 +1,5 @@
 import { prisma } from "../../utils/prisma";
+import { REAL_BOOKING } from "../../utils/seed-activity";
 
 export default class FoxerScoreRepo {
   /**
@@ -76,6 +77,8 @@ export default class FoxerScoreRepo {
       prisma.booking.count({
         where: {
           status: "completed",
+          // Seeded bookings never count (api#524).
+          ...REAL_BOOKING,
           OR: [
             { event: { organizerId: userId } },
             { venueTransactions: { some: { providerId: userId } } },

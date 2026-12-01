@@ -1,5 +1,6 @@
 import { prisma } from "../../utils/prisma";
 import { distinctCityCount } from "../../utils/stamp-cities";
+import { REAL_STAMP } from "../../utils/seed-activity";
 import FoxerScoreRepo from "../foxer-score/foxer-score.repository";
 
 export interface CitizenCounters {
@@ -31,19 +32,20 @@ export class AchievementRepo {
       comments,
       likesReceived,
     ] = await Promise.all([
-      // Attended events (passport stamps)
+      // Attended events (passport stamps). Stamps from seeded activity are
+      // shown but never count (api#524).
       prisma.passportStamp.count({
-        where: { passport: { userId } },
+        where: { passport: { userId }, ...REAL_STAMP },
       }),
       // Distinct venues visited
       prisma.passportStamp.findMany({
-        where: { passport: { userId }, venueId: { not: null } },
+        where: { passport: { userId }, venueId: { not: null }, ...REAL_STAMP },
         select: { venueId: true },
         distinct: ["venueId"],
       }),
       // Distinct cities visited, at Venues and Places (api#523)
       prisma.passportStamp.findMany({
-        where: { passport: { userId } },
+        where: { passport: { userId }, ...REAL_STAMP },
         select: { locationCity: true },
       }),
       // Total reviews authored

@@ -2,6 +2,7 @@ import "dotenv/config";
 import { PrismaClient } from "@prisma/client";
 import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
+import { withSeedMarker } from "./seed-marker";
 
 /**
  * Token perks sample data.
@@ -66,7 +67,9 @@ function assertSafeToSeed() {
 assertSafeToSeed();
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
+const prisma = withSeedMarker(
+  new PrismaClient({ adapter: new PrismaPg(pool) }),
+);
 
 interface PerkSpec {
   slug: string;

@@ -35,6 +35,10 @@ model Booking {
   eventEditProposals    EventEditProposal[]
   stamp                 PassportStamp?
   locationAcknowledgements EventLocationAcknowledgement[]
+  // Seeded demo/test booking (api#524), set by the seeders. A real Citizen's
+  // booking on a seeded event is real: only this flag or a seeded user makes
+  // a booking seeded activity (src/utils/seed-activity.ts).
+  isSeed                Boolean                   @default(false)
 
   @@map("bookings")
 }

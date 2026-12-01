@@ -1,6 +1,7 @@
 import { BookingStatus, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { distinctCityCount } from "../../utils/stamp-cities";
+import { REAL_BOOKING, REAL_STAMP } from "../../utils/seed-activity";
 
 /** Bookings whose payment is confirmed and that were not cancelled. */
 export const PAID_BOOKING_STATUSES: BookingStatus[] = [
@@ -90,12 +91,18 @@ export class MilestoneRepo {
     before?: Date,
   ): Promise<MilestoneCounters> {
     const earlier = before ? { createdAt: { lt: before } } : {};
+    // Seeded activity never moves a milestone (api#524).
     const [bookedEvents, stamps] = await Promise.all([
       prisma.booking.count({
-        where: { userId, status: { in: PAID_BOOKING_STATUSES }, ...earlier },
+        where: {
+          userId,
+          status: { in: PAID_BOOKING_STATUSES },
+          ...REAL_BOOKING,
+          ...earlier,
+        },
       }),
       prisma.passportStamp.findMany({
-        where: { passport: { userId }, ...earlier },
+        where: { passport: { userId }, ...REAL_STAMP, ...earlier },
         select: {
           bookingId: true,
           venueId: true,
@@ -167,7 +174,7 @@ export class MilestoneRepo {
     userId: string,
   ): Promise<{ id: string; attended: boolean }[]> {
     const rows = await prisma.booking.findMany({
-      where: { userId, status: { in: PAID_BOOKING_STATUSES } },
+      where: { userId, status: { in: PAID_BOOKING_STATUSES }, ...REAL_BOOKING },
       select: attendanceSelect,
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     });
@@ -188,6 +195,7 @@ export class MilestoneRepo {
       where: {
         userId,
         status: { in: PAID_BOOKING_STATUSES },
+        ...REAL_BOOKING,
         createdAt: { gte: from, lt: to },
       },
       select: attendanceSelect,
@@ -258,6 +266,7 @@ export class MilestoneRepo {
       where: {
         userId,
         status: { in: PAID_BOOKING_STATUSES },
+        ...REAL_BOOKING,
         createdAt: { gte: from, lt: to },
       },
     });
