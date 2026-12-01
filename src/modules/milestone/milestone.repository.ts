@@ -8,6 +8,24 @@ export const PAID_BOOKING_STATUSES: BookingStatus[] = [
   BookingStatus.completed,
 ];
 
+/**
+ * A booking counts as attended for held Tokens if it was checked in, or holds
+ * a passport stamp (bookings stamped before api#522). Since api#522 a stamp is
+ * one per event, so a second checked-in booking on an event has none; and an
+ * admin's review settles attendance without one. Neither may keep Tokens held.
+ */
+const attendanceSelect = {
+  id: true,
+  checkedIn: true,
+  stamp: { select: { id: true } },
+} as const;
+
+const attendedOf = (r: {
+  id: string;
+  checkedIn: boolean;
+  stamp: { id: string } | null;
+}) => ({ id: r.id, attended: r.checkedIn || r.stamp !== null });
+
 export interface MilestoneCounters {
   bookedEvents: number;
   attendedEvents: number;
@@ -132,18 +150,18 @@ export class MilestoneRepo {
 
   /**
    * The citizen's paid bookings, oldest first, each with whether it was
-   * attended (it has a passport stamp). The first N of these are the bookings
-   * behind a "booked events" tier with target N.
+   * attended (see `attendedOf`). The first N of these are the bookings behind
+   * a "booked events" tier with target N.
    */
   static async listPaidBookings(
     userId: string,
   ): Promise<{ id: string; attended: boolean }[]> {
     const rows = await prisma.booking.findMany({
       where: { userId, status: { in: PAID_BOOKING_STATUSES } },
-      select: { id: true, stamp: { select: { id: true } } },
+      select: attendanceSelect,
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     });
-    return rows.map((r) => ({ id: r.id, attended: r.stamp !== null }));
+    return rows.map(attendedOf);
   }
 
   /**
@@ -162,10 +180,10 @@ export class MilestoneRepo {
         status: { in: PAID_BOOKING_STATUSES },
         createdAt: { gte: from, lt: to },
       },
-      select: { id: true, stamp: { select: { id: true } } },
+      select: attendanceSelect,
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     });
-    return rows.map((r) => ({ id: r.id, attended: r.stamp !== null }));
+    return rows.map(attendedOf);
   }
 
   /** The tiers this citizen has been paid Tokens for, as "milestoneKey:tier". */

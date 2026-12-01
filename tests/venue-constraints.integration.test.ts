@@ -106,9 +106,13 @@ describe("venue rule constraints", () => {
         data: {
           passportId: passport.id,
           bookingId: booking,
+          eventId: event.id,
           eventName: "Constraint night",
           eventDate: startAt,
           venueId: venue,
+          locationType: "venue",
+          locationName: "Constraint Hall",
+          locationCity: "Manila",
           xpEarned: 0,
         },
       })

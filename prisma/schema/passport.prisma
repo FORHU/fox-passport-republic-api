@@ -58,26 +58,46 @@ model UserBadge {
   @@map("user_badges")
 }
 
+/// One per Citizen per experience (api#522): `(passportId, eventId)` is
+/// unique, so a second booking on the same event never adds a stamp. The
+/// booking is the one whose verified check-in earned it.
 model PassportStamp {
-  id         String   @id @default(uuid())
-  passportId String
-  bookingId  String   @unique
-  eventName  String
-  eventDate  DateTime
-  location   String?
-  // A stamp's venue can't be deleted from under it (api#482). Not required:
-  // a stamp will name a Venue or a Place (decided 2026-11-26), enforced
-  // with the Place work.
-  venueId    String?
-  xpEarned   Int
-  imageUrl   String?
-  createdAt  DateTime @default(now())
-  passport   Passport @relation(fields: [passportId], references: [id], onDelete: Cascade)
-  booking    Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  venue      Venue?   @relation(fields: [venueId], references: [id], onDelete: Restrict)
-  posts      Post[]
+  id           String            @id @default(uuid())
+  passportId   String
+  bookingId    String            @unique
+  eventId      String
+  eventName    String
+  eventDate    DateTime
+  location     String?
+  /// Exactly one of `venueId` / `placeId`, matching `locationType` (a check
+  /// constraint in migration 20261201100000_stamp_per_experience). Neither
+  /// can be deleted from under a stamp.
+  venueId      String?
+  placeId      String?
+  locationType StampLocationType
+  /// What the stamp shows, as it was when attended, so a later edit of the
+  /// Venue or Place never rewrites passport history. Never an address.
+  locationName String
+  locationCity String
+  xpEarned     Int
+  imageUrl     String?
+  createdAt    DateTime          @default(now())
+  passport     Passport          @relation(fields: [passportId], references: [id], onDelete: Cascade)
+  booking      Booking           @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  event        Event             @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  venue        Venue?            @relation(fields: [venueId], references: [id], onDelete: Restrict)
+  place        Place?            @relation(fields: [placeId], references: [id], onDelete: Restrict)
+  posts        Post[]
 
+  @@unique([passportId, eventId])
+  @@index([eventId])
+  @@index([placeId])
   @@map("passport_stamps")
+}
+
+enum StampLocationType {
+  venue
+  place
 }
 
 model Favorite {

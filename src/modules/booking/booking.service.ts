@@ -1208,6 +1208,7 @@ export default class BookingSvc {
   private static async afterStatusChange(
     booking: NonNullable<Awaited<ReturnType<typeof BookingRepo.findById>>>,
     status: string,
+    { byReview = false }: { byReview?: boolean } = {},
   ) {
     const id = booking.id;
     // Check-in settles a booking through here, so this is where its Event
@@ -1224,7 +1225,7 @@ export default class BookingSvc {
       try {
         const PassportSvc = (await import("../passport/passport.service"))
           .default;
-        await PassportSvc.issueStamp(id);
+        await PassportSvc.issueStamp(id, { byReview });
       } catch (err) {
         console.error(`Passport stamp failed for booking ${id}`, err);
       }
@@ -1280,8 +1281,9 @@ export default class BookingSvc {
    * An admin settles one booking of an Event flagged for review: it ended
    * and nobody was checked in (EventRequestSvc.flagUnattendedPast).
    *
-   * `attended` settles it as check-in does - payouts, stamp, XP - except the
-   * Organizer XP check-in earns, since no Organizer checked anyone in.
+   * `attended` settles it as check-in does - payouts and XP - except the
+   * Organizer XP check-in earns, since no Organizer checked anyone in, and
+   * the passport stamp, which needs a verified check-in (api#522).
    * `noShow` cancels it with no refund: the event has started, so the
    * cancellation policy refunds nothing, and what was paid stays put until
    * an admin moves it by hand.
@@ -1311,7 +1313,9 @@ export default class BookingSvc {
     }
 
     if (attended) {
-      await this.afterStatusChange(booking, ItemBookingStatus.completed);
+      await this.afterStatusChange(booking, ItemBookingStatus.completed, {
+        byReview: true,
+      });
       await this.recordForPackage(
         adminId,
         "booking.checkedIn",
