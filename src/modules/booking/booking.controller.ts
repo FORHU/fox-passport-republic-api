@@ -2,6 +2,7 @@ import { sendFailure, sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import BookingSvc from "./booking.service";
+import { bookingForDoor, bookingForViewer, guestForDoor } from "./booking.view";
 import BookingHostDeclineSvc from "./booking-host-decline.service";
 import { AppError } from "../../utils/errors";
 import RefundSvc from "../refund/refund.service";
@@ -273,7 +274,9 @@ export default class BookingCtrl {
         req.user!.userId,
         value.cause,
       );
-      return res.status(200).json({ success: true, data: result });
+      return res
+        .status(200)
+        .json({ success: true, data: bookingForViewer(result, req.user) });
     } catch (e: unknown) {
       if (e instanceof AppError) {
         return res
@@ -444,7 +447,9 @@ export default class BookingCtrl {
         value.status,
         req.user!.userId,
       );
-      return res.status(200).json({ success: true, data: booking });
+      return res
+        .status(200)
+        .json({ success: true, data: bookingForViewer(booking, req.user) });
     } catch (e: unknown) {
       const err = e as Error;
       return res.status(400).json({ success: false, message: err.message });
@@ -479,7 +484,7 @@ export default class BookingCtrl {
 
       return res.status(200).json({
         success: true,
-        data: result.booking,
+        data: result.booking && bookingForDoor(result.booking, req.user),
         payoutTriggered: result.payoutTriggered,
       });
     } catch (e: unknown) {
@@ -513,7 +518,10 @@ export default class BookingCtrl {
         req.user!.userId,
       );
 
-      return res.status(200).json({ success: true, data: updated });
+      return res.status(200).json({
+        success: true,
+        data: { bookingId: updated.bookingId, ...guestForDoor(updated) },
+      });
     } catch (e: unknown) {
       if (e instanceof AppError) {
         return res

@@ -1,6 +1,7 @@
 import { EventStatus } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import EventRequestRepo from "./event-request.repository";
+import { bookingForViewer } from "../booking/booking.view";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import EventTemplateSvc from "../event-template/event-template.service";
 import PricingSvc from "../pricing/pricing.service";
@@ -295,7 +296,11 @@ export default class EventRequestSvc {
         (await AppointmentAccess.canOnEvent(id, userId, "event:view-sales")));
     if (!allowed) throw new Error("Request not found");
 
-    return request;
+    // Each booking's ticket is its own citizen's (api#552).
+    return {
+      ...request,
+      bookings: request.bookings.map((b) => bookingForViewer(b, viewer)),
+    };
   }
 
   /**
