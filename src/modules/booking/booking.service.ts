@@ -727,6 +727,15 @@ export default class BookingSvc {
       }
     }
 
+    const guestCount = data.guestCount ?? 1;
+    if ((attendees?.length ?? 0) > guestCount) {
+      throw new AppError(
+        `The guest list has more people than the ${guestCount} booked.`,
+        400,
+        "GUEST_LIST_FULL",
+      );
+    }
+
     // priority_access: auto-confirm booking instead of leaving it pending
     const hasPriorityAccess = await PassportSvc.hasPerk(
       userId,
@@ -1073,30 +1082,59 @@ export default class BookingSvc {
     data: AttendeeInput,
     inviterId: string,
   ) {
-    const booking = await BookingRepo.findById(bookingId);
-    if (!booking) throw notFound("Booking");
-    if (booking.isGuestListLocked)
-      throw new AppError("Guest list is locked", 409);
-
-    // Check for duplicates
-    if (data.email) {
-      const existing = booking.attendees.find((a) => a.email === data.email);
-      if (existing)
-        throw new AppError("Guest with this email already invited", 409);
-    }
-
-    const added = await BookingRepo.addAttendee(bookingId, {
-      firstName: data.firstName,
-      lastName: data.lastName,
-      email: data.email,
-      phone: data.phone,
-      userId: data.userId,
-      invitedById: inviterId,
-      isDraft: true,
-      ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
-    });
-
+    const [added] = await this.addAttendees(bookingId, [data], inviterId);
     return added;
+  }
+
+  /**
+   * Only the citizen who booked keeps the guest list, and it never holds more
+   * people than were booked. All of `attendees` are added, or none.
+   */
+  static async addAttendees(
+    bookingId: string,
+    attendees: AttendeeInput[],
+    inviterId: string,
+  ) {
+    return BookingRepo.addAttendees(
+      bookingId,
+      attendees.map((a) => ({
+        firstName: a.firstName,
+        lastName: a.lastName,
+        email: a.email,
+        phone: a.phone,
+        userId: a.userId,
+        invitedById: inviterId,
+        isDraft: true,
+        ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
+      })),
+      (booking) => {
+        if (booking.userId !== inviterId) {
+          throw new AppError("Unauthorized", 403);
+        }
+        if (booking.isGuestListLocked) {
+          throw new AppError("Guest list is locked", 409);
+        }
+        const emails = new Set(
+          booking.attendees.flatMap((a) =>
+            a.email ? [a.email.toLowerCase()] : [],
+          ),
+        );
+        for (const { email } of attendees) {
+          if (!email) continue;
+          if (emails.has(email.toLowerCase())) {
+            throw new AppError("Guest with this email already invited", 409);
+          }
+          emails.add(email.toLowerCase());
+        }
+        if (booking.attendees.length + attendees.length > booking.guestCount) {
+          throw new AppError(
+            `This booking is for ${booking.guestCount} guests. Remove someone from the list or change the number of guests first.`,
+            409,
+            "GUEST_LIST_FULL",
+          );
+        }
+      },
+    );
   }
 
   static async removeAttendee(attendeeId: string, userId: string) {
@@ -1120,22 +1158,49 @@ export default class BookingSvc {
     return { message: "Guest list finalized and visible to host" };
   }
 
+  /**
+   * Answers an invitation. The ticket code is the invitation itself, so whoever
+   * holds it may answer, signed in or not. An attendee id is not a secret, so
+   * by id only the invited account may. Once an account is linked, only that
+   * account answers; one is linked only when its verified email is the one that
+   * was invited, because a linked guest can read the booking.
+   */
   static async respondToInvite(
     identifier: string,
     status: InviteStatus,
     userId?: string,
   ) {
-    let attendee = await BookingRepo.findAttendeeByTicketCode(identifier);
-    if (!attendee) {
-      attendee = await BookingRepo.findAttendeeById(identifier);
-    }
-
+    const byCode = await BookingRepo.findAttendeeByTicketCode(identifier);
+    const attendee = byCode ?? (await BookingRepo.findAttendeeById(identifier));
     if (!attendee) throw notFound("Attendee");
+
+    const isLinked = !!userId && attendee.userId === userId;
+    const isInvited =
+      isLinked ||
+      (!attendee.userId &&
+        (await this.hasInvitedEmail(attendee.email, userId)));
+
+    if (!isInvited && (!byCode || attendee.userId)) {
+      throw notFound("Attendee");
+    }
 
     return BookingRepo.updateAttendee(attendee.id, {
       inviteStatus: status,
-      userId: userId || undefined,
+      ...(isInvited ? { userId } : {}),
     });
+  }
+
+  /** Whether `userId`'s verified email is the one that was invited. */
+  private static async hasInvitedEmail(email: string | null, userId?: string) {
+    if (!email || !userId) return false;
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true, isEmailVerified: true },
+    });
+    return (
+      user?.isEmailVerified === true &&
+      user.email.toLowerCase() === email.toLowerCase()
+    );
   }
 
   static async getUserBookings(userId: string, page = 1, limit = 10) {
@@ -2510,18 +2575,5 @@ export default class BookingSvc {
     announceToUser(attendee.booking.userId, "bookings");
 
     return updated;
-  }
-
-  /** Bulk invite, one attendee at a time so a bad row fails only itself. */
-  static async addAttendees(
-    bookingId: string,
-    attendees: AttendeeInput[],
-    inviterId: string,
-  ) {
-    const results = [];
-    for (const attendee of attendees) {
-      results.push(await this.addAttendee(bookingId, attendee, inviterId));
-    }
-    return results;
   }
 }

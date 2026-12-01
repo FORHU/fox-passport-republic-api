@@ -2,6 +2,7 @@ import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { Prisma, BookingStatus, PaymentStatus } from "@prisma/client";
 import { BookingWithRelations } from "../../types/prisma.d";
 import { bookingCache } from "../../utils/cache-namespaces";
+import { notFound } from "../../utils/errors";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 
 /**
@@ -413,19 +414,39 @@ export default class BookingRepo {
     );
   }
 
-  static async addAttendee(
+  /**
+   * Adds guests, all or none. `check` sees the booking as it is under its row
+   * lock, so two requests at once can't both take the last place.
+   */
+  static async addAttendees(
     bookingId: string,
-    data: Prisma.BookingAttendeeUncheckedCreateWithoutBookingInput,
+    rows: Prisma.BookingAttendeeUncheckedCreateWithoutBookingInput[],
+    check: (booking: {
+      userId: string;
+      guestCount: number;
+      isGuestListLocked: boolean;
+      attendees: { email: string | null }[];
+    }) => void,
   ) {
     return this.retiring(
-      prisma.bookingAttendee.create({
-        data: {
-          ...data,
-          bookingId: bookingId,
-        },
-        include: {
-          invitedBy: { select: { id: true, name: true } },
-        },
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`;
+        const booking = await tx.booking.findUnique({
+          where: { id: bookingId },
+          select: {
+            userId: true,
+            guestCount: true,
+            isGuestListLocked: true,
+            attendees: { select: { email: true } },
+          },
+        });
+        if (!booking) throw notFound("Booking");
+        check(booking);
+
+        return tx.bookingAttendee.createManyAndReturn({
+          data: rows.map((row) => ({ ...row, bookingId })),
+          include: { invitedBy: { select: { id: true, name: true } } },
+        });
       }),
     );
   }
