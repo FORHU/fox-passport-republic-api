@@ -1,4 +1,5 @@
 import { prisma } from "../../utils/prisma";
+import { distinctCityCount } from "../../utils/stamp-cities";
 import FoxerScoreRepo from "../foxer-score/foxer-score.repository";
 
 export interface CitizenCounters {
@@ -40,15 +41,10 @@ export class AchievementRepo {
         select: { venueId: true },
         distinct: ["venueId"],
       }),
-      // Distinct cities visited
+      // Distinct cities visited, at Venues and Places (api#523)
       prisma.passportStamp.findMany({
-        where: {
-          passport: { userId },
-          venueId: { not: null },
-        },
-        include: {
-          venue: { select: { city: true } },
-        },
+        where: { passport: { userId } },
+        select: { locationCity: true },
       }),
       // Total reviews authored
       prisma.review.count({
@@ -68,9 +64,9 @@ export class AchievementRepo {
       }),
     ]);
 
-    const distinctCities = new Set(
-      cityStamps.map((s) => s.venue?.city).filter(Boolean),
-    ).size;
+    const distinctCities = distinctCityCount(
+      cityStamps.map((s) => s.locationCity),
+    );
 
     return {
       attendedEvents,

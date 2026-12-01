@@ -1,5 +1,6 @@
 import { BookingStatus, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
+import { distinctCityCount } from "../../utils/stamp-cities";
 
 /** Bookings whose payment is confirmed and that were not cancelled. */
 export const PAID_BOOKING_STATUSES: BookingStatus[] = [
@@ -29,8 +30,12 @@ const attendedOf = (r: {
 export interface MilestoneCounters {
   bookedEvents: number;
   attendedEvents: number;
+  /** Different cities across Venue and Place stamps. */
   distinctCities: number;
+  /** Different commercial Venues stamped. */
   distinctVenues: number;
+  /** Different private Places stamped (api#523). */
+  distinctPlaces: number;
   reviews: number;
   /** Whole pesos paid on attended bookings, minus successful refunds. */
   spendPhp: number;
@@ -94,17 +99,20 @@ export class MilestoneRepo {
         select: {
           bookingId: true,
           venueId: true,
-          venue: { select: { city: true } },
+          placeId: true,
+          locationCity: true,
         },
       }),
     ]);
 
+    // One stamp per experience, at a Venue or a Place (api#522, api#523):
+    // cities count both; venues count Venues only; places count Places only.
     const attendedBookingIds = stamps.map((s) => s.bookingId);
     const distinctVenues = new Set(stamps.map((s) => s.venueId).filter(Boolean))
       .size;
-    const distinctCities = new Set(
-      stamps.map((s) => s.venue?.city).filter(Boolean),
-    ).size;
+    const distinctPlaces = new Set(stamps.map((s) => s.placeId).filter(Boolean))
+      .size;
+    const distinctCities = distinctCityCount(stamps.map((s) => s.locationCity));
 
     if (attendedBookingIds.length === 0) {
       return {
@@ -112,6 +120,7 @@ export class MilestoneRepo {
         attendedEvents: 0,
         distinctCities,
         distinctVenues,
+        distinctPlaces,
         reviews: 0,
         spendPhp: 0,
       };
@@ -143,6 +152,7 @@ export class MilestoneRepo {
       attendedEvents: attendedBookingIds.length,
       distinctCities,
       distinctVenues,
+      distinctPlaces,
       reviews,
       spendPhp: Math.max(0, Math.floor(net)),
     };
