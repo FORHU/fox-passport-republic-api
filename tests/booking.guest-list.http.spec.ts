@@ -1,0 +1,261 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import request from "supertest";
+import { prisma } from "../src/utils/prisma";
+import { createTestToken } from "./setup";
+import app from "../src/app";
+import BookingSvc from "../src/modules/booking/booking.service";
+
+/** Who may change a booking's guest list and answer its invitations (#540). */
+describe("booking guest list (HTTP)", () => {
+  const run = Math.random().toString(36).slice(2, 8);
+  type Person = { id: string; email: string };
+  let host: Person, owner: Person, guest: Person, unverified: Person;
+  let other: Person;
+  let eventId: string, bookingId: string;
+
+  const makeUser = (name: string, isEmailVerified = true) =>
+    prisma.user.create({
+      data: {
+        email: `guestlist_${name}_${run}@test.com`,
+        password: "pw",
+        name,
+        isEmailVerified,
+      },
+      select: { id: true, email: true },
+    });
+  const auth = (u: Person) => `Bearer ${createTestToken(u.id, u.email)}`;
+  const person = (n: string, email?: string) => ({
+    firstName: n,
+    lastName: "Guest",
+    ...(email ? { email } : {}),
+  });
+  const add = (u: Person | null, body: object) => {
+    const req = request(app).post(`/api/v1/bookings/${bookingId}/attendees`);
+    if (u) req.set("Authorization", auth(u));
+    return req.send(body);
+  };
+  const addMany = (u: Person, attendees: object[]) =>
+    request(app)
+      .put(`/api/v1/bookings/${bookingId}/attendees`)
+      .set("Authorization", auth(u))
+      .send({ attendees });
+  const respond = (key: string, u: Person | null, status = "accepted") => {
+    const req = request(app).patch(`/api/v1/bookings/attendees/${key}/respond`);
+    if (u) req.set("Authorization", auth(u));
+    return req.send({ status });
+  };
+  const list = () => prisma.bookingAttendee.findMany({ where: { bookingId } });
+  const makeGuest = (data: { email?: string; userId?: string } = {}) =>
+    prisma.bookingAttendee.create({
+      data: {
+        bookingId,
+        firstName: "A",
+        lastName: "Guest",
+        ticketCode: `TKT-${Math.random().toString(16).slice(2, 10)}`,
+        ...data,
+      },
+    });
+  const reload = (id: string) =>
+    prisma.bookingAttendee.findUniqueOrThrow({ where: { id } });
+
+  beforeAll(async () => {
+    host = await makeUser("host");
+    owner = await makeUser("owner");
+    guest = await makeUser("guest");
+    other = await makeUser("other");
+    unverified = await makeUser("unverified", false);
+    const startAt = new Date(Date.now() + 10 * 86_400_000);
+    const endAt = new Date(startAt.getTime() + 6 * 3_600_000);
+    eventId = (
+      await prisma.event.create({
+        data: {
+          clientId: owner.id,
+          organizerId: host.id,
+          name: `Guest list ${run}`,
+          description: "d",
+          eventCategory: "other",
+          startAt,
+          endAt,
+          guestCount: 3,
+          totalAmount: 100,
+        },
+      })
+    ).id;
+    bookingId = (
+      await prisma.booking.create({
+        data: {
+          eventId,
+          userId: owner.id,
+          guestCount: 3,
+          totalAmount: 100,
+          startAt,
+          endAt,
+        },
+      })
+    ).id;
+  });
+
+  beforeEach(async () => {
+    await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
+    await prisma.booking.update({
+      where: { id: bookingId },
+      data: { isGuestListLocked: false },
+    });
+  });
+
+  afterAll(async () => {
+    await prisma.booking.deleteMany({ where: { eventId } });
+    await prisma.event.deleteMany({ where: { id: eventId } });
+    await prisma.user.deleteMany({
+      where: {
+        id: { in: [host, owner, guest, other, unverified].map((u) => u.id) },
+      },
+    });
+  });
+
+  describe("adding", () => {
+    it("lets the citizen who booked add one guest, or several", async () => {
+      expect((await add(owner, person("A"))).status).toBe(201);
+      const res = await addMany(owner, [person("B"), person("C")]);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toHaveLength(2);
+      expect((await list()).every((a) => a.invitedById === owner.id)).toBe(
+        true,
+      );
+    });
+
+    it("refuses anyone else, the host included", async () => {
+      for (const u of [other, host]) {
+        expect((await add(u, person("A"))).status).toBe(403);
+        expect((await addMany(u, [person("A")])).status).toBe(403);
+      }
+      expect((await add(null, person("A"))).status).toBe(401);
+      expect(await list()).toHaveLength(0);
+    });
+
+    it("stops at the booked guest count, adding none of a batch that is too big", async () => {
+      const tooMany = await addMany(
+        owner,
+        ["A", "B", "C", "D"].map((n) => person(n)),
+      );
+      expect(tooMany.status).toBe(409);
+      expect(tooMany.body.code).toBe("GUEST_LIST_FULL");
+      expect(await list()).toHaveLength(0);
+
+      await addMany(
+        owner,
+        ["A", "B", "C"].map((n) => person(n)),
+      );
+      expect((await add(owner, person("D"))).status).toBe(409);
+      expect(await list()).toHaveLength(3);
+    });
+
+    it("gives the last place to one of two requests at once", async () => {
+      await addMany(owner, [person("A"), person("B")]);
+      const both = await Promise.all([
+        add(owner, person("C")),
+        add(owner, person("D")),
+      ]);
+      expect(both.map((r) => r.status).sort()).toEqual([201, 409]);
+      expect(await list()).toHaveLength(3);
+    });
+
+    it("refuses an email twice, whatever its case, and a locked list", async () => {
+      await add(owner, person("A", `x_${run}@test.com`));
+      expect((await add(owner, person("B", `X_${run}@TEST.com`))).status).toBe(
+        409,
+      );
+      const twice = `y_${run}@test.com`;
+      expect(
+        (await addMany(owner, [person("B", twice), person("C", twice)])).status,
+      ).toBe(409);
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { isGuestListLocked: true },
+      });
+      expect((await add(owner, person("B"))).status).toBe(409);
+      expect(await list()).toHaveLength(1);
+    });
+
+    it("refuses a new booking with more people than it is for", async () => {
+      await expect(
+        BookingSvc.createBooking(
+          {
+            userId: owner.id,
+            eventId,
+            guestCount: 1,
+            attendees: [person("A"), person("B")],
+          },
+          { venueChecked: true },
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "GUEST_LIST_FULL" });
+    });
+  });
+
+  it("removes a guest for the citizen who booked only", async () => {
+    const a = await makeGuest();
+    const remove = (u: Person) =>
+      request(app)
+        .delete(`/api/v1/bookings/attendees/${a.id}`)
+        .set("Authorization", auth(u));
+    expect((await remove(other)).status).toBe(403);
+    expect((await remove(owner)).status).toBe(200);
+    expect(await list()).toHaveLength(0);
+  });
+
+  describe("answering", () => {
+    it("by id: refuses a signed-out caller, others and an unverified email", async () => {
+      const a = await makeGuest({ email: unverified.email });
+      for (const u of [null, other, owner, unverified]) {
+        expect((await respond(a.id, u)).status).toBe(404);
+      }
+      expect(await reload(a.id)).toMatchObject({
+        inviteStatus: "pending",
+        userId: null,
+      });
+    });
+
+    it("by id: the invited email's account answers and is linked", async () => {
+      const a = await makeGuest({ email: guest.email.toUpperCase() });
+      expect((await respond(a.id, guest)).status).toBe(200);
+      expect(await reload(a.id)).toMatchObject({
+        inviteStatus: "accepted",
+        userId: guest.id,
+      });
+      expect((await respond(a.id, other, "declined")).status).toBe(404);
+      expect((await reload(a.id)).inviteStatus).toBe("accepted");
+    });
+
+    it("by ticket code: the holder answers, but only the invited email is linked", async () => {
+      const a = await makeGuest({ email: guest.email });
+      expect((await respond(a.ticketCode!, null, "declined")).status).toBe(200);
+      expect((await respond(a.ticketCode!, other)).status).toBe(200);
+      expect(await reload(a.id)).toMatchObject({
+        inviteStatus: "accepted",
+        userId: null,
+      });
+      expect((await respond(a.ticketCode!, guest)).status).toBe(200);
+      expect((await reload(a.id)).userId).toBe(guest.id);
+    });
+
+    it("by ticket code: once linked, only that account answers", async () => {
+      const a = await makeGuest({ userId: guest.id });
+      expect((await respond(a.ticketCode!, null)).status).toBe(404);
+      expect((await respond(a.ticketCode!, other)).status).toBe(404);
+      expect((await respond(a.ticketCode!, guest)).status).toBe(200);
+      expect(await reload(a.id)).toMatchObject({
+        inviteStatus: "accepted",
+        userId: guest.id,
+      });
+    });
+
+    it("answering by code alone does not open the booking", async () => {
+      const a = await makeGuest();
+      expect((await respond(a.ticketCode!, other)).status).toBe(200);
+      const res = await request(app)
+        .get(`/api/v1/bookings/${bookingId}`)
+        .set("Authorization", auth(other));
+      expect(res.status).toBe(404);
+    });
+  });
+});
