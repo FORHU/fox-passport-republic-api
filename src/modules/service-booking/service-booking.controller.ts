@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import { can } from "../../types/permissions";
+import { sendFailure } from "../../utils/errors";
 import ServiceBookingSvc from "./service-booking.service";
 
 export default class ServiceBookingCtrl {
@@ -152,8 +153,7 @@ export default class ServiceBookingCtrl {
       );
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -177,8 +177,7 @@ export default class ServiceBookingCtrl {
       );
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 

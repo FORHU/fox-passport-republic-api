@@ -373,7 +373,12 @@ export default class PaymentSvc {
       Date.now() - payment.createdAt.getTime() > PENDING_PAYMENT_TTL_MS
     ) {
       await this.sweepExpiredPayments();
-      throw new AppError("Payment has expired and is now cancelled", 409);
+      // A booking that waited for an answer has longer to pay: the sweep
+      // leaves its payment as it is.
+      const swept = await PaymentRepo.getPaymentById(id);
+      if (swept?.status !== PaymentStatus.pending) {
+        throw new AppError("Payment has expired and is now cancelled", 409);
+      }
     }
 
     const updated = await PaymentRepo.updatePayment(id, {

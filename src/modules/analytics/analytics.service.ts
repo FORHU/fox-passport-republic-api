@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { cached } from "../../utils/cache.util";
+import { REAL_BOOKING } from "../../utils/seed-activity";
 
 export default class AnalyticsSvc {
   /**
@@ -34,7 +35,9 @@ export default class AnalyticsSvc {
             guestCount: true,
             eventStatus: true,
             startAt: true,
+            // Seeded bookings never count in analytics (api#524).
             bookings: {
+              where: REAL_BOOKING,
               select: {
                 id: true,
                 totalAmount: true,

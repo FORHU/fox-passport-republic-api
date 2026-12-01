@@ -90,11 +90,14 @@ describe("Event status after an expiry sweep", () => {
       },
     ]);
 
+    bookingRepo.updateStatus.mockResolvedValue({ id: "b1" });
+
     await BookingReminderService.runSweep();
 
     expect(bookingRepo.updateStatus).toHaveBeenCalledWith(
       "b1",
       BookingStatus.cancelled,
+      [BookingStatus.pending],
     );
     expect(eventRequest.syncStatusFromBookings).toHaveBeenCalledWith("e1");
   });

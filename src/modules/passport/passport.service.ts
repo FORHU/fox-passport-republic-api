@@ -8,6 +8,7 @@ import { cached } from "../../utils/cache.util";
 import { passportCache, PASSPORT_TTL } from "../../utils/cache-namespaces";
 import PassportRepo from "./passport.repository";
 import RewardRepo from "../reward/reward.repository";
+import SeedRepo from "../seed/seed.repository";
 
 /**
  * Badges the rewards revision hands out for one-time actions. Their rows come
@@ -191,14 +192,18 @@ export default class PassportSvc {
     try {
       const userId = await PassportRepo.findBookingOwnerId(bookingId);
       if (!userId) return;
+      if (!(await SeedRepo.isRealActivity({ bookingId }))) return;
       await PassportSvc.awardBadgeByName(userId, FIRST_BOOKING_BADGE);
     } catch (e) {
       console.warn("[PassportSvc] First Booking badge failed:", e);
     }
   }
 
-  // Idempotent badge award — skips silently if badge not found or already earned.
+  // Idempotent badge award — skips silently if badge not found or already
+  // earned, or if the account is seeded (api#524: seeded activity earns no
+  // achievements; the seeders write the badges their demos show).
   static async awardBadgeByName(userId: string, badgeName: string) {
+    if (!(await SeedRepo.isRealActivity({ userId }))) return;
     const badge = await PassportRepo.findBadgeByName(badgeName);
     if (!badge) return;
     const passport = await PassportSvc.getOrCreate(userId);
@@ -330,12 +335,15 @@ export default class PassportSvc {
       booking.checkedIn &&
       booking.status === BookingStatus.completed &&
       booking._count.refunds === 0;
-    // api#524 adds the seeded-activity check here.
 
     if (!attended) {
       console.info(
         `[PassportSvc] No verified check-in, no stamp: ${bookingId}`,
       );
+    } else if (!(await SeedRepo.isRealActivity({ bookingId }))) {
+      // Seeded activity earns no real stamp (api#524). The seeders write the
+      // stamps their demos show.
+      console.info(`[PassportSvc] Seeded activity, no stamp: ${bookingId}`);
     } else if (
       await PassportRepo.findStampForEvent(passport.id, booking.eventId)
     ) {
