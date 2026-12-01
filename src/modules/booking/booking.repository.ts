@@ -255,6 +255,30 @@ export default class BookingRepo {
   }
 
   /**
+   * The package's Event Foxer's blocked ranges (`FoxerUnavailability`) from
+   * `from` to `to` — their days off close the package's calendar too.
+   */
+  static async findTemplateOwnerBlocked(
+    templateId: string,
+    from: Date,
+    to: Date,
+  ) {
+    const template = await prisma.eventTemplate.findUnique({
+      where: { id: templateId },
+      select: { ownerId: true },
+    });
+    if (!template) return [];
+    return prisma.foxerUnavailability.findMany({
+      where: {
+        userId: template.ownerId,
+        startDate: { lte: to },
+        endDate: { gte: from },
+      },
+      select: { startDate: true, endDate: true },
+    });
+  }
+
+  /**
    * When this package's venues are taken, from now on: by any booking that
    * holds them (another package, a direct venue booking, one still awaiting
    * the Mayor), and by dates the venue blocked by hand. The same rows and

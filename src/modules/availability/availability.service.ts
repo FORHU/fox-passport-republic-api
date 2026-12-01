@@ -5,6 +5,7 @@ import {
   RESERVING_TRANSACTION_STATUSES,
 } from "./availability.types";
 import { blockedDayHitsRange } from "./blocked-days";
+import { findBlockedRanges } from "./foxer-unavailability";
 import {
   bufferedWindow,
   findProviderEngagements,
@@ -209,6 +210,17 @@ export default class AvailabilitySvc {
         clash === "booked"
           ? "This Foxer is already booked on one of those days"
           : "This Foxer is booked in another city the day before or after — they need that day to travel",
+        "service",
+        item.itemId,
+      );
+    }
+
+    // Days the provider marked themselves unavailable. Read under the same
+    // user-row lock, so a block saved concurrently can't be missed.
+    const blocked = await findBlockedRanges(tx, service.ownerId, start, end);
+    if (blocked.length > 0) {
+      throw new AvailabilityConflictError(
+        "This Foxer isn't available on one of those days",
         "service",
         item.itemId,
       );

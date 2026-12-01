@@ -60,6 +60,7 @@ import venueAffiliationRoutes from "../modules/venue-affiliation/venue-affiliati
 import packageApplicationRoutes from "../modules/package-application/package-application.routes";
 import appointmentRoutes from "../modules/appointment/appointment.routes";
 import calendarRoutes from "../modules/calendar/calendar.routes";
+import foxerAvailabilityRoutes from "../modules/foxer-availability/foxer-availability.routes";
 import identityVerificationRoutes from "../modules/identity-verification/identity-verification.routes";
 import redisUtil from "../utils/redis.util";
 
@@ -144,6 +145,7 @@ router.use("/v1/venue-affiliations", venueAffiliationRoutes);
 router.use("/v1/package-applications", packageApplicationRoutes);
 router.use("/v1/appointments", appointmentRoutes);
 router.use("/v1/calendar", calendarRoutes);
+router.use("/v1/availability", foxerAvailabilityRoutes);
 router.use("/v1/identity-verification", identityVerificationRoutes);
 router.use("/v1/partnerships", partnershipRoutes);
 router.use("/v1/booking-edit-requests", bookingEditRequestRoutes);

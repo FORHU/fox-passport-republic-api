@@ -141,6 +141,8 @@ model User {
   facebookShares           FacebookShare[]
   specialtySuggestions     ProviderSpecialtySuggestion[] @relation("SpecialtySuggester")
   specialtyReviews         ProviderSpecialtySuggestion[] @relation("SpecialtyReviewer")
+  // Days they've marked themselves unavailable (prisma/schema/availability.prisma).
+  unavailability           FoxerUnavailability[]
   // Seeded demo/test account (api#524): set by the seeders, or by
   // `pnpm seed:mark-users` after a person checks the list. Its activity never
   // earns Tokens or stamps and never moves milestones, achievements,

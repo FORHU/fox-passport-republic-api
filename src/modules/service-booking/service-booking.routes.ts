@@ -1,11 +1,12 @@
 import express from "express";
 import ServiceBookingCtrl from "./service-booking.controller";
-import { authenticate } from "../../middleware/auth.middleware";
+import { authenticate, optionalAuth } from "../../middleware/auth.middleware";
 
 const router = express.Router();
 
-// Public — availability check (must be before /:id)
-router.get("/availability", ServiceBookingCtrl.getAvailability);
+// Public — availability check (must be before /:id). Signed-in is optional:
+// the owner still sees the calendar of a service they paused.
+router.get("/availability", optionalAuth, ServiceBookingCtrl.getAvailability);
 
 // Protected — live price preview for checkout, incl. voucher validation (must be before /:id)
 router.get("/price-preview", authenticate, ServiceBookingCtrl.previewPrice);

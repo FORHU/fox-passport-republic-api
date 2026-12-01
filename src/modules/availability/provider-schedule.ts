@@ -75,7 +75,7 @@ export function sameCity(a: Place, b: Place): boolean {
 
 /** UTC calendar days a range touches, inclusive; an end at exactly midnight
  * belongs to the day before. */
-function dayKeys(start: Date, end: Date): string[] {
+export function dayKeys(start: Date, end: Date): string[] {
   const last = new Date(end);
   if (last > start && last.getTime() % DAY_MS === 0) {
     last.setTime(last.getTime() - 1);
@@ -91,7 +91,7 @@ function dayKeys(start: Date, end: Date): string[] {
   return keys;
 }
 
-function shiftDay(key: string, days: number): string {
+export function shiftDay(key: string, days: number): string {
   const d = new Date(`${key}T00:00:00.000Z`);
   d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().slice(0, 10);

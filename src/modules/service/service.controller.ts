@@ -144,8 +144,15 @@ export default class ServiceCtrl {
       const serviceCategory = toEnum(ServiceCategory, category);
       const serviceStatus = toEnum(ServiceStatus, status);
 
+      // Someone else's list shows only what can be booked; the owner (or an
+      // admin reviewing) sees every status.
+      const publicOnly =
+        !!ownerId &&
+        req.user?.userId !== String(ownerId) &&
+        !(req.user && can(req.user, "queue:read"));
       const { services, total } = await ServiceSvc.getAllServices({
         ...(ownerId && { ownerId: String(ownerId) }),
+        ...(publicOnly && { publicOnly }),
         ...(serviceCategory && { category: serviceCategory }),
         ...(serviceStatus && { status: serviceStatus }),
         ...(city && { city: String(city) }),
@@ -201,7 +208,12 @@ export default class ServiceCtrl {
         return res.status(400).json({ message: "Invalid service id" });
       }
 
-      const service = await ServiceSvc.getServiceById(String(id));
+      const service = await ServiceSvc.getServiceById(
+        String(id),
+        req.user
+          ? { userId: req.user.userId, canReview: can(req.user, "queue:read") }
+          : null,
+      );
       return res.status(200).json({ service });
     } catch (e: unknown) {
       return fail(res, e, 404);

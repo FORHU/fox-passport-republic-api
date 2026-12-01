@@ -64,6 +64,10 @@ import {
 } from "@prisma/client";
 import { can } from "../../types/permissions";
 import { bookingCache } from "../../utils/cache-namespaces";
+import {
+  assertFoxerNotBlocked,
+  blockedDayKeys,
+} from "../availability/foxer-unavailability";
 import { fingerprint } from "../../utils/cache.util";
 import {
   announceAdminQueueChanged,
@@ -544,6 +548,15 @@ export default class BookingSvc {
         include: { mayor: true },
       });
       if (!venue) throw notFound("Venue");
+      // Only a venue its Mayor offers right now: not one in review, archived
+      // or rejected.
+      if (venue.status !== "available") {
+        throw new AppError(
+          "This venue isn't currently taking bookings",
+          409,
+          "LISTING_UNAVAILABLE",
+        );
+      }
 
       // A direct venue booking has no event to inherit dates from, so the
       // caller must supply them.
@@ -955,9 +968,17 @@ export default class BookingSvc {
       `availability:${templateId}`,
       AVAILABILITY_TTL,
       async () => {
-        const [bookings, venueTaken] = await Promise.all([
+        const now = new Date();
+        const [bookings, venueTaken, ownerBlocked] = await Promise.all([
           BookingRepo.findBookedStartsByTemplate(templateId),
           BookingRepo.findVenueTakenByTemplate(templateId),
+          // Days the package's Event Foxer marked themselves unavailable.
+          // Blocking or unblocking clears this cache (FoxerAvailabilitySvc).
+          BookingRepo.findTemplateOwnerBlocked(
+            templateId,
+            now,
+            new Date(now.getFullYear() + 3, 0, 1),
+          ),
         ]);
         // Every day this package's venue is taken elsewhere or blocked, so
         // the date picker closes it up front instead of the booking failing
@@ -974,6 +995,7 @@ export default class BookingSvc {
             ...new Set([
               ...bookings.map((b) => dayKey(b.startAt)),
               ...venueDays,
+              ...blockedDayKeys(ownerBlocked, { from: today }),
             ]),
           ].sort(),
         };
@@ -1586,6 +1608,17 @@ export default class BookingSvc {
       }
     }
 
+    // The Event Foxer runs this event, so a day they marked themselves
+    // unavailable can't be booked. Checked before the Event exists, so a
+    // refusal leaves nothing behind.
+    await assertFoxerNotBlocked(
+      prisma,
+      template.ownerId,
+      input.startAt,
+      input.endAt,
+      "This Event Foxer isn't available on one of those days",
+    );
+
     // The new price breakdown (#264 T8.1): Foxer prices + the EventFoxer's
     // commission + the FoxPassport fee per category + the processing fee.
     // The rate used is stored on the Event (T8.2), so this Event's price
@@ -1995,6 +2028,14 @@ export default class BookingSvc {
           if (!asset || asset.deletedAt) {
             throw new BookingError("Asset not found or unavailable", 404);
           }
+          // Only gear its owner offers right now (`reserved` stays live).
+          if (asset.status !== "available" && asset.status !== "reserved") {
+            throw new BookingError(
+              "This item isn't currently offered",
+              409,
+              "LISTING_UNAVAILABLE",
+            );
+          }
           const quantity = input.quantity ?? 1;
           return tx.eventAssetTransaction.create({
             data: {
@@ -2024,6 +2065,14 @@ export default class BookingSvc {
         });
         if (!service || service.deletedAt) {
           throw new BookingError("Service not found or unavailable", 404);
+        }
+        // A paused, archived or unapproved service can't be added.
+        if (service.status !== "available") {
+          throw new BookingError(
+            "This service isn't currently offered",
+            409,
+            "LISTING_UNAVAILABLE",
+          );
         }
         return tx.eventServiceTransaction.create({
           data: {
