@@ -1,4 +1,4 @@
-import { sendServerError } from "../../utils/errors";
+import { sendFailure, sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import BookingSvc from "./booking.service";
@@ -434,8 +434,7 @@ export default class BookingCtrl {
       );
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 

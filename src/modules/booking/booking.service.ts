@@ -2,6 +2,7 @@ import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
 import { withPlace } from "./booking.place";
+import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import EventRepo from "../event/event.repository";
 import EventRequestRepo from "../event-request/event-request.repository";
 import EventRequestSvc from "../event-request/event-request.service";
@@ -1161,13 +1162,10 @@ export default class BookingSvc {
     );
   }
 
-  static async cancelBooking(id: string, requesterId: string) {
-    return this.updateStatus(id, "cancelled", requesterId);
-  }
-
-  // Mirrors asset-booking.service.ts's updateStatus/confirmArrival/dispute exactly,
-  // giving the Event-flow Booking the same active/disputed lifecycle. This is also
-  // the payout trigger point — see docs/adr/0002-stripe-connect-payouts.md.
+  // The same lifecycle as gear and service bookings (utils/booking-status.ts).
+  // This is also the payout trigger point — see
+  // docs/adr/0002-stripe-connect-payouts.md — so the citizen who booked may
+  // start a booking but never complete it.
   static async updateStatus(id: string, status: string, requesterId: string) {
     const booking = await BookingRepo.findById(id);
     if (!booking) throw notFound("Booking");
@@ -1189,12 +1187,16 @@ export default class BookingSvc {
         "booking:check-in",
       );
     }
-    if (!isOwner && !isOrganizer) throw new AppError("Unauthorized", 403);
+    const allowed =
+      isOrganizer || (isOwner && status !== ItemBookingStatus.completed);
+    if (!allowed) throw new AppError("Unauthorized", 403);
 
     const updated = await BookingRepo.updateStatus(
       id,
       status as ItemBookingStatus,
+      statusesBefore(status),
     );
+    if (!updated) throw cannotChangeTo(status);
     await this.afterStatusChange(booking, status);
     return updated;
   }
@@ -1347,7 +1349,7 @@ export default class BookingSvc {
 
   // Host scans the booking QR at the door: mark checked-in AND immediately
   // settle the booking so the host (and all providers) receive their payout.
-  // Reuses the existing payout trigger in updateStatus (status -> completed).
+  // What follows is the same as updateStatus (status -> completed).
   static async checkInAndSettle(id: string, hostId: string) {
     const booking = await BookingRepo.findById(id);
     if (!booking) throw notFound("Booking");
@@ -1370,7 +1372,7 @@ export default class BookingSvc {
     }
 
     // Don't release a payout for an unpaid/cancelled booking.
-    if (["pending", "cancelled"].includes(booking.status)) {
+    if (["pending", "cancelled", "disputed"].includes(booking.status)) {
       throw new AppError("Booking is not confirmed/paid yet", 409);
     }
 
@@ -1379,8 +1381,15 @@ export default class BookingSvc {
       return { booking, payoutTriggered: false, alreadySettled: true };
     }
 
-    await BookingRepo.update(id, { checkedIn: true });
-    await this.updateStatus(id, ItemBookingStatus.completed, hostId);
+    if (!(await BookingRepo.checkIn(id))) {
+      // Someone else settled or cancelled it in the meantime.
+      const now = await BookingRepo.findById(id);
+      if (now?.status === ItemBookingStatus.completed) {
+        return { booking: now, payoutTriggered: false, alreadySettled: true };
+      }
+      throw new AppError("Booking is not confirmed/paid yet", 409);
+    }
+    await this.afterStatusChange(booking, ItemBookingStatus.completed);
     await this.recordForPackage(
       hostId,
       "booking.checkedIn",
@@ -1396,10 +1405,10 @@ export default class BookingSvc {
     if (!booking) throw notFound("Booking");
     if (booking.userId !== requesterId)
       throw new AppError("Only the client can confirm arrival", 403);
-    if (!["confirmed", "pending"].includes(booking.status)) {
+    const confirmed = await BookingRepo.confirmArrival(id);
+    if (!confirmed) {
       throw new AppError("Booking cannot be confirmed at this stage", 409);
     }
-    const confirmed = await BookingRepo.confirmArrival(id);
     announceBookingChanged(booking.userId, booking.event?.organizerId);
     return confirmed;
   }
@@ -1945,6 +1954,8 @@ export default class BookingSvc {
     if (booking.userId !== requesterId) throw new AppError("Unauthorized", 403);
     if (booking.status === "cancelled")
       throw new AppError("Booking is already cancelled", 409);
+    if (booking.status === "completed")
+      throw new AppError("Booking is already completed", 409);
 
     const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
       apiVersion: "2025-08-27.basil",

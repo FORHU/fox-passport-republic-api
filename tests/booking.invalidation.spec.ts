@@ -120,6 +120,7 @@ const bookingWrites: [string, () => Promise<unknown>][] = [
         paymentReminder: true,
       }),
   ],
+  ["checkIn", () => BookingRepo.checkIn("b1")],
 ];
 
 const paymentWrites: [string, () => Promise<unknown>][] = [
