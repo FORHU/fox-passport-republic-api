@@ -109,7 +109,10 @@ const bookingWrites: [string, () => Promise<unknown>][] = [
   ["addAttendees", () => BookingRepo.addAttendees("b1", [], () => {})],
   ["removeAttendee", () => BookingRepo.removeAttendee("a1")],
   ["updateAttendee", () => BookingRepo.updateAttendee("a1", {})],
-  ["finalizeAttendees", () => BookingRepo.finalizeAttendees("b1")],
+  [
+    "setGuestListLocked",
+    () => BookingRepo.setGuestListLocked("b1", true, () => {}),
+  ],
   ["updateStatus", () => BookingRepo.updateStatus("b1", "cancelled" as never)],
   ["confirmArrival", () => BookingRepo.confirmArrival("b1")],
   [

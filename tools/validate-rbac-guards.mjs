@@ -94,6 +94,10 @@ const ALLOW_LIST = new Set([
   "referral.routes.ts GET /me",
   "referral.routes.ts POST /apply",
 
+  // Guest list (api#550). Only the citizen who booked reopens their own list
+  // (BookingSvc). Ownership, not a capability, so no permission applies.
+  "booking.routes.ts POST /:id/reopen-guests",
+
   // Account setup (api#419). A Google account sets the username and password
   // it lacks. Both act only on the session user: the availability check
   // compares a username against everyone else's, and the setup refuses an

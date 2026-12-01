@@ -32,6 +32,7 @@ router.post("/:id/decline", authenticate, BookingCtrl.hostDecline);
 
 // ========== GUEST MANAGEMENT ROUTES ==========
 router.post("/:id/finalize", authenticate, BookingCtrl.finalizeGuests);
+router.post("/:id/reopen-guests", authenticate, BookingCtrl.reopenGuests);
 router.post("/:bookingId/attendees", authenticate, AttendeeCtrl.addGuest);
 router.put("/:id/attendees", authenticate, BookingCtrl.appendAttendees);
 router.delete("/attendees/:id", authenticate, AttendeeCtrl.removeGuest);

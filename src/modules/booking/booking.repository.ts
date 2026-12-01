@@ -523,18 +523,37 @@ export default class BookingRepo {
     );
   }
 
-  static async finalizeAttendees(bookingId: string) {
+  /**
+   * Closes or reopens the guest list. `check` sees the booking under the row
+   * lock `addAttendees` takes, so no guest slips in while it closes.
+   */
+  static async setGuestListLocked(
+    bookingId: string,
+    locked: boolean,
+    check: (booking: {
+      userId: string;
+      status: BookingStatus;
+      startAt: Date;
+    }) => void,
+  ) {
     return this.retiring(
-      prisma.$transaction([
-        prisma.booking.update({
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`;
+        const booking = await tx.booking.findUnique({
           where: { id: bookingId },
-          data: { isGuestListLocked: true },
-        }),
-        prisma.bookingAttendee.updateMany({
-          where: { bookingId, isDraft: true },
-          data: { isDraft: false },
-        }),
-      ]),
+          select: { userId: true, status: true, startAt: true },
+        });
+        if (!booking) throw notFound("Booking");
+        check(booking);
+        await tx.booking.update({
+          where: { id: bookingId },
+          data: { isGuestListLocked: locked },
+        });
+        await tx.bookingAttendee.updateMany({
+          where: { bookingId, isDraft: locked },
+          data: { isDraft: !locked },
+        });
+      }),
     );
   }
 
