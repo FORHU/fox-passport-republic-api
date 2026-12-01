@@ -101,7 +101,11 @@ export default class PassportRepo {
     });
   }
 
-  /** The booking a stamp would be issued for, with what the stamp displays. */
+  /**
+   * The booking a stamp would be issued for, with what the stamp displays and
+   * what decides whether it earns one: its check-in, and any refund that isn't
+   * a failed one.
+   */
   static async findBookingForStamp(bookingId: string) {
     return prisma.booking.findUnique({
       where: { id: bookingId },
@@ -114,15 +118,28 @@ export default class PassportRepo {
             targetCity: true,
             targetCountry: true,
             platformFeeAmount: true,
+            place: {
+              select: { id: true, name: true, city: true, country: true },
+            },
           },
         },
         user: { select: { id: true } },
+        _count: {
+          select: { refunds: { where: { status: { not: "failed" } } } },
+        },
       },
     });
   }
 
   static async findStampByBooking(bookingId: string) {
     return prisma.passportStamp.findUnique({ where: { bookingId } });
+  }
+
+  /** The stamp this passport already holds for this experience, if any. */
+  static async findStampForEvent(passportId: string, eventId: string) {
+    return prisma.passportStamp.findUnique({
+      where: { passportId_eventId: { passportId, eventId } },
+    });
   }
 
   /**

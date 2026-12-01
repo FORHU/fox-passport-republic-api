@@ -1,4 +1,9 @@
-import { UserPath } from "@prisma/client";
+import {
+  BookingStatus,
+  Prisma,
+  StampLocationType,
+  UserPath,
+} from "@prisma/client";
 import { cached } from "../../utils/cache.util";
 import { passportCache, PASSPORT_TTL } from "../../utils/cache-namespaces";
 import PassportRepo from "./passport.repository";
@@ -298,59 +303,45 @@ export default class PassportSvc {
     return { level, currentXP, requiredXP, totalXP: newTotalXP };
   }
 
-  // Called automatically when a Booking reaches `completed` status.
-  // Idempotent — safe to call multiple times (unique constraint on bookingId).
-  static async issueStamp(bookingId: string) {
+  /**
+   * Called when a Booking reaches `completed`: the stamp, then the attendance
+   * XP and milestones. Idempotent: a booking that already has its stamp
+   * changes nothing.
+   *
+   * A stamp needs verified attendance (api#522, decision Q2): the booking was
+   * checked in at the door. An admin settling an unattended event
+   * (`byReview`) settles the money but stamps nothing; nor does a completion
+   * without a check-in, or a refunded booking. One Citizen gets one stamp per
+   * event, however many bookings they hold on it.
+   */
+  static async issueStamp(
+    bookingId: string,
+    { byReview = false }: { byReview?: boolean } = {},
+  ) {
     const booking = await PassportRepo.findBookingForStamp(bookingId);
     if (!booking) return;
 
     const passport = await PassportSvc.getOrCreate(booking.userId);
 
-    // Idempotent — if stamp already exists for this booking, skip
-    const existing = await PassportRepo.findStampByBooking(bookingId);
-    if (existing) return;
+    if (await PassportRepo.findStampByBooking(bookingId)) return;
 
-    // The venue on the stamp must be the one actually confirmed for THIS
-    // booking. The scoping that guarantees that is in the repository, with the
-    // reason it matters.
-    const venueTx =
-      (await PassportRepo.findApprovedVenueForBooking(bookingId)) ??
-      (booking.event
-        ? await PassportRepo.findVenueForEvent(booking.event.id)
-        : null);
+    const attended =
+      !byReview &&
+      booking.checkedIn &&
+      booking.status === BookingStatus.completed &&
+      booking._count.refunds === 0;
+    // api#524 adds the seeded-activity check here.
 
-    const venue = venueTx?.venue;
-    const venueId = venue?.id ?? null;
-
-    const location =
-      [venue?.city ?? booking.event?.targetCity, booking.event?.targetCountry]
-        .filter(Boolean)
-        .join(", ") || null;
-
-    // Custom venue seal or automatic vintage circular stamp
-    const stampLabel = venue?.name ?? booking.event?.name ?? "Fox Passport";
-    const stampCity = venue?.city ?? booking.event?.targetCity ?? "Republic";
-    const fallbackSeal = `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(
-      `${stampLabel}-${stampCity}`,
-    )}&backgroundColor=b45309,d97706`;
-
-    const imageUrl = venue?.stampIconUrl || fallbackSeal;
-
-    // A stamp always names its venue (api#481). An Event from before every one
-    // had a venue gives no stamp; its attendance still counts below.
-    if (venueId) {
-      await PassportRepo.createStamp({
-        passportId: passport.id,
-        bookingId,
-        eventName: booking.event?.name ?? "Event",
-        eventDate: booking.startAt,
-        location,
-        venueId,
-        imageUrl,
-        xpEarned: XP_REWARDS.attendEvent,
-      });
+    if (!attended) {
+      console.info(
+        `[PassportSvc] No verified check-in, no stamp: ${bookingId}`,
+      );
+    } else if (
+      await PassportRepo.findStampForEvent(passport.id, booking.eventId)
+    ) {
+      console.info(`[PassportSvc] Event already stamped: booking ${bookingId}`);
     } else {
-      console.warn(`[PassportSvc] No venue, so no stamp: booking ${bookingId}`);
+      await PassportSvc.createStampFor(booking, passport.id);
     }
 
     // Award attend_event XP and Coins via RewardService (enforces booking fee budget)
@@ -393,6 +384,79 @@ export default class PassportSvc {
       }
     } catch (badgeErr) {
       console.warn("[PassportSvc] Milestone badge check failed:", badgeErr);
+    }
+  }
+
+  /**
+   * Writes the stamp for a verified check-in, at the event's Venue or Place.
+   *
+   * The Venue must be the one actually confirmed for THIS booking; the
+   * scoping that guarantees that is in the repository, with the reason it
+   * matters. With no Venue, the event's Place. The name and city are copied
+   * onto the stamp, never an address.
+   */
+  private static async createStampFor(
+    booking: NonNullable<
+      Awaited<ReturnType<typeof PassportRepo.findBookingForStamp>>
+    >,
+    passportId: string,
+  ) {
+    const venueTx =
+      (await PassportRepo.findApprovedVenueForBooking(booking.id)) ??
+      (await PassportRepo.findVenueForEvent(booking.eventId));
+    const venue = venueTx?.venue;
+    const place = venue ? null : booking.event?.place;
+
+    const at = venue
+      ? {
+          venueId: venue.id,
+          locationType: StampLocationType.venue,
+          locationName: venue.name,
+          locationCity: venue.city,
+          country: booking.event?.targetCountry,
+        }
+      : place
+        ? {
+            placeId: place.id,
+            locationType: StampLocationType.place,
+            locationName: place.name,
+            locationCity: place.city,
+            country: place.country,
+          }
+        : null;
+    if (!at) {
+      console.warn(`[PassportSvc] No Venue or Place, no stamp: ${booking.id}`);
+      return;
+    }
+    const { country, ...where } = at;
+
+    // Custom venue seal or automatic vintage circular stamp
+    const fallbackSeal = `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(
+      `${at.locationName}-${at.locationCity}`,
+    )}&backgroundColor=b45309,d97706`;
+
+    try {
+      await PassportRepo.createStamp({
+        passportId,
+        bookingId: booking.id,
+        eventId: booking.eventId,
+        eventName: booking.event?.name ?? "Event",
+        eventDate: booking.startAt,
+        location: [at.locationCity, country].filter(Boolean).join(", "),
+        ...where,
+        imageUrl: venue?.stampIconUrl || fallbackSeal,
+        xpEarned: XP_REWARDS.attendEvent,
+      });
+    } catch (err) {
+      // Two check-ins at once: the unique (passport, event) or booking key
+      // already holds the stamp, which is the outcome wanted.
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === "P2002"
+      ) {
+        return;
+      }
+      throw err;
     }
   }
 

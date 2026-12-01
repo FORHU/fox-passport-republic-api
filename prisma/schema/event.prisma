@@ -175,6 +175,7 @@ model Event {
   createdAt            DateTime                   @default(now())
   updatedAt            DateTime                   @updatedAt
   bookings             Booking[]
+  stamps               PassportStamp[]
   editProposals        EventEditProposal[]
   assetTransactions    EventAssetTransaction[]
   client               User                       @relation("EventClient", fields: [clientId], references: [id])
