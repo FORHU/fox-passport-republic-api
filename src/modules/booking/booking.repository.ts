@@ -426,6 +426,7 @@ export default class BookingRepo {
       guestCount: number;
       isGuestListLocked: boolean;
       attendees: { email: string | null }[];
+      publicListing: { openSpots: number } | null;
     }) => void,
   ) {
     return this.retiring(
@@ -438,6 +439,7 @@ export default class BookingRepo {
             guestCount: true,
             isGuestListLocked: true,
             attendees: { select: { email: true } },
+            publicListing: { select: { openSpots: true } },
           },
         });
         if (!booking) throw notFound("Booking");

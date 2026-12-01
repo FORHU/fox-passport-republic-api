@@ -1126,9 +1126,16 @@ export default class BookingSvc {
           }
           emails.add(email.toLowerCase());
         }
-        if (booking.attendees.length + attendees.length > booking.guestCount) {
+        // Places kept open to the public (api#547) are not free for the list.
+        const open = booking.publicListing?.openSpots ?? 0;
+        if (
+          booking.attendees.length + attendees.length + open >
+          booking.guestCount
+        ) {
           throw new AppError(
-            `This booking is for ${booking.guestCount} guests. Remove someone from the list or change the number of guests first.`,
+            open > 0
+              ? `This booking is for ${booking.guestCount} guests, and ${open} of those places are open to the public. Lower the open spots, remove someone from the list or change the number of guests first.`
+              : `This booking is for ${booking.guestCount} guests. Remove someone from the list or change the number of guests first.`,
             409,
             "GUEST_LIST_FULL",
           );

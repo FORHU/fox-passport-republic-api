@@ -1,6 +1,7 @@
 import express from "express";
 import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
+import BookingVisibilityCtrl from "../booking-visibility/booking-visibility.controller";
 import { authenticate, optionalAuth } from "../../middleware/auth.middleware";
 
 const router = express.Router();
@@ -48,6 +49,11 @@ router.patch(
   optionalAuth,
   AttendeeCtrl.respondToInvite,
 );
+
+// ========== PRIVATE OR PUBLIC (api#547) ==========
+// The citizen who booked only: BookingVisibilitySvc checks it.
+router.get("/:id/visibility", authenticate, BookingVisibilityCtrl.get);
+router.put("/:id/visibility", authenticate, BookingVisibilityCtrl.set);
 
 // ========== STANDARD BOOKING CRUD ROUTES ==========
 router.get("/availability", BookingCtrl.getAvailability); // must be before /:id
