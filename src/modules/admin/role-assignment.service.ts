@@ -7,6 +7,11 @@ import { revokeAllSessions } from "../auth/sessions.service";
 import AppointmentService from "../appointment/appointment.service";
 import AdminSvc from "./admin.service";
 import {
+  INVESTOR_EXCLUSIVE,
+  lacksProviderForInvestor,
+  mixesInvestorAndOwner,
+} from "../../utils/partner-role-rules";
+import {
   announceAdminQueueChanged,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
@@ -234,6 +239,31 @@ export default class RoleAssignmentSvc {
         target.email,
         "not_admin_assignable",
         "Event Coordinator can't be assigned here. It comes from an approved Event Coordinator application.",
+        { previous, attempted: unique },
+      );
+    }
+
+    // Partner role rules (api#537). Rule 2 refuses only a new conflict:
+    // accounts that held both before the rule keep them for now.
+    if (lacksProviderForInvestor(unique)) {
+      await refuse(
+        actor,
+        action,
+        target.id,
+        target.email,
+        "investor_needs_provider",
+        "An Investor must also hold Provider Foxer. Keep Provider Foxer, or remove Investor too.",
+        { previous, attempted: unique },
+      );
+    }
+    if (mixesInvestorAndOwner(unique) && !mixesInvestorAndOwner(previous)) {
+      await refuse(
+        actor,
+        action,
+        target.id,
+        target.email,
+        "investor_exclusive",
+        INVESTOR_EXCLUSIVE,
         { previous, attempted: unique },
       );
     }

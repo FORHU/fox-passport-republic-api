@@ -48,6 +48,7 @@ import placeRoutes from "../modules/place/place.routes";
 import reportsRoutes from "../modules/reports/reports.routes";
 import biddingRoutes from "../modules/bidding/bidding.routes";
 import partnershipRoutes from "../modules/partnership/partnership.routes";
+import fundingRequestRoutes from "../modules/funding-request/funding-request.routes";
 import bookingEditRequestRoutes from "../modules/booking-edit-request/booking-edit-request.routes";
 import checkoutRoutes from "../modules/checkout/checkout.routes";
 import platformFeeConfigRoutes from "../modules/platform-fee-config/platform-fee-config.routes";
@@ -146,6 +147,7 @@ router.use("/v1/appointments", appointmentRoutes);
 router.use("/v1/calendar", calendarRoutes);
 router.use("/v1/identity-verification", identityVerificationRoutes);
 router.use("/v1/partnerships", partnershipRoutes);
+router.use("/v1/funding-requests", fundingRequestRoutes);
 router.use("/v1/booking-edit-requests", bookingEditRequestRoutes);
 // Central Payment checkout — mounted at bare /v1, not nested under events/
 // partnerships, so it stays a self-contained module. See checkout.routes.ts.

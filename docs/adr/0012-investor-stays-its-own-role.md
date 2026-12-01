@@ -1,6 +1,7 @@
 # Investor is shown under Provider but stays its own role
 
-**Status: accepted (2026-11-27, rmValdez).** Docs only; nothing to build in this
+**Status: superseded (2026-12-01) by [ADR 0013](0013-investor-is-a-provider.md):
+an Investor now also holds `providerFoxer`.** Accepted 2026-11-27 (rmValdez). Docs only; nothing to build in this
 repository. Applies to the web, mobile and Partners apps
 (`fox-passport-republic-partners-app`, Republic Events).
 

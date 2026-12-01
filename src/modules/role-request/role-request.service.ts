@@ -9,6 +9,7 @@ import {
   FILE_UNSUPPORTED,
 } from "../../utils/file-signature";
 import { badRequest, notFound } from "../../utils/errors";
+import { partnerRoleChangeError } from "../../utils/partner-role-rules";
 import NotificationService from "../notifications/user-notification.service";
 import {
   BASE_MAX_YEARS_OF_EXPERIENCE,
@@ -217,6 +218,14 @@ export default class RoleRequestService {
       throw new Error(`User already has the ${roleType} role`);
     }
 
+    // Partner role rules (api#537): an Investor must already be a Provider,
+    // and an Investor can't also be a Venue Foxer or Event Foxer.
+    const roleError = partnerRoleChangeError(user.roleType, [
+      ...user.roleType,
+      roleType,
+    ]);
+    if (roleError) throw new Error(roleError);
+
     // 2. Check for an open application for this role: pending, or sent back
     // for document revision (api#367; it used to see pending only, so a sent
     // back applicant could open a second application for the same role).
@@ -291,6 +300,19 @@ export default class RoleRequestService {
       if (!request) throw new Error("Application not found");
       if (request.status !== RequestStatus.pending) {
         throw new Error("This application has already been processed");
+      }
+
+      // The rules again at approval: roles may have changed since applying,
+      // e.g. Provider removed, or a Venue Foxer application approved first.
+      if (status === RequestStatus.approved) {
+        const before = request.user.roleType;
+        const roleError = partnerRoleChangeError(
+          before,
+          before.includes(request.roleType)
+            ? before
+            : [...before, request.roleType],
+        );
+        if (roleError) throw new Error(roleError);
       }
 
       if (experienceDecision) {

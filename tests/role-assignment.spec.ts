@@ -208,6 +208,55 @@ describe("changing role types", () => {
     expect(lastAudit().metadata).toMatchObject({ reason: "unknown_role_type" });
   });
 
+  // api#537: an Investor is a Provider, and can't also own Venues or Events.
+  describe("partner role rules", () => {
+    it("refuses Investor without Provider, and records it", async () => {
+      await expect(
+        RoleAssignmentSvc.changeRoleTypes(admin, "user-1", ["investor"]),
+      ).rejects.toMatchObject({ reason: "investor_needs_provider" });
+      expect(lastAudit()).toMatchObject({ outcome: "refused" });
+    });
+
+    it("refuses taking Provider away from an Investor", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "providerFoxer",
+        "investor",
+      ];
+      await expect(
+        RoleAssignmentSvc.changeRoleTypes(admin, "user-1", ["investor"]),
+      ).rejects.toMatchObject({ reason: "investor_needs_provider" });
+    });
+
+    it("refuses a new mix of Investor and Venue Foxer", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "providerFoxer",
+        "investor",
+      ];
+      await expect(
+        RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
+          "providerFoxer",
+          "investor",
+          "venueFoxer",
+        ]),
+      ).rejects.toMatchObject({ reason: "investor_exclusive" });
+    });
+
+    it("leaves an account that already mixed them editable", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "providerFoxer",
+        "investor",
+        "venueFoxer",
+      ];
+      const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
+        "providerFoxer",
+        "investor",
+        "venueFoxer",
+        "eventFoxer",
+      ]);
+      expect(r.target.roleType).toContain("eventFoxer");
+    });
+  });
+
   // api#463: Event Coordinator comes from an approved application only.
   describe("Event Coordinator (organizer)", () => {
     it("can't be newly assigned by an admin, and the refusal is recorded", async () => {

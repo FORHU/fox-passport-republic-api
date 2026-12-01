@@ -11,7 +11,7 @@ This file mirrors the `RoleType` / `SystemRole` enums in `prisma/schema/`.
 **When they disagree, the schema wins** — it is the source of truth, and this file
 is the source of truth for the app's copy at `fox-passport-republic-app/CONTEXT.md`.
 
-**Role model** (approved 27 Nov 2026, [ADR 0012](docs/adr/0012-investor-stays-its-own-role.md)): four separate things, never merged.
+**Role model** (approved 27 Nov 2026, [ADR 0012](docs/adr/0012-investor-stays-its-own-role.md); Investor revised 1 Dec 2026 by [ADR 0013](docs/adr/0013-investor-is-a-provider.md)): four separate things, never merged.
 
 | Concept | What it is | Grants permissions |
 |---|---|---|
@@ -20,7 +20,7 @@ is the source of truth for the app's copy at `fox-passport-republic-app/CONTEXT.
 | Provider **specialty** | What a Provider offers (Caterer, DJ, Photographer, Gear…). Several per Provider | No; a category tag |
 | **SystemRole** | Admin level: user, admin secretary, admin | Yes |
 
-Provider Foxer is the umbrella business-partner *experience*: Investor and Event Coordinator are shown under it, but each stays its own RoleType, because permissions come from RoleTypes, not specialties. One FoxPassport API, one database and one Better Auth sign-in serve the web, mobile and Partners apps (Republic Events, `fox-passport-republic-partners-app`), which add experiences, never a second copy of these rules.
+Provider Foxer is the umbrella business-partner role. An Investor is a Provider that also funds: the account holds both `providerFoxer` and `investor` (ADR 0013), and can't also be a Venue Foxer or Event Foxer. Event Coordinator is shown under it and is still its own RoleType until api#527. Permissions come from RoleTypes, not specialties. One FoxPassport API, one database and one Better Auth sign-in serve the web, mobile and Partners apps (Republic Events, `fox-passport-republic-partners-app`), which add experiences, never a second copy of these rules.
 
 ## Language
 
@@ -52,7 +52,7 @@ Role-holder who assembles Events: an Event Template attaches an existing Venue (
 _Avoid_: Host (old name)
 
 **Investor**:
-Role-holder who provides funding rather than operational supply. Application requires proof of funds and an investment range, unlike the other RoleTypes. Its own `investor` RoleType with its own permissions (`partnership:propose`, `payouts:onboard`; registering an investment checks the role in `InvestmentSvc`). Shown to people under Provider Foxer, in the Partners app, never as a Provider specialty (27 Nov 2026, ADR 0012). Collecting investment money, limits on revenue shares and legal agreements are not built and are out of the initial Partners scope.
+A Provider Foxer who also funds (1 Dec 2026, ADR 0013, replacing ADR 0012). Holds `providerFoxer`, so it can do everything a Provider does, plus its own `investor` RoleType for funding (`partnership:propose`, `payouts:onboard`; registering an investment checks the role in `InvestmentSvc`). Only an account that already holds `providerFoxer` can apply; the application adds proof of funds and an investment range. Can't also be a Venue Foxer or Event Foxer (accounts that held both before keep them until settled). Its revenue share on a Venue or Event pays only after that Venue's Mayor or Event's Owner accepts it (api#537). Shown under Provider Foxer in the Partners app, never as a Provider specialty. Collecting investment money, limits on revenue shares and legal agreements are not built and are out of the initial Partners scope.
 
 **Event Coordinator** (`organizer`):
 A role a citizen applies for and is admin-approved to hold, which makes them eligible to be **Appointed** to help run a specific Event or Venue. Holding the role alone grants nothing over any Event or Venue — only an Appointment does. Shown to people as **Event Coordinator** under Provider Foxer. In code it is still its own `organizer` RoleType. Approved on 26 Nov 2026, not built yet: Event Coordinator becomes a **specialty** of a Provider Foxer; existing Event Coordinators are migrated to Provider Foxers with that specialty, keeping their accounts, appointments and history. Not every Provider gets the specialty.

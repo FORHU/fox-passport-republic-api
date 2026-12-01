@@ -7,9 +7,12 @@ import {
   InvoiceSourceType,
   Event,
   Venue,
+  FundingRequestStatus,
 } from "@prisma/client";
 import { AuthenticatedUser } from "../../types/auth";
 import InvoiceSvc from "../payment/invoice.service";
+import FundingRequestRepo from "../funding-request/funding-request.repository";
+import NotificationService from "../notifications/user-notification.service";
 import { badRequest, forbidden, notFound } from "../../utils/errors";
 
 export interface ProposalPayment {
@@ -37,6 +40,10 @@ export interface CreateProposalDto {
   title: string;
   description: string;
   proposedAmount?: number;
+  /** Investment proposals only; copied to the investment on accept. */
+  revenueSharePercent?: number;
+  /** The Event Foxer's funding request this answers, if any. */
+  fundingRequestId?: string;
   proposedContribution?: string;
   proposedBenefits?: string;
 }
@@ -144,7 +151,24 @@ export class PartnershipSvc {
       if (!venue) throw notFound("Target Venue");
     }
 
-    return prisma.partnershipProposal.create({
+    // Answering an Event Foxer's funding request (api#537 phase 4): the
+    // proposal goes to that request's Event, while the request is open.
+    const fundingRequest = data.fundingRequestId
+      ? await FundingRequestRepo.findById(data.fundingRequestId)
+      : null;
+    if (data.fundingRequestId) {
+      if (!fundingRequest) throw notFound("Funding request");
+      if (fundingRequest.status === FundingRequestStatus.closed) {
+        throw badRequest("This funding request is closed.");
+      }
+      if (data.targetEventId !== fundingRequest.eventId) {
+        throw badRequest(
+          "A proposal answering a funding request must target that request's Event.",
+        );
+      }
+    }
+
+    const proposal = await prisma.partnershipProposal.create({
       data: {
         partnerId,
         targetEventId: data.targetEventId,
@@ -153,10 +177,31 @@ export class PartnershipSvc {
         title: data.title,
         description: data.description,
         proposedAmount: data.proposedAmount,
+        revenueSharePercent:
+          data.partnershipType === PartnershipType.investment
+            ? data.revenueSharePercent
+            : undefined,
+        fundingRequestId: fundingRequest?.id,
         proposedContribution: data.proposedContribution,
         proposedBenefits: data.proposedBenefits,
       },
     });
+
+    if (fundingRequest) {
+      await FundingRequestRepo.markAnswered(fundingRequest.id);
+      await NotificationService.create({
+        userId: fundingRequest.requesterId,
+        type: "funding_request_answered",
+        title: "An Investor answered your funding request",
+        message: `You have a new proposal for ${fundingRequest.event.name}: "${proposal.title}".`,
+        metadata: {
+          fundingRequestId: fundingRequest.id,
+          proposalId: proposal.id,
+        },
+      });
+    }
+
+    return proposal;
   }
 
   /**
@@ -259,8 +304,11 @@ export class PartnershipSvc {
         data: { status: PartnershipProposalStatus.accepted },
       });
 
-      // If it's an investment, create PartnerInvestment record conditionally
+      // If it's an investment, create PartnerInvestment record conditionally.
+      // The owner accepting the proposal is their consent to its revenue share
+      // (api#537), so the investment starts accepted and pays from then on.
       if (proposal.partnershipType === PartnershipType.investment) {
+        const acceptedAt = new Date();
         await tx.partnerInvestment.create({
           data: {
             partnerId: proposal.partnerId,
@@ -268,8 +316,11 @@ export class PartnershipSvc {
             title: `Investment: ${proposal.title}`,
             description: proposal.description,
             monetaryValue: proposal.proposedAmount || 0,
+            revenueSharePercent: proposal.revenueSharePercent,
             targetEventId: proposal.targetEventId,
             targetVenueId: proposal.targetVenueId,
+            ownerAcceptedAt: acceptedAt,
+            ownerAcceptedById: caller.userId,
             status: "active",
           },
         });

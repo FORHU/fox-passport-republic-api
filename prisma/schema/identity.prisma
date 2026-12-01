@@ -102,6 +102,8 @@ model User {
   postComments             PostComment[]
   postLikes                PostLike[]
   partnerInvestments       PartnerInvestment[]
+  acceptedInvestments      PartnerInvestment[]          @relation("PartnerInvestmentOwnerAcceptedBy")
+  fundingRequests          FundingRequest[]
   partnerProfile           PartnerProfile?
   partnershipProposals     PartnershipProposal[]
   followers                Follow[]                     @relation("Following")

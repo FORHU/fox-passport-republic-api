@@ -51,6 +51,26 @@ const createProposalSchema = Joi.object({
       "number.min": "The amount can't be negative.",
       "number.max": "The amount can't be more than 9,999,999,999.99.",
     }),
+  // The share the owner agrees to by accepting (api#537). Investment only:
+  // sponsorships and contributions create no investment to carry it.
+  revenueSharePercent: Joi.number()
+    .min(0)
+    .max(100)
+    .allow(null)
+    .when("partnershipType", {
+      not: PartnershipType.investment,
+      then: Joi.valid(null),
+    })
+    .messages({
+      "number.base": "Enter the revenue share as a number.",
+      "number.min": "The revenue share can't be negative.",
+      "number.max": "The revenue share can't be more than 100%.",
+      "any.only": "Only an investment proposal can ask for a revenue share.",
+    }),
+  // Answering an Event Foxer's funding request (api#537).
+  fundingRequestId: Joi.string().uuid().allow(null).messages({
+    "string.guid": "That funding request doesn't exist.",
+  }),
   proposedBenefits: Joi.string().trim().allow("", null).max(2000).messages({
     "string.base": "Proposed benefits must be text.",
     "string.max": "Keep the proposed benefits under 2,000 characters.",
@@ -78,6 +98,8 @@ export class PartnershipController {
       const proposal = await PartnershipSvc.createProposal(user.userId, {
         ...value,
         proposedAmount: value.proposedAmount ?? undefined,
+        revenueSharePercent: value.revenueSharePercent ?? undefined,
+        fundingRequestId: value.fundingRequestId ?? undefined,
         proposedBenefits: value.proposedBenefits || undefined,
         proposedContribution: value.proposedContribution || undefined,
       });

@@ -189,7 +189,7 @@ export async function seedUsers(prisma: PrismaClient) {
         name: "Investor Domingo",
         username: "investor_domingo",
         systemRole: "user",
-        roleType: ["investor"],
+        roleType: ["investor", "providerFoxer"],
         city: "Davao City",
         state: "Davao del Sur",
         country: "Philippines",

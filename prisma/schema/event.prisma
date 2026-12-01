@@ -190,6 +190,7 @@ model Event {
   posts                Post[]
   partnerInvestments   PartnerInvestment[]
   partnershipProposals PartnershipProposal[]
+  fundingRequests      FundingRequest[]
   appointments         Appointment[]
   // Whether approved Organizers may ask to join this Event's team. Off until
   // the Event Owner turns it on.

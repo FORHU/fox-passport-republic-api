@@ -73,7 +73,11 @@ describe("retired supply roles", () => {
     "investor",
   ] as RoleType[])("still accepts %s applications", async (roleType) => {
     expect(retiredRoleError(roleType)).toBeNull();
-    findUserById.mockResolvedValue({ id: "user-1", roleType: [] });
+    // An Investor must already be a Provider (api#537).
+    findUserById.mockResolvedValue({
+      id: "user-1",
+      roleType: roleType === "investor" ? ["providerFoxer"] : [],
+    });
     findPendingRequest.mockResolvedValue(null);
     createRequest.mockResolvedValue({ id: "req-1" });
 

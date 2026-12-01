@@ -10,7 +10,34 @@ import UsersRepo from "../users/users.repository";
 import { can } from "../../types/permissions";
 import FeedRepo from "../feed/feed.repository";
 import VenueRepo from "../venue/venue.repository";
-import { badRequest, forbidden, notFound } from "../../utils/errors";
+import NotificationService from "../notifications/user-notification.service";
+import { badRequest, conflict, forbidden, notFound } from "../../utils/errors";
+
+type ConsentFields = {
+  targetVenueId: string | null;
+  targetEventId: string | null;
+  revenueSharePercent: number | null;
+  // A string when the row comes back from the JSON cache.
+  ownerAcceptedAt: Date | string | null;
+};
+
+/**
+ * Whether the target's owner has to accept before this investment pays out
+ * (api#537): only an investment that takes a revenue share from a target.
+ */
+export const needsOwnerAcceptance = (inv: ConsentFields) =>
+  !!(inv.targetVenueId || inv.targetEventId) &&
+  (inv.revenueSharePercent ?? 0) > 0;
+
+/** How the owner-consent step stands, for clients to show. */
+export const ownerAcceptanceOf = (
+  inv: ConsentFields,
+): "not_needed" | "pending" | "accepted" =>
+  !needsOwnerAcceptance(inv)
+    ? "not_needed"
+    : inv.ownerAcceptedAt
+      ? "accepted"
+      : "pending";
 
 export interface CreateInvestmentDTO {
   type: InvestmentType;
@@ -76,6 +103,21 @@ export default class InvestmentSvc {
     const { broadcastToFeed, targetVenueId, targetEventId, ...investmentData } =
       data;
 
+    const takesShare = (investmentData.revenueSharePercent ?? 0) > 0;
+    if (takesShare && targetVenueId && targetEventId) {
+      throw badRequest(
+        "A revenue share can come from one Venue or one Event, not both.",
+      );
+    }
+    const venueOwnerId = targetVenueId
+      ? await InvestmentRepo.findTargetOwnerId({ targetVenueId })
+      : null;
+    if (targetVenueId && !venueOwnerId) throw notFound("Target Venue");
+    const eventOwnerId = targetEventId
+      ? await InvestmentRepo.findTargetOwnerId({ targetEventId })
+      : null;
+    if (targetEventId && !eventOwnerId) throw notFound("Target Event");
+
     const investment = await InvestmentRepo.createInvestment({
       ...investmentData,
       monetaryValue: investmentData.monetaryValue ?? 0,
@@ -110,7 +152,103 @@ export default class InvestmentSvc {
       }
     }
 
+    // The share pays nothing until the owner accepts, so tell them it's waiting.
+    const ownerId = venueOwnerId ?? eventOwnerId;
+    if (takesShare && ownerId && ownerId !== partnerId) {
+      const where =
+        investment.targetVenue?.name ?? investment.targetEvent?.name ?? "";
+      await NotificationService.create({
+        userId: ownerId,
+        type: "investment_pending_acceptance",
+        title: "An investment is waiting for you",
+        message: `${investment.partner.name} wants to invest in ${where} for a ${investment.revenueSharePercent}% revenue share. Nothing is taken from your payouts unless you accept.`,
+        metadata: { investmentId: investment.id },
+      });
+    }
+
+    return { ...investment, ownerAcceptance: ownerAcceptanceOf(investment) };
+  }
+
+  // GET /v1/investments/incoming: aimed at what the caller owns, pending first.
+  static async listIncoming(ownerId: string) {
+    const rows = await InvestmentRepo.findIncomingForOwner(ownerId);
+    return rows.map((r) => ({ ...r, ownerAcceptance: ownerAcceptanceOf(r) }));
+  }
+
+  /**
+   * The checks shared by accept and decline: the investment is live, the
+   * caller owns its target, and the caller isn't the investor.
+   */
+  private static async findForOwnerDecision(id: string, callerId: string) {
+    const investment = await InvestmentRepo.findById(id);
+    if (!investment || investment.status === "deleted") {
+      throw notFound("Investment");
+    }
+    const ownerId = await InvestmentRepo.findTargetOwnerId(investment);
+    if (!ownerId || ownerId !== callerId) {
+      throw forbidden(
+        "Only the target Venue's Mayor or Event's Owner can decide on this investment.",
+      );
+    }
+    if (investment.partnerId === callerId) {
+      throw badRequest("You can't decide on your own investment.");
+    }
+    if (investment.status !== "active") {
+      throw badRequest(`This investment is ${investment.status}.`);
+    }
+    if (investment.ownerAcceptedAt) {
+      throw conflict("This investment is already accepted.");
+    }
     return investment;
+  }
+
+  // PATCH /v1/investments/:id/accept
+  static async acceptInvestment(id: string, callerId: string) {
+    const investment = await this.findForOwnerDecision(id, callerId);
+    if (!needsOwnerAcceptance(investment)) {
+      throw badRequest("This investment has no revenue share to accept.");
+    }
+    // Legacy rows may name both targets; one owner can't consent for the other.
+    if (investment.targetVenueId && investment.targetEventId) {
+      throw badRequest(
+        "This investment targets both a Venue and an Event. The investor has to cancel it and send one per target.",
+      );
+    }
+    const changed = await InvestmentRepo.acceptIfPending(
+      id,
+      callerId,
+      new Date(),
+    );
+    if (!changed) throw conflict("This investment changed. Reload it.");
+
+    const where =
+      investment.targetVenue?.name ?? investment.targetEvent?.name ?? "";
+    await NotificationService.create({
+      userId: investment.partnerId,
+      type: "investment_accepted",
+      title: "Investment accepted",
+      message: `${where} accepted "${investment.title}". Your ${investment.revenueSharePercent}% revenue share starts with the next paid booking.`,
+      metadata: { investmentId: id },
+    });
+    return this.getInvestmentById(id);
+  }
+
+  // PATCH /v1/investments/:id/decline
+  static async declineInvestment(id: string, callerId: string) {
+    const investment = await this.findForOwnerDecision(id, callerId);
+    const changed = await InvestmentRepo.declineIfPending(id);
+    if (!changed) throw conflict("This investment changed. Reload it.");
+
+    const where =
+      investment.targetVenue?.name ?? investment.targetEvent?.name ?? "";
+    await NotificationService.create({
+      userId: investment.partnerId,
+      type: "investment_declined",
+      title: "Investment declined",
+      message: `${where} declined "${investment.title}".`,
+      metadata: { investmentId: id },
+    });
+    return this.getInvestmentById(id);
   }
 
   // GET LIST (Paginated)
@@ -184,7 +322,7 @@ export default class InvestmentSvc {
     if (!investment || investment.status === "deleted") {
       throw notFound("Investment");
     }
-    return investment;
+    return { ...investment, ownerAcceptance: ownerAcceptanceOf(investment) };
   }
 
   /**

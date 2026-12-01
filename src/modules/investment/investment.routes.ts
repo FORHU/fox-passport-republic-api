@@ -11,6 +11,9 @@ router.get(
   InvestmentCtrl.getNearbyInventoryForVenue,
 );
 
+// Owner consent (api#537): the target's owner sees and decides on investments.
+router.get("/incoming", authenticate, InvestmentCtrl.listIncoming);
+
 // General collection
 router.get("/", InvestmentCtrl.getInvestments);
 router.post("/", authenticate, InvestmentCtrl.createInvestment);
@@ -21,5 +24,7 @@ router.patch("/:id", authenticate, InvestmentCtrl.updateInvestment);
 router.delete("/:id", authenticate, InvestmentCtrl.deleteInvestment);
 router.patch("/:id/cancel", authenticate, InvestmentCtrl.cancelInvestment);
 router.patch("/:id/archive", authenticate, InvestmentCtrl.archiveInvestment);
+router.patch("/:id/accept", authenticate, InvestmentCtrl.acceptInvestment);
+router.patch("/:id/decline", authenticate, InvestmentCtrl.declineInvestment);
 
 export default router;

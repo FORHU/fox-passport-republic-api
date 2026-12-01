@@ -2,7 +2,7 @@ import { NextFunction, Request, Response } from "express";
 import Joi from "joi";
 import { InvestmentType, InventoryCategory } from "@prisma/client";
 import InvestmentSvc from "./investment.service";
-import { unauthorized } from "../../utils/errors";
+import { AppError, unauthorized } from "../../utils/errors";
 import { quantityJoi } from "../../utils/limits";
 import { sendValidationError, VALIDATE_ALL } from "../../utils/validation";
 
@@ -52,7 +52,11 @@ const optionalTextJoi = () => Joi.string().trim().empty("");
 
 export default class InvestmentCtrl {
   // POST /v1/investments
-  static async createInvestment(req: Request, res: Response) {
+  static async createInvestment(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) {
     const isPhysical = { is: "physical_inventory", then: Joi.required() };
     const schema = Joi.object({
       type: Joi.string()
@@ -110,6 +114,8 @@ export default class InvestmentCtrl {
       const investment = await InvestmentSvc.createInvestment(partnerId, value);
       return res.status(201).json({ success: true, data: investment });
     } catch (e: unknown) {
+      // Errors with their own status (a missing target is 404) keep it.
+      if (e instanceof AppError) return next(e);
       const err = e as Error;
       return res.status(400).json({ success: false, message: err.message });
     }
@@ -277,6 +283,56 @@ export default class InvestmentCtrl {
       const investment = await InvestmentSvc.cancelInvestment(
         req.params.id,
         requesterId,
+      );
+      return res.status(200).json({ success: true, data: investment });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  // GET /v1/investments/incoming
+  static async listIncoming(req: Request, res: Response, next: NextFunction) {
+    try {
+      const ownerId = req.user?.userId;
+      if (!ownerId) throw unauthorized();
+      const data = await InvestmentSvc.listIncoming(ownerId);
+      return res.status(200).json({ success: true, data });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  // PATCH /v1/investments/:id/accept
+  static async acceptInvestment(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) {
+    try {
+      const callerId = req.user?.userId;
+      if (!callerId) throw unauthorized();
+      const investment = await InvestmentSvc.acceptInvestment(
+        req.params.id,
+        callerId,
+      );
+      return res.status(200).json({ success: true, data: investment });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  // PATCH /v1/investments/:id/decline
+  static async declineInvestment(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) {
+    try {
+      const callerId = req.user?.userId;
+      if (!callerId) throw unauthorized();
+      const investment = await InvestmentSvc.declineInvestment(
+        req.params.id,
+        callerId,
       );
       return res.status(200).json({ success: true, data: investment });
     } catch (e) {
