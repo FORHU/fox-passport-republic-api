@@ -204,6 +204,23 @@ export interface CreateBookingInput {
   voucherCode?: string;
 }
 
+/** What whoever checks guests in needs of one; never contacts or codes. */
+function guestForDoor(a: {
+  id: string;
+  firstName: string;
+  lastName: string;
+  inviteStatus: InviteStatus;
+  checkedIn: boolean;
+}) {
+  return {
+    id: a.id,
+    firstName: a.firstName,
+    lastName: a.lastName,
+    inviteStatus: a.inviteStatus,
+    checkedIn: a.checkedIn,
+  };
+}
+
 /** Caller identity used for role-based visibility filtering. */
 export interface BookingViewerContext {
   userId?: string;
@@ -973,28 +990,18 @@ export default class BookingSvc {
    * a cache hit would leave expired payments pending for as long as the entry
    * lived. Only the read is cached.
    *
-   * The viewer filtering below is applied *after* the cache, so one entry
-   * serves the guest, the host and an admin - the key cannot depend on who is
-   * asking without multiplying the entries by the audience.
+   * What each person may see of it is worked out *after* the cache
+   * (`getBookingForViewer`), so one entry serves the guest, the host and an
+   * admin - the key cannot depend on who is asking without multiplying the
+   * entries by the audience.
    */
-  static async getBookingById(id: string, userContext?: BookingViewerContext) {
+  static async getBookingById(id: string) {
     // Lazy cleanup
     await PaymentSvc.sweepExpiredPayments();
     const booking = await bookingCache.cached(`byId:${id}`, BOOKING_TTL, () =>
       BookingRepo.findById(id),
     );
     if (!booking) throw notFound("Booking");
-
-    // Role-based visibility filtering
-    const isOwner = booking.userId === userContext?.userId;
-    const isHost = booking.event?.host?.id === userContext?.userId;
-    const isAdmin = can(userContext?.systemRole, "bookings:read:all");
-
-    if (isHost && !isAdmin && !isOwner) {
-      // Host only sees finalized attendees
-      booking.attendees = booking.attendees.filter((a) => !a.isDraft);
-    }
-
     return booking;
   }
 
@@ -1009,35 +1016,56 @@ export default class BookingSvc {
    * Owner or Mayor, and staff whose Appointment lets them see bookings or
    * check guests in. Everyone else gets "not found", so an id reveals
    * nothing about whether the booking exists.
+   *
+   * The guest list is narrower than the booking (api#550): all of it for the
+   * citizen who booked and an admin; a guest's own entry for that guest; names,
+   * answers and check-in state on a closed list for whoever may check guests
+   * in; for everyone else only how many (`attendeeCount`).
    */
   static async getBookingForViewer(id: string, viewer?: BookingViewerContext) {
-    const booking = await this.getBookingById(id, viewer);
+    const booking = await this.getBookingById(id);
     const userId = viewer?.userId;
     if (!userId) throw notFound("Booking");
+    const attendeeCount = booking.attendees.length;
 
     if (
       booking.userId === userId ||
-      booking.attendees.some((a) => a.userId === userId) ||
       can(viewer?.systemRole, "bookings:read:all")
     ) {
-      return booking;
+      return { ...booking, attendeeCount };
     }
+
+    const own = booking.attendees.filter((a) => a.userId === userId);
+    const withGuests = (others: ReturnType<typeof guestForDoor>[]) => ({
+      ...booking,
+      attendees: [...own, ...others],
+      attendeeCount,
+    });
 
     const eventId = booking.eventId;
     if (
       eventId &&
-      ((await AppointmentAccess.canOnEvent(
-        eventId,
-        userId,
-        "event:view-sales",
-      )) ||
+      (await AppointmentAccess.canOnEvent(eventId, userId, "booking:check-in"))
+    ) {
+      return withGuests(
+        booking.isGuestListLocked
+          ? booking.attendees
+              .filter((a) => a.userId !== userId)
+              .map(guestForDoor)
+          : [],
+      );
+    }
+
+    if (
+      own.length > 0 ||
+      (eventId &&
         (await AppointmentAccess.canOnEvent(
           eventId,
           userId,
-          "booking:check-in",
+          "event:view-sales",
         )))
     ) {
-      return booking;
+      return withGuests([]);
     }
 
     for (const tx of booking.venueTransactions ?? []) {
@@ -1048,7 +1076,7 @@ export default class BookingSvc {
           "venue:view-bookings",
         )
       ) {
-        return booking;
+        return withGuests([]);
       }
     }
 
@@ -1150,12 +1178,31 @@ export default class BookingSvc {
   }
 
   static async finalizeGuestList(bookingId: string, userId: string) {
-    const booking = await BookingRepo.findById(bookingId);
-    if (!booking) throw notFound("Booking");
-    if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
-
-    await BookingRepo.finalizeAttendees(bookingId);
+    await this.setGuestListLocked(bookingId, userId, true);
     return { message: "Guest list finalized and visible to host" };
+  }
+
+  /** Opens a closed list again; the host no longer sees who is on it. */
+  static async reopenGuestList(bookingId: string, userId: string) {
+    await this.setGuestListLocked(bookingId, userId, false);
+    return { message: "Guest list open again" };
+  }
+
+  private static async setGuestListLocked(
+    bookingId: string,
+    userId: string,
+    locked: boolean,
+  ) {
+    await BookingRepo.setGuestListLocked(bookingId, locked, (booking) => {
+      if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
+      if (
+        (booking.status !== BookingStatus.pending &&
+          booking.status !== BookingStatus.confirmed) ||
+        booking.startAt <= new Date()
+      ) {
+        throw new AppError("This guest list can no longer be changed", 409);
+      }
+    });
   }
 
   /**
@@ -2411,7 +2458,7 @@ export default class BookingSvc {
     // ordering is what makes the read below safe, and it is the reason the
     // invalidation moved to the write - this is the one place a stale answer is
     // worst, and it used to depend on remembering a line.
-    const booking = await this.getBookingById(bookingId, viewer);
+    const booking = await this.getBookingById(bookingId);
 
     // Record the voucher redemption once payment actually clears — mirrors
     // AssetBookingSvc/ServiceBookingSvc's confirmPayment. Only ever set by

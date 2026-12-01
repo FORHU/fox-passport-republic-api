@@ -337,8 +337,20 @@ export default class BookingCtrl {
       );
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
-      const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
+  // REOPEN A CLOSED GUEST LIST
+  static async reopenGuests(req: Request, res: Response) {
+    try {
+      const result = await BookingSvc.reopenGuestList(
+        req.params.id,
+        req.user!.userId,
+      );
+      return res.status(200).json({ success: true, data: result });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
