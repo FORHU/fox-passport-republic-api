@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import BookingSvc from "./booking.service";
+import { sendFailure } from "../../utils/errors";
 import Joi from "joi";
 
 export default class AttendeeCtrl {
@@ -24,8 +25,7 @@ export default class AttendeeCtrl {
 
       return res.status(201).json({ success: true, data: attendee });
     } catch (e: unknown) {
-      const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -34,8 +34,7 @@ export default class AttendeeCtrl {
       await BookingSvc.removeAttendee(req.params.id, req.user!.userId);
       return res.status(200).json({ success: true, message: "Guest removed" });
     } catch (e: unknown) {
-      const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -56,8 +55,7 @@ export default class AttendeeCtrl {
 
       return res.status(200).json({ success: true, data: attendee });
     } catch (e: unknown) {
-      const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 }

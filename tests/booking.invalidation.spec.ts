@@ -106,7 +106,7 @@ const bookingWrites: [string, () => Promise<unknown>][] = [
   ["createRefund", () => BookingRepo.createRefund({} as never)],
   ["markAttendeeCheckedIn", () => BookingRepo.markAttendeeCheckedIn("a1")],
   ["update", () => BookingRepo.update("b1", {})],
-  ["addAttendee", () => BookingRepo.addAttendee("b1", {} as never)],
+  ["addAttendees", () => BookingRepo.addAttendees("b1", [], () => {})],
   ["removeAttendee", () => BookingRepo.removeAttendee("a1")],
   ["updateAttendee", () => BookingRepo.updateAttendee("a1", {})],
   ["finalizeAttendees", () => BookingRepo.finalizeAttendees("b1")],
