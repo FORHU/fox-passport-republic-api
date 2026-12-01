@@ -214,6 +214,27 @@ const ALLOW_LIST = new Set([
   // The host leaves an unpaid booking (ADR 0011): the service allows only the
   // event's own organizer.
   "booking.routes.ts POST /:id/decline",
+  // The applicant withdraws their own open role application (api#367): the
+  // service answers 404 for anyone else's request. Self-service, so no
+  // capability permission applies.
+  "role-request.routes.ts PATCH /:id/withdraw",
+  // Places (api#518, api#519): any signed-in account may make one (every
+  // account is a Citizen). PlaceSvc lets only the creator list, edit and
+  // archive their own, and only the creator or an admin read one.
+  "place.routes.ts POST /",
+  "place.routes.ts GET /mine",
+  // An event's Place (api#520): PlaceSvc.getForEvent gives the full address
+  // only to the people taking part, name and city to anyone else.
+  "place.routes.ts GET /event/:eventId",
+  // Location changes (api#521): PlaceLocationSvc lets only the Event Owner
+  // or an appointed Event Coordinator change it, only people who may see the
+  // address read the history, and only a confirmed guest acknowledge.
+  "place.routes.ts POST /event/:eventId/location",
+  "place.routes.ts GET /event/:eventId/location-changes",
+  "place.routes.ts POST /location-changes/:id/acknowledge",
+  "place.routes.ts GET /:id",
+  "place.routes.ts PATCH /:id",
+  "place.routes.ts DELETE /:id",
   // Rewards & Wallet (Phase 2): self-service wallet overview, catalog browsing,
   // and coin redemption scoped to caller's own balance and passport
   "reward.routes.ts GET /me",
