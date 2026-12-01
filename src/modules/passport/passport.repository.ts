@@ -1,6 +1,7 @@
 import { Prisma, TransactionStatus, UserPath } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { passportCache } from "../../utils/cache-namespaces";
+import { REAL_STAMP } from "../../utils/seed-activity";
 
 /**
  * Every passport query, in one place.
@@ -187,7 +188,8 @@ export default class PassportRepo {
   static async findDistinctStampVenues(passportId: string) {
     return prisma.passportStamp.groupBy({
       by: ["venueId"],
-      where: { passportId, venueId: { not: null } },
+      // Real stamps only (api#524).
+      where: { passportId, venueId: { not: null }, ...REAL_STAMP },
     });
   }
 
