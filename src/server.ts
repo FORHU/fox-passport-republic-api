@@ -10,6 +10,7 @@ import { scheduleVoucherReturn } from "./jobs/voucher-return.job";
 import { schedulePerkReturn } from "./jobs/perk-return.job";
 import { scheduleMilestoneSweep } from "./jobs/milestone-sweep.job";
 import { schedulePackageRequestSweep } from "./jobs/package-request-sweep.job";
+import { scheduleMatchRequestSweep } from "./jobs/match-request-sweep.job";
 import { scheduleFeedResurfacingPrune } from "./jobs/feed-resurfacing-prune.job";
 
 const httpServer = createServer(app);
@@ -26,6 +27,7 @@ scheduleVoucherReturn();
 schedulePerkReturn();
 scheduleMilestoneSweep();
 schedulePackageRequestSweep();
+scheduleMatchRequestSweep();
 scheduleFeedResurfacingPrune();
 
 httpServer.listen(PORT, () => {

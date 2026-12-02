@@ -41,6 +41,7 @@ model EventTemplate {
   waitlist             Waitlist[]
   // Seeded demo/test package (api#524), set by the seeders.
   isSeed               Boolean              @default(false)
+  matchRequests MatchRequest[]
 
   @@index([placeId])
   @@map("event_templates")
@@ -207,6 +208,7 @@ model Event {
   eventAssetBids       EventAssetBid[]
   // Seeded demo/test event (api#524), set by the seeders.
   isSeed               Boolean              @default(false)
+  matchRequest MatchRequest?
 
   @@index([placeId])
   @@map("events")

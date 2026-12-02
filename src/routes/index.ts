@@ -19,6 +19,7 @@ import eventTemplateRoutes from "../modules/event-template/event-template.routes
 import eventRequestRoutes from "../modules/event-request/event-request.routes";
 import eventTransactionRoutes from "../modules/event-transaction/event-transaction.routes";
 import matchRoutes from "../modules/match/match.routes";
+import matchRequestRoutes from "../modules/match-request/match-request.routes";
 import bookingRoutes from "../modules/booking/booking.routes";
 import notificationRoutes from "../modules/notifications/user-notification.routes";
 import stripeConnectRoutes from "../modules/stripe-connect/stripe-connect.routes";
@@ -107,7 +108,10 @@ router.use("/v1/event-transactions", eventTransactionRoutes);
 // Feature Routes (Reviews & Favorites)
 router.use("/v1/reviews", reviewRoutes);
 router.use("/v1/favorites", favoriteRoutes);
+// Legacy match flow: creates the Event and charges at once. Replaced by
+// /v1/match-requests (api#525); kept until the apps move (phase 6).
 router.use("/v1/matches", matchRoutes);
+router.use("/v1/match-requests", matchRequestRoutes);
 router.use("/v1/bookings", bookingRoutes);
 router.use("/v1/cancellation-policies", cancellationPolicyRoutes);
 router.use("/v1/admin/platform-fee-configs", platformFeeConfigRoutes);

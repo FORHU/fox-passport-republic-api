@@ -40,6 +40,7 @@ model Booking {
   // booking on a seeded event is real: only this flag or a seeded user makes
   // a booking seeded activity (src/utils/seed-activity.ts).
   isSeed                Boolean                   @default(false)
+  matchRequest MatchRequest?
 
   @@map("bookings")
 }

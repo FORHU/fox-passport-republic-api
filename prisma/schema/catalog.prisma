@@ -170,6 +170,7 @@ model Venue {
   inboxConversations Conversation[]
   // Seeded demo/test Venue (api#524), set by the seeders.
   isSeed Boolean @default(false)
+  matchRequests MatchRequest[]
 
   @@map("venues")
 }
