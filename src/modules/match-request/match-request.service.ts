@@ -492,12 +492,14 @@ export default class MatchRequestSvc {
       });
     }
 
-    const { clientSecret } = await PaymentSvc.createPaymentIntent({
-      amount: made.total.toNumber(),
-      currency: "php",
-      bookingId: made.bookingId,
-      description: `Match request: ${r.template?.name ?? r.id}`,
-    });
+    // The server works out what is due (api#561); only the Citizen may pay.
+    const { clientSecret } = await PaymentSvc.createPaymentIntent(
+      {
+        bookingId: made.bookingId,
+        description: `Match request: ${r.template?.name ?? r.id}`,
+      },
+      { userId: clientId },
+    );
     return {
       matchRequestId: r.id,
       eventId: made.eventId,

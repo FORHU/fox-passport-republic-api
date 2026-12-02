@@ -460,6 +460,7 @@ describe("a match request", () => {
         expect(first.clientSecret).toBe("pi_test_secret");
         expect(intent).toHaveBeenLastCalledWith(
           expect.objectContaining({ bookingId: first.bookingId }),
+          { userId: ids.client },
         );
 
         const event = await prisma.event.findUnique({
