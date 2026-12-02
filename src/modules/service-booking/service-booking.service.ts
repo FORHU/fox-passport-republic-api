@@ -28,6 +28,10 @@ import {
   providerBlockedDays,
 } from "../availability/provider-schedule";
 import {
+  blockedDayKeys,
+  findBlockedRanges,
+} from "../availability/foxer-unavailability";
+import {
   announceToAdmins,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
@@ -67,19 +71,38 @@ export default class ServiceBookingSvc {
    * all their services, so `bookedDates` covers every booking they hold, not
    * just this service's; `travelBlockedDates` are the days either side of a
    * booking in a different city from `location` (all of them while the
-   * citizen hasn't said where their event is). See provider-schedule.
+   * citizen hasn't said where their event is). `blockedDates` are the days
+   * the provider marked themselves unavailable. See provider-schedule and
+   * foxer-unavailability.
+   *
+   * Only a service that can be booked has a public calendar: one that's
+   * paused, archived, still in review or deleted answers "not found" — except
+   * to its owner (`viewerId`), whose dashboard still shows it.
    */
-  static async getAvailability(serviceId: string, location: string | null) {
+  static async getAvailability(
+    serviceId: string,
+    location: string | null,
+    viewerId: string | null = null,
+  ) {
     const service = await prisma.service.findUnique({
       where: { id: serviceId },
-      select: { ownerId: true },
+      select: { ownerId: true, status: true, deletedAt: true },
     });
-    if (!service) throw new Error("Service not found");
+    if (
+      !service ||
+      service.deletedAt ||
+      (service.status !== "available" && service.ownerId !== viewerId)
+    )
+      throw new Error("Service not found");
     const now = new Date();
-    const engagements = await findProviderEngagements(prisma, service.ownerId, {
+    const window = {
       start: new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000),
       end: new Date(now.getFullYear() + 3, 0, 1),
-    });
+    };
+    const [engagements, blockedRanges] = await Promise.all([
+      findProviderEngagements(prisma, service.ownerId, window),
+      findBlockedRanges(prisma, service.ownerId, window.start, window.end),
+    ]);
     const { booked, travel } = providerBlockedDays(
       engagements,
       location ? { text: location } : null,
@@ -88,7 +111,28 @@ export default class ServiceBookingSvc {
     return {
       bookedDates: booked.filter((d) => d >= today),
       travelBlockedDates: travel.filter((d) => d >= today),
+      blockedDates: blockedDayKeys(blockedRanges, { from: today }),
     };
+  }
+
+  /**
+   * A booking — or a price for one — only for a service its owner offers
+   * right now. `deletedAt` alone let a paused, archived, draft or rejected
+   * service be booked by anyone holding its id.
+   */
+  private static async findBookableService(serviceId: string) {
+    const service = await prisma.service.findUnique({
+      where: { id: serviceId },
+    });
+    if (!service || service.deletedAt)
+      throw new Error("Service not found or unavailable");
+    if (service.status !== "available")
+      throw new AppError(
+        "This service isn't currently offered",
+        409,
+        "LISTING_UNAVAILABLE",
+      );
+    return service;
   }
 
   /** Shared by `create` and `previewPrice` — see AssetBookingSvc.priceAssetBooking's comment. */
@@ -182,11 +226,7 @@ export default class ServiceBookingSvc {
     endDate?: string;
     voucherCode?: string;
   }) {
-    const service = await prisma.service.findUnique({
-      where: { id: data.serviceId },
-    });
-    if (!service || service.deletedAt)
-      throw new Error("Service not found or unavailable");
+    const service = await this.findBookableService(data.serviceId);
 
     const scheduledDate = new Date(data.scheduledDate);
     const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;
@@ -215,11 +255,7 @@ export default class ServiceBookingSvc {
   }) {
     await this.requireVerifiedIdentity(data.userId);
 
-    const service = await prisma.service.findUnique({
-      where: { id: data.serviceId },
-    });
-    if (!service || service.deletedAt)
-      throw new Error("Service not found or unavailable");
+    const service = await this.findBookableService(data.serviceId);
 
     const scheduledDate = new Date(data.scheduledDate);
     const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;

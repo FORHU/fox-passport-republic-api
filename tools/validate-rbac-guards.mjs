@@ -186,6 +186,8 @@ const ALLOW_LIST = new Set([
   "venue.routes.ts PUT /:id",
   "venue.routes.ts POST /:id/blocked-dates",
   "venue.routes.ts DELETE /:id/blocked-dates/:date",
+  // Unblocking a range: the same per-Venue check as the single-day route.
+  "venue.routes.ts DELETE /:id/blocked-dates",
   // Venue affiliations: checked per Venue in VenueAffiliationSvc — the mayor
   // or its Organizers; approving one that carries an `agreedPrice` is the
   // mayor's alone.

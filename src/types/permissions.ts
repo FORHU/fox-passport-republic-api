@@ -106,6 +106,12 @@ export const PERMISSIONS = [
   "bid:submit-asset",
   /** May propose a partnership (sponsorship, investment, etc.). */
   "partnership:propose",
+  /**
+   * May mark days they, as a person, can't be booked — their own
+   * `FoxerUnavailability`. Never anyone else's: the service layer scopes every
+   * read and write to the caller.
+   */
+  "calendar:self",
 ] as const;
 
 export type Permission = (typeof PERMISSIONS)[number];
@@ -307,6 +313,7 @@ const ROLE_TYPE_GRANTS: Record<RoleType, readonly Permission[]> = {
     "booking:check-in",
     "payouts:onboard",
     "bid:manage",
+    "calendar:self",
   ],
   // No longer "nothing to manage" — proposing a partnership was previously
   // gated with `requireRole(["investor"])` on the route directly.
@@ -331,6 +338,7 @@ const ROLE_TYPE_GRANTS: Record<RoleType, readonly Permission[]> = {
     "bid:submit-asset",
     "bid:submit-service",
     "promotions:manage-own",
+    "calendar:self",
   ],
 };
 

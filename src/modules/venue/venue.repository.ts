@@ -339,10 +339,16 @@ export default class VenueRepo {
    * duplicate block a no-op rather than growing the array.
    */
   static async addBlockedDate(venueId: string, date: Date) {
+    return this.addBlockedDates(venueId, [date]);
+  }
+
+  /** `addBlockedDate` for several days at once (a blocked range), in the same
+   * single atomic `UPDATE`. */
+  static async addBlockedDates(venueId: string, dates: Date[]) {
     return this.retiring(
       prisma.$queryRaw<
         { id: string; blockedDates: Date[] }[]
-      >`UPDATE venues SET "blockedDates" = (SELECT ARRAY(SELECT DISTINCT unnest("blockedDates" || ARRAY[${date}::timestamp]) ORDER BY 1)), "updatedAt" = now() WHERE id = ${venueId} RETURNING id, "blockedDates"`.then(
+      >`UPDATE venues SET "blockedDates" = (SELECT ARRAY(SELECT DISTINCT unnest("blockedDates" || ${dates}::timestamp[]) ORDER BY 1)), "updatedAt" = now() WHERE id = ${venueId} RETURNING id, "blockedDates"`.then(
         (rows) => rows[0] ?? null,
       ),
     );
@@ -351,10 +357,15 @@ export default class VenueRepo {
   /** Same atomicity rationale as addBlockedDate. array_remove is a no-op if
    * the date isn't present, so unblocking an already-unblocked date is safe. */
   static async removeBlockedDate(venueId: string, date: Date) {
+    return this.removeBlockedDates(venueId, [date]);
+  }
+
+  /** `removeBlockedDate` for several days at once (unblocking a range). */
+  static async removeBlockedDates(venueId: string, dates: Date[]) {
     return this.retiring(
       prisma.$queryRaw<
         { id: string; blockedDates: Date[] }[]
-      >`UPDATE venues SET "blockedDates" = array_remove("blockedDates", ${date}::timestamp), "updatedAt" = now() WHERE id = ${venueId} RETURNING id, "blockedDates"`.then(
+      >`UPDATE venues SET "blockedDates" = ARRAY(SELECT d FROM unnest("blockedDates") AS d WHERE d <> ALL(${dates}::timestamp[]) ORDER BY 1), "updatedAt" = now() WHERE id = ${venueId} RETURNING id, "blockedDates"`.then(
         (rows) => rows[0] ?? null,
       ),
     );

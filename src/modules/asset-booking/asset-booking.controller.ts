@@ -43,8 +43,7 @@ export default class AssetBookingCtrl {
       const booking = await AssetBookingSvc.create({ ...value, userId });
       return res.status(201).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -66,8 +65,7 @@ export default class AssetBookingCtrl {
       const pricing = await AssetBookingSvc.previewPrice({ ...value, userId });
       return res.status(200).json({ success: true, data: pricing });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
