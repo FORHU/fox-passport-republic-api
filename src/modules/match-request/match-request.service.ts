@@ -474,6 +474,24 @@ export default class MatchRequestSvc {
     if (!made.total.gt(0))
       return { matchRequestId: r.id, ...made, total: 0, clientSecret: null };
 
+    // The pending payment POST /bookings makes: Stripe's success (or the
+    // app's /confirm) settles it, which confirms the booking and approves
+    // its lines, so every supplier is paid out. Left unpaid, it expires like
+    // any booking's (PENDING_PAYMENT_TTL_MS) and the booking is cancelled,
+    // freeing the dates.
+    if ((await PaymentSvc.getBookingPayments(made.bookingId)).length === 0) {
+      // The same `expiresAt` POST /bookings passes.
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await PaymentSvc.createPayment({
+        bookingId: made.bookingId,
+        amount: made.total.toNumber(),
+        currency: "PHP",
+        method: "pending",
+        paymentType: "full",
+        expiresAt,
+      });
+    }
+
     const { clientSecret } = await PaymentSvc.createPaymentIntent({
       amount: made.total.toNumber(),
       currency: "php",
@@ -519,6 +537,7 @@ export default class MatchRequestSvc {
    * - Reminds a Mayor once, 24 hours before the deadline.
    * - Expires requests past the deadline.
    * - Records `paid` for accepted requests whose payment confirmed the booking.
+   * - Ends accepted requests whose unpaid booking was cancelled.
    */
   static async sweep(now = new Date()) {
     let reminded = 0;
@@ -553,6 +572,33 @@ export default class MatchRequestSvc {
       )
         paid++;
     }
-    return { reminded, expired, paid };
+    // Payment started but never finished: the booking was cancelled when its
+    // payment expired, so the request ends too.
+    let unpaid = 0;
+    for (const r of await MatchRequestRepo.findUnpaidCancelled()) {
+      if (
+        await MatchRequestRepo.transition(
+          r.id,
+          "accepted",
+          { state: "cancelled" },
+          { actorId: null, note: "payment not completed in time" },
+        )
+      ) {
+        unpaid++;
+        await notify(
+          r.clientId,
+          "Match request ended",
+          "The payment wasn't completed in time, so the booking was released. You can send another request.",
+          r.id,
+        );
+        await notify(
+          r.foxerId,
+          "Match request ended",
+          "A request you accepted wasn't paid in time, so it has ended.",
+          r.id,
+        );
+      }
+    }
+    return { reminded, expired, paid, unpaid };
   }
 }

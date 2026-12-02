@@ -252,6 +252,14 @@ export default class MatchRequestRepo {
     });
   }
 
+  /** Accepted requests whose booking was cancelled before it was paid. */
+  static async findUnpaidCancelled() {
+    return prisma.matchRequest.findMany({
+      where: { state: "accepted", booking: { status: "cancelled" } },
+      select: { id: true, clientId: true, foxerId: true },
+    });
+  }
+
   /** Accepted requests whose booking the payment has confirmed. */
   static async findPaidAccepted() {
     return prisma.matchRequest.findMany({

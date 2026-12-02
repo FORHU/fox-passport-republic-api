@@ -25,6 +25,8 @@ describe("a match request", () => {
     pkg: "",
     draftPkg: "",
     otherPkg: "",
+    service: "",
+    svcPkg: "",
   };
 
   const makeUser = async (name: string) =>
@@ -77,6 +79,7 @@ describe("a match request", () => {
     ownerId: string,
     venueId: string,
     status: "published" | "draft" = "published",
+    serviceId?: string,
   ) =>
     (
       await prisma.eventTemplate.create({
@@ -88,6 +91,9 @@ describe("a match request", () => {
           status,
           isPublic: true,
           templateVenues: { create: [{ venueId }] },
+          ...(serviceId
+            ? { templateServices: { create: [{ serviceId }] } }
+            : {}),
         },
       })
     ).id;
@@ -126,6 +132,26 @@ describe("a match request", () => {
     ids.pkg = await makePackage(ids.foxer, ids.venue);
     ids.draftPkg = await makePackage(ids.foxer, ids.venue, "draft");
     ids.otherPkg = await makePackage(ids.other, ids.venue);
+    // A package with a Supplier's service too, for what payment approves.
+    ids.service = (
+      await prisma.service.create({
+        data: {
+          ownerId: ids.other,
+          category: "catering",
+          name: `Catering ${run}`,
+          description: "desc",
+          price: 500,
+          billingRate: "hourly",
+          status: "available",
+        },
+      })
+    ).id;
+    ids.svcPkg = await makePackage(
+      ids.foxer,
+      ids.venue,
+      "published",
+      ids.service,
+    );
   });
 
   afterAll(async () => {
@@ -169,6 +195,7 @@ describe("a match request", () => {
     await prisma.eventTemplate.deleteMany({
       where: { ownerId: { in: users } },
     });
+    await prisma.service.deleteMany({ where: { ownerId: { in: users } } });
     await prisma.venueEventFoxerAffiliation.deleteMany({
       where: { eventFoxerId: ids.foxer },
     });
@@ -414,7 +441,7 @@ describe("a match request", () => {
           paymentIntentId: "pi_test",
         });
       try {
-        const r = await submit();
+        const r = await submit({ templateId: ids.svcPkg });
         await expect(
           MatchRequestSvc.pay(r.id, ids.client),
         ).rejects.toMatchObject({ status: 409, code: "NOT_ACCEPTED" });
@@ -437,7 +464,11 @@ describe("a match request", () => {
 
         const event = await prisma.event.findUnique({
           where: { id: first.eventId },
-          include: { bookings: true, venueTransactions: true },
+          include: {
+            bookings: true,
+            venueTransactions: true,
+            serviceTransactions: true,
+          },
         });
         expect(event).toMatchObject({
           clientId: ids.client,
@@ -451,6 +482,14 @@ describe("a match request", () => {
           venueId: ids.venue,
           status: "approved",
         });
+
+        // The pending payment POST /bookings makes, made once.
+        const payments = await prisma.payment.findMany({
+          where: {
+            invoice: { items: { some: { sourceId: first.bookingId } } },
+          },
+        });
+        expect(payments.map((p) => p.status)).toEqual(["pending"]);
 
         // Stripe reports the payment: the booking is confirmed.
         await PaymentSvc.handleStripeEvent({
@@ -469,6 +508,18 @@ describe("a match request", () => {
           where: { id: first.bookingId },
         });
         expect(paid!.status).toBe("confirmed");
+        // Settling the pending payment approves every line, so every
+        // Supplier is paid out, as for any booking.
+        const lines = await prisma.event.findUnique({
+          where: { id: first.eventId },
+          select: { venueTransactions: true, serviceTransactions: true },
+        });
+        expect(event!.serviceTransactions).toHaveLength(1);
+        expect(
+          [...lines!.venueTransactions, ...lines!.serviceTransactions].map(
+            (l) => l.status,
+          ),
+        ).toEqual(["approved", "approved"]);
         expect((await MatchRequestSvc.get(r.id, ids.client)).state).toBe(
           "paid",
         );
@@ -496,6 +547,44 @@ describe("a match request", () => {
           locationName: `Mayor Hall ${run}`,
           locationCity: "Manila",
         });
+      } finally {
+        intent.mockRestore();
+      }
+    });
+
+    it("ends when the payment isn't finished in time", async () => {
+      const intent = vi
+        .spyOn(PaymentSvc, "createPaymentIntent")
+        .mockResolvedValue({
+          clientSecret: "pi_test_secret",
+          paymentIntentId: "pi_test",
+        });
+      try {
+        const r = await submit({
+          startAt: new Date(startAt.getTime() + 5 * DAY),
+        });
+        await MatchRequestSvc.mayorRespond(r.id, ids.mayor, true);
+        await MatchRequestSvc.foxerRespond(r.id, ids.foxer, true);
+        const { bookingId } = await MatchRequestSvc.pay(r.id, ids.client);
+        // Left unpaid past the pending-payment TTL: the payment expires, the booking is
+        // cancelled (PaymentSvc), then the request ends.
+        await prisma.payment.updateMany({
+          where: { invoice: { items: { some: { sourceId: bookingId } } } },
+          data: { createdAt: new Date(Date.now() - 2 * HOUR) },
+        });
+        await PaymentSvc.sweepExpiredPayments();
+        const booking = await prisma.booking.findUnique({
+          where: { id: bookingId },
+        });
+        expect(booking!.status).toBe("cancelled");
+        const result = await MatchRequestSvc.sweep();
+        expect(result.unpaid).toBeGreaterThanOrEqual(1);
+        expect((await MatchRequestSvc.get(r.id, ids.client)).state).toBe(
+          "cancelled",
+        );
+        await expect(
+          MatchRequestSvc.pay(r.id, ids.client),
+        ).rejects.toMatchObject({ status: 409 });
       } finally {
         intent.mockRestore();
       }
