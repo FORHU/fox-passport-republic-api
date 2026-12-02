@@ -106,10 +106,13 @@ const bookingWrites: [string, () => Promise<unknown>][] = [
   ["createRefund", () => BookingRepo.createRefund({} as never)],
   ["markAttendeeCheckedIn", () => BookingRepo.markAttendeeCheckedIn("a1")],
   ["update", () => BookingRepo.update("b1", {})],
-  ["addAttendee", () => BookingRepo.addAttendee("b1", {} as never)],
+  ["addAttendees", () => BookingRepo.addAttendees("b1", [], () => {})],
   ["removeAttendee", () => BookingRepo.removeAttendee("a1")],
   ["updateAttendee", () => BookingRepo.updateAttendee("a1", {})],
-  ["finalizeAttendees", () => BookingRepo.finalizeAttendees("b1")],
+  [
+    "setGuestListLocked",
+    () => BookingRepo.setGuestListLocked("b1", true, () => {}),
+  ],
   ["updateStatus", () => BookingRepo.updateStatus("b1", "cancelled" as never)],
   ["confirmArrival", () => BookingRepo.confirmArrival("b1")],
   [
@@ -120,6 +123,7 @@ const bookingWrites: [string, () => Promise<unknown>][] = [
         paymentReminder: true,
       }),
   ],
+  ["checkIn", () => BookingRepo.checkIn("b1")],
 ];
 
 const paymentWrites: [string, () => Promise<unknown>][] = [

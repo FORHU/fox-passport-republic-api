@@ -93,7 +93,8 @@ describe("BookingSvc.settleForReview", () => {
 
     expect(repo.settleForReview).toHaveBeenCalledWith("b1", true);
     expect(payouts.createPayoutsForEventBooking).toHaveBeenCalledWith("b1");
-    expect(passport.issueStamp).toHaveBeenCalledWith("b1");
+    // Settles the money; the stamp is refused inside for want of a check-in.
+    expect(passport.issueStamp).toHaveBeenCalledWith("b1", { byReview: true });
     expect(eventRequest.syncStatusFromBookings).toHaveBeenCalledWith("e1");
     expect(audit.recordChangeBy).toHaveBeenCalledWith(
       "admin",

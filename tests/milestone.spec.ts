@@ -138,6 +138,7 @@ describe("counterValue", () => {
     attendedEvents: 2,
     distinctCities: 1,
     distinctVenues: 2,
+    distinctPlaces: 5,
     reviews: 4,
     spendPhp: 21500,
   };
@@ -146,6 +147,7 @@ describe("counterValue", () => {
     expect(counterValue("attended_events", counters)).toBe(2);
     expect(counterValue("cities", counters)).toBe(1);
     expect(counterValue("venues", counters)).toBe(2);
+    expect(counterValue("places", counters)).toBe(5);
     expect(counterValue("reviews", counters)).toBe(4);
     expect(counterValue("spend", counters)).toBe(21500);
   });
@@ -195,6 +197,7 @@ describe("MilestoneSvc.getMine", () => {
       attendedEvents: 0,
       distinctCities: 0,
       distinctVenues: 0,
+      distinctPlaces: 0,
       reviews: 0,
       spendPhp: 21500,
     } as never);
@@ -254,6 +257,7 @@ describe("MilestoneSvc.reconcile (tier Tokens, no back-pay)", () => {
     attendedEvents: 0,
     distinctCities: 0,
     distinctVenues: 0,
+    distinctPlaces: 0,
     reviews: 0,
     spendPhp: 0,
     ...over,
@@ -389,6 +393,7 @@ describe("MilestoneSvc.reconcile reversal and the sweep", () => {
       attendedEvents: attended,
       distinctCities: 0,
       distinctVenues: 0,
+      distinctPlaces: 0,
       reviews: 0,
       spendPhp: 0,
     });
@@ -473,6 +478,7 @@ describe("MilestoneSvc.reconcile, the paid-mode booked events milestone", () => 
       attendedEvents: 0,
       distinctCities: 0,
       distinctVenues: 0,
+      distinctPlaces: 0,
       reviews: 0,
       spendPhp: 0,
     }));
@@ -604,6 +610,7 @@ describe("MilestoneSvc.reconcile, booking challenges", () => {
       attendedEvents: 0,
       distinctCities: 0,
       distinctVenues: 0,
+      distinctPlaces: 0,
       reviews: 0,
       spendPhp: 0,
     });

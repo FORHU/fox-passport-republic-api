@@ -147,8 +147,9 @@ model Referral {
 enum MilestoneCounter {
   booked_events
   attended_events
-  cities
-  venues
+  cities // Venue and Place stamps, by the stamp's city (api#523)
+  venues // commercial Venues only
+  places // private Places only (api#523)
   reviews
   spend // pesos paid on attended bookings, net of refunds (Big Spender)
 }

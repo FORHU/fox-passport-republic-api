@@ -143,6 +143,11 @@ model User {
   facebookShares           FacebookShare[]
   specialtySuggestions     ProviderSpecialtySuggestion[] @relation("SpecialtySuggester")
   specialtyReviews         ProviderSpecialtySuggestion[] @relation("SpecialtyReviewer")
+  // Seeded demo/test account (api#524): set by the seeders, or by
+  // `pnpm seed:mark-users` after a person checks the list. Its activity never
+  // earns Tokens or stamps and never moves milestones, achievements,
+  // leaderboards or analytics (src/utils/seed-activity.ts).
+  isSeed                   Boolean                      @default(false)
 
   @@map("users")
 }

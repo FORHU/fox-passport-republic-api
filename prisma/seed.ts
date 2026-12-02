@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { assertSchemaIsMigrated } from "./preflight";
 import { assertSeedVenues } from "./seeder/event-venues";
+import { withSeedMarker } from "./seeder/seed-marker";
 import {
   seedUsers,
   seedVenues,
@@ -95,7 +96,8 @@ assertSafeToSeed();
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const adapter = new PrismaPg(pool);
-const prisma = new PrismaClient({ adapter });
+// Everything seeded is marked `isSeed` (api#524).
+const prisma = withSeedMarker(new PrismaClient({ adapter }));
 
 async function main() {
   // Before anything is written. `assertSafeToSeed` above checks we are allowed

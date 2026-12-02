@@ -13,6 +13,7 @@ import {
   seedPackageVenue,
 } from "./event-venues";
 import { SAMPLE_VENUE_IMAGES, SAMPLE_VENUES } from "./sample-venues";
+import { withSeedMarker } from "./seed-marker";
 
 /**
  * Only the venues of the seeded packages, events and stamps (api#500), for a
@@ -181,9 +182,11 @@ async function main() {
   console.log(
     `${asked ? "Applying to" : "Dry run on"} "${database}" at ${hostname}`,
   );
-  const prisma = new PrismaClient({
-    adapter: new PrismaPg(new Pool({ connectionString: url })),
-  });
+  const prisma = withSeedMarker(
+    new PrismaClient({
+      adapter: new PrismaPg(new Pool({ connectionString: url })),
+    }),
+  );
   try {
     await prisma.$transaction(
       async (tx) => {
