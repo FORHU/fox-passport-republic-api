@@ -112,6 +112,27 @@ async function seedCast() {
       },
       select: { id: true },
     });
+    // Sign-in reads the password from the Better Auth credential account,
+    // not the user row: without one the login is refused.
+    const account = await prisma.account.findFirst({
+      where: { userId: user.id, providerId: "credential" },
+      select: { id: true },
+    });
+    if (account) {
+      await prisma.account.update({
+        where: { id: account.id },
+        data: { password },
+      });
+    } else {
+      await prisma.account.create({
+        data: {
+          userId: user.id,
+          accountId: user.id,
+          providerId: "credential",
+          password,
+        },
+      });
+    }
     ids[key] = user.id;
   }
   return ids;
