@@ -146,6 +146,11 @@ model User {
   // earns Tokens or stamps and never moves milestones, achievements,
   // leaderboards or analytics (src/utils/seed-activity.ts).
   isSeed                   Boolean                      @default(false)
+  // Match requests (api#525)
+  matchRequestsSent        MatchRequest[]        @relation("MatchRequestClient")
+  matchRequestsReceived    MatchRequest[]        @relation("MatchRequestFoxer")
+  matchRequestsAsMayor     MatchRequest[]        @relation("MatchRequestMayor")
+  matchRequestSteps        MatchRequestHistory[] @relation("MatchRequestHistoryActor")
 
   @@map("users")
 }

@@ -245,6 +245,18 @@ const ALLOW_LIST = new Set([
   "place.routes.ts GET /:id",
   "place.routes.ts PATCH /:id",
   "place.routes.ts DELETE /:id",
+  // Match requests (api#525): any signed-in account may ask (every account is
+  // a Citizen). MatchRequestSvc answers 404 to anyone who isn't the request's
+  // Citizen (read, cancel, pay), its Foxer (answer) or its venue's Mayor
+  // (answer within 72 hours).
+  "match-request.routes.ts POST /",
+  "match-request.routes.ts GET /mine",
+  "match-request.routes.ts GET /inbox",
+  "match-request.routes.ts GET /:id",
+  "match-request.routes.ts POST /:id/mayor-response",
+  "match-request.routes.ts POST /:id/foxer-response",
+  "match-request.routes.ts POST /:id/cancel",
+  "match-request.routes.ts POST /:id/pay",
   // Rewards & Wallet (Phase 2): self-service wallet overview, catalog browsing,
   // and coin redemption scoped to caller's own balance and passport
   "reward.routes.ts GET /me",

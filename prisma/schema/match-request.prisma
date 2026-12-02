@@ -1,0 +1,102 @@
+// Match requests (api#525, epic api#517): a Citizen asks a Foxer for an
+// experience. The request is agreed first and paid last: no Event, Booking or
+// payment exists until the Citizen pays an accepted request. This is the new
+// flow, kept apart from the legacy `POST /v1/matches` (which creates the Event
+// and charges at once) until the web and mobile apps move to it.
+
+/// What the Citizen asks for.
+enum MatchRequestKind {
+  /// One of the Foxer's own published packages, picked by id.
+  package
+  /// An experience at a Venue the Citizen picked.
+  venue
+  /// The Citizen's own idea, at one of their Places.
+  own_idea
+}
+
+/// Where a request is. Declined, expired, cancelled and paid are final.
+enum MatchRequestState {
+  /// The Venue's Mayor isn't the Foxer or their partner: the Mayor answers
+  /// first, within 72 hours (`mayorDeadline`).
+  awaiting_mayor
+  /// The Foxer answers.
+  awaiting_foxer
+  /// Accepted by the Foxer; they price it with a quotation (api#526).
+  awaiting_quote
+  /// A quotation is waiting for the Citizen (api#526).
+  quoted
+  /// The price is agreed: the Citizen may pay. Acceptance isn't a booking.
+  accepted
+  /// Paid: the Event and Booking exist and the payment confirmed them.
+  paid
+  declined
+  /// The Mayor didn't answer within 72 hours.
+  expired
+  /// Withdrawn by the Citizen before paying.
+  cancelled
+}
+
+model MatchRequest {
+  id              String            @id @default(uuid())
+  /// The Citizen asking.
+  clientId        String
+  /// The Foxer asked.
+  foxerId         String
+  kind            MatchRequestKind
+  /// `package`: the package, by id. Never matched by name, no fallback.
+  templateId      String?
+  /// `venue`, or the venue of a `package`: exactly one of Venue or Place.
+  venueId         String?
+  /// `own_idea`, or the Place of a `package`.
+  placeId         String?
+  startAt         DateTime
+  endAt           DateTime
+  guestCount      Int
+  note            String?
+  state           MatchRequestState
+  /// The Mayor asked, when the Venue's Mayor isn't the Foxer or a partner.
+  mayorId         String?
+  /// 72 hours after submitting, while the Mayor is asked.
+  mayorDeadline   DateTime?
+  mayorRemindedAt DateTime?
+  declineReason   String?
+  /// Made when the Citizen pays (`accepted`); one each.
+  eventId         String?           @unique
+  bookingId       String?           @unique
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  client   User                  @relation("MatchRequestClient", fields: [clientId], references: [id], onDelete: Cascade)
+  foxer    User                  @relation("MatchRequestFoxer", fields: [foxerId], references: [id], onDelete: Cascade)
+  mayor    User?                 @relation("MatchRequestMayor", fields: [mayorId], references: [id], onDelete: SetNull)
+  template EventTemplate?        @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  venue    Venue?                @relation(fields: [venueId], references: [id], onDelete: Restrict)
+  place    Place?                @relation(fields: [placeId], references: [id], onDelete: Restrict)
+  event    Event?                @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  booking  Booking?              @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  history  MatchRequestHistory[]
+
+  @@index([clientId, createdAt])
+  @@index([foxerId, state])
+  @@index([mayorId, state])
+  @@index([state, mayorDeadline])
+  @@map("match_requests")
+}
+
+/// Every step of a request, including the ones nobody made (expiry), so the
+/// history is complete. `actorId` is null for the system.
+model MatchRequestHistory {
+  id             String             @id @default(uuid())
+  matchRequestId String
+  fromState      MatchRequestState?
+  toState        MatchRequestState
+  actorId        String?
+  note           String?
+  createdAt      DateTime           @default(now())
+
+  matchRequest MatchRequest @relation(fields: [matchRequestId], references: [id], onDelete: Cascade)
+  actor        User?        @relation("MatchRequestHistoryActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([matchRequestId, createdAt])
+  @@map("match_request_history")
+}
