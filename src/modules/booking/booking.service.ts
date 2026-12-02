@@ -39,6 +39,7 @@ import {
   STRIPE_SECRET_KEY,
 } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
+import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
@@ -2412,7 +2413,24 @@ export default class BookingSvc {
     if (paymentIntent.metadata.bookingId !== bookingId) {
       throw new AppError("This payment was not made for this booking", 403);
     }
-    const verifiedAmount = paymentIntent.amount / 100;
+    // Short or in another currency: the money is kept, the booking is not
+    // confirmed, and a person decides (api#559).
+    const shortfall = await PaymentSvc.intentShortfall(
+      bookingId,
+      paymentIntent,
+    );
+    if (shortfall) {
+      await PaymentSvc.recordShortPayment(bookingId, paymentIntent);
+      console.error(
+        "[PAYMENT-ATTENTION] Booking payment does not cover the booking",
+        { bookingId, paymentIntentId: paymentIntent.id, reason: shortfall },
+      );
+      throw new AppError("This payment does not cover the booking", 409);
+    }
+    const verifiedAmount = fromStripeAmount(
+      paymentIntent.amount,
+      paymentIntent.currency,
+    );
     const verifiedCurrency = paymentIntent.currency.toUpperCase();
 
     const payments = await PaymentSvc.getBookingPayments(bookingId);

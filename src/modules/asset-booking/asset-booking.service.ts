@@ -305,7 +305,7 @@ export default class AssetBookingSvc {
       b.paymentStatus === "paid" && b.paymentTransactionId === transactionId;
     if (sameConfirmed(booking)) return booking;
 
-    await verifyItemPayment(booking, transactionId, booking.asset?.currency);
+    await verifyItemPayment(booking, transactionId, booking.asset);
 
     // Recorded first: the money was taken whatever happens to the booking.
     await prisma.payment.upsert({

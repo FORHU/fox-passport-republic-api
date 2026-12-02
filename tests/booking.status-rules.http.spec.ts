@@ -158,6 +158,9 @@ describe("booking status rules (HTTP)", () => {
       description: "d",
       price: 100,
       billingRate: "daily" as const,
+      // Priced in its country's currency, so it can be paid (api#559).
+      currency: "PHP",
+      country: "Philippines",
     };
     assetId = (
       await prisma.asset.create({ data: { ...listing, category: "other" } })
@@ -423,8 +426,10 @@ describe("booking status rules (HTTP)", () => {
       expect(stripeApi.retrieve).toHaveBeenCalledTimes(1);
     });
 
-    it("take the listing's own currency", async () => {
+    it("take the currency of the listing's country only (api#559)", async () => {
       stripeApi.retrieve.mockResolvedValue(intent(k, { currency: "usd" }));
+      expect((await pay(k)).status).toBe(409);
+      stripeApi.retrieve.mockResolvedValue(intent(k));
       expect((await pay(k)).status).toBe(200);
     });
 
