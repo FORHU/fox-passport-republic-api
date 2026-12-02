@@ -420,6 +420,14 @@ export default class PaymentRepo {
             status: "pending_provider_confirmation",
             included: true,
           }),
+          // A public event waiting for the owner to agree, or in the time to
+          // pay after they did (api#578); its own sweep ends both.
+          {
+            publicAgreements: {
+              some: { status: { in: ["pending", "countered"] } },
+            },
+          },
+          { publicListing: { is: { payBy: { gt: new Date() } } } },
           {
             expiresAt: { gt: new Date() },
             AND: [

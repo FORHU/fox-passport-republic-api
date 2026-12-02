@@ -49,7 +49,9 @@ export default class PublicEventSvc {
   static async get(bookingId: string, userId: string) {
     const row = await this.findPublic(bookingId);
     const joined = await PublicEventRepo.findJoined(bookingId, userId);
-    if (!joined && !this.isListed(row)) throw notFound("Event");
+    if (!joined && (!this.isListed(row) || !row.publicListing?.agreedAt)) {
+      throw notFound("Event");
+    }
     return this.toDetail(row, joined?.ticketCode ?? null);
   }
 
@@ -125,7 +127,8 @@ export default class PublicEventSvc {
 
   /** Still public and listed. */
   private static assertOpen(booking: JoinCheckRow) {
-    if (!booking.publicListing) throw notFound("Event");
+    // Listed only once the owner agreed (api#578).
+    if (!booking.publicListing?.agreedAt) throw notFound("Event");
     if (!this.isListed(booking)) throw closed();
   }
 
@@ -153,6 +156,8 @@ export default class PublicEventSvc {
       placeName: where.name,
       city: where.city,
       spotsLeft: row.publicListing!.openSpots,
+      // House rules agreed with the venue owner (api#578).
+      houseRules: row.publicListing!.notes,
       hostFirstName: (row.user.name ?? "").trim().split(/\s+/)[0] || null,
     };
   }

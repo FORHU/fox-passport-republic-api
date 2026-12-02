@@ -157,6 +157,27 @@ export default class PaymentSvc {
       );
     }
 
+    // A public event is paid only once everyone agreed, within the time to
+    // pay (api#578).
+    const listing = await prisma.bookingPublicListing.findUnique({
+      where: { bookingId: data.bookingId },
+      select: { agreedAt: true, payBy: true },
+    });
+    if (listing && !listing.agreedAt) {
+      throw new AppError(
+        "The venue owner hasn't agreed to a public event yet. You can pay once they do.",
+        409,
+        "AWAITING_AGREEMENT",
+      );
+    }
+    if (listing?.payBy && listing.payBy <= new Date()) {
+      throw new AppError(
+        "The time to pay for this public event is over.",
+        409,
+        "PAY_DEADLINE_PASSED",
+      );
+    }
+
     const currency = currencyForCountry(payable.country);
     if (payable.listingCurrencies.some((c) => c.toUpperCase() !== currency)) {
       throw new AppError(

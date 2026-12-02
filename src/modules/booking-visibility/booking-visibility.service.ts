@@ -4,6 +4,9 @@ import BookingVisibilityRepo, {
   type BookingVisibilityRow,
   type PublicListingInput,
 } from "./booking-visibility.repository";
+import PublicAgreementSvc, {
+  type ListingTerms,
+} from "../public-agreement/public-agreement.service";
 
 const OPEN_STATUSES: BookingStatus[] = [
   BookingStatus.pending,
@@ -29,11 +32,13 @@ export default class BookingVisibilitySvc {
     userId: string,
     listing: PublicListingInput | null,
   ) {
+    let before: ListingTerms | null = null;
     const saved = await BookingVisibilityRepo.save(
       bookingId,
       listing,
       (booking) => {
         this.assertOwner(booking, userId);
+        before = booking.publicListing;
         if (
           !OPEN_STATUSES.includes(booking.status) ||
           booking.startAt <= new Date()
@@ -52,6 +57,9 @@ export default class BookingVisibilitySvc {
         }
       },
     );
+    // A new or changed public listing waits for the venue owner (and the
+    // Event Foxer of a package) to agree (api#578).
+    await PublicAgreementSvc.onListingSaved(bookingId, before, listing);
     return this.toResponse(saved);
   }
 
