@@ -3,6 +3,7 @@ import AssetBookingRepo from "./asset-booking.repository";
 import { prisma } from "../../utils/prisma";
 import {
   AssetBooking,
+  AssetStatus,
   BillingRate,
   ItemBookingStatus,
   RefundStatus,
@@ -18,6 +19,9 @@ import NotificationService from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
+import { verifyItemPayment } from "../payment/item-payment";
+import { AppError } from "../../utils/errors";
+import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import {
@@ -47,6 +51,20 @@ function announceBookingChanged(
   // than `admin:pending`: both invalidate ["admin-data"], but only one of them
   // says what actually happened.
   announceToAdmins("bookings");
+}
+
+/**
+ * Only gear its owner offers right now can be booked or priced — `deletedAt`
+ * alone let a draft, archived or rejected asset be booked by id. `reserved`
+ * stays bookable, as it is for package applications.
+ */
+function assertAssetBookable(status: AssetStatus) {
+  if (status !== AssetStatus.available && status !== AssetStatus.reserved)
+    throw new AppError(
+      "This item isn't currently offered",
+      409,
+      "LISTING_UNAVAILABLE",
+    );
 }
 
 export default class AssetBookingSvc {
@@ -177,6 +195,7 @@ export default class AssetBookingSvc {
     });
     if (!asset || asset.deletedAt)
       throw new Error("Asset not found or unavailable");
+    assertAssetBookable(asset.status);
     if (data.quantity > asset.quantity) {
       throw new Error(`Only ${asset.quantity} unit(s) available`);
     }
@@ -212,6 +231,7 @@ export default class AssetBookingSvc {
     });
     if (!asset || asset.deletedAt)
       throw new Error("Asset not found or unavailable");
+    assertAssetBookable(asset.status);
 
     if (data.quantity > asset.quantity) {
       throw new Error(`Only ${asset.quantity} unit(s) available`);
@@ -297,13 +317,14 @@ export default class AssetBookingSvc {
     if (booking.userId !== requesterId) throw new Error("Unauthorized");
     if (booking.status === ItemBookingStatus.cancelled)
       throw new Error("Booking is cancelled");
+    // The success page confirms again each time it opens.
+    const sameConfirmed = (b: typeof booking) =>
+      b.paymentStatus === "paid" && b.paymentTransactionId === transactionId;
+    if (sameConfirmed(booking)) return booking;
 
-    const confirmed = await AssetBookingRepo.confirmPayment(
-      id,
-      transactionId,
-      method,
-    );
+    await verifyItemPayment(booking, transactionId, booking.asset);
 
+    // Recorded first: the money was taken whatever happens to the booking.
     await prisma.payment.upsert({
       where: { providerReference: transactionId },
       create: {
@@ -322,6 +343,25 @@ export default class AssetBookingSvc {
         paidAt: new Date(),
       },
     });
+
+    const confirmed = await AssetBookingRepo.confirmPayment(
+      id,
+      transactionId,
+      method,
+    );
+    if (!confirmed) {
+      const now = await this.getById(id);
+      if (sameConfirmed(now)) return now;
+      console.error(
+        "[PAYMENT-ATTENTION] Asset booking paid but not confirmed",
+        {
+          bookingId: id,
+          transactionId,
+          status: now.status,
+        },
+      );
+      throw new AppError("This booking is already paid or closed", 409);
+    }
 
     // Redemption is only counted once payment actually confirms — mirrors
     // webhook.service.ts's paid-invoice redemption, so an abandoned checkout
@@ -361,26 +401,28 @@ export default class AssetBookingSvc {
     return confirmed;
   }
 
+  /**
+   * The owner starts or completes a booking; the person who booked may start
+   * it. Completing releases the owner's payout, so it needs a paid booking
+   * (utils/booking-status.ts). Cancelling is `cancelWithRefund` or
+   * `providerCancel`.
+   */
   static async updateStatus(id: string, status: string, requesterId: string) {
     const booking = await AssetBookingRepo.findById(id);
     if (!booking) throw new Error("Asset booking not found");
 
     const isOwner = booking.asset?.owner?.id === requesterId;
     const isBooker = booking.userId === requesterId;
-    if (!isOwner && !isBooker) throw new Error("Unauthorized");
+    const allowed =
+      isOwner || (isBooker && status !== ItemBookingStatus.completed);
+    if (!allowed) throw new AppError("Unauthorized", 403);
 
     const updated = await AssetBookingRepo.updateStatus(
       id,
       status as ItemBookingStatus,
+      statusesBefore(status),
     );
-
-    if (status === ItemBookingStatus.cancelled) {
-      // Release the voucher slot — the citizen never actually kept the
-      // discount, so it shouldn't permanently count against their limit.
-      PromotionSvc.releaseRedemption({ assetBookingId: id }).catch((e) =>
-        console.error(`Failed to release voucher redemption for ${id}`, e),
-      );
-    }
+    if (!updated) throw cannotChangeTo(status);
 
     if (status === ItemBookingStatus.completed) {
       try {
@@ -421,6 +463,13 @@ export default class AssetBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
     }
 
+    // The cancellation wins before any money moves, so a second one, or a
+    // completion at the same moment, can't also refund or pay out.
+    const cancelled = await AssetBookingRepo.cancel(id);
+    if (!cancelled) {
+      throw new Error("Booking cannot be cancelled at this stage");
+    }
+
     const { refundPercent, matchedRule } = RefundSvc.computeRefund(
       booking.startDate,
       booking.asset?.cancellationPolicy ?? null,
@@ -428,8 +477,8 @@ export default class AssetBookingSvc {
 
     let refund = null;
     if (
-      booking.paymentStatus === "paid" &&
-      booking.paymentTransactionId?.startsWith("pi_")
+      cancelled.paymentStatus === "paid" &&
+      cancelled.paymentTransactionId?.startsWith("pi_")
     ) {
       const estimatedRefund = booking.totalAmount.mul(refundPercent).div(100);
 
@@ -448,7 +497,7 @@ export default class AssetBookingSvc {
       } else {
         try {
           const sr = await stripe.refunds.create({
-            payment_intent: booking.paymentTransactionId,
+            payment_intent: cancelled.paymentTransactionId,
             amount: toStripeCents(estimatedRefund.toNumber()),
           });
           refund = await prisma.refund.create({
@@ -483,7 +532,6 @@ export default class AssetBookingSvc {
       }
     }
 
-    const cancelled = await AssetBookingRepo.cancel(id);
     PromotionSvc.releaseRedemption({ assetBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),
     );
@@ -512,9 +560,10 @@ export default class AssetBookingSvc {
     if (!booking) throw new Error("Asset booking not found");
     if (booking.userId !== requesterId)
       throw new Error("Only the client can confirm arrival");
-    if (!["confirmed", "pending"].includes(booking.status))
-      throw new Error("Booking cannot be confirmed at this stage");
     const confirmed = await AssetBookingRepo.confirmArrival(id);
+    if (!confirmed) {
+      throw new Error("Booking cannot be confirmed at this stage");
+    }
     announceBookingChanged(booking.userId, booking.asset?.ownerId);
     return confirmed;
   }
@@ -527,6 +576,7 @@ export default class AssetBookingSvc {
     if (["completed", "cancelled", "disputed"].includes(booking.status))
       throw new Error("Booking cannot be disputed at this stage");
     const disputed = await AssetBookingRepo.dispute(id, reason);
+    if (!disputed) throw new Error("Booking cannot be disputed at this stage");
     announceBookingChanged(booking.userId, booking.asset?.ownerId);
     // This is the only way a row reaches /admin/asset-bookings/disputes.
     announceToAdmins("disputes");
@@ -599,9 +649,13 @@ export default class AssetBookingSvc {
     if (["completed", "cancelled", "disputed"].includes(booking.status))
       throw new Error("Booking cannot be cancelled at this stage");
 
-    await this.refundInFull(booking, `Provider cancelled: ${reason}`);
-
+    // Won before any money moves; see cancelWithRefund.
     const cancelled = await AssetBookingRepo.providerCancel(id, reason);
+    if (!cancelled) {
+      throw new Error("Booking cannot be cancelled at this stage");
+    }
+    await this.refundInFull(cancelled, `Provider cancelled: ${reason}`);
+
     PromotionSvc.releaseRedemption({ assetBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),
     );

@@ -45,6 +45,7 @@ router.delete(
 // Organizers (`venue:calendar`), or an affiliated Event Foxer
 // (`calendar:block`). On validate-rbac-guards' allow-list.
 router.post("/:id/blocked-dates", authenticate, VenueCtrl.blockDate);
+router.delete("/:id/blocked-dates", authenticate, VenueCtrl.unblockRange);
 router.delete("/:id/blocked-dates/:date", authenticate, VenueCtrl.unblockDate);
 
 // Approve/reject moved to admin.routes.ts (AdminCtrl) — this pair had

@@ -23,8 +23,10 @@ model Place {
   creator     User      @relation(fields: [creatorId], references: [id], onDelete: Cascade)
   templates   EventTemplate[]
   events      Event[]
+  stamps      PassportStamp[]
   changesFrom EventLocationChange[] @relation("LocationChangeFrom")
   changesTo   EventLocationChange[] @relation("LocationChangeTo")
+  matchRequests MatchRequest[]
 
   @@index([creatorId, archivedAt])
   @@map("places")

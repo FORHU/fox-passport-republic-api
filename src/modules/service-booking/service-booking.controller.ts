@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import { can } from "../../types/permissions";
+import { sendFailure } from "../../utils/errors";
 import ServiceBookingSvc from "./service-booking.service";
 
 export default class ServiceBookingCtrl {
@@ -26,8 +27,9 @@ export default class ServiceBookingCtrl {
       const booking = await ServiceBookingSvc.create({ ...value, userId });
       return res.status(201).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      // A date clash or a service that isn't offered answers 409 with its
+      // code (AVAILABILITY_CONFLICT / LISTING_UNAVAILABLE); the rest stay 400.
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -51,8 +53,7 @@ export default class ServiceBookingCtrl {
       });
       return res.status(200).json({ success: true, data: pricing });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -69,6 +70,7 @@ export default class ServiceBookingCtrl {
       const data = await ServiceBookingSvc.getAvailability(
         serviceId,
         location?.trim() || null,
+        req.user?.userId ?? null,
       );
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
@@ -152,8 +154,7 @@ export default class ServiceBookingCtrl {
       );
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -177,8 +178,7 @@ export default class ServiceBookingCtrl {
       );
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 

@@ -18,12 +18,19 @@ import NotificationService from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
+import { verifyItemPayment } from "../payment/item-payment";
+import { AppError } from "../../utils/errors";
+import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import {
   findProviderEngagements,
   providerBlockedDays,
 } from "../availability/provider-schedule";
+import {
+  blockedDayKeys,
+  findBlockedRanges,
+} from "../availability/foxer-unavailability";
 import {
   announceToAdmins,
   announceToUser,
@@ -64,19 +71,38 @@ export default class ServiceBookingSvc {
    * all their services, so `bookedDates` covers every booking they hold, not
    * just this service's; `travelBlockedDates` are the days either side of a
    * booking in a different city from `location` (all of them while the
-   * citizen hasn't said where their event is). See provider-schedule.
+   * citizen hasn't said where their event is). `blockedDates` are the days
+   * the provider marked themselves unavailable. See provider-schedule and
+   * foxer-unavailability.
+   *
+   * Only a service that can be booked has a public calendar: one that's
+   * paused, archived, still in review or deleted answers "not found" — except
+   * to its owner (`viewerId`), whose dashboard still shows it.
    */
-  static async getAvailability(serviceId: string, location: string | null) {
+  static async getAvailability(
+    serviceId: string,
+    location: string | null,
+    viewerId: string | null = null,
+  ) {
     const service = await prisma.service.findUnique({
       where: { id: serviceId },
-      select: { ownerId: true },
+      select: { ownerId: true, status: true, deletedAt: true },
     });
-    if (!service) throw new Error("Service not found");
+    if (
+      !service ||
+      service.deletedAt ||
+      (service.status !== "available" && service.ownerId !== viewerId)
+    )
+      throw new Error("Service not found");
     const now = new Date();
-    const engagements = await findProviderEngagements(prisma, service.ownerId, {
+    const window = {
       start: new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000),
       end: new Date(now.getFullYear() + 3, 0, 1),
-    });
+    };
+    const [engagements, blockedRanges] = await Promise.all([
+      findProviderEngagements(prisma, service.ownerId, window),
+      findBlockedRanges(prisma, service.ownerId, window.start, window.end),
+    ]);
     const { booked, travel } = providerBlockedDays(
       engagements,
       location ? { text: location } : null,
@@ -85,7 +111,28 @@ export default class ServiceBookingSvc {
     return {
       bookedDates: booked.filter((d) => d >= today),
       travelBlockedDates: travel.filter((d) => d >= today),
+      blockedDates: blockedDayKeys(blockedRanges, { from: today }),
     };
+  }
+
+  /**
+   * A booking — or a price for one — only for a service its owner offers
+   * right now. `deletedAt` alone let a paused, archived, draft or rejected
+   * service be booked by anyone holding its id.
+   */
+  private static async findBookableService(serviceId: string) {
+    const service = await prisma.service.findUnique({
+      where: { id: serviceId },
+    });
+    if (!service || service.deletedAt)
+      throw new Error("Service not found or unavailable");
+    if (service.status !== "available")
+      throw new AppError(
+        "This service isn't currently offered",
+        409,
+        "LISTING_UNAVAILABLE",
+      );
+    return service;
   }
 
   /** Shared by `create` and `previewPrice` — see AssetBookingSvc.priceAssetBooking's comment. */
@@ -179,11 +226,7 @@ export default class ServiceBookingSvc {
     endDate?: string;
     voucherCode?: string;
   }) {
-    const service = await prisma.service.findUnique({
-      where: { id: data.serviceId },
-    });
-    if (!service || service.deletedAt)
-      throw new Error("Service not found or unavailable");
+    const service = await this.findBookableService(data.serviceId);
 
     const scheduledDate = new Date(data.scheduledDate);
     const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;
@@ -212,11 +255,7 @@ export default class ServiceBookingSvc {
   }) {
     await this.requireVerifiedIdentity(data.userId);
 
-    const service = await prisma.service.findUnique({
-      where: { id: data.serviceId },
-    });
-    if (!service || service.deletedAt)
-      throw new Error("Service not found or unavailable");
+    const service = await this.findBookableService(data.serviceId);
 
     const scheduledDate = new Date(data.scheduledDate);
     const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;
@@ -292,13 +331,14 @@ export default class ServiceBookingSvc {
     if (booking.userId !== requesterId) throw new Error("Unauthorized");
     if (booking.status === ItemBookingStatus.cancelled)
       throw new Error("Booking is cancelled");
+    // The success page confirms again each time it opens.
+    const sameConfirmed = (b: typeof booking) =>
+      b.paymentStatus === "paid" && b.paymentTransactionId === transactionId;
+    if (sameConfirmed(booking)) return booking;
 
-    const confirmed = await ServiceBookingRepo.confirmPayment(
-      id,
-      transactionId,
-      method,
-    );
+    await verifyItemPayment(booking, transactionId, booking.service);
 
+    // Recorded first: the money was taken whatever happens to the booking.
     await prisma.payment.upsert({
       where: { providerReference: transactionId },
       create: {
@@ -317,6 +357,25 @@ export default class ServiceBookingSvc {
         paidAt: new Date(),
       },
     });
+
+    const confirmed = await ServiceBookingRepo.confirmPayment(
+      id,
+      transactionId,
+      method,
+    );
+    if (!confirmed) {
+      const now = await this.getById(id);
+      if (sameConfirmed(now)) return now;
+      console.error(
+        "[PAYMENT-ATTENTION] Service booking paid but not confirmed",
+        {
+          bookingId: id,
+          transactionId,
+          status: now.status,
+        },
+      );
+      throw new AppError("This booking is already paid or closed", 409);
+    }
 
     if (booking.voucherId && booking.discountAmount.toNumber() > 0) {
       await prisma.voucherRedemption
@@ -353,24 +412,28 @@ export default class ServiceBookingSvc {
     return confirmed;
   }
 
+  /**
+   * The owner starts or completes a booking; the person who booked may start
+   * it. Completing releases the owner's payout, so it needs a paid booking
+   * (utils/booking-status.ts). Cancelling is `cancelWithRefund` or
+   * `providerCancel`.
+   */
   static async updateStatus(id: string, status: string, requesterId: string) {
     const booking = await ServiceBookingRepo.findById(id);
     if (!booking) throw new Error("Service booking not found");
 
     const isOwner = booking.service?.owner?.id === requesterId;
     const isBooker = booking.userId === requesterId;
-    if (!isOwner && !isBooker) throw new Error("Unauthorized");
+    const allowed =
+      isOwner || (isBooker && status !== ItemBookingStatus.completed);
+    if (!allowed) throw new AppError("Unauthorized", 403);
 
     const updated = await ServiceBookingRepo.updateStatus(
       id,
       status as ItemBookingStatus,
+      statusesBefore(status),
     );
-
-    if (status === ItemBookingStatus.cancelled) {
-      PromotionSvc.releaseRedemption({ serviceBookingId: id }).catch((e) =>
-        console.error(`Failed to release voucher redemption for ${id}`, e),
-      );
-    }
+    if (!updated) throw cannotChangeTo(status);
 
     if (status === ItemBookingStatus.completed) {
       try {
@@ -408,6 +471,13 @@ export default class ServiceBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
     }
 
+    // The cancellation wins before any money moves, so a second one, or a
+    // completion at the same moment, can't also refund or pay out.
+    const cancelled = await ServiceBookingRepo.cancel(id);
+    if (!cancelled) {
+      throw new Error("Booking cannot be cancelled at this stage");
+    }
+
     const { refundPercent, matchedRule } = RefundSvc.computeRefund(
       booking.scheduledDate,
       booking.service?.cancellationPolicy ?? null,
@@ -415,8 +485,8 @@ export default class ServiceBookingSvc {
 
     let refund = null;
     if (
-      booking.paymentStatus === "paid" &&
-      booking.paymentTransactionId?.startsWith("pi_")
+      cancelled.paymentStatus === "paid" &&
+      cancelled.paymentTransactionId?.startsWith("pi_")
     ) {
       const estimatedRefund = booking.totalAmount.mul(refundPercent).div(100);
 
@@ -435,7 +505,7 @@ export default class ServiceBookingSvc {
       } else {
         try {
           const sr = await stripe.refunds.create({
-            payment_intent: booking.paymentTransactionId,
+            payment_intent: cancelled.paymentTransactionId,
             amount: toStripeCents(estimatedRefund.toNumber()),
           });
           refund = await prisma.refund.create({
@@ -470,7 +540,6 @@ export default class ServiceBookingSvc {
       }
     }
 
-    const cancelled = await ServiceBookingRepo.cancel(id);
     PromotionSvc.releaseRedemption({ serviceBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),
     );
@@ -499,9 +568,10 @@ export default class ServiceBookingSvc {
     if (!booking) throw new Error("Service booking not found");
     if (booking.userId !== requesterId)
       throw new Error("Only the client can confirm arrival");
-    if (!["confirmed", "pending"].includes(booking.status))
-      throw new Error("Booking cannot be confirmed at this stage");
     const confirmed = await ServiceBookingRepo.confirmArrival(id);
+    if (!confirmed) {
+      throw new Error("Booking cannot be confirmed at this stage");
+    }
     announceBookingChanged(booking.userId, booking.service?.ownerId);
     return confirmed;
   }
@@ -514,6 +584,7 @@ export default class ServiceBookingSvc {
     if (["completed", "cancelled", "disputed"].includes(booking.status))
       throw new Error("Booking cannot be disputed at this stage");
     const disputed = await ServiceBookingRepo.dispute(id, reason);
+    if (!disputed) throw new Error("Booking cannot be disputed at this stage");
     announceBookingChanged(booking.userId, booking.service?.ownerId);
     // This is the only way a row reaches /admin/service-bookings/disputes.
     announceToAdmins("disputes");
@@ -579,9 +650,13 @@ export default class ServiceBookingSvc {
     if (["completed", "cancelled", "disputed"].includes(booking.status))
       throw new Error("Booking cannot be cancelled at this stage");
 
-    await this.refundInFull(booking, `Provider cancelled: ${reason}`);
-
+    // Won before any money moves; see cancelWithRefund.
     const cancelled = await ServiceBookingRepo.providerCancel(id, reason);
+    if (!cancelled) {
+      throw new Error("Booking cannot be cancelled at this stage");
+    }
+    await this.refundInFull(cancelled, `Provider cancelled: ${reason}`);
+
     PromotionSvc.releaseRedemption({ serviceBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),
     );

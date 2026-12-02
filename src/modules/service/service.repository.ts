@@ -24,6 +24,8 @@ export default class ServiceRepo {
     city?: string;
     page?: number;
     limit?: number;
+    /** Someone other than the owner is looking: bookable services only. */
+    publicOnly?: boolean;
   }) {
     const page = filters?.page ?? 1;
     const limit = filters?.limit ?? 50;
@@ -36,7 +38,9 @@ export default class ServiceRepo {
       ...(filters?.city && {
         city: { contains: filters.city, mode: "insensitive" as const },
       }),
-      ...(filters?.ownerId ? {} : { status: ServiceStatus.available }),
+      ...(filters?.ownerId && !filters.publicOnly
+        ? {}
+        : { status: ServiceStatus.available }),
       deletedAt: null,
     };
 

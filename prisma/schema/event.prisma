@@ -39,6 +39,9 @@ model EventTemplate {
   place                Place?               @relation(fields: [placeId], references: [id], onDelete: Restrict)
   applications         PackageApplication[]
   waitlist             Waitlist[]
+  // Seeded demo/test package (api#524), set by the seeders.
+  isSeed               Boolean              @default(false)
+  matchRequests MatchRequest[]
 
   @@index([placeId])
   @@map("event_templates")
@@ -175,6 +178,7 @@ model Event {
   createdAt            DateTime                   @default(now())
   updatedAt            DateTime                   @updatedAt
   bookings             Booking[]
+  stamps               PassportStamp[]
   editProposals        EventEditProposal[]
   assetTransactions    EventAssetTransaction[]
   client               User                       @relation("EventClient", fields: [clientId], references: [id])
@@ -190,6 +194,7 @@ model Event {
   posts                Post[]
   partnerInvestments   PartnerInvestment[]
   partnershipProposals PartnershipProposal[]
+  fundingRequests      FundingRequest[]
   appointments         Appointment[]
   // Whether approved Organizers may ask to join this Event's team. Off until
   // the Event Owner turns it on.
@@ -202,6 +207,9 @@ model Event {
   inboxConversations   Conversation[]
   eventServiceBids     EventServiceBid[]
   eventAssetBids       EventAssetBid[]
+  // Seeded demo/test event (api#524), set by the seeders.
+  isSeed               Boolean              @default(false)
+  matchRequest MatchRequest?
 
   @@index([placeId])
   @@map("events")

@@ -18,6 +18,22 @@ vi.mock("stripe", () => ({
     paymentIntents = { create: m.createIntent };
   },
 }));
+// The citizen's own open booking of 1000 pesos, so only the Supplier checks
+// below can refuse it (api#559).
+vi.mock("../src/modules/payment/payable.repository", () => ({
+  default: {
+    find: async () => ({
+      kind: "event",
+      id: "b1",
+      userId: "u1",
+      open: true,
+      total: 1000,
+      paid: 0,
+      country: "Philippines",
+      listingCurrencies: [],
+    }),
+  },
+}));
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
     eventVenueTransaction: { findFirst: m.venue },
@@ -29,7 +45,10 @@ vi.mock("../src/utils/prisma", () => ({
 import PaymentSvc from "../src/modules/payment/payment.service";
 
 const pay = () =>
-  PaymentSvc.createPaymentIntent({ amount: 1000, bookingId: "b1" });
+  PaymentSvc.createPaymentIntent(
+    { amount: 1000, bookingId: "b1" },
+    { userId: "u1" },
+  );
 
 beforeEach(() => {
   Object.values(m).forEach((f) => f.mockReset());

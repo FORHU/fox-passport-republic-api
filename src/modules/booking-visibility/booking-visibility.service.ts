@@ -1,0 +1,77 @@
+import { BookingStatus } from "@prisma/client";
+import { AppError, notFound } from "../../utils/errors";
+import BookingVisibilityRepo, {
+  type BookingVisibilityRow,
+  type PublicListingInput,
+} from "./booking-visibility.repository";
+
+const OPEN_STATUSES: BookingStatus[] = [
+  BookingStatus.pending,
+  BookingStatus.confirmed,
+];
+
+/**
+ * Whether the citizen who booked wants their event private (the default) or
+ * public, and what people would see (api#547). Only the choice is kept here:
+ * nothing shows it to anyone else, and nobody can join.
+ */
+export default class BookingVisibilitySvc {
+  static async get(bookingId: string, userId: string) {
+    const booking = await BookingVisibilityRepo.find(bookingId);
+    if (!booking) throw notFound("Booking");
+    this.assertOwner(booking, userId);
+    return this.toResponse(booking);
+  }
+
+  /** `listing` null makes it private. */
+  static async set(
+    bookingId: string,
+    userId: string,
+    listing: PublicListingInput | null,
+  ) {
+    const saved = await BookingVisibilityRepo.save(
+      bookingId,
+      listing,
+      (booking) => {
+        this.assertOwner(booking, userId);
+        if (
+          !OPEN_STATUSES.includes(booking.status) ||
+          booking.startAt <= new Date()
+        ) {
+          throw new AppError("This booking can no longer be changed", 409);
+        }
+        const room = this.room(booking);
+        if (listing && listing.openSpots > room) {
+          throw new AppError(
+            room < 1
+              ? "Your guest list takes every place. Remove someone or book for more guests first."
+              : `You can open up to ${room} spots: you booked for ${booking.guestCount} and ${booking._count.attendees} are on your guest list.`,
+            409,
+            "TOO_MANY_OPEN_SPOTS",
+          );
+        }
+      },
+    );
+    return this.toResponse(saved);
+  }
+
+  /** Someone else's booking is not found, as in BookingSvc.getBookingForViewer. */
+  private static assertOwner(booking: BookingVisibilityRow, userId: string) {
+    if (booking.userId !== userId) throw notFound("Booking");
+  }
+
+  private static room(booking: BookingVisibilityRow) {
+    return Math.max(0, booking.guestCount - booking._count.attendees);
+  }
+
+  private static toResponse(booking: BookingVisibilityRow) {
+    const listing = booking.publicListing;
+    return {
+      visibility: listing ? ("public" as const) : ("private" as const),
+      name: listing?.name ?? null,
+      description: listing?.description ?? null,
+      openSpots: listing?.openSpots ?? 0,
+      maxOpenSpots: this.room(booking),
+    };
+  }
+}

@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 const repo = vi.hoisted(() => ({
   findBookedStartsByTemplate: vi.fn(),
   findVenueTakenByTemplate: vi.fn(),
+  findTemplateOwnerBlocked: vi.fn(),
 }));
 vi.mock("../src/modules/booking/booking.repository", () => ({ default: repo }));
 
@@ -35,6 +36,7 @@ beforeEach(() => {
     ranges: [],
     blockedDates: [],
   });
+  repo.findTemplateOwnerBlocked.mockResolvedValue([]);
 });
 afterEach(() => vi.useRealTimers());
 
@@ -88,5 +90,27 @@ describe("BookingSvc.getAvailability", () => {
     });
     const { bookedDates } = await BookingSvc.getAvailability("t1");
     expect(bookedDates).toEqual(["2027-06-01", "2027-06-02"]);
+  });
+
+  it("closes the days the package's Event Foxer blocked, every day of a range", async () => {
+    repo.findTemplateOwnerBlocked.mockResolvedValue([
+      // A long weekend off, stored as inclusive dates.
+      {
+        startDate: d("2027-06-12T00:00:00Z"),
+        endDate: d("2027-06-14T00:00:00Z"),
+      },
+      // Started before today: only the days from today on are listed.
+      {
+        startDate: d("2027-05-30T00:00:00Z"),
+        endDate: d("2027-06-01T00:00:00Z"),
+      },
+    ]);
+    const { bookedDates } = await BookingSvc.getAvailability("t1");
+    expect(bookedDates).toEqual([
+      "2027-06-01",
+      "2027-06-12",
+      "2027-06-13",
+      "2027-06-14",
+    ]);
   });
 });

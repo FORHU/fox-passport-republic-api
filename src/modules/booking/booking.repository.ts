@@ -2,7 +2,13 @@ import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { Prisma, BookingStatus, PaymentStatus } from "@prisma/client";
 import { BookingWithRelations } from "../../types/prisma.d";
 import { bookingCache } from "../../utils/cache-namespaces";
+import { notFound } from "../../utils/errors";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
+import {
+  ARRIVABLE_STATUSES,
+  COMPLETABLE_STATUSES,
+  OPEN_STATUSES,
+} from "../../utils/booking-status";
 
 /**
  * What a ticket needs to say where its event is: the booked venue's spot, and
@@ -249,6 +255,30 @@ export default class BookingRepo {
   }
 
   /**
+   * The package's Event Foxer's blocked ranges (`FoxerUnavailability`) from
+   * `from` to `to` — their days off close the package's calendar too.
+   */
+  static async findTemplateOwnerBlocked(
+    templateId: string,
+    from: Date,
+    to: Date,
+  ) {
+    const template = await prisma.eventTemplate.findUnique({
+      where: { id: templateId },
+      select: { ownerId: true },
+    });
+    if (!template) return [];
+    return prisma.foxerUnavailability.findMany({
+      where: {
+        userId: template.ownerId,
+        startDate: { lte: to },
+        endDate: { gte: from },
+      },
+      select: { startDate: true, endDate: true },
+    });
+  }
+
+  /**
    * When this package's venues are taken, from now on: by any booking that
    * holds them (another package, a direct venue booking, one still awaiting
    * the Mayor), and by dates the venue blocked by hand. The same rows and
@@ -308,13 +338,15 @@ export default class BookingRepo {
     );
   }
 
+  /** A payment confirms only a booking still waiting for one (api#553). */
   static async markConfirmed(id: string) {
-    return this.retiring(
-      prisma.booking.update({
-        where: { id },
+    const { count } = await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, status: BookingStatus.pending },
         data: { status: BookingStatus.confirmed },
       }),
     );
+    return count === 1;
   }
 
   /**
@@ -357,12 +389,49 @@ export default class BookingRepo {
     return count === 1;
   }
 
+  /** Never a completed booking: that one has been paid out. */
   static async cancel(id: string) {
-    return this.retiring(
-      prisma.booking.update({
-        where: { id },
+    await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, status: { not: BookingStatus.completed } },
         data: { status: BookingStatus.cancelled },
       }),
+    );
+    return prisma.booking.findUniqueOrThrow({ where: { id } });
+  }
+
+  /**
+   * Cancels a booking that is still unpaid and frees what it holds: calendars
+   * follow its lines' status, not the booking's. False when it was paid or
+   * cancelled in the meantime, and then nothing changes.
+   */
+  static async cancelUnpaid(id: string): Promise<boolean> {
+    const notUnpaid = new Error("Booking is not unpaid");
+    return this.retiring(
+      prisma
+        .$transaction(async (tx) => {
+          // Lines before the booking, the order a Supplier's answer takes them
+          // in (TransactionStatusSvc), so the two can't deadlock.
+          const where = {
+            bookingId: id,
+            status: { in: [...RESERVING_TRANSACTION_STATUSES] },
+          };
+          const data = { status: "cancelled" as const };
+          await tx.eventAssetTransaction.updateMany({ where, data });
+          await tx.eventServiceTransaction.updateMany({ where, data });
+          await tx.eventVenueTransaction.updateMany({ where, data });
+          const { count } = await tx.booking.updateMany({
+            where: { id, status: BookingStatus.pending },
+            data: { status: BookingStatus.cancelled },
+          });
+          // Undoes the lines too.
+          if (count === 0) throw notUnpaid;
+          return true;
+        })
+        .catch((err) => {
+          if (err === notUnpaid) return false;
+          throw err;
+        }),
     );
   }
 
@@ -413,19 +482,41 @@ export default class BookingRepo {
     );
   }
 
-  static async addAttendee(
+  /**
+   * Adds guests, all or none. `check` sees the booking as it is under its row
+   * lock, so two requests at once can't both take the last place.
+   */
+  static async addAttendees(
     bookingId: string,
-    data: Prisma.BookingAttendeeUncheckedCreateWithoutBookingInput,
+    rows: Prisma.BookingAttendeeUncheckedCreateWithoutBookingInput[],
+    check: (booking: {
+      userId: string;
+      guestCount: number;
+      isGuestListLocked: boolean;
+      attendees: { email: string | null }[];
+      publicListing: { openSpots: number } | null;
+    }) => void,
   ) {
     return this.retiring(
-      prisma.bookingAttendee.create({
-        data: {
-          ...data,
-          bookingId: bookingId,
-        },
-        include: {
-          invitedBy: { select: { id: true, name: true } },
-        },
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`;
+        const booking = await tx.booking.findUnique({
+          where: { id: bookingId },
+          select: {
+            userId: true,
+            guestCount: true,
+            isGuestListLocked: true,
+            attendees: { select: { email: true } },
+            publicListing: { select: { openSpots: true } },
+          },
+        });
+        if (!booking) throw notFound("Booking");
+        check(booking);
+
+        return tx.bookingAttendee.createManyAndReturn({
+          data: rows.map((row) => ({ ...row, bookingId })),
+          include: { invitedBy: { select: { id: true, name: true } } },
+        });
       }),
     );
   }
@@ -458,18 +549,37 @@ export default class BookingRepo {
     );
   }
 
-  static async finalizeAttendees(bookingId: string) {
+  /**
+   * Closes or reopens the guest list. `check` sees the booking under the row
+   * lock `addAttendees` takes, so no guest slips in while it closes.
+   */
+  static async setGuestListLocked(
+    bookingId: string,
+    locked: boolean,
+    check: (booking: {
+      userId: string;
+      status: BookingStatus;
+      startAt: Date;
+    }) => void,
+  ) {
     return this.retiring(
-      prisma.$transaction([
-        prisma.booking.update({
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`;
+        const booking = await tx.booking.findUnique({
           where: { id: bookingId },
-          data: { isGuestListLocked: true },
-        }),
-        prisma.bookingAttendee.updateMany({
-          where: { bookingId, isDraft: true },
-          data: { isDraft: false },
-        }),
-      ]),
+          select: { userId: true, status: true, startAt: true },
+        });
+        if (!booking) throw notFound("Booking");
+        check(booking);
+        await tx.booking.update({
+          where: { id: bookingId },
+          data: { isGuestListLocked: locked },
+        });
+        await tx.bookingAttendee.updateMany({
+          where: { bookingId, isDraft: locked },
+          data: { isDraft: !locked },
+        });
+      }),
     );
   }
 
@@ -582,30 +692,47 @@ export default class BookingRepo {
     });
   }
 
-  // Mirrors asset-booking.repository.ts's updateStatus/confirmArrival/dispute exactly.
-  static async updateStatus(id: string, status: BookingStatus) {
-    return this.retiring(
-      prisma.booking.update({
-        where: { id },
+  /** A status change's answer: what the announcement and caller need. */
+  private static findChanged(id: string) {
+    return prisma.booking.findUniqueOrThrow({
+      where: { id },
+      include: {
+        event: true,
+        user: { select: { id: true, name: true, email: true } },
+      },
+    });
+  }
+
+  /**
+   * Changes the status only while it is still in one of `from`, in one write.
+   * Null when it isn't, and then nothing changed (api#553).
+   */
+  static async updateStatus(
+    id: string,
+    status: BookingStatus,
+    from: readonly BookingStatus[] = OPEN_STATUSES,
+  ) {
+    const { count } = await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, status: { in: [...from] } },
         data: { status },
-        include: {
-          event: true,
-          user: { select: { id: true, name: true, email: true } },
-        },
       }),
     );
+    return count === 1 ? this.findChanged(id) : null;
   }
 
   static async confirmArrival(id: string) {
-    return this.retiring(
-      prisma.booking.update({
-        where: { id },
-        data: { status: BookingStatus.active },
-        include: {
-          event: true,
-          user: { select: { id: true, name: true, email: true } },
-        },
+    return this.updateStatus(id, BookingStatus.active, ARRIVABLE_STATUSES);
+  }
+
+  /** Checks a paid booking in and completes it, once. False if it lost. */
+  static async checkIn(id: string) {
+    const { count } = await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, status: { in: [...COMPLETABLE_STATUSES] } },
+        data: { checkedIn: true, status: BookingStatus.completed },
       }),
     );
+    return count === 1;
   }
 }

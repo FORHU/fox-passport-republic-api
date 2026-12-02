@@ -14,6 +14,11 @@ import VenueSvc from "../venue/venue.service";
 import PlaceSvc from "../place/place.service";
 import { RoleType } from "@prisma/client";
 import ProviderSpecialtySvc from "../users/provider-specialty.service";
+import AppointmentService from "../appointment/appointment.service";
+import {
+  COORDINATOR_ONLY_BY_APPLICATION,
+  EVENT_COORDINATOR_SPECIALTY,
+} from "../../utils/partner-role-rules";
 
 export const USERNAME_TAKEN = "Username already taken";
 export const CREDENTIALS_ALREADY_SET =
@@ -67,6 +72,11 @@ export default class ProfileSvc {
       ...profile,
       permissions: permissionsForUser(profile),
       ...(specialties ? { specialties } : {}),
+      // Event Coordinator is a Provider specialty (api#527); the apps read
+      // this instead of the legacy `organizer` role.
+      isEventCoordinator: !!specialties?.some(
+        (s) => s.slug === EVENT_COORDINATOR_SPECIALTY,
+      ),
       // The apps send someone who must set these up to account setup before
       // anything else (api#419).
       hasPassword: credentials.hasPassword,
@@ -248,6 +258,12 @@ export default class ProfileSvc {
     const removed = current.filter((slug) => !next.has(slug));
     const added = check.slugs.filter((slug) => !current.includes(slug));
 
+    // Event coordinators needs a background clearance and an admin's review
+    // (api#527), so it is added only by an approved application.
+    if (added.includes(EVENT_COORDINATOR_SPECIALTY)) {
+      throw new SpecialtyError(COORDINATOR_ONLY_BY_APPLICATION);
+    }
+
     const blocked = await ProfileRepo.categoriesWithUpcomingBookings(
       userId,
       removed,
@@ -260,6 +276,10 @@ export default class ProfileSvc {
 
     if (removed.length > 0 || added.length > 0) {
       await ProfileRepo.replaceProviderSpecialties(userId, removed, added);
+    }
+    // No longer a Coordinator: their Appointments end, as when the role went.
+    if (removed.includes(EVENT_COORDINATOR_SPECIALTY)) {
+      await AppointmentService.endForRevokedOrganizer(userId, userId);
     }
   }
 

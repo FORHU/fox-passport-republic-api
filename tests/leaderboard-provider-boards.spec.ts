@@ -50,12 +50,16 @@ describe("Foxer leaderboard role filter", () => {
 
   it("ranks every Provider for providerFoxer", async () => {
     await LeaderboardRepo.getFoxersForRanking("providerFoxer");
-    expect(whereOf()).toEqual({ roleType: { hasSome: ["providerFoxer"] } });
+    expect(whereOf()).toEqual({
+      isSeed: false,
+      roleType: { hasSome: ["providerFoxer"] },
+    });
   });
 
   it("ranks every Foxer for an unknown or missing role", async () => {
     await LeaderboardRepo.getFoxersForRanking("nonsense");
     expect(whereOf()).toEqual({
+      isSeed: false,
       roleType: { hasSome: ["providerFoxer", "venueFoxer", "eventFoxer"] },
     });
   });

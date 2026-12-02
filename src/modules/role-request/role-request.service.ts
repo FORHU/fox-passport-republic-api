@@ -9,6 +9,11 @@ import {
   FILE_UNSUPPORTED,
 } from "../../utils/file-signature";
 import { badRequest, notFound } from "../../utils/errors";
+import {
+  COORDINATOR_IS_A_SPECIALTY,
+  EVENT_COORDINATOR_SPECIALTY,
+  partnerRoleChangeError,
+} from "../../utils/partner-role-rules";
 import NotificationService from "../notifications/user-notification.service";
 import {
   BASE_MAX_YEARS_OF_EXPERIENCE,
@@ -69,7 +74,9 @@ const DOCUMENT_FIELD_TO_DB_COLUMN: Record<string, string> = {
   birPermitFile: "birPermitFileId",
   selfieFile: "selfieFileId",
   portfolioFile: "portfolioFileId",
-  backgroundClearanceFile: "backgroundClearanceFileId", // organizer only
+  // Event Coordinator applications, and Provider applications picking
+  // event_coordinators (api#527).
+  backgroundClearanceFile: "backgroundClearanceFileId",
 };
 
 // Every application column that points at an uploaded document.
@@ -199,6 +206,43 @@ export type ExperienceDecision = "base" | "claimed";
 
 export default class RoleRequestService {
   /**
+   * Why this account can't apply for `roleType`, or null when it may. The
+   * controller asks first, before checking fields or storing any upload, so
+   * someone who can't apply is told so straight away (api#527); and
+   * submitApplication asks again.
+   */
+  static async whyCannotApply(
+    userId: string,
+    roleType: RoleType,
+  ): Promise<string | null> {
+    const user = await UsersRepo.findUserById(userId);
+    if (!user) return "User not found";
+
+    if (user.roleType.includes(roleType)) {
+      return `User already has the ${roleType} role`;
+    }
+
+    // Partner role rules (api#537): an Investor must already be a Provider,
+    // and an Investor can't also be a Venue Foxer or Event Foxer.
+    const roleError = partnerRoleChangeError(user.roleType, [
+      ...user.roleType,
+      roleType,
+    ]);
+    if (roleError) return roleError;
+
+    // Event Coordinator is a Provider specialty (api#527). The application
+    // stays as the way an existing Provider asks for it, with its background
+    // clearance and admin review; anyone else applies as a Provider.
+    if (
+      roleType === RoleType.organizer &&
+      !user.roleType.includes(RoleType.providerFoxer)
+    ) {
+      return COORDINATOR_IS_A_SPECIALTY;
+    }
+    return null;
+  }
+
+  /**
    * Submit an application for a specific role
    */
   static async submitApplication(
@@ -209,13 +253,9 @@ export default class RoleRequestService {
     const retired = retiredRoleError(roleType);
     if (retired) throw new Error(retired);
 
-    // 1. Check if user already has this role
-    const user = await UsersRepo.findUserById(userId);
-    if (!user) throw new Error("User not found");
-
-    if (user.roleType.includes(roleType)) {
-      throw new Error(`User already has the ${roleType} role`);
-    }
+    // 1. Whether this account may apply for the role at all.
+    const refusal = await RoleRequestService.whyCannotApply(userId, roleType);
+    if (refusal) throw new Error(refusal);
 
     // 2. Check for an open application for this role: pending, or sent back
     // for document revision (api#367; it used to see pending only, so a sent
@@ -293,6 +333,19 @@ export default class RoleRequestService {
         throw new Error("This application has already been processed");
       }
 
+      // The rules again at approval: roles may have changed since applying,
+      // e.g. Provider removed, or a Venue Foxer application approved first.
+      if (status === RequestStatus.approved) {
+        const before = request.user.roleType;
+        const roleError = partnerRoleChangeError(
+          before,
+          before.includes(request.roleType)
+            ? before
+            : [...before, request.roleType],
+        );
+        if (roleError) throw new Error(roleError);
+      }
+
       if (experienceDecision) {
         const app = request[
           `${request.roleType}Application` as keyof typeof request
@@ -349,6 +402,30 @@ export default class RoleRequestService {
           await tx.user.update({
             where: { id: request.userId },
             data: { roleType: { push: request.roleType } },
+          });
+        }
+
+        // An approved Event Coordinator application makes a Provider with the
+        // event_coordinators specialty (api#527). Applications sent before
+        // that change may come from non-Providers; they become Providers, as
+        // every existing Coordinator did in the migration.
+        if (request.roleType === RoleType.organizer) {
+          if (!request.user.roleType.includes(RoleType.providerFoxer)) {
+            await tx.user.update({
+              where: { id: request.userId },
+              data: { roleType: { push: RoleType.providerFoxer } },
+            });
+          }
+          await tx.foxerSpecialization.createMany({
+            data: [
+              {
+                userId: request.userId,
+                roleType: RoleType.providerFoxer,
+                category: EVENT_COORDINATOR_SPECIALTY,
+                source: "declared",
+              },
+            ],
+            skipDuplicates: true,
           });
         }
 

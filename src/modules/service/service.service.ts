@@ -7,6 +7,11 @@ import {
   assertListingDescription,
   assertListingImages,
 } from "../../utils/listing-images";
+import {
+  assertOwnerServiceMove,
+  canSeeUnlistedService,
+  ownerCreateStatus,
+} from "./service-status";
 
 /** Five minutes, matching the other two listing types. */
 const SERVICE_TTL = 300;
@@ -37,7 +42,8 @@ export default class ServiceSvc {
       isWillingToTravel: data.isWillingToTravel ?? false,
       tags: data.tags ?? [],
       currency: data.currency ?? "USD",
-      status: data.status ?? ServiceStatus.draft,
+      // Never live straight away: anything but a draft goes for review.
+      status: ownerCreateStatus(data.status),
       billingRate: data.billingRate ?? BillingRate.daily,
     };
 
@@ -60,6 +66,7 @@ export default class ServiceSvc {
     city?: string;
     page?: number;
     limit?: number;
+    publicOnly?: boolean;
   }) {
     // The perk sort and badge enrichment stay outside - they are `passport`'s.
     const { services, total } = await serviceCache.cached(
@@ -97,11 +104,24 @@ export default class ServiceSvc {
     );
   }
 
-  static async getServiceById(id: string) {
+  /**
+   * One service. While it isn't `available` (paused, archived, in review,
+   * rejected) only its owner, or an admin reviewing it, can see it; anyone
+   * else is told it doesn't exist.
+   */
+  static async getServiceById(
+    id: string,
+    viewer?: { userId: string; canReview: boolean } | null,
+  ) {
     const service = await serviceCache.cached(`byId:${id}`, SERVICE_TTL, () =>
       ServiceRepo.getServiceById(id),
     );
     if (!service || service.deletedAt) throw new Error("Service not found");
+    if (
+      service.status !== ServiceStatus.available &&
+      !canSeeUnlistedService(service, viewer)
+    )
+      throw new Error("Service not found");
     const { default: PassportSvc } =
       await import("../passport/passport.service");
     const [enriched] = await PassportSvc.enrichWithOwnerBadge(
@@ -138,6 +158,9 @@ export default class ServiceSvc {
     if (existing.ownerId !== ownerId) {
       throw new Error("Unauthorized");
     }
+    // Approval is the admin's: the owner can't move a service live on their
+    // own (service-status.ts).
+    if (data.status) assertOwnerServiceMove(existing.status, data.status);
     // Checked when the status changes, i.e. on publish, so an older listing
     // that predates the image rule can still be edited in place.
     if (data.status && data.status !== existing.status) {

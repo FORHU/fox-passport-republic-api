@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import { can } from "../../types/permissions";
+import { sendFailure } from "../../utils/errors";
 import AssetBookingSvc from "./asset-booking.service";
 
 /** The most units one booking can ask for (mobile#382). The app caps its field at the same number. */
@@ -42,8 +43,7 @@ export default class AssetBookingCtrl {
       const booking = await AssetBookingSvc.create({ ...value, userId });
       return res.status(201).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -65,8 +65,7 @@ export default class AssetBookingCtrl {
       const pricing = await AssetBookingSvc.previewPrice({ ...value, userId });
       return res.status(200).json({ success: true, data: pricing });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -161,8 +160,7 @@ export default class AssetBookingCtrl {
       );
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
@@ -186,8 +184,7 @@ export default class AssetBookingCtrl {
       );
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 

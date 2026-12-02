@@ -94,6 +94,10 @@ const ALLOW_LIST = new Set([
   "referral.routes.ts GET /me",
   "referral.routes.ts POST /apply",
 
+  // Guest list (api#550). Only the citizen who booked reopens their own list
+  // (BookingSvc). Ownership, not a capability, so no permission applies.
+  "booking.routes.ts POST /:id/reopen-guests",
+
   // Account setup (api#419). A Google account sets the username and password
   // it lacks. Both act only on the session user: the availability check
   // compares a username against everyone else's, and the setup refuses an
@@ -108,6 +112,12 @@ const ALLOW_LIST = new Set([
   // list, approve or reject it. SpecialtySuggestionSvc caps open requests per
   // person. Self-service, so no capability permission applies.
   "category.routes.ts POST /provider-specialties/suggestions",
+
+  // Private or public events (api#547). Both routes act only on a booking the
+  // session user made (BookingVisibilitySvc; anyone else gets 404). Ownership,
+  // not a capability, so no permission applies.
+  "booking.routes.ts GET /:id/visibility",
+  "booking.routes.ts PUT /:id/visibility",
 
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",
@@ -176,6 +186,8 @@ const ALLOW_LIST = new Set([
   "venue.routes.ts PUT /:id",
   "venue.routes.ts POST /:id/blocked-dates",
   "venue.routes.ts DELETE /:id/blocked-dates/:date",
+  // Unblocking a range: the same per-Venue check as the single-day route.
+  "venue.routes.ts DELETE /:id/blocked-dates",
   // Venue affiliations: checked per Venue in VenueAffiliationSvc — the mayor
   // or its Organizers; approving one that carries an `agreedPrice` is the
   // mayor's alone.
@@ -189,6 +201,18 @@ const ALLOW_LIST = new Set([
   "investment.routes.ts PATCH /:id",
   "investment.routes.ts DELETE /:id",
   "investment.routes.ts PATCH /:id/archive",
+  // Owner consent (api#537): only the target Venue's Mayor or Event's Owner,
+  // checked in InvestmentSvc.findForOwnerDecision; the list is filtered to
+  // what the caller owns.
+  "investment.routes.ts GET /incoming",
+  "investment.routes.ts PATCH /:id/accept",
+  "investment.routes.ts PATCH /:id/decline",
+  // Funding requests (api#537): "mine" is filtered to the caller; one request
+  // is shown to its Event Foxer or an Investor, and closed by its Event Foxer
+  // only, checked in FundingRequestSvc.
+  "funding-request.routes.ts GET /mine",
+  "funding-request.routes.ts GET /:id",
+  "funding-request.routes.ts PATCH /:id/close",
   // Booked events that lost a Supplier (ADR 0010): always the signed-in Event
   // Foxer's own events, filtered by organizerId in the service.
   "event-transaction.routes.ts GET /needs-attention",
@@ -235,6 +259,18 @@ const ALLOW_LIST = new Set([
   "place.routes.ts GET /:id",
   "place.routes.ts PATCH /:id",
   "place.routes.ts DELETE /:id",
+  // Match requests (api#525): any signed-in account may ask (every account is
+  // a Citizen). MatchRequestSvc answers 404 to anyone who isn't the request's
+  // Citizen (read, cancel, pay), its Foxer (answer) or its venue's Mayor
+  // (answer within 72 hours).
+  "match-request.routes.ts POST /",
+  "match-request.routes.ts GET /mine",
+  "match-request.routes.ts GET /inbox",
+  "match-request.routes.ts GET /:id",
+  "match-request.routes.ts POST /:id/mayor-response",
+  "match-request.routes.ts POST /:id/foxer-response",
+  "match-request.routes.ts POST /:id/cancel",
+  "match-request.routes.ts POST /:id/pay",
   // Rewards & Wallet (Phase 2): self-service wallet overview, catalog browsing,
   // and coin redemption scoped to caller's own balance and passport
   "reward.routes.ts GET /me",

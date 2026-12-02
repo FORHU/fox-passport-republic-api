@@ -1,0 +1,20 @@
+// Days a Foxer has marked themselves unavailable, as a person: a Provider
+// Foxer can't be booked for any of their services on those days, and an Event
+// Foxer's packages and Match requests can't take them. Venues keep their own
+// per-venue `Venue.blockedDates`.
+//
+// Inclusive calendar days (UTC dates). Overlapping and touching ranges are
+// merged when saved, so one person's rows never overlap.
+model FoxerUnavailability {
+  id        String   @id @default(uuid())
+  userId    String
+  startDate DateTime @db.Date
+  endDate   DateTime @db.Date
+  reason    String?  @db.VarChar(200)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, startDate, endDate])
+  @@map("foxer_unavailability")
+}

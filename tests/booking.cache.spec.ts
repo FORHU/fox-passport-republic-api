@@ -47,6 +47,8 @@ const repo = vi.hoisted(() => ({
   findUpcomingByUserId: vi.fn(async () => []),
   findById: vi.fn(),
   findBookedStartsByTemplate: vi.fn(async () => []),
+  // The Event Foxer's days off: none.
+  findTemplateOwnerBlocked: vi.fn(async () => []),
   findVenueTakenByTemplate: vi.fn(async () => ({
     ranges: [],
     blockedDates: [],

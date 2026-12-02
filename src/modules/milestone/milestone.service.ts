@@ -61,6 +61,8 @@ export function counterValue(
       return counters.distinctCities;
     case "venues":
       return counters.distinctVenues;
+    case "places":
+      return counters.distinctPlaces;
     case "reviews":
       return counters.reviews;
     case "spend":

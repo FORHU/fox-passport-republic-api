@@ -1,5 +1,20 @@
 # Organizer is a vetted role that grants nothing on its own; power comes from Appointments
 
+> **Update (2026-12-01, api#527):** the vetting moved from the `organizer`
+> RoleType to the **`event_coordinators` Provider specialty**. An Event
+> Coordinator is a Provider Foxer holding that specialty, which is what makes
+> someone eligible to be Appointed; Appointments still grant every permission,
+> scoped to one Venue or Event, exactly as below. The specialty is vetted like
+> the role was: a background clearance and an admin's review, either on the
+> Provider application (when it is picked) or, for an existing Provider, on the
+> Event Coordinator application. It can't be added from the profile, and
+> losing it or Provider ends the person's Appointments. Existing Coordinators
+> became Providers with the specialty (migration
+> `20261201130000_coordinator_provider_specialty`) and keep `organizer` until
+> it leaves the enum in step 2, so older app versions keep working. This is
+> the one specialty that carries meaning for permissions: it decides who may be
+> Appointed, never what they may do.
+
 Mayors and Event Owners needed people to help run their Venues and Events. We made
 **Organizer** a `RoleType` a citizen applies for and an admin approves — but unlike
 every other RoleType, it grants no permissions by itself. It only makes a person

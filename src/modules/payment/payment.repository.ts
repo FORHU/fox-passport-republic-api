@@ -1,10 +1,13 @@
 import { notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
 import { bookingCache } from "../../utils/cache-namespaces";
+import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
+import BookingRepo from "../booking/booking.repository";
 import {
   PaymentStatus,
   InvoiceSourceType,
   InvoiceStatus,
+  Prisma,
   RefundStatus,
 } from "@prisma/client";
 
@@ -349,43 +352,92 @@ export default class PaymentRepo {
 
     if (expiredPayments.length === 0) return { cancelled: 0, eventIds: [] };
 
-    const paymentIds = expiredPayments.map((p) => p.id);
-    const bookingIds = [
-      ...new Set(
-        expiredPayments.flatMap(
-          (p) => p.invoice?.items.map((i) => i.sourceId) ?? [],
-        ),
-      ),
-    ];
+    const bookingsOf = (p: (typeof expiredPayments)[number]) =>
+      p.invoice?.items.map((i) => i.sourceId) ?? [];
+    const held = await this.heldBookingIds(expiredPayments.flatMap(bookingsOf));
+    const lapsed = expiredPayments.filter(
+      (p) => !bookingsOf(p).some((id) => held.has(id)),
+    );
+    if (lapsed.length === 0) return { cancelled: 0, eventIds: [] };
+
+    const paymentIds = lapsed.map((p) => p.id);
+    const bookingIds = [...new Set(lapsed.flatMap(bookingsOf))];
 
     // The Events of the bookings about to be cancelled, so the caller can
     // re-derive their status; a bulk write never passes through BookingSvc.
-    const events = await prisma.booking.findMany({
+    const bookings = await prisma.booking.findMany({
       where: { id: { in: bookingIds }, status: "pending" },
-      select: { eventId: true },
-      distinct: ["eventId"],
+      select: { id: true, eventId: true },
     });
 
-    // 2. Batch cancel payments and their related bookings
+    // 2. Cancel each booking that is still unpaid, with the dates it holds,
+    // then the payments: if this stops halfway, the payments are still found
+    // by the next sweep.
+    for (const booking of bookings) {
+      await BookingRepo.cancelUnpaid(booking.id);
+    }
     await this.retiring(
-      prisma.$transaction([
-        prisma.payment.updateMany({
-          where: { id: { in: paymentIds } },
-          data: { status: PaymentStatus.cancelled },
-        }),
-        prisma.booking.updateMany({
-          where: {
-            id: { in: bookingIds },
-            status: "pending", // Only cancel if it's still pending
-          },
-          data: { status: "cancelled" },
-        }),
-      ]),
+      prisma.payment.updateMany({
+        where: {
+          id: { in: paymentIds },
+          // Not one that was paid in the meantime.
+          status: { in: [PaymentStatus.pending, PaymentStatus.failed] },
+        },
+        data: { status: PaymentStatus.cancelled },
+      }),
     );
 
     return {
-      cancelled: expiredPayments.length,
-      eventIds: events.map((e) => e.eventId),
+      cancelled: lapsed.length,
+      eventIds: [...new Set(bookings.map((b) => b.eventId))],
     };
+  }
+
+  /**
+   * Of `bookingIds`, those an unpaid payment must not cancel yet (api#539):
+   * a line still waits for its owner or Supplier (its own deadline ends that,
+   * see ConfirmationDeadlineSweepSvc), or the answers are in, something is
+   * left to pay for, and the time to pay (`expiresAt`) isn't over.
+   */
+  private static async heldBookingIds(bookingIds: string[]) {
+    const onAnyLine = (
+      line: Prisma.EventAssetTransactionWhereInput &
+        Prisma.EventServiceTransactionWhereInput &
+        Prisma.EventVenueTransactionWhereInput,
+    ): Prisma.BookingWhereInput => ({
+      OR: [
+        { assetTransactions: { some: line } },
+        { serviceTransactions: { some: line } },
+        { venueTransactions: { some: line } },
+      ],
+    });
+    const held = await prisma.booking.findMany({
+      where: {
+        id: { in: bookingIds },
+        status: "pending",
+        OR: [
+          onAnyLine({
+            status: "pending_provider_confirmation",
+            included: true,
+          }),
+          {
+            expiresAt: { gt: new Date() },
+            AND: [
+              onAnyLine({
+                status: { in: ["approved", "rejected"] },
+                confirmationDeadline: { not: null },
+                included: true,
+              }),
+              onAnyLine({
+                status: { in: [...RESERVING_TRANSACTION_STATUSES] },
+                included: true,
+              }),
+            ],
+          },
+        ],
+      },
+      select: { id: true },
+    });
+    return new Set(held.map((b) => b.id));
   }
 }

@@ -56,7 +56,11 @@ vi.mock("../src/modules/availability/availability.service", () => ({
 }));
 
 vi.mock("../src/utils/prisma", () => ({
-  prisma: { $transaction: (fn: (tx: unknown) => unknown) => fn({}) },
+  prisma: {
+    $transaction: (fn: (tx: unknown) => unknown) => fn({}),
+    // The Event Foxer has no days off.
+    foxerUnavailability: { findMany: async () => [] },
+  },
 }));
 vi.mock("../src/infrastructure/socket/invalidate", () => ({
   announceToUser: vi.fn(),

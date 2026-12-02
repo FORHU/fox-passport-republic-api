@@ -209,8 +209,10 @@ export default class PaymentController {
   // CREATE STRIPE PAYMENT INTENT
   static async createPaymentIntent(req: Request, res: Response) {
     try {
+      // `amount` and `currency` are checked against what the server works
+      // out, never used (api#559); older apps still send them.
       const schema = Joi.object({
-        amount: Joi.number().min(1).required(),
+        amount: Joi.number().min(0).optional(),
         currency: Joi.string().length(3).uppercase().optional(),
         bookingId: Joi.string().uuid().required(),
         description: Joi.string().optional(),
@@ -221,7 +223,7 @@ export default class PaymentController {
         return res.status(400).json({ message: error.message });
       }
 
-      const intentData = await PaymentSvc.createPaymentIntent(value);
+      const intentData = await PaymentSvc.createPaymentIntent(value, req.user!);
       return res.status(200).json({
         success: true,
         data: intentData,
