@@ -45,7 +45,12 @@ function isUniqueViolation(err: unknown): boolean {
     err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002"
   );
 }
-import { toStripeCents } from "../../utils/pricing";
+import {
+  currencyForCountry,
+  fromStripeAmount,
+  toStripeAmount,
+} from "../../utils/currency";
+import PayableRepo from "./payable.repository";
 import RefundSvc from "../refund/refund.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
 import PayoutSvc from "../payout/payout.service";
@@ -89,13 +94,31 @@ export default class PaymentSvc {
     return `TXN-${Date.now()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
   }
 
-  // CREATE STRIPE PAYMENT INTENT
-  static async createPaymentIntent(data: {
-    amount: number;
-    currency?: string;
-    bookingId: string;
-    description?: string;
-  }) {
+  /**
+   * Starts paying a booking of any kind (api#559). Only the citizen who made
+   * it, only while it is open, and only for what is left: the total less what
+   * is paid, in the currency of the country where it happens. An amount or
+   * currency the app sends is checked against that, never used. A second tap
+   * gets the same PaymentIntent back (Stripe idempotency key).
+   */
+  static async createPaymentIntent(
+    data: {
+      amount?: number;
+      currency?: string;
+      bookingId: string;
+      description?: string;
+    },
+    viewer: { userId: string },
+  ) {
+    const payable = await PayableRepo.find(data.bookingId);
+    if (!payable) throw notFound("Booking");
+    if (payable.userId !== viewer.userId) {
+      throw new AppError("You can only pay for your own booking.", 403);
+    }
+    if (!payable.open) {
+      throw new AppError("This booking can't be paid now.", 409, "NOT_PAYABLE");
+    }
+
     // A venue booking that exceeded capacity sits in
     // pending_provider_confirmation until the mayor approves it — see
     // BookingSvc.createBooking's venue branch. Nothing about it is payable
@@ -134,9 +157,34 @@ export default class PaymentSvc {
       );
     }
 
-    const paymentIntent = await stripe.paymentIntents.create({
-      amount: toStripeCents(data.amount),
-      currency: (data.currency || "PHP").toLowerCase(),
+    const currency = currencyForCountry(payable.country);
+    if (payable.listingCurrencies.some((c) => c.toUpperCase() !== currency)) {
+      throw new AppError(
+        `Something on this booking is priced in another currency than ${currency}, so it can't be paid yet.`,
+        409,
+        "CURRENCY_MISMATCH",
+      );
+    }
+    const due = toStripeAmount(payable.total - payable.paid, currency);
+    if (due <= 0) {
+      throw new AppError("This booking is already paid.", 409, "NOT_PAYABLE");
+    }
+    const sentCurrency = data.currency?.toUpperCase();
+    if (
+      (data.amount !== undefined &&
+        toStripeAmount(data.amount, currency) !== due) ||
+      (sentCurrency !== undefined && sentCurrency !== currency)
+    ) {
+      throw new AppError(
+        `The amount to pay is ${fromStripeAmount(due, currency)} ${currency}.`,
+        409,
+        "AMOUNT_MISMATCH",
+      );
+    }
+
+    const params = {
+      amount: due,
+      currency: currency.toLowerCase(),
       metadata: {
         bookingId: data.bookingId,
       },
@@ -144,12 +192,66 @@ export default class PaymentSvc {
       automatic_payment_methods: {
         enabled: true,
       },
+    };
+    const paymentIntent = await stripe.paymentIntents.create(params, {
+      // The same booking, amount and wording: the intent already made.
+      idempotencyKey: `booking-pay:${crypto
+        .createHash("sha256")
+        .update(JSON.stringify(params))
+        .digest("hex")
+        .slice(0, 32)}`,
     });
 
     return {
       clientSecret: paymentIntent.client_secret,
       paymentIntentId: paymentIntent.id,
     };
+  }
+
+  /**
+   * Why a succeeded PaymentIntent doesn't pay what was left on an event
+   * booking, or null when it does (api#559): another currency than the
+   * booking's country, or less than the total less what was paid before it.
+   * Gear and services are checked by `verifyItemPayment`; anything else is
+   * not this check's to judge.
+   */
+  static async intentShortfall(
+    bookingId: string,
+    intent: { id: string; amount: number; currency: string },
+  ): Promise<string | null> {
+    const payable = await PayableRepo.find(bookingId);
+    if (payable?.kind !== "event") return null;
+    const currency = currencyForCountry(payable.country);
+    const paidIn = intent.currency.toUpperCase();
+    if (paidIn !== currency) {
+      return `paid in ${paidIn}, the booking is charged in ${currency}`;
+    }
+    const before = await PayableRepo.paidForBooking(bookingId, intent.id);
+    const due = toStripeAmount(payable.total - before, currency);
+    if (intent.amount < due) {
+      return `paid ${fromStripeAmount(intent.amount, currency)} of ${fromStripeAmount(due, currency)} ${currency}`;
+    }
+    return null;
+  }
+
+  /**
+   * Keeps the money of a payment that doesn't cover its booking without
+   * confirming anything, so a person can refund it or settle the rest.
+   */
+  static async recordShortPayment(
+    bookingId: string,
+    intent: { id: string; amount: number; currency: string },
+  ): Promise<void> {
+    if (await PaymentRepo.getPaymentByTransactionId(intent.id)) return;
+    await this.createPayment({
+      bookingId,
+      amount: fromStripeAmount(intent.amount, intent.currency),
+      currency: intent.currency.toUpperCase(),
+      method: "stripe",
+      paymentType: "deposit",
+      paymentStatus: PaymentStatus.paid,
+      transactionId: intent.id,
+    });
   }
 
   // REFUND a captured Stripe payment intent
@@ -659,6 +761,18 @@ export default class PaymentSvc {
     );
 
     try {
+      // Short or in another currency: kept, the booking left as it is, and a
+      // person told below (api#559).
+      const shortfall = await this.intentShortfall(bookingId, paymentIntent);
+      if (shortfall) {
+        await this.recordShortPayment(bookingId, paymentIntent);
+        throw new AppError(
+          `Payment does not cover the booking: ${shortfall}`,
+          409,
+          "SHORT_PAYMENT",
+        );
+      }
+
       // Loaded before anything is mutated, so the decisions below are made
       // against the state Stripe's delivery arrived at.
       const booking = await BookingRepo.findPaymentContext(bookingId);
@@ -700,7 +814,10 @@ export default class PaymentSvc {
         // If no pending payment found, create a completed one
         await this.createPayment({
           bookingId,
-          amount: paymentIntent.amount / 100,
+          amount: fromStripeAmount(
+            paymentIntent.amount,
+            paymentIntent.currency,
+          ),
           currency: paymentIntent.currency.toUpperCase(),
           method: "stripe",
           paymentType: "full",
