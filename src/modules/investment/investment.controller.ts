@@ -94,8 +94,10 @@ export default class InvestmentCtrl {
       transportPolicy: Joi.string()
         .valid("self_pickup", "partner_delivers_free", "partner_delivers_fee")
         .optional(),
-      targetVenueId: Joi.string().uuid().optional(),
-      targetEventId: Joi.string().uuid().optional(),
+      // Any id: seeded venues and events have readable ids, not UUIDs. The
+      // service answers 404 for one that doesn't exist (api#537).
+      targetVenueId: Joi.string().trim().max(120).optional(),
+      targetEventId: Joi.string().trim().max(120).optional(),
       mediaUrls: Joi.array().items(Joi.string().uri()).optional(),
       broadcastToFeed: Joi.boolean().optional().default(true),
     });

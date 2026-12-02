@@ -162,7 +162,11 @@ export default class InvestmentSvc {
         type: "investment_pending_acceptance",
         title: "An investment is waiting for you",
         message: `${investment.partner.name} wants to invest in ${where} for a ${investment.revenueSharePercent}% revenue share. Nothing is taken from your payouts unless you accept.`,
-        metadata: { investmentId: investment.id },
+        metadata: {
+          investmentId: investment.id,
+          // Opens the Partnerships tab where the owner decides (web).
+          link: "/creator-dashboard/partnerships?tab=investments",
+        },
       });
     }
 
@@ -228,7 +232,11 @@ export default class InvestmentSvc {
       type: "investment_accepted",
       title: "Investment accepted",
       message: `${where} accepted "${investment.title}". Your ${investment.revenueSharePercent}% revenue share starts with the next paid booking.`,
-      metadata: { investmentId: id },
+      metadata: {
+        investmentId: id,
+        // The investor's own investments (web).
+        link: "/republic/investments",
+      },
     });
     return this.getInvestmentById(id);
   }
@@ -246,7 +254,11 @@ export default class InvestmentSvc {
       type: "investment_declined",
       title: "Investment declined",
       message: `${where} declined "${investment.title}".`,
-      metadata: { investmentId: id },
+      metadata: {
+        investmentId: id,
+        // The investor's own investments (web).
+        link: "/republic/investments",
+      },
     });
     return this.getInvestmentById(id);
   }

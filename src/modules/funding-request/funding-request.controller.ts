@@ -7,9 +7,9 @@ import { unauthorized } from "../../utils/errors";
 import { sendValidationError, VALIDATE_ALL } from "../../utils/validation";
 
 const createSchema = Joi.object({
-  eventId: Joi.string().uuid().required().messages({
+  // Any id: seeded events have readable ids; a missing one is a 404.
+  eventId: Joi.string().trim().max(120).required().messages({
     "any.required": "Choose one of your Events.",
-    "string.guid": "Choose one of your Events.",
     "string.empty": "Choose one of your Events.",
   }),
   purpose: Joi.string().trim().min(10).max(2000).required().messages({

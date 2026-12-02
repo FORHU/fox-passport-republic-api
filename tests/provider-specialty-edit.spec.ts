@@ -24,6 +24,7 @@ vi.mock("../src/modules/category/category.repository", () => ({
       { slug: "dj", name: "DJ" },
       { slug: "photography", name: "Photography" },
       { slug: "videography", name: "Videography" },
+      { slug: "event_coordinators", name: "Event coordinators" },
     ]),
   },
 }));
@@ -37,6 +38,10 @@ vi.mock("../src/modules/audit/audit.service", () => ({
   recordChange: vi.fn(),
 }));
 vi.mock("../src/utils/prisma", () => ({ prisma: {} }));
+const endForRevokedOrganizer = vi.hoisted(() => vi.fn(async () => ({})));
+vi.mock("../src/modules/appointment/appointment.service", () => ({
+  default: { endForRevokedOrganizer },
+}));
 
 const { default: ProfileSvc, SpecialtyError } =
   await import("../src/modules/profile/profile.service");
@@ -208,5 +213,28 @@ describe("ProfileSvc.getProfile", () => {
     repo.findProfileById.mockResolvedValue({ ...base, roleType: [] });
     const profile = await ProfileSvc.getProfile("u1");
     expect(profile).not.toHaveProperty("specialties");
+  });
+});
+
+// api#527: Event coordinators comes only from an approved application, with
+// its background clearance; dropping it ends the Coordinator's Appointments.
+describe("the Event coordinators specialty", () => {
+  it("can't be added from the profile", async () => {
+    asProvider(["dj"]);
+    await expect(
+      ProfileSvc.setProviderSpecialties("u1", ["dj", "event_coordinators"]),
+    ).rejects.toThrow(/Event Coordinator application/);
+    expect(repo.replaceProviderSpecialties).not.toHaveBeenCalled();
+  });
+
+  it("can be removed, which ends the Coordinator's Appointments", async () => {
+    asProvider(["dj", "event_coordinators"]);
+    await ProfileSvc.setProviderSpecialties("u1", ["dj"]);
+    expect(repo.replaceProviderSpecialties).toHaveBeenCalledWith(
+      "u1",
+      ["event_coordinators"],
+      [],
+    );
+    expect(endForRevokedOrganizer).toHaveBeenCalledWith("u1", "u1");
   });
 });

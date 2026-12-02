@@ -29,7 +29,10 @@ vi.mock("../src/modules/notifications/user-notification.service", () => ({
 import {
   INVESTOR_EXCLUSIVE,
   INVESTOR_NEEDS_PROVIDER,
+  COORDINATOR_IS_A_SPECIALTY,
+  isEventCoordinator,
   partnerRoleChangeError,
+  picksCoordinatorSpecialty,
 } from "../src/utils/partner-role-rules";
 import RoleRequestService from "../src/modules/role-request/role-request.service";
 
@@ -108,5 +111,59 @@ describe("applying for a role", () => {
       apply(["providerFoxer", "investor"], RoleType.eventFoxer),
     ).rejects.toThrow(INVESTOR_EXCLUSIVE);
     expect(createRequest).not.toHaveBeenCalled();
+  });
+});
+
+// api#527: Event Coordinator is a Provider with the event_coordinators specialty.
+describe("Event Coordinator as a Provider specialty", () => {
+  const tag = { roleType: "providerFoxer", category: "event_coordinators" };
+
+  it("is a Provider holding the specialty, and nothing less", () => {
+    expect(
+      isEventCoordinator({
+        roleType: ["providerFoxer"],
+        foxerSpecializations: [tag],
+      }),
+    ).toBe(true);
+    expect(
+      isEventCoordinator({ roleType: ["organizer"], foxerSpecializations: [] }),
+    ).toBe(false);
+    expect(
+      isEventCoordinator({ roleType: [], foxerSpecializations: [tag] }),
+    ).toBe(false);
+    expect(
+      isEventCoordinator({
+        roleType: ["providerFoxer"],
+        foxerSpecializations: [
+          { roleType: "organizer", category: "event_coordinators" },
+        ],
+      }),
+    ).toBe(false);
+    expect(isEventCoordinator(null)).toBe(false);
+  });
+
+  it("spots the specialty wherever a Provider application names it", () => {
+    expect(
+      picksCoordinatorSpecialty({
+        specializations: ["dj", "event_coordinators"],
+      }),
+    ).toBe(true);
+    expect(
+      picksCoordinatorSpecialty({ mainSpecialty: "event_coordinators" }),
+    ).toBe(true);
+    expect(
+      picksCoordinatorSpecialty({
+        specialtyDetails: [{ slug: "event_coordinators" }],
+      }),
+    ).toBe(true);
+    expect(picksCoordinatorSpecialty({ specializations: ["dj"] })).toBe(false);
+  });
+
+  it("sends a non-Provider's Event Coordinator application to the Provider application", async () => {
+    findUserById.mockResolvedValue({ id: "u1", roleType: [] });
+    findPendingRequest.mockResolvedValue(null);
+    await expect(
+      RoleRequestService.submitApplication("u1", RoleType.organizer, {}),
+    ).rejects.toThrow(COORDINATOR_IS_A_SPECIALTY);
   });
 });

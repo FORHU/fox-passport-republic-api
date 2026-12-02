@@ -17,6 +17,8 @@ const db = vi.hoisted(() => ({
   }[],
   audits: [] as Record<string, unknown>[],
   revoked: [] as string[],
+  // Provider specialties, for the Event Coordinator check (api#527).
+  specialties: [] as { userId: string; roleType: string; category: string }[],
 }));
 
 vi.mock("../src/utils/prisma", () => ({
@@ -42,6 +44,21 @@ vi.mock("../src/utils/prisma", () => ({
           Object.assign(u, data);
           return u;
         },
+      ),
+    },
+    foxerSpecialization: {
+      findMany: vi.fn(
+        async ({
+          where,
+        }: {
+          where: { userId: string; roleType: string; category: string };
+        }) =>
+          db.specialties.filter(
+            (x) =>
+              x.userId === where.userId &&
+              x.roleType === where.roleType &&
+              x.category === where.category,
+          ),
       ),
     },
     auditLog: {
@@ -99,6 +116,8 @@ beforeEach(() => {
   ];
   db.audits = [];
   db.revoked = [];
+  db.specialties = [];
+  appointments.endForRevokedOrganizer.mockClear();
 });
 
 const lastAudit = () => db.audits[db.audits.length - 1];
@@ -295,6 +314,50 @@ describe("changing role types", () => {
       ]);
 
       expect(r.target.roleType).toEqual(["providerFoxer"]);
+      expect(appointments.endForRevokedOrganizer).toHaveBeenCalledWith(
+        "user-1",
+        "admin-1",
+      );
+    });
+
+    // api#527: a Coordinator is a Provider with the event_coordinators
+    // specialty; the legacy role decides nothing.
+    it("leaves a Provider with the specialty a Coordinator when only the legacy role goes", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "organizer",
+        "providerFoxer",
+      ];
+      db.specialties = [
+        {
+          userId: "user-1",
+          roleType: "providerFoxer",
+          category: "event_coordinators",
+        },
+      ];
+
+      const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
+        "providerFoxer",
+      ]);
+
+      expect(r.target.roleType).toEqual(["providerFoxer"]);
+      expect(appointments.endForRevokedOrganizer).not.toHaveBeenCalled();
+    });
+
+    it("ends a Coordinator's Appointments when Provider goes", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "organizer",
+        "providerFoxer",
+      ];
+      db.specialties = [
+        {
+          userId: "user-1",
+          roleType: "providerFoxer",
+          category: "event_coordinators",
+        },
+      ];
+
+      await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", ["organizer"]);
+
       expect(appointments.endForRevokedOrganizer).toHaveBeenCalledWith(
         "user-1",
         "admin-1",

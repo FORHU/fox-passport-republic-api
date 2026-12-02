@@ -112,6 +112,8 @@ export default class RoleRequestRepo {
             selfieFile: true,
             // The CV behind a claim of more than 30 years (api#423).
             portfolioFile: true,
+            // Event Coordinators' background clearance (api#527).
+            backgroundClearanceFile: true,
             // The wizard's per-specialty lines and work photos (api#440).
             specialtyDetails: {
               include: {
@@ -189,6 +191,8 @@ export default class RoleRequestRepo {
             selfieFile: true,
             // The CV behind a claim of more than 30 years (api#423).
             portfolioFile: true,
+            // Event Coordinators' background clearance (api#527).
+            backgroundClearanceFile: true,
             // The wizard's per-specialty lines and work photos (api#440).
             specialtyDetails: {
               include: {

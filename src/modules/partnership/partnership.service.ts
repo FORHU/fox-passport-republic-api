@@ -197,6 +197,8 @@ export class PartnershipSvc {
         metadata: {
           fundingRequestId: fundingRequest.id,
           proposalId: proposal.id,
+          // The proposal itself is under Partnerships, incoming (web).
+          link: "/creator-dashboard/partnerships",
         },
       });
     }

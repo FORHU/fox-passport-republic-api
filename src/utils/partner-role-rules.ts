@@ -40,6 +40,64 @@ export const mixesInvestorAndOwner = (roles: readonly string[]) =>
   INVESTOR_EXCLUSIVE_WITH.some((r) => holds(roles, r));
 
 /**
+ * Event Coordinator is a Provider specialty (api#527, ADR 0005 as updated):
+ * a Provider Foxer holding the `event_coordinators` specialty. Only that makes
+ * someone eligible to be appointed to help run a Venue or Event; the legacy
+ * `organizer` RoleType grants nothing and is kept only for app versions that
+ * still read it, until it leaves the enum.
+ */
+export const EVENT_COORDINATOR_SPECIALTY = "event_coordinators";
+
+type CoordinatorFields = {
+  roleType: readonly string[];
+  foxerSpecializations?: readonly { roleType: string; category: string }[];
+};
+
+export function isEventCoordinator<T extends CoordinatorFields>(
+  person: T | null | undefined,
+): person is T {
+  return (
+    !!person &&
+    person.roleType.includes(RoleType.providerFoxer) &&
+    (person.foxerSpecializations ?? []).some(
+      (s) =>
+        s.roleType === RoleType.providerFoxer &&
+        s.category === EVENT_COORDINATOR_SPECIALTY,
+    )
+  );
+}
+
+/** The specialty filter for loading what `isEventCoordinator` reads. */
+export const COORDINATOR_SPECIALTY_SELECT = {
+  where: {
+    roleType: RoleType.providerFoxer,
+    category: EVENT_COORDINATOR_SPECIALTY,
+  },
+  select: { roleType: true, category: true },
+} as const;
+
+export const COORDINATOR_IS_A_SPECIALTY =
+  "Event Coordinator is a Provider specialty. Apply as a Provider Foxer and pick Event coordinators.";
+
+export const COORDINATOR_ONLY_BY_APPLICATION =
+  "Event coordinators comes with a background clearance check. Add it through the Event Coordinator application.";
+
+export const COORDINATOR_NEEDS_CLEARANCE =
+  "Event coordinators see guest lists and sales, so a background clearance is required.";
+
+/** Whether a Provider application picks the Event coordinators specialty. */
+export function picksCoordinatorSpecialty(data: Record<string, unknown>) {
+  const slugs = [
+    ...(Array.isArray(data.specializations) ? data.specializations : []),
+    data.mainSpecialty,
+    ...(Array.isArray(data.specialtyDetails)
+      ? data.specialtyDetails.map((d) => (d as { slug?: unknown })?.slug)
+      : []),
+  ];
+  return slugs.some((s) => s === EVENT_COORDINATOR_SPECIALTY);
+}
+
+/**
  * Why changing an account's roles from `before` to `after` breaks the rules,
  * or null. Rule 2 counts only when the change creates the conflict.
  */

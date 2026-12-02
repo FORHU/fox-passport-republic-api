@@ -31,6 +31,7 @@ model File {
   providerFoxerTinId      ProviderFoxerApplication[]  @relation("ProviderFoxerTinId")
   providerFoxerValidId1   ProviderFoxerApplication[]  @relation("ProviderFoxerValidId1")
   providerFoxerPortfolio  ProviderFoxerApplication[]  @relation("ProviderFoxerPortfolio")
+  providerFoxerBackgroundClearance ProviderFoxerApplication[] @relation("ProviderFoxerBackgroundClearance")
   providerSpecialtyPhotos ProviderApplicationSpecialtyPhoto[]
   eventFoxerBirPermit     EventFoxerApplication[]     @relation("EventFoxerBirPermit")
   eventFoxerNbi           EventFoxerApplication[]     @relation("EventFoxerNBI")

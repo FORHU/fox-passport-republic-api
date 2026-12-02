@@ -302,6 +302,8 @@ model ProviderFoxerApplication {
   selfieFileId         String?
   // The CV behind a claim of more than 30 years (api#423).
   portfolioFileId      String?
+  // Required when event_coordinators is picked (api#527).
+  backgroundClearanceFileId String?
   createdAt            DateTime    @default(now())
   updatedAt            DateTime    @updatedAt
   birPermitFile        File?       @relation("ProviderFoxerBirPermit", fields: [birPermitFileId], references: [id])
@@ -311,6 +313,7 @@ model ProviderFoxerApplication {
   selfieFile           File?       @relation("ProviderFoxerSelfie", fields: [selfieFileId], references: [id])
   tinIdFile            File?       @relation("ProviderFoxerTinId", fields: [tinIdFileId], references: [id])
   validId1             File?       @relation("ProviderFoxerValidId1", fields: [validId1FileId], references: [id])
+  backgroundClearanceFile File?    @relation("ProviderFoxerBackgroundClearance", fields: [backgroundClearanceFileId], references: [id])
   // The Provider wizard (mobile#487, api#440). All optional, so applications
   // sent before it, and from clients that do not ask, still save.
   basedIn              String?
