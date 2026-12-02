@@ -1,6 +1,7 @@
 import { Prisma, TransactionStatus, UserPath } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { passportCache } from "../../utils/cache-namespaces";
+import { REAL_STAMP } from "../../utils/seed-activity";
 
 /**
  * Every passport query, in one place.
@@ -101,7 +102,11 @@ export default class PassportRepo {
     });
   }
 
-  /** The booking a stamp would be issued for, with what the stamp displays. */
+  /**
+   * The booking a stamp would be issued for, with what the stamp displays and
+   * what decides whether it earns one: its check-in, and any refund that isn't
+   * a failed one.
+   */
   static async findBookingForStamp(bookingId: string) {
     return prisma.booking.findUnique({
       where: { id: bookingId },
@@ -114,15 +119,28 @@ export default class PassportRepo {
             targetCity: true,
             targetCountry: true,
             platformFeeAmount: true,
+            place: {
+              select: { id: true, name: true, city: true, country: true },
+            },
           },
         },
         user: { select: { id: true } },
+        _count: {
+          select: { refunds: { where: { status: { not: "failed" } } } },
+        },
       },
     });
   }
 
   static async findStampByBooking(bookingId: string) {
     return prisma.passportStamp.findUnique({ where: { bookingId } });
+  }
+
+  /** The stamp this passport already holds for this experience, if any. */
+  static async findStampForEvent(passportId: string, eventId: string) {
+    return prisma.passportStamp.findUnique({
+      where: { passportId_eventId: { passportId, eventId } },
+    });
   }
 
   /**
@@ -170,7 +188,8 @@ export default class PassportRepo {
   static async findDistinctStampVenues(passportId: string) {
     return prisma.passportStamp.groupBy({
       by: ["venueId"],
-      where: { passportId, venueId: { not: null } },
+      // Real stamps only (api#524).
+      where: { passportId, venueId: { not: null }, ...REAL_STAMP },
     });
   }
 

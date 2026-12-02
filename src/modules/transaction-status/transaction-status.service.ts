@@ -3,6 +3,7 @@ import { AppTransactionClient } from "../../utils/prisma";
 import {
   TransactionKind,
   TransactionAction,
+  ANSWERED_PAYMENT_WINDOW_MS,
   isWithinDeadline,
   InvalidTransitionError,
   TransactionActorUnauthorizedError,
@@ -134,6 +135,27 @@ interface TransitionArgs {
 
 export default class TransactionStatusSvc {
   static async transition(tx: AppTransactionClient, args: TransitionArgs) {
+    const updated = await this.transitionLine(tx, args);
+    const answered =
+      args.action === "confirm" ||
+      args.action === "reject" ||
+      args.action === "expire";
+    if (answered && updated.bookingId) {
+      // The wait is over for this line: the citizen's time to pay, or to pick
+      // a replacement, runs from here (api#539). Each answer moves it, so the
+      // last one decides.
+      await tx.booking.updateMany({
+        where: { id: updated.bookingId, status: "pending" },
+        data: { expiresAt: new Date(Date.now() + ANSWERED_PAYMENT_WINDOW_MS) },
+      });
+    }
+    return updated;
+  }
+
+  private static async transitionLine(
+    tx: AppTransactionClient,
+    args: TransitionArgs,
+  ) {
     switch (args.kind) {
       case "asset":
         return this.transitionAsset(tx, args);

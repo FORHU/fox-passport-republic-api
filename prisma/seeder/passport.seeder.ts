@@ -304,14 +304,25 @@ export async function seedPassports(prisma: PrismaClient, users: any[]) {
             status: "approved",
           },
           orderBy: { createdAt: "asc" },
-          select: { venueId: true },
+          select: {
+            venueId: true,
+            eventId: true,
+            venue: { select: { name: true, city: true } },
+          },
         });
         // Every stamp names its venue (api#482): a seeded booking without
         // one is a seed bug, not a stamp to write.
-        const venueId = held?.venueId;
-        if (!venueId) {
+        if (!held) {
           throw new Error(`Seed stamp for ${s.bookingId} has no venue`);
         }
+        // Where and which experience, as api#522 stores them.
+        const at = {
+          venueId: held.venueId,
+          eventId: held.eventId,
+          locationType: "venue" as const,
+          locationName: held.venue.name,
+          locationCity: held.venue.city,
+        };
         await prisma.passportStamp.upsert({
           where: { bookingId: s.bookingId },
           create: {
@@ -320,11 +331,11 @@ export async function seedPassports(prisma: PrismaClient, users: any[]) {
             eventName: s.eventName,
             eventDate: s.eventDate,
             location: s.location,
-            venueId,
+            ...at,
             xpEarned: s.xpEarned,
           },
           update: {
-            venueId,
+            ...at,
             eventName: s.eventName,
             eventDate: s.eventDate,
             location: s.location,

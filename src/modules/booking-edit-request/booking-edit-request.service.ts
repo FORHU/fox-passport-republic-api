@@ -10,6 +10,7 @@ import BookingEditRequestRepo from "./booking-edit-request.repository";
 import AssetBookingRepo from "../asset-booking/asset-booking.repository";
 import ServiceBookingRepo from "../service-booking/service-booking.repository";
 import BookingRepo from "../booking/booking.repository";
+import BookingVisibilityRepo from "../booking-visibility/booking-visibility.repository";
 import PaymentRepo from "../payment/payment.repository";
 import { calculateItemsTotal, toStripeCents } from "../../utils/pricing";
 import PricingSvc from "../pricing/pricing.service";
@@ -284,6 +285,18 @@ export default class BookingEditRequestSvc {
         throw new Error(
           "Only single-provider venue bookings support edit requests",
         );
+      }
+
+      if (proposedGuestCount != null) {
+        const visibility = await BookingVisibilityRepo.find(bookingId);
+        const taken =
+          booking.attendees.length +
+          (visibility?.publicListing?.openSpots ?? 0);
+        if (proposedGuestCount < taken) {
+          throw new Error(
+            `Your guest list and open spots take ${taken} places. Lower them before booking for fewer guests.`,
+          );
+        }
       }
 
       const startDate = proposedStartDate
@@ -739,6 +752,8 @@ export default class BookingEditRequestSvc {
           totalAmount: request.proposedTotalAmount,
         },
       });
+      // Places may have been filled or opened since this was asked for.
+      await BookingVisibilityRepo.fitToGuests(tx, booking.id);
 
       await tx.event.update({
         where: { id: booking.eventId },

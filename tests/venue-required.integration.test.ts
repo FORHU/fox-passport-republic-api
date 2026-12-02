@@ -85,6 +85,7 @@ describe("a package and an event need a venue", () => {
           guestCount: 2,
           totalAmount: 1000,
           status: "completed",
+          checkedIn: true,
           startAt,
           endAt,
           ticketCode: `RULE-${Math.random().toString(36).slice(2, 10)}`,

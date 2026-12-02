@@ -910,6 +910,11 @@ export default class UsersRepo {
                 eventDate: true,
                 location: true,
                 venueId: true,
+                eventId: true,
+                placeId: true,
+                locationType: true,
+                locationName: true,
+                locationCity: true,
                 imageUrl: true,
                 createdAt: true,
                 venue: {
