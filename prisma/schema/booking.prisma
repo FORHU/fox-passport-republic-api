@@ -74,6 +74,8 @@ model BookingAttendee {
   reasonForRejection String?
   ticketCode         String?      @unique
   checkedIn          Boolean      @default(false)
+  // Set when the citizen joined from the public list (api#566).
+  joinedAt           DateTime?
   createdAt          DateTime     @default(now())
   updatedAt          DateTime     @updatedAt
   booking            Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)

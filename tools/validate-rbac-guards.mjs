@@ -119,6 +119,15 @@ const ALLOW_LIST = new Set([
   "booking.routes.ts GET /:id/visibility",
   "booking.routes.ts PUT /:id/visibility",
 
+  // Free public events (api#566). Any signed-in citizen may browse and
+  // join; PublicEventSvc keeps the rules (own event, full, started, already
+  // a guest) and leaves only the joiner's own place. Self-service, so no
+  // capability permission applies.
+  "public-event.routes.ts GET /",
+  "public-event.routes.ts GET /:id",
+  "public-event.routes.ts POST /:id/join",
+  "public-event.routes.ts DELETE /:id/join",
+
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",
   // Achievements engine: self-service personal progress and rewards evaluation for authenticated user.

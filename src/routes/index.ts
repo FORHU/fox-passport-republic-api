@@ -21,6 +21,7 @@ import eventTransactionRoutes from "../modules/event-transaction/event-transacti
 import matchRoutes from "../modules/match/match.routes";
 import matchRequestRoutes from "../modules/match-request/match-request.routes";
 import bookingRoutes from "../modules/booking/booking.routes";
+import publicEventRoutes from "../modules/public-event/public-event.routes";
 import notificationRoutes from "../modules/notifications/user-notification.routes";
 import stripeConnectRoutes from "../modules/stripe-connect/stripe-connect.routes";
 import payoutRoutes from "../modules/payout/payout.routes";
@@ -114,6 +115,8 @@ router.use("/v1/favorites", favoriteRoutes);
 // /v1/match-requests (api#525); kept until the apps move (phase 6).
 router.use("/v1/matches", matchRoutes);
 router.use("/v1/match-requests", matchRequestRoutes);
+// Public events (api#566): before /v1/bookings, whose /:id would take "public".
+router.use("/v1/bookings/public", publicEventRoutes);
 router.use("/v1/bookings", bookingRoutes);
 router.use("/v1/cancellation-policies", cancellationPolicyRoutes);
 router.use("/v1/admin/platform-fee-configs", platformFeeConfigRoutes);
