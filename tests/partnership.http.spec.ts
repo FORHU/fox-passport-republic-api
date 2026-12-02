@@ -35,7 +35,7 @@ describe("Partnership proposals: HTTP layer", () => {
         email: `http_partner_${runId}@test.com`,
         username: `http_partner_${runId}`,
         password: "pw",
-        roleType: ["investor"],
+        roleType: ["investor", "providerFoxer"],
         name: "Partner",
       },
     });
@@ -77,7 +77,7 @@ describe("Partnership proposals: HTTP layer", () => {
       userId: investor.id,
       email: investor.email,
       systemRole: "user",
-      roleType: ["investor"],
+      roleType: ["investor", "providerFoxer"],
     });
     strangerToken = signTestSession({
       userId: stranger.id,
@@ -165,6 +165,44 @@ describe("Partnership proposals: HTTP layer", () => {
       targetVenueId: venueId,
     });
     createdProposalIds.push(res.body.data.id);
+  });
+
+  // api#537: the share the owner agrees to by accepting.
+  it("saves a revenue share on an investment proposal", async () => {
+    const res = await request(app)
+      .post("/api/v1/partnerships/proposals")
+      .set("Authorization", `Bearer ${investorToken}`)
+      .send({ ...base(), revenueSharePercent: 12.5 });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.revenueSharePercent).toBe(12.5);
+    createdProposalIds.push(res.body.data.id);
+  });
+
+  it("refuses a revenue share on a proposal that isn't an investment", async () => {
+    const res = await request(app)
+      .post("/api/v1/partnerships/proposals")
+      .set("Authorization", `Bearer ${investorToken}`)
+      .send({
+        ...base(),
+        partnershipType: "sponsorship",
+        revenueSharePercent: 10,
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe(
+      "Only an investment proposal can ask for a revenue share.",
+    );
+  });
+
+  it("refuses a revenue share above 100%", async () => {
+    const res = await request(app)
+      .post("/api/v1/partnerships/proposals")
+      .set("Authorization", `Bearer ${investorToken}`)
+      .send({ ...base(), revenueSharePercent: 101 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe("The revenue share can't be more than 100%.");
   });
 
   it("needs a signed-in user to list proposals", async () => {

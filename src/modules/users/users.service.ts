@@ -7,6 +7,11 @@ import { fingerprint } from "../../utils/cache.util";
 import AdminSvc from "../admin/admin.service";
 import { revokeAllSessions } from "../auth/sessions.service";
 import ProviderSpecialtySvc from "./provider-specialty.service";
+import { badRequest } from "../../utils/errors";
+import {
+  INVESTOR_EXCLUSIVE,
+  mixesInvestorAndOwner,
+} from "../../utils/partner-role-rules";
 
 /**
  * Two minutes.
@@ -208,6 +213,11 @@ export default class UsersSvc {
 
   // BECOME HOST — adds "host" to roleType array
   static async becomeHost(userId: string) {
+    // An Investor can't also be an Event Foxer (api#537).
+    const user = await UsersRepo.findUserById(userId);
+    if (user && mixesInvestorAndOwner([...user.roleType, "eventFoxer"])) {
+      throw badRequest(INVESTOR_EXCLUSIVE);
+    }
     return UsersRepo.addRoleType(userId, "eventFoxer");
   }
 

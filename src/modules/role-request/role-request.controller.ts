@@ -26,6 +26,10 @@ import {
 import { sendValidationError, VALIDATE_ALL } from "../../utils/validation";
 import Joi from "joi";
 import {
+  COORDINATOR_NEEDS_CLEARANCE,
+  picksCoordinatorSpecialty,
+} from "../../utils/partner-role-rules";
+import {
   EventCategory,
   RequestStatus,
   RoleType,
@@ -44,7 +48,9 @@ const FILE_FIELD_TO_DB_COLUMN: Record<string, string> = {
   birPermitFile: "birPermitFileId",
   selfieFile: "selfieFileId",
   portfolioFile: "portfolioFileId",
-  backgroundClearanceFile: "backgroundClearanceFileId", // organizer only
+  // Event Coordinator applications, and Provider applications picking
+  // event_coordinators (api#527).
+  backgroundClearanceFile: "backgroundClearanceFileId",
 };
 
 // An Organizer's specializations are the kinds of events and venues they have
@@ -417,6 +423,14 @@ export default class RoleRequestController {
           .json({ success: false, message: "Invalid role type" });
       }
 
+      // Whether they may apply at all, first: someone who can't (an Investor
+      // without Provider, a non-Provider asking for Event Coordinator) hears
+      // it before filling in fields, and no upload is stored (api#527).
+      const refusal = await RoleRequestService.whyCannotApply(userId, roleType);
+      if (refusal) {
+        return res.status(400).json({ success: false, message: refusal });
+      }
+
       // Before any document is stored, like the checks below.
       const missing = checkRequiredFields(roleType, data);
       if (missing) {
@@ -538,6 +552,18 @@ export default class RoleRequestController {
           return res.status(400).json({
             success: false,
             message: "NBI Clearance ID must be 1-18 digits",
+          });
+        }
+        // Event Coordinators see guest lists and sales (api#527): picking the
+        // specialty needs the clearance the Organizer application asked for.
+        if (
+          picksCoordinatorSpecialty(data) &&
+          (typeof data.backgroundClearanceFileId !== "string" ||
+            data.backgroundClearanceFileId === "")
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: COORDINATOR_NEEDS_CLEARANCE,
           });
         }
       }

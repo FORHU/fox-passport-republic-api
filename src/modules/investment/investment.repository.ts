@@ -273,6 +273,81 @@ export default class InvestmentRepo {
     );
   }
 
+  /**
+   * Who may consent for a target: the Venue's Mayor or the Event's Owner
+   * (`Event.organizerId`). Null when the target doesn't exist.
+   */
+  static async findTargetOwnerId(target: {
+    targetVenueId?: string | null;
+    targetEventId?: string | null;
+  }): Promise<string | null> {
+    if (target.targetVenueId) {
+      const venue = await prisma.venue.findUnique({
+        where: { id: target.targetVenueId },
+        select: { mayorId: true },
+      });
+      return venue?.mayorId ?? null;
+    }
+    if (target.targetEventId) {
+      const event = await prisma.event.findUnique({
+        where: { id: target.targetEventId },
+        select: { organizerId: true },
+      });
+      return event?.organizerId ?? null;
+    }
+    return null;
+  }
+
+  /** Live investments aimed at Venues the owner is Mayor of or Events they own. */
+  static async findIncomingForOwner(ownerId: string) {
+    return prisma.partnerInvestment.findMany({
+      where: {
+        status: "active",
+        OR: [
+          { targetVenue: { mayorId: ownerId } },
+          { targetEvent: { organizerId: ownerId } },
+        ],
+      },
+      include: {
+        partner: {
+          select: { id: true, name: true, username: true, imgId: true },
+        },
+        targetVenue: { select: { id: true, name: true, city: true } },
+        targetEvent: { select: { id: true, name: true, startAt: true } },
+      },
+      orderBy: [
+        { ownerAcceptedAt: { sort: "asc", nulls: "first" } },
+        { createdAt: "desc" },
+      ],
+      take: 100,
+    });
+  }
+
+  /**
+   * Accepts only if still active and not yet accepted, in one statement, so two
+   * clicks can't both win. Returns how many rows changed (0 or 1).
+   */
+  static async acceptIfPending(id: string, ownerId: string, at: Date) {
+    const { count } = await this.retiring(
+      prisma.partnerInvestment.updateMany({
+        where: { id, status: "active", ownerAcceptedAt: null },
+        data: { ownerAcceptedAt: at, ownerAcceptedById: ownerId },
+      }),
+    );
+    return count;
+  }
+
+  /** Declines only while active and not accepted. Returns rows changed. */
+  static async declineIfPending(id: string) {
+    const { count } = await this.retiring(
+      prisma.partnerInvestment.updateMany({
+        where: { id, status: "active", ownerAcceptedAt: null },
+        data: { status: "declined" },
+      }),
+    );
+    return count;
+  }
+
   // DELETE
   static async deleteInvestment(id: string) {
     return this.retiring(

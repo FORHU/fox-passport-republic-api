@@ -15,7 +15,8 @@ const submitApplication = vi.hoisted(() =>
   })),
 );
 vi.mock("../src/modules/role-request/role-request.service", () => ({
-  default: { submitApplication },
+  // Applying is allowed here; who may apply has its own tests.
+  default: { submitApplication, whyCannotApply: async () => null },
   retiredRoleError: () => null,
 }));
 const storePrivateDocument = vi.hoisted(() =>

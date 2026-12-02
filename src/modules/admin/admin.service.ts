@@ -1019,7 +1019,11 @@ export default class AdminSvc {
     await PlaceSvc.assertCreatorDeletable(target.id);
 
     // End active appointments and teams if applicable
-    if (target.roleType.includes(RoleType.organizer)) {
+    // A Coordinator is a Provider now (api#527); legacy holders too.
+    if (
+      target.roleType.includes(RoleType.organizer) ||
+      target.roleType.includes(RoleType.providerFoxer)
+    ) {
       await AppointmentService.endForRevokedOrganizer(target.id, actor.userId);
     }
     await AppointmentService.endForRevokedOwner(

@@ -387,7 +387,11 @@ describe("AppointmentService.appoint", () => {
     m.user.findUnique.mockResolvedValue({
       id: "ben",
       email: "ben@example.com",
-      roleType: ["organizer"],
+      // A Coordinator is a Provider with the specialty (api#527).
+      roleType: ["providerFoxer"],
+      foxerSpecializations: [
+        { roleType: "providerFoxer", category: "event_coordinators" },
+      ],
     });
     const before = Date.now();
     await AppointmentService.appoint({ eventId: "ev1" }, owner, {
@@ -402,20 +406,26 @@ describe("AppointmentService.appoint", () => {
     expect(ttl).toBeLessThanOrEqual(INVITATION_TTL_MS + 1000);
   });
 
-  it("refuses to invite someone without the Organizer role", async () => {
-    m.user.findUnique.mockResolvedValue({
-      id: "sam",
-      email: "sam@example.com",
-      roleType: [],
-    });
-    await expect(
-      AppointmentService.appoint({ eventId: "ev1" }, owner, {
-        kind: "organizer",
+  // api#527: only a Provider with the event_coordinators specialty; the
+  // legacy organizer role alone is not enough.
+  it.each([[[]], [["organizer"]], [["providerFoxer"]]])(
+    "refuses to invite someone who isn't an Event Coordinator (%j)",
+    async (roleType) => {
+      m.user.findUnique.mockResolvedValue({
+        id: "sam",
         email: "sam@example.com",
-      }),
-    ).rejects.toThrow(/Only approved Organizers/);
-    expect(m.appointment.create).not.toHaveBeenCalled();
-  });
+        roleType,
+        foxerSpecializations: [],
+      });
+      await expect(
+        AppointmentService.appoint({ eventId: "ev1" }, owner, {
+          kind: "organizer",
+          email: "sam@example.com",
+        }),
+      ).rejects.toThrow(/Only Event Coordinators/);
+      expect(m.appointment.create).not.toHaveBeenCalled();
+    },
+  );
 
   it("adds anyone as a Check-in Helper, effective at once, check-in only", async () => {
     m.user.findUnique.mockResolvedValue({
@@ -461,7 +471,11 @@ describe("AppointmentService.appoint", () => {
     m.user.findUnique.mockResolvedValue({
       id: "juan",
       email: "juan@example.com",
-      roleType: ["organizer"],
+      // A Coordinator is a Provider with the specialty (api#527).
+      roleType: ["providerFoxer"],
+      foxerSpecializations: [
+        { roleType: "providerFoxer", category: "event_coordinators" },
+      ],
     });
     await expect(
       AppointmentService.appoint({ eventId: "ev1" }, owner, {
@@ -505,7 +519,11 @@ describe("AppointmentService.accept", () => {
     m.user.findUnique.mockResolvedValue({
       id: "ben",
       email: "ben@example.com",
-      roleType: ["organizer"],
+      // A Coordinator is a Provider with the specialty (api#527).
+      roleType: ["providerFoxer"],
+      foxerSpecializations: [
+        { roleType: "providerFoxer", category: "event_coordinators" },
+      ],
     });
     m.appointment.update.mockResolvedValue(invitation({ status: "active" }));
     await AppointmentService.accept("a1", "ben");
@@ -642,7 +660,11 @@ describe("Organizer requests", () => {
     id: "ben",
     name: "Ben",
     email: "ben@example.com",
-    roleType: ["organizer"],
+    // A Coordinator is a Provider with the specialty (api#527).
+    roleType: ["providerFoxer"],
+    foxerSpecializations: [
+      { roleType: "providerFoxer", category: "event_coordinators" },
+    ],
   };
 
   beforeEach(() => {
@@ -800,7 +822,7 @@ describe("Organizer requests", () => {
     expect(where.OR).toContainEqual({
       foxerSpecializations: {
         some: {
-          roleType: "organizer",
+          roleType: { in: ["organizer", "providerFoxer"] },
           category: { contains: "wedding", mode: "insensitive" },
         },
       },

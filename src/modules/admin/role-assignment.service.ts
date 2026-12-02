@@ -7,6 +7,13 @@ import { revokeAllSessions } from "../auth/sessions.service";
 import AppointmentService from "../appointment/appointment.service";
 import AdminSvc from "./admin.service";
 import {
+  COORDINATOR_SPECIALTY_SELECT,
+  INVESTOR_EXCLUSIVE,
+  isEventCoordinator,
+  lacksProviderForInvestor,
+  mixesInvestorAndOwner,
+} from "../../utils/partner-role-rules";
+import {
   announceAdminQueueChanged,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
@@ -238,6 +245,31 @@ export default class RoleAssignmentSvc {
       );
     }
 
+    // Partner role rules (api#537). Rule 2 refuses only a new conflict:
+    // accounts that held both before the rule keep them for now.
+    if (lacksProviderForInvestor(unique)) {
+      await refuse(
+        actor,
+        action,
+        target.id,
+        target.email,
+        "investor_needs_provider",
+        "An Investor must also hold Provider Foxer. Keep Provider Foxer, or remove Investor too.",
+        { previous, attempted: unique },
+      );
+    }
+    if (mixesInvestorAndOwner(unique) && !mixesInvestorAndOwner(previous)) {
+      await refuse(
+        actor,
+        action,
+        target.id,
+        target.email,
+        "investor_exclusive",
+        INVESTOR_EXCLUSIVE,
+        { previous, attempted: unique },
+      );
+    }
+
     const updated = await prisma.user.update({
       where: { id: target.id },
       data: { roleType: unique as RoleType[] },
@@ -251,8 +283,24 @@ export default class RoleAssignmentSvc {
     // with the role that made them one.
     const lost = (role: RoleType) =>
       previous.includes(role) && !unique.includes(role);
-    if (lost(RoleType.organizer)) {
-      await AppointmentService.endForRevokedOrganizer(target.id, actor.userId);
+    // Coordinators are Providers with a specialty (api#527). Their
+    // Appointments end when they stop being one: losing Provider does that.
+    // Removing only the legacy `organizer` role tidies it up and leaves a
+    // Provider who holds the specialty a Coordinator, Appointments and all.
+    if (lost(RoleType.organizer) || lost(RoleType.providerFoxer)) {
+      const stillCoordinator = isEventCoordinator({
+        roleType: unique,
+        foxerSpecializations: await prisma.foxerSpecialization.findMany({
+          where: { userId: target.id, ...COORDINATOR_SPECIALTY_SELECT.where },
+          select: COORDINATOR_SPECIALTY_SELECT.select,
+        }),
+      });
+      if (!stillCoordinator) {
+        await AppointmentService.endForRevokedOrganizer(
+          target.id,
+          actor.userId,
+        );
+      }
     }
     await AppointmentService.endForRevokedOwner(
       target.id,

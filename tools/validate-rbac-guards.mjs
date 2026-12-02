@@ -201,6 +201,18 @@ const ALLOW_LIST = new Set([
   "investment.routes.ts PATCH /:id",
   "investment.routes.ts DELETE /:id",
   "investment.routes.ts PATCH /:id/archive",
+  // Owner consent (api#537): only the target Venue's Mayor or Event's Owner,
+  // checked in InvestmentSvc.findForOwnerDecision; the list is filtered to
+  // what the caller owns.
+  "investment.routes.ts GET /incoming",
+  "investment.routes.ts PATCH /:id/accept",
+  "investment.routes.ts PATCH /:id/decline",
+  // Funding requests (api#537): "mine" is filtered to the caller; one request
+  // is shown to its Event Foxer or an Investor, and closed by its Event Foxer
+  // only, checked in FundingRequestSvc.
+  "funding-request.routes.ts GET /mine",
+  "funding-request.routes.ts GET /:id",
+  "funding-request.routes.ts PATCH /:id/close",
   // Booked events that lost a Supplier (ADR 0010): always the signed-in Event
   // Foxer's own events, filtered by organizerId in the service.
   "event-transaction.routes.ts GET /needs-attention",
