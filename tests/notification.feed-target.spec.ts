@@ -183,6 +183,25 @@ describe("NotificationService.getForUser", () => {
     expect(notifications[2].target).toBeNull();
   });
 
+  it("gives an old row with no link the one its type leads to, and keeps a stored link (api#600)", async () => {
+    repo.findByUserId.mockResolvedValue([
+      row("1", "PACKAGE_APPLICATION", { templateId: "t1", applicationId: "a" }),
+      row("2", "BOOKING_CONFIRMED", { link: "/booking/b1" }),
+      row("3", "PUBLIC_EVENT_REMOVED", { bookingId: "b1" }),
+    ]);
+    const NotificationService = await loadService();
+
+    const { notifications } = await NotificationService.getForUser("u");
+
+    expect(notifications[0].metadata).toEqual({
+      templateId: "t1",
+      applicationId: "a",
+      link: "/creator-dashboard/events/t1/edit",
+    });
+    expect(notifications[1].metadata).toEqual({ link: "/booking/b1" });
+    expect(notifications[2].metadata).toEqual({ bookingId: "b1" });
+  });
+
   it("checks the post of an old comment like that only stored its comment", async () => {
     repo.findByUserId.mockResolvedValue([
       row("1", "feed:comment_like", { commentId: "c" }),

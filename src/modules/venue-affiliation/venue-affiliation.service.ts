@@ -4,6 +4,10 @@ import { AffiliationInitiator, AffiliationStatus } from "@prisma/client";
 import { VenueAffiliationPermission } from "../../types/permissions";
 import NotificationService from "../notifications/user-notification.service";
 import AppointmentAccess from "../appointment/appointment.access";
+import {
+  affiliationsLink,
+  venueEditLink,
+} from "../../utils/notification-links";
 
 export default class VenueAffiliationSvc {
   // ── Event Foxer applies to a venue ──────────────────────────────────────
@@ -187,7 +191,11 @@ export default class VenueAffiliationSvc {
         affiliation.initiatedBy === AffiliationInitiator.eventFoxer
           ? `Your application to host at ${affiliation.venue.name} was approved`
           : `${affiliation.eventFoxer.name} accepted your invitation to host at ${affiliation.venue.name}`,
-      metadata: { affiliationId: id, venueId: affiliation.venueId },
+      metadata: {
+        affiliationId: id,
+        venueId: affiliation.venueId,
+        link: this.deciderLink(affiliation),
+      },
     });
     return updated;
   }
@@ -209,7 +217,11 @@ export default class VenueAffiliationSvc {
           ? `Your application to host at ${affiliation.venue.name} was rejected`
           : `${affiliation.eventFoxer.name} declined your invitation to host at ${affiliation.venue.name}`) +
         (reason ? ` — ${reason}` : ""),
-      metadata: { affiliationId: id, venueId: affiliation.venueId },
+      metadata: {
+        affiliationId: id,
+        venueId: affiliation.venueId,
+        link: this.deciderLink(affiliation),
+      },
     });
     return updated;
   }
@@ -257,7 +269,16 @@ export default class VenueAffiliationSvc {
         affiliation.initiatedBy === AffiliationInitiator.eventFoxer
           ? `${affiliation.eventFoxer.name} withdrew their application to host at ${affiliation.venue.name}`
           : `${affiliation.venue.name} withdrew its invitation`,
-      metadata: { affiliationId: id, venueId: affiliation.venueId },
+      // The other side hears it: the mayor of an application, the invitee
+      // of an invitation.
+      metadata: {
+        affiliationId: id,
+        venueId: affiliation.venueId,
+        link:
+          affiliation.initiatedBy === AffiliationInitiator.eventFoxer
+            ? venueEditLink(affiliation.venueId)
+            : affiliationsLink(),
+      },
     });
     return updated;
   }
@@ -303,6 +324,21 @@ export default class VenueAffiliationSvc {
       metadata: { affiliationId: id, venueId: affiliation.venueId },
     });
     return updated;
+  }
+
+  /**
+   * Where the initiator of a decided affiliation answers it (api#600): an
+   * Event Foxer's application is decided by the mayor, so the Event Foxer is
+   * told and opens their affiliations; an invitation is decided by the Event
+   * Foxer, so the mayor is told and opens the venue.
+   */
+  private static deciderLink(affiliation: {
+    initiatedBy: AffiliationInitiator;
+    venueId: string;
+  }): string {
+    return affiliation.initiatedBy === AffiliationInitiator.eventFoxer
+      ? affiliationsLink()
+      : venueEditLink(affiliation.venueId);
   }
 
   static async getMine(userId: string) {
