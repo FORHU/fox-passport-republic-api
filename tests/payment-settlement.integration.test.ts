@@ -45,7 +45,8 @@ const fake = vi.hoisted(() => ({
   run: Math.random().toString(36).slice(2, 8),
   intents: new Map<string, FakeIntent>(),
   sessions: new Map<string, FakeSession>(),
-  keys: new Map<string, string>(),
+  /** The first response per idempotency key, replayed as Stripe does. */
+  replays: new Map<string, FakeIntent>(),
   n: 0,
   /** Every cancel request fails, as a timeout would. */
   cancelFails: false,
@@ -65,9 +66,16 @@ vi.mock("stripe", () => ({
           },
           opts?: { idempotencyKey?: string },
         ) => {
-          const known =
-            opts?.idempotencyKey && fake.keys.get(opts.idempotencyKey);
-          if (known) return { ...fake.intents.get(known)! };
+          // Like Stripe, a repeated key replays the FIRST response: the
+          // status the intent had when it was made, not its status now.
+          const replay =
+            opts?.idempotencyKey && fake.replays.get(opts.idempotencyKey);
+          if (replay) {
+            return {
+              ...replay,
+              lastResponse: { headers: { "idempotent-replayed": "true" } },
+            };
+          }
           const intent: FakeIntent = {
             id: `pi_fake_${fake.run}_${++fake.n}`,
             amount: params.amount,
@@ -78,7 +86,7 @@ vi.mock("stripe", () => ({
           };
           fake.intents.set(intent.id, intent);
           if (opts?.idempotencyKey)
-            fake.keys.set(opts.idempotencyKey, intent.id);
+            fake.replays.set(opts.idempotencyKey, { ...intent });
           return { ...intent };
         },
       ),
