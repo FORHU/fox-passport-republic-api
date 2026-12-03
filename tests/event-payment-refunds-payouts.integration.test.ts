@@ -210,6 +210,16 @@ describe("event payment refunds and payouts (database)", () => {
         },
       })
     ).id;
+    // What the booking comes to with it, as an applied edit proposal records
+    // it (EventEditSvc): one balance for every way of paying (api#562).
+    await prisma.booking.update({
+      where: { id: ids.booking },
+      data: { totalAmount: { increment: 2360 } },
+    });
+    await prisma.event.update({
+      where: { id: ids.event },
+      data: { totalAmount: { increment: 2360 } },
+    });
   });
 
   // Every filter is a list of ids this run created; see `only`.

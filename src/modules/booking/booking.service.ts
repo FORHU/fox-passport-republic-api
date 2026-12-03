@@ -2533,6 +2533,13 @@ export default class BookingSvc {
       payment = await PaymentSvc.getPaymentById(payment.id);
     }
 
+    // Paid, so no longer a payment under way; then confirm the booking and
+    // approve its lines, from whichever branch recorded the payment (the
+    // fresh-payment branch confirmed nothing before). Idempotent with the
+    // webhook's own settlement (api#562).
+    await PaymentSvc.paymentIntentPaid(bookingId, input.transactionId);
+    await PaymentSvc.settleBooking(bookingId);
+
     // No bump here: every write above went through `PaymentRepo` or
     // `BookingRepo`, both of which retire the cache before they return. That
     // ordering is what makes the read below safe, and it is the reason the

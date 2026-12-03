@@ -32,10 +32,17 @@ vi.mock("../src/modules/payment/payable.repository", () => ({
       country: "Philippines",
       listingCurrencies: [],
     }),
+    // One ledger and one payment at a time (api#562): nothing paid and no
+    // other attempt under way.
+    lockForPayment: async () => undefined,
+    paidForBooking: async () => 0,
+    openAttempts: async () => ({ intentId: null, sessionIds: [] }),
+    setOpenPaymentIntent: async () => undefined,
   },
 }));
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
+    $transaction: async (run: (tx: unknown) => unknown) => run({}),
     eventVenueTransaction: { findFirst: m.venue },
     eventAssetTransaction: { findFirst: m.asset },
     eventServiceTransaction: { findFirst: m.service },

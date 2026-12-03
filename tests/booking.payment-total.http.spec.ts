@@ -222,18 +222,30 @@ describe("booking payments follow the total (HTTP)", () => {
   beforeEach(async () => {
     stripeApi.create.mockReset();
     stripeApi.retrieve.mockReset();
-    stripeApi.create.mockImplementation(async (params: { amount: number }) => ({
-      id: `pi_new_${params.amount}`,
-      client_secret: "cs_1",
-      status: "requires_payment_method",
-      ...params,
-    }));
+    // Stripe remembers the intents it made: a second start asks it about the
+    // first one before making another (api#562).
+    const made = new Map<string, Record<string, unknown>>();
+    stripeApi.create.mockImplementation(async (params: { amount: number }) => {
+      const intent = {
+        id: `pi_new_${params.amount}`,
+        client_secret: "cs_1",
+        status: "requires_payment_method",
+        ...params,
+      };
+      made.set(intent.id, intent);
+      return intent;
+    });
+    stripeApi.retrieve.mockImplementation(async (id: string) => made.get(id));
     attention?.mockRestore();
     attention = vi.spyOn(console, "error").mockImplementation(() => {});
     await clearPayments([bk.ph, bk.jp]);
     await prisma.booking.updateMany({
       where: { id: { in: [bk.ph, bk.jp] } },
-      data: { status: "pending", stripePaymentId: null },
+      data: {
+        status: "pending",
+        stripePaymentId: null,
+        openPaymentIntentId: null,
+      },
     });
     await prisma.assetBooking.updateMany({
       where: { id: { in: [items.asset, items.usdAsset] } },
