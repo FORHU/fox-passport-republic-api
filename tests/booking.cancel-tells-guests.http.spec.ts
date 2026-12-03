@@ -13,26 +13,30 @@ import { prisma } from "../src/utils/prisma";
 import { createTestToken } from "./setup";
 import app from "../src/app";
 import { bookingCache } from "../src/utils/cache-namespaces";
+import BookingEditRequestSvc from "../src/modules/booking-edit-request/booking-edit-request.service";
 
 const emails = vi.hoisted(() => ({
   guest: vi.fn(async () => true),
+  moved: vi.fn(async () => true),
   booker: vi.fn(async () => true),
 }));
 vi.mock("../src/utils/emails/cancellation", () => ({
   sendBookingCancelledEmail: emails.booker,
   sendGuestEventCancelledEmail: emails.guest,
+  sendGuestEventMovedEmail: emails.moved,
 }));
 
 /**
- * When a booking is cancelled, everyone on its guest list is told, people who
- * joined a public event included (api#585).
+ * When a booking is cancelled (api#585) or moves to a new date (api#588),
+ * everyone on its guest list is told, people who joined a public event
+ * included.
  */
 describe("cancelling a booking tells its guests (HTTP)", () => {
   const run = Math.random().toString(36).slice(2, 8);
   type Person = { id: string; email: string; systemRole: SystemRole };
   let owner: Person, host: Person, invited: Person, joiner: Person;
-  let declined: Person;
-  let eventId: string, bookingId: string;
+  let declined: Person, mayor: Person;
+  let eventId: string, bookingId: string, venueId: string;
   const startAt = new Date(Date.now() + 10 * 86_400_000);
   const endAt = new Date(startAt.getTime() + 6 * 3_600_000);
   const listedEmail = `listed_${run}@test.com`;
@@ -50,17 +54,22 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
   const auth = (u: Person) =>
     `Bearer ${createTestToken(u.id, u.email, [], u.systemRole)}`;
   const everyone = () =>
-    [owner, host, invited, joiner, declined].map((u) => u.id);
-  const told = (u: Person) =>
-    prisma.notification.findMany({
-      where: { userId: u.id, type: "BOOKING_CANCELLED_GUEST" },
-    });
+    [owner, host, invited, joiner, declined, mayor].map((u) => u.id);
+  const told = (u: Person, type = "BOOKING_CANCELLED_GUEST") =>
+    prisma.notification.findMany({ where: { userId: u.id, type } });
   /** The guests are told after the answer: wait for it. */
   const settle = async () => {
     for (let i = 0; i < 40; i++) {
       if ((await told(joiner)).length > 0) return;
       await new Promise((r) => setTimeout(r, 50));
     }
+  };
+  const clearBookings = async () => {
+    await prisma.bookingEditRequest.deleteMany({
+      where: { booking: { eventId } },
+    });
+    await prisma.eventVenueTransaction.deleteMany({ where: { eventId } });
+    await prisma.booking.deleteMany({ where: { eventId } });
   };
 
   beforeAll(async () => {
@@ -69,6 +78,24 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
     invited = await makeUser("invited");
     joiner = await makeUser("joiner");
     declined = await makeUser("declined");
+    mayor = await makeUser("mayor");
+    venueId = (
+      await prisma.venue.create({
+        data: {
+          mayorId: mayor.id,
+          category: "indoor",
+          name: `Told hall ${run}`,
+          description: "d",
+          capacity: 20,
+          price: 1000,
+          billingRate: "daily",
+          address: "5 Test Street",
+          city: "Manila",
+          country: "Philippines",
+          status: "available",
+        },
+      })
+    ).id;
     eventId = (
       await prisma.event.create({
         data: {
@@ -88,10 +115,11 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
 
   beforeEach(async () => {
     emails.guest.mockClear();
+    emails.moved.mockClear();
     await prisma.notification.deleteMany({
       where: { userId: { in: everyone() } },
     });
-    await prisma.booking.deleteMany({ where: { eventId } });
+    await clearBookings();
     bookingId = (
       await prisma.booking.create({
         data: {
@@ -156,8 +184,9 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
     await prisma.notification.deleteMany({
       where: { userId: { in: everyone() } },
     });
-    await prisma.booking.deleteMany({ where: { eventId } });
+    await clearBookings();
     await prisma.event.delete({ where: { id: eventId } });
+    await prisma.venue.delete({ where: { id: venueId } });
     await prisma.user.deleteMany({ where: { id: { in: everyone() } } });
   });
 
@@ -196,5 +225,47 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
       .send({ cause: "busy" });
     expect(res.status).toBe(200);
     await expectGuestsTold();
+  });
+
+  it("when a date change is approved", async () => {
+    // A direct venue booking, paid, priced above what the new days cost.
+    await prisma.booking.update({
+      where: { id: bookingId },
+      data: { status: "confirmed", totalAmount: 1_000_000 },
+    });
+    await prisma.eventVenueTransaction.create({
+      data: {
+        eventId,
+        bookingId,
+        venueId,
+        providerId: mayor.id,
+        agreedPrice: 1000,
+        status: "approved",
+      },
+    });
+    const DAY = 86_400_000;
+    const newStart = new Date(startAt.getTime() + DAY);
+    const asked = await BookingEditRequestSvc.create({
+      bookingKind: "booking",
+      bookingId,
+      requestedById: owner.id,
+      proposedStartDate: newStart.toISOString(),
+      proposedEndDate: new Date(endAt.getTime() + DAY).toISOString(),
+    });
+    await BookingEditRequestSvc.approve(asked.id, mayor.id);
+
+    const [note] = await told(invited, "BOOKING_DATE_CHANGED_GUEST");
+    expect(note.title).toBe("An event you're going to has a new date");
+    expect(note.message).toContain("Your ticket still works");
+    expect(await told(joiner, "BOOKING_DATE_CHANGED_GUEST")).toHaveLength(1);
+    expect(await told(declined, "BOOKING_DATE_CHANGED_GUEST")).toHaveLength(0);
+    expect(await told(owner, "BOOKING_DATE_CHANGED_GUEST")).toHaveLength(0);
+    expect(emails.moved).toHaveBeenCalledTimes(1);
+    expect(emails.moved).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: listedEmail,
+        startDate: newStart.toISOString(),
+      }),
+    );
   });
 });
