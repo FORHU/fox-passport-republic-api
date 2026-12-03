@@ -80,6 +80,10 @@ model BookingAttendee {
   checkedIn          Boolean      @default(false)
   // Set when the citizen joined from the public list (api#566).
   joinedAt           DateTime?
+  // Asked whether they still go after the event turned private (api#577),
+  // and their answer: true = still going, null = no answer (keeps the place).
+  askedToStayAt      DateTime?
+  staysAfterPrivate  Boolean?
   createdAt          DateTime     @default(now())
   updatedAt          DateTime     @updatedAt
   booking            Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)

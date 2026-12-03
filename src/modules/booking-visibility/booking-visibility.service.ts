@@ -4,6 +4,7 @@ import BookingVisibilityRepo, {
   type BookingVisibilityRow,
   type PublicListingInput,
 } from "./booking-visibility.repository";
+import PublicEventSvc from "../public-event/public-event.service";
 
 const OPEN_STATUSES: BookingStatus[] = [
   BookingStatus.pending,
@@ -29,11 +30,13 @@ export default class BookingVisibilitySvc {
     userId: string,
     listing: PublicListingInput | null,
   ) {
+    let wasPublic = false;
     const saved = await BookingVisibilityRepo.save(
       bookingId,
       listing,
       (booking) => {
         this.assertOwner(booking, userId);
+        wasPublic = booking.publicListing !== null;
         if (
           !OPEN_STATUSES.includes(booking.status) ||
           booking.startAt <= new Date()
@@ -52,6 +55,9 @@ export default class BookingVisibilitySvc {
         }
       },
     );
+    // Turned private: the people who joined are asked whether they still go
+    // (api#577). It never fails this change.
+    if (!listing && wasPublic) await PublicEventSvc.turnedPrivate(bookingId);
     return this.toResponse(saved);
   }
 
