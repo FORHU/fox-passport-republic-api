@@ -42,6 +42,7 @@ import { toStripeCents, formatCurrency } from "../../utils/pricing";
 import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
+import { tellGuestsCancelled } from "./booking-guest-notice";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import { prisma } from "../../utils/prisma";
 import AvailabilitySvc from "../availability/availability.service";
@@ -2374,10 +2375,11 @@ export default class BookingSvc {
 
   /**
    * In-app notifications mirroring the booking-cancelled email: the guest who
-   * booked, and the host or organizer.
+   * booked, and the host or organizer. Everyone on its guest list is told too.
    */
   private static notifyBookingCancelled(
     booking: {
+      startAt?: Date | null;
       user?: { id: string } | null;
       event?: {
         host?: { id: string } | null;
@@ -2389,6 +2391,8 @@ export default class BookingSvc {
   ) {
     const guestId = booking?.user?.id;
     const hostId = booking?.event?.host?.id ?? booking?.event?.organizerId;
+
+    void tellGuestsCancelled(bookingId, eventName, booking?.startAt);
 
     if (guestId) {
       NotificationService.create({

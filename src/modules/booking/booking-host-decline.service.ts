@@ -4,6 +4,7 @@ import { prisma } from "../../utils/prisma";
 import { bookingLink } from "../../utils/notification-links";
 import { STRIPE_SECRET_KEY } from "../../config";
 import BookingRepo from "./booking.repository";
+import { tellGuestsCancelled } from "./booking-guest-notice";
 import PaymentRepo from "../payment/payment.repository";
 import EventRequestSvc from "../event-request/event-request.service";
 import PromotionSvc from "../promotion/promotion.service";
@@ -23,7 +24,7 @@ export type HostDeclineCause = "busy" | "other";
  * cancellation and refund policy.
  *
  * It ends the booking, frees every Supplier it had reserved, and tells the
- * citizen and each Supplier.
+ * citizen, each Supplier and everyone on the guest list.
  */
 export default class BookingHostDeclineSvc {
   static async decline(
@@ -127,6 +128,7 @@ export default class BookingHostDeclineSvc {
     booking: {
       id: string;
       userId: string;
+      startAt: Date;
       event: { name: string; organizerId: string } | null;
     },
     cause: HostDeclineCause,
@@ -157,5 +159,7 @@ export default class BookingHostDeclineSvc {
         console.error(`Supplier ${providerId} was not told of the decline`, e),
       );
     }
+
+    await tellGuestsCancelled(booking.id, eventName, booking.startAt);
   }
 }
