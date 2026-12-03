@@ -521,6 +521,26 @@ export default class BookingRepo {
     );
   }
 
+  /**
+   * Who to tell when a booking ends: everyone on its guest list who hasn't
+   * declined, people who joined a public event included, never the citizen
+   * who booked.
+   */
+  static async findGuestsToTell(bookingId: string) {
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        userId: true,
+        attendees: {
+          where: { inviteStatus: { not: "declined" } },
+          select: { userId: true, email: true, firstName: true },
+        },
+      },
+    });
+    if (!booking) return [];
+    return booking.attendees.filter((a) => a.userId !== booking.userId);
+  }
+
   static async removeAttendee(attendeeId: string) {
     return this.retiring(
       prisma.bookingAttendee.delete({ where: { id: attendeeId } }),
