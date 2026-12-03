@@ -270,7 +270,8 @@ export default class MatchSvc {
       if (booking.stripePaymentId) {
         await PaymentSvc.refundPayment(booking.stripePaymentId);
       }
-      await BookingRepo.cancel(booking.id);
+      // Paid or not, its dates open again (api#545).
+      await BookingRepo.cancelAndFreeDates(booking.id);
     }
     await EventRequestSvc.syncStatusFromBookings(eventId);
 

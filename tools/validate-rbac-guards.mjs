@@ -127,6 +127,20 @@ const ALLOW_LIST = new Set([
   "public-event.routes.ts GET /:id",
   "public-event.routes.ts POST /:id/join",
   "public-event.routes.ts DELETE /:id/join",
+  // Someone who joined answers whether they still go once the event turned
+  // private (api#577); PublicEventSvc acts only on their own place.
+  "public-event.routes.ts POST /:id/answer",
+
+  // The owner's agreement before an event goes public (api#578). Each acts
+  // only on the caller's own request (the venue owner or Event Foxer asked)
+  // or their own booking; PublicAgreementSvc answers 404 to anyone else.
+  // Self-service, so no capability permission applies.
+  "public-agreement.routes.ts GET /",
+  "public-agreement.routes.ts GET /booking/:bookingId",
+  "public-agreement.routes.ts POST /booking/:bookingId/accept",
+  "public-agreement.routes.ts POST /:id/agree",
+  "public-agreement.routes.ts POST /:id/decline",
+  "public-agreement.routes.ts POST /:id/counter",
 
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",
