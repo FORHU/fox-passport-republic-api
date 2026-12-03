@@ -1,12 +1,25 @@
 import crypto from "crypto";
 import { AppError, notFound } from "../../utils/errors";
 import { publicEventsOn } from "../../utils/public-events";
+<<<<<<< HEAD
 import BlockRepo from "../block/block.repository";
+=======
+import { bookingLink } from "../../utils/notification-links";
+import NotificationSvc from "../notifications/user-notification.service";
+>>>>>>> origin/staging
 import PublicEventRepo, {
   LISTED_STATUSES,
   type JoinCheckRow,
+  type JoinedPlace,
   type PublicEventRow,
 } from "./public-event.repository";
+
+/** This citizen's place, as the detail reads it. */
+type Place = {
+  ticketCode: string | null;
+  askedToStayAt: Date | null;
+  staysAfterPrivate: boolean | null;
+};
 
 export const MAX_PAGE_SIZE = 50;
 
@@ -49,22 +62,26 @@ export default class PublicEventSvc {
 
   /**
    * One event; the full address and the ticket only for someone who joined.
-   * An event that isn't listed (unpaid, started, cancelled) is read only by
-   * the people who joined it, as api#547 keeps it from everyone else.
+   * An event that isn't listed (unpaid, started, cancelled) or turned private
+   * is read only by the people who joined it, as api#547 keeps it from
+   * everyone else.
    */
   static async get(bookingId: string, userId: string) {
-    const row = await this.findPublic(bookingId);
+    const row = await this.findBooking(bookingId);
     const joined = await PublicEventRepo.findJoined(bookingId, userId);
-    if (!joined && !this.isListed(row)) throw notFound("Event");
+    if (!joined && (!row.publicListing?.agreedAt || !this.isListed(row))) {
+      throw notFound("Event");
+    }
     // Someone who joined before a block still sees their ticket.
     if (!joined && (await BlockRepo.isBlockedEitherWay(userId, row.userId))) {
       throw notFound("Event");
     }
-    return this.toDetail(row, joined?.ticketCode ?? null);
+    return this.toDetail(row, joined);
   }
 
   static async join(bookingId: string, userId: string) {
-    const found = await this.findPublic(bookingId);
+    const found = await this.findBooking(bookingId);
+    if (!found.publicListing) throw notFound("Event");
     if (await BlockRepo.isBlockedEitherWay(userId, found.userId)) {
       throw notFound("Event");
     }
@@ -108,23 +125,93 @@ export default class PublicEventSvc {
         }
       },
     );
-    return this.toDetail(await this.findPublic(bookingId), ticketCode);
+    return this.toDetail(await this.findBooking(bookingId), {
+      ticketCode,
+      askedToStayAt: null,
+      staysAfterPrivate: null,
+    });
   }
 
   static async leave(bookingId: string, userId: string) {
     if (!publicEventsOn()) throw notFound("Event");
-    await PublicEventRepo.leave(bookingId, userId, (booking, joined) => {
-      if (!joined) throw notFound("Your place on this event");
-      if (booking.startAt <= new Date()) throw closed();
+    await PublicEventRepo.leave(bookingId, userId, (booking, place) => {
+      this.assertCanAnswer(booking, place);
     });
   }
 
-  /** Public and switched on; otherwise "not found", as for any other id. */
-  private static async findPublic(bookingId: string) {
+  /**
+   * The answer of someone who joined, after the event turned private
+   * (api#577): stay keeps their place; leave gives it up, as leaving does.
+   * Only for someone who was asked, until the event starts.
+   */
+  static async answer(bookingId: string, userId: string, stay: boolean) {
+    if (!publicEventsOn()) throw notFound("Event");
+    const check = (booking: JoinCheckRow, place: JoinedPlace | null) => {
+      this.assertCanAnswer(booking, place);
+      if (!place!.askedToStayAt) {
+        throw new AppError(
+          "There's nothing to answer for this event.",
+          409,
+          "NOT_ASKED",
+        );
+      }
+    };
+    if (stay) await PublicEventRepo.stay(bookingId, userId, check);
+    else await PublicEventRepo.leave(bookingId, userId, check);
+    return { stays: stay };
+  }
+
+  /**
+   * After the citizen who booked turned the event private (api#577): asks
+   * everyone who joined, and hasn't been asked before, whether they still go.
+   * No answer keeps their place. Never fails the change of visibility.
+   */
+  static async turnedPrivate(bookingId: string) {
+    try {
+      const asked = await PublicEventRepo.askToStay(bookingId, new Date());
+      if (asked.length === 0) return;
+      const row = await PublicEventRepo.find(bookingId);
+      if (!row) return;
+      const name = row.event.name;
+      const date = row.startAt.toLocaleDateString("en-PH", {
+        timeZone: "Asia/Manila",
+        dateStyle: "medium",
+      });
+      await Promise.all(
+        asked.map((userId) =>
+          NotificationSvc.create({
+            userId,
+            type: "PUBLIC_EVENT_TURNED_PRIVATE",
+            title: "An event you joined is now private",
+            message: `${name} on ${date} is now private. Are you still going? Open it to answer. If you don't answer, you keep your place.`,
+            metadata: {
+              link: bookingLink(bookingId),
+              bookingId,
+              startAt: row.startAt.toISOString(),
+            },
+          }),
+        ),
+      );
+    } catch (e) {
+      console.error("Couldn't ask the people who joined to stay:", e);
+    }
+  }
+
+  /** Switched on and there; otherwise "not found", as for any other id. */
+  private static async findBooking(bookingId: string) {
     if (!publicEventsOn()) throw notFound("Event");
     const row = await PublicEventRepo.find(bookingId);
     if (!row) throw notFound("Event");
     return row;
+  }
+
+  /** Joined, and the event hasn't started. */
+  private static assertCanAnswer(
+    booking: JoinCheckRow,
+    place: JoinedPlace | null,
+  ) {
+    if (!place) throw notFound("Your place on this event");
+    if (booking.startAt <= new Date()) throw closed();
   }
 
   /** Paid, not started and not cancelled: what the list shows. */
@@ -138,7 +225,8 @@ export default class PublicEventSvc {
 
   /** Still public and listed. */
   private static assertOpen(booking: JoinCheckRow) {
-    if (!booking.publicListing) throw notFound("Event");
+    // Listed only once the owner agreed (api#578).
+    if (!booking.publicListing?.agreedAt) throw notFound("Event");
     if (!this.isListed(booking)) throw closed();
   }
 
@@ -154,29 +242,42 @@ export default class PublicEventSvc {
       : { name: null, city: null, address: null };
   }
 
-  /** What anyone may see: never guests, emails, payment or the address. */
+  /**
+   * What anyone may see: never guests, emails, payment or the address. An
+   * event that turned private (read only by people who joined) keeps its
+   * event's own name.
+   */
   private static toListing(row: PublicEventRow) {
     const where = this.where(row);
+    const listing = row.publicListing;
     return {
       id: row.id,
-      name: row.publicListing!.name,
-      description: row.publicListing!.description,
+      name: listing?.name ?? row.event.name,
+      description: listing?.description ?? "",
       startAt: row.startAt,
       endAt: row.endAt,
       placeName: where.name,
       city: where.city,
-      spotsLeft: row.publicListing!.openSpots,
+      spotsLeft: listing?.openSpots ?? 0,
+      // House rules agreed with the venue owner (api#578).
+      houseRules: listing?.notes ?? null,
+      isPublic: listing !== null,
       hostFirstName: (row.user.name ?? "").trim().split(/\s+/)[0] || null,
     };
   }
 
-  private static toDetail(row: PublicEventRow, ticketCode: string | null) {
-    const joined = ticketCode !== null;
+  private static toDetail(row: PublicEventRow, place: Place | null) {
+    const joined = place !== null;
     return {
       ...this.toListing(row),
       joined,
-      ticketCode,
+      ticketCode: place?.ticketCode ?? null,
       address: joined ? this.where(row).address : null,
+      // Asked whether they still go after it turned private, and no answer
+      // yet; their answer once given (api#577).
+      askedToStay:
+        place?.askedToStayAt != null && place.staysAfterPrivate == null,
+      stays: place?.staysAfterPrivate ?? null,
     };
   }
 }

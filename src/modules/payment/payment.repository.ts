@@ -1,6 +1,7 @@
 import { notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
 import { bookingCache } from "../../utils/cache-namespaces";
+import { publicPayHours } from "../../utils/public-events";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import BookingRepo from "../booking/booking.repository";
 import {
@@ -411,6 +412,8 @@ export default class PaymentRepo {
         { venueTransactions: { some: line } },
       ],
     });
+    // A public request that ended after this still leaves time to decide.
+    const decideFrom = new Date(Date.now() - publicPayHours() * 3_600_000);
     const held = await prisma.booking.findMany({
       where: {
         id: { in: bookingIds },
@@ -420,6 +423,30 @@ export default class PaymentRepo {
             status: "pending_provider_confirmation",
             included: true,
           }),
+          // A public event waiting for the owner to agree, or in the time to
+          // pay after they did (api#578); its own sweep ends both.
+          {
+            publicAgreements: {
+              some: { status: { in: ["pending", "countered"] } },
+            },
+          },
+          { publicListing: { is: { payBy: { gt: new Date() } } } },
+          // Or after it ended (a no, or no answer): the time to book it as
+          // private or ask again. The agreement sweep cancels it after that,
+          // and tells the citizen; past it, this sweep may too (public events
+          // switched off stops the other one).
+          {
+            publicListing: { is: null },
+            publicAgreements: {
+              some: {
+                status: { in: ["declined", "expired"] },
+                OR: [
+                  { answeredAt: { gt: decideFrom } },
+                  { answeredAt: null, deadlineAt: { gt: decideFrom } },
+                ],
+              },
+            },
+          },
           {
             expiresAt: { gt: new Date() },
             AND: [

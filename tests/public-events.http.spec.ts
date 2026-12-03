@@ -51,6 +51,8 @@ describe("public events (HTTP)", () => {
         name: `Rooftop party ${run}`,
         description: `Come along ${run}`,
         openSpots,
+        // The venue owner agreed (api#578).
+        agreedAt: new Date(),
       },
       update: { openSpots },
     });
@@ -197,6 +199,8 @@ describe("public events (HTTP)", () => {
         city: "Cebu City",
         spotsLeft: 3,
         hostFirstName: "Olga",
+        houseRules: null,
+        isPublic: true,
       });
       const body = JSON.stringify(res.body);
       expect(body).not.toContain("7 Secret Street");

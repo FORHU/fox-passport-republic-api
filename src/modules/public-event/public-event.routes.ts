@@ -12,5 +12,8 @@ router.get("/", authenticate, PublicEventCtrl.list);
 router.get("/:id", authenticate, PublicEventCtrl.get);
 router.post("/:id/join", authenticate, PublicEventCtrl.join);
 router.delete("/:id/join", authenticate, PublicEventCtrl.leave);
+// After the event turned private, someone who joined says whether they still
+// go (api#577). Only for someone who was asked; PublicEventSvc checks it.
+router.post("/:id/answer", authenticate, PublicEventCtrl.answer);
 
 export default router;
