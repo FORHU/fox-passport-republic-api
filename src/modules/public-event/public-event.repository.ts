@@ -17,6 +17,7 @@ const LISTING_SELECT = {
   status: true,
   startAt: true,
   endAt: true,
+  isGuestListLocked: true,
   user: { select: { name: true } },
   publicListing: {
     select: { name: true, description: true, openSpots: true },
@@ -46,10 +47,14 @@ export type PublicEventRow = Prisma.BookingGetPayload<{
   select: typeof LISTING_SELECT;
 }>;
 
-/** Listed: public, paid, not started, event not cancelled. */
+/**
+ * Listed: public, paid, not started, event not cancelled, and the guest list
+ * still open (a list the citizen closed takes nobody new, api#594).
+ */
 const listedWhere = (now: Date): Prisma.BookingWhereInput => ({
   status: { in: LISTED_STATUSES },
   startAt: { gt: now },
+  isGuestListLocked: false,
   event: { eventStatus: { not: EventStatus.cancelled } },
 });
 
