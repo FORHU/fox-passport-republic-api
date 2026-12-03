@@ -1,12 +1,9 @@
 import crypto from "crypto";
 import { AppError, notFound } from "../../utils/errors";
 import { publicEventsOn } from "../../utils/public-events";
-<<<<<<< HEAD
-import BlockRepo from "../block/block.repository";
-=======
 import { bookingLink } from "../../utils/notification-links";
+import BlockRepo from "../block/block.repository";
 import NotificationSvc from "../notifications/user-notification.service";
->>>>>>> origin/staging
 import PublicEventRepo, {
   LISTED_STATUSES,
   type JoinCheckRow,
