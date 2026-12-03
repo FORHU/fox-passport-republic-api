@@ -2311,7 +2311,8 @@ export default class BookingSvc {
       refunds.push(refund);
     }
 
-    const updated = await BookingRepo.cancel(id);
+    // Its venue, gear and service dates open again (api#545).
+    const updated = await BookingRepo.cancelAndFreeDates(id);
     await EventRequestSvc.syncStatusFromBookings(booking.eventId);
     await this.recordForPackage(
       requesterId,
