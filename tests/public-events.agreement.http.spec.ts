@@ -163,6 +163,11 @@ describe("public event agreement (HTTP)", () => {
       where: { id: bookingId },
       data: { status: "pending", expiresAt: null },
     });
+    // A cancelled booking cancels its venue line too.
+    await prisma.eventVenueTransaction.updateMany({
+      where: { bookingId },
+      data: { status: "approved" },
+    });
     await asPackage(false);
   });
 
@@ -429,6 +434,129 @@ describe("public event agreement (HTTP)", () => {
         (await prisma.booking.findUnique({ where: { id: bookingId } }))!.status,
       ).toBe("cancelled");
       expect(await notes(citizen, "PUBLIC_EVENT_PAY_LAPSED")).toHaveLength(1);
+    });
+
+    /** Runs `check` while the booking has a payment left pending for 2 hours. */
+    const withOldPayment = async (check: () => Promise<void>) => {
+      const invoice = await prisma.invoice.create({
+        data: {
+          payerId: citizen.id,
+          subtotalAmount: 100,
+          grossAmount: 100,
+          items: {
+            create: {
+              amount: 100,
+              description: "booking",
+              sourceType: "booking",
+              sourceId: bookingId,
+            },
+          },
+          payments: {
+            create: {
+              amount: 100,
+              method: "card",
+              status: "pending",
+              createdAt: new Date(Date.now() - 2 * HOUR),
+            },
+          },
+        },
+      });
+      try {
+        await check();
+      } finally {
+        await prisma.payment.deleteMany({ where: { invoiceId: invoice.id } });
+        await prisma.invoice.delete({ where: { id: invoice.id } });
+      }
+    };
+    const status = async () =>
+      (await prisma.booking.findUnique({ where: { id: bookingId } }))!.status;
+
+    it("keeps a declined booking for the time to decide, then cancels it", async () => {
+      await visibility(listing);
+      await act(mayor, (await rowOf(mayor))!.id, "decline", { reason: "No" });
+      const [note] = await notes(citizen, "PUBLIC_EVENT_AGREEMENT_DECLINED");
+      expect(note.message).toContain("or ask again, by");
+      const { decideBy } = (await view()).body.data;
+      expect(new Date(decideBy).getTime()).toBeGreaterThan(
+        Date.now() + 23 * HOUR,
+      );
+
+      // The old payment doesn't take the booking away meanwhile.
+      await withOldPayment(async () => {
+        await PaymentSvc.sweepExpiredPayments();
+        expect(await status()).toBe("pending");
+      });
+      // Nor does the agreement sweep, until the time is over.
+      expect(
+        (await PublicAgreementSvc.sweep(new Date(Date.now() + HOUR))).undecided,
+      ).toBe(0);
+      expect(await status()).toBe("pending");
+
+      const summary = await PublicAgreementSvc.sweep(
+        new Date(new Date(decideBy).getTime() + 60_000),
+      );
+      expect(summary.undecided).toBe(1);
+      expect(await status()).toBe("cancelled");
+      expect(await notes(citizen, "PUBLIC_EVENT_DECIDE_LAPSED")).toHaveLength(
+        1,
+      );
+    });
+
+    it("keeps a booking nobody answered for, and asking again starts over", async () => {
+      await visibility(listing);
+      const row = await rowOf(mayor);
+      const past = new Date(row!.deadlineAt.getTime() + 60_000);
+      expect((await PublicAgreementSvc.sweep(past)).expired).toBe(1);
+      expect((await rowOf(mayor))!.answeredAt).toEqual(past);
+      expect((await view()).body.data.status).toBe("expired");
+
+      await withOldPayment(async () => {
+        await PaymentSvc.sweepExpiredPayments();
+        expect(await status()).toBe("pending");
+        // Asking again works: everyone is asked afresh.
+        expect((await visibility(listing)).status).toBe(200);
+      });
+      expect((await rowOf(mayor))!.status).toBe("pending");
+      expect((await view()).body.data).toMatchObject({
+        status: "waiting",
+        decideBy: null,
+      });
+      // Long after the first deadline, the fresh request still waits.
+      expect(
+        (await PublicAgreementSvc.sweep(new Date(past.getTime() + 2 * HOUR)))
+          .undecided,
+      ).toBe(0);
+      expect(await status()).toBe("pending");
+    });
+
+    it("lets the payment sweep take it once the time to decide is over", async () => {
+      await visibility(listing);
+      await act(mayor, (await rowOf(mayor))!.id, "decline");
+      // Ended 25 hours ago, and the agreement sweep never ran (public events
+      // switched off meanwhile): the date isn't held for ever.
+      await prisma.publicEventAgreement.updateMany({
+        where: { bookingId },
+        data: { answeredAt: new Date(Date.now() - 25 * HOUR) },
+      });
+      await withOldPayment(async () => {
+        await PaymentSvc.sweepExpiredPayments();
+        expect(await status()).toBe("cancelled");
+      });
+    });
+
+    it("one no ends a package request for the other party too", async () => {
+      await asPackage(true);
+      await visibility(listing);
+      await act(mayor, (await rowOf(mayor))!.id, "decline");
+      expect(await rowOf(foxer)).toBeNull();
+      const fresh = await rowOf(mayor);
+      // The Event Foxer's deadline passing later says nothing more.
+      await PublicAgreementSvc.sweep(
+        new Date(fresh!.deadlineAt.getTime() + 60_000),
+      );
+      expect(
+        await notes(citizen, "PUBLIC_EVENT_AGREEMENT_EXPIRED"),
+      ).toHaveLength(0);
     });
 
     it("keeps a booking waiting on the owner from lapsing", async () => {

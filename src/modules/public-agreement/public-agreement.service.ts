@@ -10,6 +10,7 @@ import {
 import NotificationSvc from "../notifications/user-notification.service";
 import BookingRepo from "../booking/booking.repository";
 import PublicAgreementRepo, {
+  ENDED_STATUSES,
   OPEN_STATUSES,
   type AgreementBooking,
   type AgreementRow,
@@ -54,7 +55,9 @@ const answered = () =>
  *
  * Each party answers by a deadline (agree, decline with a reason, or propose
  * changed terms the citizen accepts); no answer is a decline. A decline makes
- * the event private, and the booking can still be paid as a private one.
+ * the event private. The citizen then has the time to pay to book it as a
+ * private event or ask again; after that the unpaid booking is cancelled
+ * (nothing was charged), and until then the payment sweep leaves it alone.
  */
 export default class PublicAgreementSvc {
   /**
@@ -184,11 +187,15 @@ export default class PublicAgreementSvc {
       id,
       userId,
       async (tx, booking, row) => {
+        const now = new Date();
         await PublicAgreementRepo.setAnswer(tx, row.id, {
           status: PublicAgreementStatus.declined,
           reason,
-          answeredAt: new Date(),
+          answeredAt: now,
         });
+        // One no ends it: nobody else still has to answer (a package's
+        // other party), or later counts as not answering.
+        await PublicAgreementRepo.dropOpen(booking.id, tx);
         await PublicAgreementRepo.deleteListing(tx, booking.id);
         return { agreed: false, payBy: null };
       },
@@ -196,7 +203,7 @@ export default class PublicAgreementSvc {
     await this.tell(booking.userId, {
       type: "PUBLIC_EVENT_AGREEMENT_DECLINED",
       title: "Your event stays private",
-      message: `${firstName(row.party.name)} declined making ${booking.event.name} public${reason ? `: ${reason}` : "."} Your booking is private, and you can still pay to keep it.`,
+      message: `${firstName(row.party.name)} declined making ${booking.event.name} public${reason ? `: ${reason}` : "."} ${this.whatNow(booking, new Date())}`,
       metadata: { link: bookingLink(booking.id), bookingId: booking.id },
     });
     return { status: PublicAgreementStatus.declined };
@@ -325,7 +332,7 @@ export default class PublicAgreementSvc {
    * lapses.
    */
   static async sweep(now = new Date()) {
-    const summary = { expired: 0, reminded: 0, lapsed: 0 };
+    const summary = { expired: 0, reminded: 0, lapsed: 0, undecided: 0 };
     for (const { id, bookingId } of await PublicAgreementRepo.overdue(now)) {
       try {
         const expired = await PublicAgreementRepo.locked(
@@ -336,6 +343,7 @@ export default class PublicAgreementSvc {
             if (row.deadlineAt >= now) return null;
             await PublicAgreementRepo.setAnswer(tx, id, {
               status: PublicAgreementStatus.expired,
+              answeredAt: now,
             });
             await PublicAgreementRepo.deleteListing(tx, bookingId);
             return { booking, row };
@@ -349,8 +357,8 @@ export default class PublicAgreementSvc {
           title: "Your event stays private",
           message:
             row.status === PublicAgreementStatus.countered
-              ? `The changed terms for ${booking.event.name} weren't accepted in time. Your booking is private, and you can still pay to keep it.`
-              : `${firstName(row.party.name)} didn't answer in time, so ${booking.event.name} stays private. You can still pay to keep your booking.`,
+              ? `The changed terms for ${booking.event.name} weren't accepted in time. ${this.whatNow(booking, now)}`
+              : `${firstName(row.party.name)} didn't answer in time, so ${booking.event.name} stays private. ${this.whatNow(booking, now)}`,
           metadata: { link: bookingLink(booking.id), bookingId: booking.id },
         });
       } catch (e) {
@@ -389,6 +397,24 @@ export default class PublicAgreementSvc {
         });
       } catch (e) {
         console.error("Public event pay lapse failed", booking.id, e);
+      }
+    }
+
+    // A request that ended (no, or no answer) leaves the citizen the time to
+    // pay to book as private or ask again; after that the booking goes.
+    const endedBy = new Date(now.getTime() - publicPayHours() * HOUR);
+    for (const booking of await PublicAgreementRepo.decideOverdue(endedBy)) {
+      try {
+        if (!(await BookingRepo.cancelUnpaid(booking.id))) continue;
+        summary.undecided++;
+        await this.tell(booking.userId, {
+          type: "PUBLIC_EVENT_DECIDE_LAPSED",
+          title: "Your booking was cancelled",
+          message: `You didn't book ${booking.event.name} as a private event or ask again in time, so the booking was cancelled. Nothing was charged.`,
+          metadata: { link: bookingLink(booking.id), bookingId: booking.id },
+        });
+      } catch (e) {
+        console.error("Public event decide lapse failed", booking.id, e);
       }
     }
     return summary;
@@ -453,6 +479,21 @@ export default class PublicAgreementSvc {
     return { agreed: true, payBy };
   }
 
+  /**
+   * What the citizen can do once a request ended at `endedAt`: an unpaid
+   * booking has until [decideBy] to be booked as private or asked again.
+   */
+  private static whatNow(booking: AgreementBooking, endedAt: Date) {
+    if (booking.status !== "pending") {
+      return "Your booking stays, as a private event.";
+    }
+    return `Book it as a private event and pay, or ask again, by ${moment(this.decideBy(endedAt))}, or the booking is cancelled. Nothing has been charged.`;
+  }
+
+  private static decideBy(endedAt: Date) {
+    return new Date(endedAt.getTime() + publicPayHours() * HOUR);
+  }
+
   private static payBy(booking: AgreementBooking, now: Date) {
     return booking.status === "pending"
       ? new Date(now.getTime() + publicPayHours() * HOUR)
@@ -503,10 +544,23 @@ export default class PublicAgreementSvc {
     else if (listing) status = "waiting";
     else if (ended) status = ended.status as "declined" | "expired";
     else status = "none";
+    // Ended and unpaid: until when it can be booked as private or asked
+    // again, from the last answer (or deadline) that ended it.
+    const endedAt =
+      status === "declined" || status === "expired"
+        ? rows
+            .filter((a) => ENDED_STATUSES.includes(a.status))
+            .map((a) => (a.answeredAt ?? a.deadlineAt).getTime())
+            .reduce((a, b) => Math.max(a, b), 0)
+        : 0;
     return {
       status,
       agreedAt: listing?.agreedAt ?? null,
       payBy: listing?.payBy ?? null,
+      decideBy:
+        endedAt && booking.status === "pending"
+          ? this.decideBy(new Date(endedAt))
+          : null,
       parties: rows.map((a) => ({
         id: a.id,
         role: a.role,

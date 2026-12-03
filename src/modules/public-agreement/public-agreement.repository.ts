@@ -14,6 +14,12 @@ export const OPEN_STATUSES: PublicAgreementStatus[] = [
   PublicAgreementStatus.countered,
 ];
 
+/** A request that ended without a public event: said no, or no answer. */
+export const ENDED_STATUSES: PublicAgreementStatus[] = [
+  PublicAgreementStatus.declined,
+  PublicAgreementStatus.expired,
+];
+
 const AGREEMENT_SELECT = {
   id: true,
   bookingId: true,
@@ -165,11 +171,43 @@ export default class PublicAgreementRepo {
   }
 
   /** The event went private while waiting: nobody has to answer any more. */
-  static async dropOpen(bookingId: string) {
-    const { count } = await prisma.publicEventAgreement.deleteMany({
+  static async dropOpen(
+    bookingId: string,
+    client: AppTransactionClient = prisma,
+  ) {
+    const { count } = await client.publicEventAgreement.deleteMany({
       where: { bookingId, status: { in: OPEN_STATUSES } },
     });
     return count;
+  }
+
+  /**
+   * Unpaid bookings whose request ended (said no, or no answer) at or before
+   * `endedBy`, with nothing asked since: the time to book as private or ask
+   * again is over.
+   */
+  static async decideOverdue(endedBy: Date) {
+    return prisma.booking.findMany({
+      where: {
+        status: BookingStatus.pending,
+        publicListing: { is: null },
+        publicAgreements: {
+          some: { status: { in: ENDED_STATUSES } },
+          none: {
+            OR: [
+              { status: { in: OPEN_STATUSES } },
+              { status: { in: ENDED_STATUSES }, answeredAt: { gt: endedBy } },
+              {
+                status: { in: ENDED_STATUSES },
+                answeredAt: null,
+                deadlineAt: { gt: endedBy },
+              },
+            ],
+          },
+        },
+      },
+      select: { id: true, userId: true, event: { select: { name: true } } },
+    });
   }
 
   /**
