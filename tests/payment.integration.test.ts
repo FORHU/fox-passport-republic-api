@@ -198,7 +198,7 @@ describe("Central Payment & Checkout Integration Tests", () => {
   });
 
   describe("Event Checkout Consolidation", () => {
-    it("should consolidate transactions and apply a voucher", async () => {
+    it("consolidates the booking's lines, and refuses a voucher on Pay Now", async () => {
       // Mock Event and Transactions
       const mockEvent = await prisma.event.create({
         data: {
@@ -209,7 +209,9 @@ describe("Central Payment & Checkout Integration Tests", () => {
           endAt: new Date(),
           description: "Test",
           guestCount: 50,
-          totalAmount: 15000,
+          // The 5,000 venue line plus the 5% platform fee: what the booking
+          // owes and Pay Now bills (api#562).
+          totalAmount: 5250,
           eventCategory: "corporate",
         },
       });
@@ -224,7 +226,7 @@ describe("Central Payment & Checkout Integration Tests", () => {
           eventId: mockEvent.id,
           userId: testUser.id,
           guestCount: 50,
-          totalAmount: 15000,
+          totalAmount: 5250,
           status: "pending",
           startAt: mockEvent.startAt,
           endAt: mockEvent.endAt,
@@ -260,6 +262,7 @@ describe("Central Payment & Checkout Integration Tests", () => {
       await prisma.eventVenueTransaction.create({
         data: {
           eventId: mockEvent.id,
+          bookingId: mockBooking.id,
           venueId: venue.id,
           providerId: provider.id,
           status: "pending",
@@ -274,16 +277,27 @@ describe("Central Payment & Checkout Integration Tests", () => {
         data: { code: "FLAT500", promotionId: promo.id },
       });
 
+      // A voucher would bill less than the booking owes, so the booking
+      // could never be settled: Pay Now refuses it on every Event (api#562).
+      // A voucher is applied when booking, in the booking's total.
+      await expect(
+        EventCheckoutSvc.createEventCheckout(mockEvent.id, testUser.id, [
+          voucher.code,
+        ]),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "VOUCHERS_NOT_OFFERED_ON_EVENTS",
+      });
+
       const result = await EventCheckoutSvc.createEventCheckout(
         mockEvent.id,
         testUser.id,
-        [voucher.code],
       );
 
       expect(result.url).toBe("http://checkout.url");
       expect(result.invoice.subtotalAmount.toNumber()).toBe(5000);
-      expect(result.invoice.discountAmount.toNumber()).toBe(500);
-      expect(result.invoice.grossAmount.toNumber()).toBe(4725); // 4500 discounted subtotal + 5% platform fee (225)
+      expect(result.invoice.discountAmount.toNumber()).toBe(0);
+      expect(result.invoice.grossAmount.toNumber()).toBe(5250); // 5000 + 5% platform fee (250)
     });
   });
 

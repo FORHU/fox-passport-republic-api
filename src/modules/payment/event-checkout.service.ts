@@ -22,12 +22,27 @@ import AvailabilitySvc from "../availability/availability.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
 import {
+  BookingStatus,
   InvoiceSourceType,
   PayoutSourceType,
   Prisma,
   RefundStatus,
   TransactionStatus,
 } from "@prisma/client";
+import PayableRepo from "./payable.repository";
+import PaymentAttemptSvc, { alreadyPaid } from "./payment-attempt.service";
+
+/**
+ * Partly paid, or billed differently from the booking's total: this panel
+ * bills whole lines, so the rest is paid the normal way, which charges
+ * exactly what's left (api#562).
+ */
+const payRemainingFromBooking = () =>
+  new AppError(
+    "Pay the rest of this booking from the booking itself.",
+    409,
+    "PAY_REMAINING_FROM_BOOKING",
+  );
 
 const REUSABLE_STATUSES = ["pending", "processing"] as const;
 // Both are payable: `pending` is a pre-attached item, which never required
@@ -101,9 +116,11 @@ const PAYOUT_SOURCE_TYPE = {
 } as const;
 
 /**
- * Vouchers aren't offered on Events priced with the per-line breakdown yet
- * (#264 Q7, D11): a discount would have to say which of the commission, fee
- * and Foxer price it comes out of.
+ * Vouchers aren't offered on Pay Now. On Events priced with the per-line
+ * breakdown (#264 Q7, D11) a discount would have to say which of the
+ * commission, fee and Foxer price it comes out of. On older Events it would
+ * bill less than the booking owes, so the booking could never be settled
+ * (api#562). A voucher is applied when booking, in the booking's total.
  */
 function vouchersNotOffered() {
   return new AppError(
@@ -488,7 +505,7 @@ export default class EventCheckoutSvc {
 
         const { event, items, pricingItems, charges } =
           await this.getPayableItems(eventId, tx);
-        if (charges && voucherCodes.length > 0) {
+        if (voucherCodes.length > 0) {
           throw vouchersNotOffered();
         }
 
@@ -528,6 +545,66 @@ export default class EventCheckoutSvc {
           );
         }
         await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${booking.id} FOR UPDATE`;
+
+        // One outstanding balance, whichever way it is paid (api#562): the
+        // same lock as the normal booking payment, and the same ledger.
+        await PayableRepo.lockForPayment(booking.id, tx);
+        const bookingRow = await tx.booking.findUniqueOrThrow({
+          where: { id: booking.id },
+          select: { status: true, totalAmount: true },
+        });
+        // Paid, cancelled or completed: the same answer the normal payment gives.
+        if (bookingRow.status !== BookingStatus.pending) {
+          throw new AppError(
+            "This booking can't be paid now.",
+            409,
+            "NOT_PAYABLE",
+          );
+        }
+        const paid = await PayableRepo.paidForBooking(
+          booking.id,
+          undefined,
+          tx,
+        );
+        const total = bookingRow.totalAmount.toNumber();
+        if (toStripeCents(total - paid) <= 0) throw alreadyPaid();
+        // This panel bills whole lines (payouts are allocated per line), so
+        // it can't take just the rest: the normal booking payment can.
+        if (toStripeCents(paid) > 0) throw payRemainingFromBooking();
+        /**
+         * Last, once every other check has passed, so a refused Pay Now never
+         * cancels anything at Stripe (a cancel can't be rolled back): the
+         * invoice must bill exactly what the booking owes, then any other
+         * attempt still under way is checked at Stripe.
+         *
+         * The invoice's total can differ
+         * on an older Event: its booking priced the fee as a venue booking,
+         * this panel prices it as an event, and a fee rule or promotion for
+         * one but not the other changes the figure. The booker pays from the
+         * booking instead, which charges its own total; a person is told, so
+         * an inconsistent fee rule doesn't go unnoticed.
+         */
+        const readyToCharge = async (invoice: {
+          id: string;
+          grossAmount: Prisma.Decimal;
+        }) => {
+          const billed = invoice.grossAmount.toNumber();
+          if (toStripeCents(billed) !== toStripeCents(total)) {
+            console.error(
+              "[PAYMENT-ATTENTION] Pay Now bills a different total than the booking",
+              JSON.stringify({
+                bookingId: booking.id,
+                eventId,
+                invoiceId: invoice.id,
+                billed,
+                bookingTotal: total,
+                perLinePricing: charges != null,
+              }),
+            );
+            throw payRemainingFromBooking();
+          }
+          await PaymentAttemptSvc.resolveOpenAttempts(booking.id, tx);
+        };
 
         // Re-validate availability for every payable item under the same
         // lock used everywhere else — closes the exact race the approved
@@ -569,6 +646,7 @@ export default class EventCheckoutSvc {
           if (
             (REUSABLE_STATUSES as readonly string[]).includes(existing.status)
           ) {
+            await readyToCharge(existing);
             const reusedCheckout = await CheckoutSvc.createPendingCheckout(
               tx,
               existing.id,
@@ -591,6 +669,7 @@ export default class EventCheckoutSvc {
             },
             tx,
           );
+          await readyToCharge(newInvoice);
           const newCheckout = await CheckoutSvc.createPendingCheckout(
             tx,
             newInvoice.id,
@@ -634,6 +713,7 @@ export default class EventCheckoutSvc {
           },
           tx,
         );
+        await readyToCharge(newInvoice);
 
         // DB-only half of checkout creation — no Stripe call yet.
         const newCheckout = await CheckoutSvc.createPendingCheckout(
@@ -682,10 +762,13 @@ export default class EventCheckoutSvc {
       throw new AppError("No payable transactions found for this event.", 400);
     }
 
+    // Refused by `createEventCheckout` too, so the preview never shows a
+    // discount Pay Now won't charge.
+    if (voucherCodes.length > 0) throw vouchersNotOffered();
+
     // An Event with the per-line breakdown (#264 T12.1): every line and the
     // total, exactly as `createEventCheckout` will charge them.
     if (charges) {
-      if (voucherCodes.length > 0) throw vouchersNotOffered();
       return {
         eventId,
         currency: "PHP",

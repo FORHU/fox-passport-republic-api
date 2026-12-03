@@ -42,6 +42,7 @@ import { toStripeCents, formatCurrency } from "../../utils/pricing";
 import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
+import { tellGuestsCancelled } from "./booking-guest-notice";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import { prisma } from "../../utils/prisma";
 import AvailabilitySvc from "../availability/availability.service";
@@ -101,6 +102,14 @@ const AVAILABILITY_TTL = 300;
  * bump is ever missed, not the mechanism keeping them right.
  */
 const BOOKING_TTL = 30;
+
+/**
+ * When the door may check a booking's guests in: from 12 hours before it
+ * starts (early arrivals, and a wide margin for time zones) to 12 hours after
+ * it ends (late check-ins at a long night).
+ */
+const GUEST_DOOR_OPENS_BEFORE_MS = 12 * 3_600_000;
+const GUEST_DOOR_CLOSES_AFTER_MS = 12 * 3_600_000;
 
 /**
  * A booking is on three screens at once: the guest's, the host's, and the admin
@@ -2328,7 +2337,8 @@ export default class BookingSvc {
       refunds.push(refund);
     }
 
-    const updated = await BookingRepo.cancel(id);
+    // Its venue, gear and service dates open again (api#545).
+    const updated = await BookingRepo.cancelAndFreeDates(id);
     await EventRequestSvc.syncStatusFromBookings(booking.eventId);
     await this.recordForPackage(
       requesterId,
@@ -2392,10 +2402,11 @@ export default class BookingSvc {
 
   /**
    * In-app notifications mirroring the booking-cancelled email: the guest who
-   * booked, and the host or organizer.
+   * booked, and the host or organizer. Everyone on its guest list is told too.
    */
   private static notifyBookingCancelled(
     booking: {
+      startAt?: Date | null;
       user?: { id: string } | null;
       event?: {
         host?: { id: string } | null;
@@ -2407,6 +2418,8 @@ export default class BookingSvc {
   ) {
     const guestId = booking?.user?.id;
     const hostId = booking?.event?.host?.id ?? booking?.event?.organizerId;
+
+    void tellGuestsCancelled(bookingId, eventName, booking?.startAt);
 
     if (guestId) {
       NotificationService.create({
@@ -2558,6 +2571,13 @@ export default class BookingSvc {
       // Ensure returned payment includes latest booking data
       payment = await PaymentSvc.getPaymentById(payment.id);
     }
+
+    // Paid, so no longer a payment under way; then confirm the booking and
+    // approve its lines, from whichever branch recorded the payment (the
+    // fresh-payment branch confirmed nothing before). Idempotent with the
+    // webhook's own settlement (api#562).
+    await PaymentSvc.paymentIntentPaid(bookingId, input.transactionId);
+    await PaymentSvc.settleBooking(bookingId);
 
     // No bump here: every write above went through `PaymentRepo` or
     // `BookingRepo`, both of which retire the cache before they return. That
@@ -2716,11 +2736,35 @@ export default class BookingSvc {
       );
     }
 
+    // A guest gets in only on a paid booking, as the booking's own code does,
+    // and only around the event: a cancelled booking's code, or an old one on
+    // another day, is refused.
+    const { booking } = attendee;
+    if (booking.status === "cancelled") {
+      throw new BookingError("This booking was cancelled.", 409);
+    }
+    if (booking.status === "pending" || booking.status === "disputed") {
+      throw new BookingError("This booking isn't confirmed or paid.", 409);
+    }
+    const now = Date.now();
+    if (now < booking.startAt.getTime() - GUEST_DOOR_OPENS_BEFORE_MS) {
+      throw new BookingError(
+        "It's too early to check guests in for this event.",
+        409,
+      );
+    }
+    if (now > booking.endAt.getTime() + GUEST_DOOR_CLOSES_AFTER_MS) {
+      throw new BookingError("This event is over.", 409);
+    }
+
     if (attendee.checkedIn) {
       throw new BookingError("Attendee already checked in", 409);
     }
 
     const updated = await BookingRepo.markAttendeeCheckedIn(attendee.id);
+    if (!updated) {
+      throw new BookingError("Attendee already checked in", 409);
+    }
 
     // The host's door list and the guest's own booking both show this. No admin
     // emit: the admin Bookings tab lists bookings, not attendees.

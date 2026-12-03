@@ -127,6 +127,9 @@ const ALLOW_LIST = new Set([
   "public-event.routes.ts GET /:id",
   "public-event.routes.ts POST /:id/join",
   "public-event.routes.ts DELETE /:id/join",
+  // Someone who joined answers whether they still go once the event turned
+  // private (api#577); PublicEventSvc acts only on their own place.
+  "public-event.routes.ts POST /:id/answer",
 
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",

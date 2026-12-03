@@ -26,6 +26,7 @@ const db = vi.hoisted(() => ({
   startInbox: vi.fn(),
   sendMessage: vi.fn(),
   announce: vi.fn(),
+  tellGuests: vi.fn(),
 }));
 
 vi.mock("../src/utils/prisma", () => {
@@ -75,6 +76,9 @@ vi.mock("../src/modules/event-template/template-partners", () => ({
 }));
 vi.mock("../src/modules/notifications/user-notification.service", () => ({
   default: { create: db.notify },
+}));
+vi.mock("../src/modules/booking/booking-guest-notice", () => ({
+  tellGuestsNewDate: db.tellGuests,
 }));
 vi.mock("../src/modules/conversations/conversation.service", () => ({
   default: {
@@ -493,6 +497,12 @@ describe("EventRescheduleSvc.accept", () => {
     expect(sent["prov-dj"].type).toBe("EVENT_RESCHEDULE_REQUEST");
     expect(sent.mayor1.metadata.link).toBe("/foxer/marketplace-requests");
     expect(db.announce).toHaveBeenCalledWith("citizen1", "bookings");
+    // And everyone on the guest list, with the booking's new start (api#588).
+    expect(db.tellGuests).toHaveBeenCalledWith(
+      "b1",
+      "Garden wedding",
+      NEW_START,
+    );
   });
 
   it("applies once when two answers race", async () => {

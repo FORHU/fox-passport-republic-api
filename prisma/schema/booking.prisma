@@ -11,6 +11,10 @@ model Booking {
   // This booking's share of the 3% processing fee that pays Stripe.
   processingFee         Decimal                   @default(0) @db.Decimal(12, 2)
   stripePaymentId       String?                   @unique
+  // The PaymentIntent last made to pay this booking (api#562), paid or not,
+  // so another way of paying can ask Stripe whether it is still under way.
+  // Not the paid one: that is stripePaymentId.
+  openPaymentIntentId   String?
   status                BookingStatus             @default(pending)
   startAt               DateTime
   endAt                 DateTime
@@ -76,6 +80,10 @@ model BookingAttendee {
   checkedIn          Boolean      @default(false)
   // Set when the citizen joined from the public list (api#566).
   joinedAt           DateTime?
+  // Asked whether they still go after the event turned private (api#577),
+  // and their answer: true = still going, null = no answer (keeps the place).
+  askedToStayAt      DateTime?
+  staysAfterPrivate  Boolean?
   createdAt          DateTime     @default(now())
   updatedAt          DateTime     @updatedAt
   booking            Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
