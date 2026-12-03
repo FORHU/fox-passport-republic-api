@@ -63,7 +63,8 @@ export default class BookingVisibilitySvc {
     await PublicAgreementSvc.onListingSaved(bookingId, before, listing);
     // Turned private: the people who joined are asked whether they still go
     // (api#577). It never fails this change.
-    if (!listing && before !== null) await PublicEventSvc.turnedPrivate(bookingId);
+    if (!listing && before !== null)
+      await PublicEventSvc.turnedPrivate(bookingId);
     return this.toResponse(saved);
   }
 
