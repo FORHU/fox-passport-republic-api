@@ -521,16 +521,34 @@ export default class BookingRepo {
     );
   }
 
+  /**
+   * Takes a guest off the list. Someone who joined a public event gives their
+   * spot back to the listing, as leaving does (api#590), so the open spots
+   * and the guest list still add up to the booked guests.
+   */
   static async removeAttendee(attendeeId: string) {
     return this.retiring(
-      prisma.bookingAttendee.delete({ where: { id: attendeeId } }),
+      prisma.$transaction(async (tx) => {
+        const row = await tx.bookingAttendee.delete({
+          where: { id: attendeeId },
+        });
+        if (row.joinedAt) {
+          await tx.bookingPublicListing.updateMany({
+            where: { bookingId: row.bookingId },
+            data: { openSpots: { increment: 1 } },
+          });
+        }
+        return row;
+      }),
     );
   }
 
   static async findAttendeeById(id: string) {
     return prisma.bookingAttendee.findUnique({
       where: { id },
-      include: { booking: true },
+      include: {
+        booking: { include: { event: { select: { name: true } } } },
+      },
     });
   }
 
