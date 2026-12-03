@@ -211,12 +211,15 @@ export default class PublicEventSvc {
     if (booking.startAt <= new Date()) throw closed();
   }
 
-  /** Paid, not started and not cancelled: what the list shows. */
+  /**
+   * Paid, not started, not cancelled, guest list open: what the list shows.
+   */
   private static isListed(row: PublicEventRow) {
     return (
       LISTED_STATUSES.includes(row.status) &&
       row.startAt > new Date() &&
-      row.event.eventStatus !== "cancelled"
+      row.event.eventStatus !== "cancelled" &&
+      !row.isGuestListLocked
     );
   }
 
@@ -224,6 +227,13 @@ export default class PublicEventSvc {
   private static assertOpen(booking: JoinCheckRow) {
     // Listed only once the owner agreed (api#578).
     if (!booking.publicListing?.agreedAt) throw notFound("Event");
+    if (booking.isGuestListLocked) {
+      throw new AppError(
+        "The host closed this event's guest list.",
+        409,
+        "GUEST_LIST_CLOSED",
+      );
+    }
     if (!this.isListed(booking)) throw closed();
   }
 

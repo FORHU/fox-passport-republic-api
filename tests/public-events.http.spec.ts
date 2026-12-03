@@ -148,7 +148,12 @@ describe("public events (HTTP)", () => {
     await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
     await prisma.booking.update({
       where: { id: bookingId },
-      data: { status: "confirmed", startAt, guestCount: 5 },
+      data: {
+        status: "confirmed",
+        startAt,
+        guestCount: 5,
+        isGuestListLocked: false,
+      },
     });
     await prisma.event.update({
       where: { id: eventId },
@@ -553,6 +558,39 @@ describe("public events (HTTP)", () => {
       const res = await detail(joiner);
       expect(res.status).toBe(200);
       expect(res.body.data.ticketCode).toBeTruthy();
+    });
+  });
+
+  describe("a closed guest list (api#594)", () => {
+    const lock = (isGuestListLocked: boolean) =>
+      prisma.booking.update({
+        where: { id: bookingId },
+        data: { isGuestListLocked },
+      });
+    const ids = async (u: Person) =>
+      (await list(u)).body.data.map((e: { id: string }) => e.id);
+
+    it("takes nobody new, until the citizen opens it again", async () => {
+      await lock(true);
+      expect(await ids(second)).not.toContain(bookingId);
+      expect((await detail(second)).status).toBe(404);
+      const res = await join(second);
+      expect(res.status).toBe(409);
+      expect(res.body.message).toBe("The host closed this event's guest list.");
+      expect((await listing())!.openSpots).toBe(3);
+
+      await lock(false);
+      expect(await ids(second)).toContain(bookingId);
+      expect((await join(second)).status).toBe(201);
+    });
+
+    it("keeps someone who joined before it closed, who can still leave", async () => {
+      expect((await join(joiner)).status).toBe(201);
+      await lock(true);
+      const mine = await detail(joiner);
+      expect(mine.status).toBe(200);
+      expect(mine.body.data.joined).toBe(true);
+      expect((await leave(joiner)).status).toBe(200);
     });
   });
 });
