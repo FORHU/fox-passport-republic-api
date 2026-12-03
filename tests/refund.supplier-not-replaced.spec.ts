@@ -49,6 +49,7 @@ vi.mock("../src/modules/booking/booking.repository", () => ({
     createRefund: m.createRefund,
     markPaymentCancelled: vi.fn(),
     cancel: m.cancel,
+    cancelAndFreeDates: m.cancel,
   },
 }));
 vi.mock("../src/modules/event-request/event-request.service", () => ({
