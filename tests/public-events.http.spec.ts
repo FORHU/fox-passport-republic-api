@@ -508,4 +508,47 @@ describe("public events (HTTP)", () => {
       expect(await listing()).toBeNull();
     });
   });
+
+  describe("blocked people (api#592)", () => {
+    const block = (blocker: Person, blocked: Person) =>
+      prisma.block.create({
+        data: { blockerId: blocker.id, blockedId: blocked.id },
+      });
+    const ids = async (u: Person) =>
+      (await list(u)).body.data.map((e: { id: string }) => e.id);
+
+    beforeEach(() =>
+      prisma.block.deleteMany({
+        where: { blockerId: { in: [owner.id, joiner.id] } },
+      }),
+    );
+    afterAll(() =>
+      prisma.block.deleteMany({
+        where: { blockerId: { in: [owner.id, joiner.id] } },
+      }),
+    );
+
+    it("hide the event from someone the citizen blocked", async () => {
+      await block(owner, joiner);
+      expect(await ids(joiner)).not.toContain(bookingId);
+      expect(await ids(second)).toContain(bookingId);
+      expect((await detail(joiner)).status).toBe(404);
+      expect((await join(joiner)).status).toBe(404);
+      expect((await listing())!.openSpots).toBe(3);
+    });
+
+    it("work the other way too", async () => {
+      await block(joiner, owner);
+      expect(await ids(joiner)).not.toContain(bookingId);
+      expect((await join(joiner)).status).toBe(404);
+    });
+
+    it("leave someone who joined before the block their ticket", async () => {
+      expect((await join(joiner)).status).toBe(201);
+      await block(owner, joiner);
+      const res = await detail(joiner);
+      expect(res.status).toBe(200);
+      expect(res.body.data.ticketCode).toBeTruthy();
+    });
+  });
 });

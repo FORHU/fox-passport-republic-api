@@ -17,6 +17,7 @@ export default class PublicEventCtrl {
       const { items, page, limit, total } = await PublicEventSvc.list(
         value.page,
         value.limit,
+        req.user!.userId,
       );
       return res.status(200).json({
         success: true,
