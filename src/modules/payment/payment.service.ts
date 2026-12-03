@@ -266,6 +266,11 @@ export default class PaymentSvc {
    * (Stripe idempotency key). An intent that key returns already cancelled
    * (the event checkout cancelled it, api#562) can't be paid, so a new one
    * is made under a key that names it.
+   *
+   * Stripe answers a repeated key by replaying its first response, so the
+   * status in it is the one the intent had when it was made, not now: a
+   * replay is read again before its status is trusted. Found in the app
+   * test of api#587: Pay after Pay Now handed back the cancelled intent.
    */
   private static async makeIntent(
     data: { bookingId: string; description?: string },
@@ -289,10 +294,18 @@ export default class PaymentSvc {
       .update(JSON.stringify(params))
       .digest("hex")
       .slice(0, 32)}`;
-    let intent = await stripe.paymentIntents.create(params, { idempotencyKey });
+    const create = async (key: string) => {
+      const made = await stripe.paymentIntents.create(params, {
+        idempotencyKey: key,
+      });
+      const replayed =
+        made.lastResponse?.headers?.["idempotent-replayed"] === "true";
+      return replayed ? stripe.paymentIntents.retrieve(made.id) : made;
+    };
+    let intent = await create(idempotencyKey);
     for (let i = 0; i < 3 && intent.status === "canceled"; i++) {
       idempotencyKey = `${idempotencyKey}:after:${intent.id}`;
-      intent = await stripe.paymentIntents.create(params, { idempotencyKey });
+      intent = await create(idempotencyKey);
     }
     return intent;
   }
