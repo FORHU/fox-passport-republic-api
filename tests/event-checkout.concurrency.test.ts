@@ -9,11 +9,25 @@ const sessionsCreateMock = vi.fn().mockImplementation(async () => ({
   id: `cs_test_${Math.random().toString(36).slice(2)}`,
   url: "http://checkout.url",
 }));
+// A second checkout asks Stripe about the first one's session and expires it
+// while it is still open, so only one can ever be paid (api#562).
+const sessionsRetrieveMock = vi
+  .fn()
+  .mockImplementation(async (id: string) => ({ id, status: "open" }));
+const sessionsExpireMock = vi
+  .fn()
+  .mockImplementation(async (id: string) => ({ id, status: "expired" }));
 
 vi.mock("stripe", () => {
   return {
     default: class {
-      checkout = { sessions: { create: sessionsCreateMock } };
+      checkout = {
+        sessions: {
+          create: sessionsCreateMock,
+          retrieve: sessionsRetrieveMock,
+          expire: sessionsExpireMock,
+        },
+      };
       paymentIntents = { retrieve: vi.fn() };
       refunds = { create: vi.fn() };
       webhooks = { constructEvent: vi.fn() };
@@ -111,7 +125,9 @@ describe("Event checkout — concurrency, duplicate-checkout, availability reval
         startAt: opts.start,
         endAt: opts.end,
         guestCount: 10,
-        totalAmount: 1000,
+        // The 1,000 gear line plus the 5% platform fee, as an Event priced
+        // before per-line breakdowns records it: what Pay Now bills (api#562).
+        totalAmount: 1050,
       },
     });
     eventIds.push(event.id);
@@ -121,7 +137,7 @@ describe("Event checkout — concurrency, duplicate-checkout, availability reval
         eventId: event.id,
         userId: payerId,
         guestCount: 10,
-        totalAmount: 1000,
+        totalAmount: 1050,
         status: "pending",
         startAt: opts.start,
         endAt: opts.end,

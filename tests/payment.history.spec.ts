@@ -30,6 +30,8 @@ vi.mock("../src/modules/payment/payment.repository", () => ({
 }));
 
 const bookingRepo = vi.hoisted(() => ({
+  // No booking to settle (api#562): this spec is only about the History.
+  findPaymentContext: vi.fn(async () => null),
   markConfirmed: vi.fn(),
   setStripePaymentId: vi.fn(),
 }));

@@ -21,6 +21,15 @@ vi.mock("stripe", () => {
             id: `cs_http_test_${++sessionCounter}`,
             url: "http://checkout.url",
           })),
+          // A second checkout asks Stripe about the first one's session and
+          // expires it while it is still open (api#562).
+          retrieve: vi
+            .fn()
+            .mockImplementation(async (id: string) => ({ id, status: "open" })),
+          expire: vi.fn().mockImplementation(async (id: string) => ({
+            id,
+            status: "expired",
+          })),
         },
       };
     },
@@ -113,6 +122,9 @@ describe("Central Payment checkout — HTTP layer", () => {
   });
 
   async function makeEventWithVenueTx(agreedPrice = 5000) {
+    // The venue line plus the 5% platform fee, on the booking: what the
+    // booking owes and Pay Now bills (api#562).
+    const total = agreedPrice * 1.05;
     const venue = await prisma.venue.create({
       data: {
         name: "HTTP Test Venue",
@@ -137,31 +149,32 @@ describe("Central Payment checkout — HTTP layer", () => {
         endAt: new Date(),
         description: "Test",
         guestCount: 10,
-        totalAmount: agreedPrice,
+        totalAmount: total,
         eventCategory: "corporate",
-      },
-    });
-    await prisma.eventVenueTransaction.create({
-      data: {
-        eventId: event.id,
-        venueId: venue.id,
-        providerId: provider.id,
-        status: "pending",
-        agreedPrice,
       },
     });
     // Checkout now locks and revalidates the event's booking as part of its
     // atomic transaction (Phase B) — a real event created via the actual
     // booking flow always has exactly one, so this fixture needs one too.
-    await prisma.booking.create({
+    const booking = await prisma.booking.create({
       data: {
         eventId: event.id,
         userId: client.id,
         guestCount: 10,
-        totalAmount: agreedPrice,
+        totalAmount: total,
         status: "pending",
         startAt: event.startAt,
         endAt: event.endAt,
+      },
+    });
+    await prisma.eventVenueTransaction.create({
+      data: {
+        eventId: event.id,
+        bookingId: booking.id,
+        venueId: venue.id,
+        providerId: provider.id,
+        status: "pending",
+        agreedPrice,
       },
     });
     createdEventIds.push(event.id);

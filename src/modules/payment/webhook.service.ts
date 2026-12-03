@@ -1,6 +1,8 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import PaymentPayoutSvc from "./payout.service";
+import PaymentSvc from "./payment.service";
+import PayableRepo from "./payable.repository";
 import { SqsService } from "../../infrastructure/queue/sqs.service";
 
 export default class WebhookSvc {
@@ -161,6 +163,13 @@ export default class WebhookSvc {
       // (Later: Emit a domain event or call business modules to transition their state based on Invoice paid)
       return checkout.invoiceId;
     });
+
+    // An event checkout pays a booking's lines: confirm the booking and
+    // approve them, as every other way of paying does (api#562).
+    // Partnership and sponsorship invoices bill no booking. Before payouts,
+    // so a failure here is retried with the delivery like everything else.
+    const bookingId = await PayableRepo.bookingIdForInvoice(invoiceId);
+    if (bookingId) await PaymentSvc.settleBooking(bookingId);
 
     // Outside the transaction above — allocatePayouts opens (and fires
     // Stripe transfers outside) its own transaction, and re-reads the
