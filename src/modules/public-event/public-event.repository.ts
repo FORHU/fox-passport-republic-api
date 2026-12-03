@@ -69,10 +69,16 @@ export type JoinCheckRow = PublicEventRow & {
 
 export default class PublicEventRepo {
   /** Public events with a spot left, soonest first. */
-  static async list(now: Date, skip: number, take: number) {
+  static async list(
+    now: Date,
+    skip: number,
+    take: number,
+    hiddenHostIds: string[] = [],
+  ) {
     const where: Prisma.BookingWhereInput = {
       ...listedWhere(now),
       publicListing: { openSpots: { gt: 0 }, agreedAt: { not: null } },
+      ...(hiddenHostIds.length ? { userId: { notIn: hiddenHostIds } } : {}),
     };
     const [rows, total] = await prisma.$transaction([
       prisma.booking.findMany({

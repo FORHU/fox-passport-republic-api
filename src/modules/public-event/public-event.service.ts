@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { AppError, notFound } from "../../utils/errors";
 import { publicEventsOn } from "../../utils/public-events";
 import { bookingLink } from "../../utils/notification-links";
+import BlockRepo from "../block/block.repository";
 import NotificationSvc from "../notifications/user-notification.service";
 import PublicEventRepo, {
   LISTED_STATUSES,
@@ -30,9 +31,13 @@ const closed = () =>
  *
  * Off unless `PUBLIC_EVENTS=true`: the list is empty and nothing can be read
  * or joined.
+ *
+ * A citizen and the host who blocked each other, either way, don't see each
+ * other's events (api#592): not listed, not found, and not joinable, without
+ * saying why.
  */
 export default class PublicEventSvc {
-  static async list(page: number, limit: number) {
+  static async list(page: number, limit: number, userId: string) {
     const take = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
     const current = Math.max(1, page);
     if (!publicEventsOn()) {
@@ -42,6 +47,7 @@ export default class PublicEventSvc {
       new Date(),
       (current - 1) * take,
       take,
+      await BlockRepo.getBlockedEitherWayIds(userId),
     );
     return {
       items: rows.map((row) => this.toListing(row)),
@@ -63,12 +69,19 @@ export default class PublicEventSvc {
     if (!joined && (!row.publicListing?.agreedAt || !this.isListed(row))) {
       throw notFound("Event");
     }
+    // Someone who joined before a block still sees their ticket.
+    if (!joined && (await BlockRepo.isBlockedEitherWay(userId, row.userId))) {
+      throw notFound("Event");
+    }
     return this.toDetail(row, joined);
   }
 
   static async join(bookingId: string, userId: string) {
     const found = await this.findBooking(bookingId);
     if (!found.publicListing) throw notFound("Event");
+    if (await BlockRepo.isBlockedEitherWay(userId, found.userId)) {
+      throw notFound("Event");
+    }
     const user = await PublicEventRepo.findUser(userId);
     if (!user) throw notFound("User");
     const [firstName, ...rest] = (user.name ?? "").trim().split(/\s+/);
