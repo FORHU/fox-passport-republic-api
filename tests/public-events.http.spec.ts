@@ -200,6 +200,7 @@ describe("public events (HTTP)", () => {
         spotsLeft: 3,
         hostFirstName: "Olga",
         houseRules: null,
+        isPublic: true,
       });
       const body = JSON.stringify(res.body);
       expect(body).not.toContain("7 Secret Street");

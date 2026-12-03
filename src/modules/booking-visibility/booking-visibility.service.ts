@@ -7,6 +7,7 @@ import BookingVisibilityRepo, {
 import PublicAgreementSvc, {
   type ListingTerms,
 } from "../public-agreement/public-agreement.service";
+import PublicEventSvc from "../public-event/public-event.service";
 
 const OPEN_STATUSES: BookingStatus[] = [
   BookingStatus.pending,
@@ -60,6 +61,9 @@ export default class BookingVisibilitySvc {
     // A new or changed public listing waits for the venue owner (and the
     // Event Foxer of a package) to agree (api#578).
     await PublicAgreementSvc.onListingSaved(bookingId, before, listing);
+    // Turned private: the people who joined are asked whether they still go
+    // (api#577). It never fails this change.
+    if (!listing && before !== null) await PublicEventSvc.turnedPrivate(bookingId);
     return this.toResponse(saved);
   }
 

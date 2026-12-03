@@ -1,6 +1,7 @@
 import { BookingStatus, EventStatus, Prisma } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { notFound } from "../../utils/errors";
+import { bookingCache } from "../../utils/cache-namespaces";
 
 /** Paid bookings whose event is still to come (as PlaceLocationRepo reads it). */
 export const LISTED_STATUSES: BookingStatus[] = [
@@ -29,6 +30,7 @@ const LISTING_SELECT = {
   },
   event: {
     select: {
+      name: true,
       eventStatus: true,
       place: { select: { name: true, city: true, addressLine: true } },
       // The event's own venue, when the booking carries no venue line.
@@ -59,6 +61,8 @@ const listedWhere = (now: Date): Prisma.BookingWhereInput => ({
   event: { eventStatus: { not: EventStatus.cancelled } },
 });
 
+export type JoinedPlace = { id: string; askedToStayAt: Date | null };
+
 export type JoinCheckRow = PublicEventRow & {
   attendees: { userId: string | null; email: string | null }[];
 };
@@ -83,10 +87,13 @@ export default class PublicEventRepo {
     return { rows, total };
   }
 
-  /** One public booking, full or not; null when it isn't public. */
+  /**
+   * One booking, public or not: the service lets the people who joined read
+   * it after it turned private (api#577), and answers "not found" to others.
+   */
   static async find(bookingId: string) {
-    return prisma.booking.findFirst({
-      where: { id: bookingId, publicListing: { isNot: null } },
+    return prisma.booking.findUnique({
+      where: { id: bookingId },
       select: LISTING_SELECT,
     });
   }
@@ -95,8 +102,61 @@ export default class PublicEventRepo {
   static async findJoined(bookingId: string, userId: string) {
     return prisma.bookingAttendee.findFirst({
       where: { bookingId, userId, joinedAt: { not: null } },
-      select: { ticketCode: true },
+      select: {
+        ticketCode: true,
+        askedToStayAt: true,
+        staysAfterPrivate: true,
+      },
     });
+  }
+
+  /**
+   * After the event turned private: the people who joined and haven't been
+   * asked yet, marked as asked now, so each is asked once. Returns who to
+   * tell.
+   */
+  static async askToStay(bookingId: string, now: Date) {
+    const asked = await prisma.$transaction(async (tx) => {
+      const rows = await tx.bookingAttendee.findMany({
+        where: {
+          bookingId,
+          joinedAt: { not: null },
+          askedToStayAt: null,
+          userId: { not: null },
+        },
+        select: { id: true, userId: true },
+      });
+      if (rows.length > 0) {
+        await tx.bookingAttendee.updateMany({
+          where: { id: { in: rows.map((r) => r.id) } },
+          data: { askedToStayAt: now },
+        });
+      }
+      return rows.map((r) => r.userId!);
+    });
+    if (asked.length > 0) await bookingCache.invalidateAll();
+    return asked;
+  }
+
+  /**
+   * Records that the citizen still goes. `check` sees the booking and their
+   * place under the booking's row lock.
+   */
+  static async stay(
+    bookingId: string,
+    userId: string,
+    check: (booking: JoinCheckRow, place: JoinedPlace | null) => void,
+  ) {
+    await prisma.$transaction(async (tx) => {
+      const booking = await this.lock(tx, bookingId);
+      const place = await this.joinedPlace(tx, bookingId, userId);
+      check(booking, place);
+      await tx.bookingAttendee.update({
+        where: { id: place!.id },
+        data: { staysAfterPrivate: true },
+      });
+    });
+    await bookingCache.invalidateAll();
   }
 
   static async findUser(userId: string) {
@@ -117,10 +177,10 @@ export default class PublicEventRepo {
     attendee: Omit<Prisma.BookingAttendeeUncheckedCreateInput, "bookingId">,
     check: (booking: JoinCheckRow) => void,
   ) {
-    return prisma.$transaction(async (tx) => {
+    const joined = await prisma.$transaction(async (tx) => {
       const booking = await this.lock(tx, bookingId);
       check(booking);
-      const joined = await tx.bookingAttendee.create({
+      const created = await tx.bookingAttendee.create({
         data: { ...attendee, bookingId },
         select: { ticketCode: true },
       });
@@ -128,8 +188,11 @@ export default class PublicEventRepo {
         where: { bookingId },
         data: { openSpots: { decrement: 1 } },
       });
-      return joined;
+      return created;
     });
+    // GET /bookings/:id is cached; the host and the door read the list there.
+    await bookingCache.invalidateAll();
+    return joined;
   }
 
   /**
@@ -139,22 +202,31 @@ export default class PublicEventRepo {
   static async leave(
     bookingId: string,
     userId: string,
-    check: (booking: JoinCheckRow, joined: boolean) => void,
+    check: (booking: JoinCheckRow, place: JoinedPlace | null) => void,
   ) {
-    return prisma.$transaction(async (tx) => {
+    await prisma.$transaction(async (tx) => {
       const booking = await this.lock(tx, bookingId);
-      const joined = await tx.bookingAttendee.findFirst({
-        where: { bookingId, userId, joinedAt: { not: null } },
-        select: { id: true },
-      });
-      check(booking, joined !== null);
-      await tx.bookingAttendee.delete({ where: { id: joined!.id } });
+      const place = await this.joinedPlace(tx, bookingId, userId);
+      check(booking, place);
+      await tx.bookingAttendee.delete({ where: { id: place!.id } });
       if (booking.publicListing) {
         await tx.bookingPublicListing.update({
           where: { bookingId },
           data: { openSpots: { increment: 1 } },
         });
       }
+    });
+    await bookingCache.invalidateAll();
+  }
+
+  private static joinedPlace(
+    tx: AppTransactionClient,
+    bookingId: string,
+    userId: string,
+  ): Promise<JoinedPlace | null> {
+    return tx.bookingAttendee.findFirst({
+      where: { bookingId, userId, joinedAt: { not: null } },
+      select: { id: true, askedToStayAt: true },
     });
   }
 

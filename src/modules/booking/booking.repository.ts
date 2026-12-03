@@ -401,6 +401,45 @@ export default class BookingRepo {
   }
 
   /**
+   * Cancels a paid (or unpaid) booking and frees the dates its lines hold
+   * (api#545): calendars follow the lines' status, not the booking's. A
+   * booking that has started (`active`) keeps its lines, and a completed one
+   * is left as it is. No money moves here: payouts are made only when a
+   * booking completes, which a cancelled one never does.
+   */
+  static async cancelAndFreeDates(id: string) {
+    await this.retiring(
+      prisma.$transaction(async (tx) => {
+        const booking = await tx.booking.findUnique({
+          where: { id },
+          select: { status: true },
+        });
+        if (!booking || booking.status === BookingStatus.completed) return;
+        if (
+          booking.status === BookingStatus.pending ||
+          booking.status === BookingStatus.confirmed
+        ) {
+          // Lines before the booking, the order a Supplier's answer takes
+          // them in (TransactionStatusSvc), so the two can't deadlock.
+          const where = {
+            bookingId: id,
+            status: { in: [...RESERVING_TRANSACTION_STATUSES] },
+          };
+          const data = { status: "cancelled" as const };
+          await tx.eventAssetTransaction.updateMany({ where, data });
+          await tx.eventServiceTransaction.updateMany({ where, data });
+          await tx.eventVenueTransaction.updateMany({ where, data });
+        }
+        await tx.booking.updateMany({
+          where: { id, status: { not: BookingStatus.completed } },
+          data: { status: BookingStatus.cancelled },
+        });
+      }),
+    );
+    return prisma.booking.findUniqueOrThrow({ where: { id } });
+  }
+
+  /**
    * Cancels a booking that is still unpaid and frees what it holds: calendars
    * follow its lines' status, not the booking's. False when it was paid or
    * cancelled in the meantime, and then nothing changes.
@@ -463,11 +502,19 @@ export default class BookingRepo {
     return this.retiring(prisma.refund.create({ data }));
   }
 
+  /**
+   * Checks a guest in once: null when they were already in, so two scans of
+   * the same code at the same moment can't both let someone through.
+   */
   static async markAttendeeCheckedIn(attendeeId: string) {
     return this.retiring(
-      prisma.bookingAttendee.update({
-        where: { id: attendeeId },
-        data: { checkedIn: true },
+      prisma.$transaction(async (tx) => {
+        const { count } = await tx.bookingAttendee.updateMany({
+          where: { id: attendeeId, checkedIn: false },
+          data: { checkedIn: true },
+        });
+        if (count === 0) return null;
+        return tx.bookingAttendee.findUnique({ where: { id: attendeeId } });
       }),
     );
   }
@@ -519,6 +566,26 @@ export default class BookingRepo {
         });
       }),
     );
+  }
+
+  /**
+   * Who to tell when a booking ends: everyone on its guest list who hasn't
+   * declined, people who joined a public event included, never the citizen
+   * who booked.
+   */
+  static async findGuestsToTell(bookingId: string) {
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        userId: true,
+        attendees: {
+          where: { inviteStatus: { not: "declined" } },
+          select: { userId: true, email: true, firstName: true },
+        },
+      },
+    });
+    if (!booking) return [];
+    return booking.attendees.filter((a) => a.userId !== booking.userId);
   }
 
   static async removeAttendee(attendeeId: string) {

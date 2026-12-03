@@ -70,9 +70,9 @@ function setup(
     link: vi
       .spyOn(BookingRepo, "setStripePaymentId")
       .mockResolvedValue({} as never),
-    confirm: vi
-      .spyOn(BookingRepo, "markConfirmed")
-      .mockResolvedValue({} as never),
+    // Confirming and approving lines is the settlement step's own job
+    // (api#562, api#563), pinned in settle-booking.spec.ts.
+    settle: vi.spyOn(PaymentSvc, "settleBooking").mockResolvedValue(true),
   };
   vi.spyOn(console, "log").mockImplementation(() => undefined);
   vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -94,7 +94,7 @@ describe("settleSucceededIntent", () => {
       spies.update.mock.invocationCallOrder[0],
     );
     expect(spies.link).toHaveBeenCalledWith("bk_1", "pi_test_1");
-    expect(spies.confirm).toHaveBeenCalledWith("bk_1");
+    expect(spies.settle).toHaveBeenCalledWith("bk_1");
     expect(spies.create).not.toHaveBeenCalled();
   });
 
@@ -117,7 +117,11 @@ describe("settleSucceededIntent", () => {
   it("settles a payment a declined attempt left failed", async () => {
     setup({
       pending: [
-        { id: "pay_1", status: PaymentStatus.failed, providerReference: "pi_old" },
+        {
+          id: "pay_1",
+          status: PaymentStatus.failed,
+          providerReference: "pi_old",
+        },
       ],
     });
     await settle();
@@ -127,7 +131,7 @@ describe("settleSucceededIntent", () => {
       paymentStatus: PaymentStatus.paid,
     });
     expect(spies.create).not.toHaveBeenCalled();
-    expect(spies.confirm).toHaveBeenCalledWith("bk_1");
+    expect(spies.settle).toHaveBeenCalledWith("bk_1");
   });
 
   it("settles a failed payment already linked to the same PaymentIntent", async () => {
@@ -144,7 +148,7 @@ describe("settleSucceededIntent", () => {
     expect(spies.update).toHaveBeenCalledWith("pay_1", {
       paymentStatus: PaymentStatus.paid,
     });
-    expect(spies.confirm).toHaveBeenCalledWith("bk_1");
+    expect(spies.settle).toHaveBeenCalledWith("bk_1");
   });
 
   it("flags a success for a payment already swept as expired, and changes nothing", async () => {
@@ -164,13 +168,17 @@ describe("settleSucceededIntent", () => {
     );
     expect(spies.update).not.toHaveBeenCalled();
     expect(spies.create).not.toHaveBeenCalled();
-    expect(spies.confirm).not.toHaveBeenCalled();
+    expect(spies.settle).not.toHaveBeenCalled();
   });
 
   it("prefers a pending payment over an older failed one", async () => {
     setup({
       pending: [
-        { id: "pay_failed", status: PaymentStatus.failed, providerReference: "pi_old" },
+        {
+          id: "pay_failed",
+          status: PaymentStatus.failed,
+          providerReference: "pi_old",
+        },
         pendingPayment,
       ],
     });
@@ -197,10 +205,10 @@ describe("settleSucceededIntent", () => {
     expect(spies.update).toHaveBeenCalledWith("pay_1", {
       paymentStatus: PaymentStatus.paid,
     });
-    expect(spies.confirm).toHaveBeenCalledWith("bk_1");
+    expect(spies.settle).toHaveBeenCalledWith("bk_1");
   });
 
-  it("changes nothing when the same delivery arrives after it was fully handled", async () => {
+  it("only re-runs the idempotent settlement when the same delivery arrives after it was fully handled", async () => {
     setup({
       recorded: {
         id: "pay_1",
@@ -221,12 +229,14 @@ describe("settleSucceededIntent", () => {
     expect(spies.update).not.toHaveBeenCalled();
     expect(spies.create).not.toHaveBeenCalled();
     expect(spies.link).not.toHaveBeenCalled();
-    expect(spies.confirm).not.toHaveBeenCalled();
+    // Changes nothing on a settled booking; repairs one a legacy match
+    // payment left with pending lines (api#563).
+    expect(spies.settle).toHaveBeenCalledWith("bk_1");
   });
 
   it("rethrows a transient failure so the webhook answers 5xx and Stripe retries", async () => {
     setup();
-    spies.confirm.mockRejectedValue(new Error("connection reset"));
+    spies.settle.mockRejectedValue(new Error("connection reset"));
 
     await expect(settle()).rejects.toThrow("connection reset");
   });
@@ -236,7 +246,7 @@ describe("settleSucceededIntent", () => {
     spies.update.mockRejectedValue(new Error("deadlock detected"));
 
     await expect(settle()).rejects.toThrow("deadlock detected");
-    expect(spies.confirm).not.toHaveBeenCalled();
+    expect(spies.settle).not.toHaveBeenCalled();
   });
 
   it("logs a payment that expired or was cancelled loudly and does not ask Stripe to retry", async () => {
@@ -251,7 +261,7 @@ describe("settleSucceededIntent", () => {
       expect.stringContaining("[PAYMENT-ATTENTION]"),
       expect.stringContaining("pi_test_1"),
     );
-    expect(spies.confirm).not.toHaveBeenCalled();
+    expect(spies.settle).not.toHaveBeenCalled();
   });
 
   it("carries on when the Stripe id already belongs to another booking", async () => {
@@ -264,7 +274,7 @@ describe("settleSucceededIntent", () => {
     );
 
     await expect(settle()).resolves.toBeUndefined();
-    expect(spies.confirm).toHaveBeenCalledWith("bk_1");
+    expect(spies.settle).toHaveBeenCalledWith("bk_1");
   });
 
   it("rethrows any other failure linking the Stripe id", async () => {

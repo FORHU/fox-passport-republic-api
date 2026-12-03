@@ -341,15 +341,70 @@ describe("guest list views (HTTP)", () => {
     });
   });
 
-  it("checking a guest in by ticket code works as before", async () => {
-    await set({ isGuestListLocked: true });
+  describe("checking a guest in by ticket code", () => {
+    const HOUR = 3_600_000;
     const scan = (u: Person) =>
       request(app)
         .patch("/api/v1/bookings/attendees/check-in")
         .set("Authorization", auth(u))
         .send({ ticketCode: secrets[2] });
-    expect((await scan(stranger)).status).toBe(403);
-    expect((await scan(door)).status).toBe(200);
-    expect((await scan(door)).status).toBe(409);
+    /** The booking on now, as `status`, starting `fromNow` ms away. */
+    const onAt = (fromNow: number, status = "confirmed") =>
+      set({
+        status,
+        startAt: new Date(Date.now() + fromNow),
+        endAt: new Date(Date.now() + fromNow + 6 * HOUR),
+      });
+
+    afterAll(() => set({ status: "confirmed", startAt, endAt }));
+
+    it("lets the door team in once, on the night", async () => {
+      await set({ isGuestListLocked: true });
+      await onAt(-HOUR);
+      expect((await scan(stranger)).status).toBe(403);
+      expect((await scan(door)).status).toBe(200);
+      expect((await scan(door)).status).toBe(409);
+    });
+
+    it("refuses a cancelled or unpaid booking's guests", async () => {
+      await onAt(-HOUR, "cancelled");
+      const cancelled = await scan(door);
+      expect(cancelled.status).toBe(409);
+      expect(cancelled.body.message).toBe("This booking was cancelled.");
+      await onAt(-HOUR, "pending");
+      expect((await scan(door)).status).toBe(409);
+      await onAt(-HOUR, "disputed");
+      expect((await scan(door)).status).toBe(409);
+    });
+
+    it("lets a checked-in booking's guests in too", async () => {
+      // Checking the booking in at the door completes it first.
+      await onAt(-HOUR, "completed");
+      expect((await scan(door)).status).toBe(200);
+    });
+
+    it("refuses an old or early code on another day", async () => {
+      await onAt(13 * HOUR);
+      const early = await scan(door);
+      expect(early.status).toBe(409);
+      expect(early.body.message).toBe(
+        "It's too early to check guests in for this event.",
+      );
+      // 11 hours before it starts: the door is open.
+      await onAt(11 * HOUR);
+      expect((await scan(door)).status).toBe(200);
+    });
+
+    it("refuses a code after the event is over", async () => {
+      // Ended 13 hours ago.
+      await onAt(-19 * HOUR);
+      const late = await scan(door);
+      expect(late.status).toBe(409);
+      expect(late.body.message).toBe("This event is over.");
+      expect(
+        (await prisma.bookingAttendee.findFirst({ where: { bookingId } }))!
+          .checkedIn,
+      ).toBe(false);
+    });
   });
 });

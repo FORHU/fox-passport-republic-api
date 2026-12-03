@@ -127,6 +127,9 @@ const ALLOW_LIST = new Set([
   "public-event.routes.ts GET /:id",
   "public-event.routes.ts POST /:id/join",
   "public-event.routes.ts DELETE /:id/join",
+  // Someone who joined answers whether they still go once the event turned
+  // private (api#577); PublicEventSvc acts only on their own place.
+  "public-event.routes.ts POST /:id/answer",
 
   // The owner's agreement before an event goes public (api#578). Each acts
   // only on the caller's own request (the venue owner or Event Foxer asked)
