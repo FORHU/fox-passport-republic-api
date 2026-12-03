@@ -203,6 +203,90 @@ describe("booking guest list (HTTP)", () => {
     expect(await list()).toHaveLength(0);
   });
 
+  describe("removing someone who joined a public event (api#590)", () => {
+    const remove = (id: string) =>
+      request(app)
+        .delete(`/api/v1/bookings/attendees/${id}`)
+        .set("Authorization", auth(owner));
+    const spots = async () =>
+      (await prisma.bookingPublicListing.findUnique({ where: { bookingId } }))
+        ?.openSpots;
+
+    beforeEach(async () => {
+      await prisma.notification.deleteMany({ where: { userId: guest.id } });
+      await prisma.bookingPublicListing.upsert({
+        where: { bookingId },
+        create: {
+          bookingId,
+          name: "Open night",
+          description: "d",
+          openSpots: 1,
+        },
+        update: { openSpots: 1 },
+      });
+    });
+    afterAll(async () => {
+      await prisma.bookingPublicListing.deleteMany({ where: { bookingId } });
+      await prisma.notification.deleteMany({ where: { userId: guest.id } });
+    });
+
+    it("gives their spot back and tells them", async () => {
+      const joined = await prisma.bookingAttendee.create({
+        data: {
+          bookingId,
+          firstName: "Joined",
+          lastName: "Person",
+          userId: guest.id,
+          isDraft: false,
+          inviteStatus: "accepted",
+          joinedAt: new Date(),
+          ticketCode: `TKT-J${run}`,
+        },
+      });
+      expect((await remove(joined.id)).status).toBe(200);
+      expect(await spots()).toBe(2);
+      const [note] = await prisma.notification.findMany({
+        where: { userId: guest.id, type: "PUBLIC_EVENT_REMOVED" },
+      });
+      expect(note.message).toContain(`Guest list ${run}`);
+      expect(note.message).toContain("your ticket no longer works");
+    });
+
+    it("leaves the open spots alone for an invited guest", async () => {
+      const invited = await makeGuest({ userId: guest.id });
+      expect((await remove(invited.id)).status).toBe(200);
+      expect(await spots()).toBe(1);
+      expect(
+        await prisma.notification.count({
+          where: { userId: guest.id, type: "PUBLIC_EVENT_REMOVED" },
+        }),
+      ).toBe(0);
+    });
+  });
+
+  it("keeps the guest list once the event has started", async () => {
+    const a = await makeGuest();
+    const { startAt } = await prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+    });
+    await prisma.booking.update({
+      where: { id: bookingId },
+      data: { startAt: new Date(Date.now() - 60_000) },
+    });
+    try {
+      const res = await request(app)
+        .delete(`/api/v1/bookings/attendees/${a.id}`)
+        .set("Authorization", auth(owner));
+      expect(res.status).toBe(409);
+      expect(await list()).toHaveLength(1);
+    } finally {
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt },
+      });
+    }
+  });
+
   describe("answering", () => {
     it("by id: refuses a signed-out caller, others and an unverified email", async () => {
       const a = await makeGuest({ email: unverified.email });

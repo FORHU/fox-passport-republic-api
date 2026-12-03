@@ -1205,8 +1205,34 @@ export default class BookingSvc {
     if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
     if (booking.isGuestListLocked)
       throw new AppError("Guest list is locked", 409);
+    // The door team works from this list once the event is on (api#590).
+    if (booking.startAt <= new Date()) {
+      throw new AppError(
+        "The event has started, so its guest list can't change.",
+        409,
+      );
+    }
 
-    return BookingRepo.removeAttendee(attendeeId);
+    const removed = await BookingRepo.removeAttendee(attendeeId);
+
+    // Someone who joined a public event is a stranger to the citizen: they
+    // hear they were taken off, rather than finding out at the door.
+    if (attendee.joinedAt && attendee.userId) {
+      const day = booking.startAt.toLocaleDateString("en-PH", {
+        timeZone: "Asia/Manila",
+        dateStyle: "medium",
+      });
+      NotificationService.create({
+        userId: attendee.userId,
+        type: "PUBLIC_EVENT_REMOVED",
+        title: "You were taken off an event",
+        message: `The host took you off ${booking.event?.name ?? "an event"} on ${day}, so your ticket no longer works.`,
+        metadata: { bookingId: booking.id },
+      }).catch((e) =>
+        console.error(`Removed guest ${attendee.userId} was not told`, e),
+      );
+    }
+    return removed;
   }
 
   static async finalizeGuestList(bookingId: string, userId: string) {
