@@ -1,22 +1,22 @@
 // Identity, roles and the applications that grant them.
 
 model User {
-  id                       String                       @id @default(uuid())
-  email                    String                       @unique
-  password                 String?
-  passwordHash             String?
-  name                     String
-  username                 String?                      @unique
-  systemRole               SystemRole                   @default(user)
-  roleType                 RoleType[]
-  isEmailVerified          Boolean                      @default(false)
+  id              String     @id @default(uuid())
+  email           String     @unique
+  password        String?
+  passwordHash    String?
+  name            String
+  username        String?    @unique
+  systemRole      SystemRole @default(user)
+  roleType        RoleType[]
+  isEmailVerified Boolean    @default(false)
   // The EventFoxer's one commission rate, in percent (10.00 = 10%), applied to
   // every Event they created. Copied onto Event.commissionPct at an Event's
   // first booking, so a later change never reprices a booked Event. 0 for
   // everyone who isn't an EventFoxer.
-  commissionPct            Decimal                      @default(0) @db.Decimal(5, 2)
-  createdAt                DateTime                     @default(now())
-  updatedAt                DateTime                     @updatedAt
+  commissionPct   Decimal    @default(0) @db.Decimal(5, 2)
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
 
   // Legacy columns (preserved during Expand -> Migrate -> Switch phases)
   address                  String?
@@ -24,17 +24,17 @@ model User {
   state                    String?
   // Barangay in the Philippines; district or neighbourhood elsewhere. Optional.
   district                 String?
-  country                  String?                      @default("Philippines")
-  googleId                 String?                      @unique
+  country                  String?   @default("Philippines")
+  googleId                 String?   @unique
   phone                    String?
   imgId                    String?
-  stripeCustomerId         String?                      @unique
-  stripeChargesEnabled     Boolean                      @default(false)
-  stripePayoutsEnabled     Boolean                      @default(false)
-  preferredCurrency        String                       @default("PHP")
-  stripeAccountId          String?                      @unique
-  stripeOnboardingComplete Boolean                      @default(false)
-  isPrivate                Boolean                      @default(false)
+  stripeCustomerId         String?   @unique
+  stripeChargesEnabled     Boolean   @default(false)
+  stripePayoutsEnabled     Boolean   @default(false)
+  preferredCurrency        String    @default("PHP")
+  stripeAccountId          String?   @unique
+  stripeOnboardingComplete Boolean   @default(false)
+  isPrivate                Boolean   @default(false)
   lastActiveAt             DateTime?
   // A few lines about themselves, shown on their public profile. Optional.
   bio                      String?
@@ -43,119 +43,120 @@ model User {
   socialLinks              Json?
 
   // 1:1 Domain extensions
-  profile                  UserProfile?
-  settings                 UserSettings?
-  paymentAccount           PaymentAccount?
-  activity                 UserActivity?
-  image                    String?
-  sessions                 Session[]
-  accounts                 Account[]
+  profile        UserProfile?
+  settings       UserSettings?
+  paymentAccount PaymentAccount?
+  activity       UserActivity?
+  image          String?
+  sessions       Session[]
+  accounts       Account[]
 
   // Inverse relations
-  bookings                 Booking[]
-  serviceBookings          ServiceBooking[]
-  assetBookings            AssetBooking[]
-  assetTransactions        EventAssetTransaction[]      @relation("AssetProvider")
-  clientEvents             Event[]                      @relation("EventClient")
-  organizedEvents          Event[]                      @relation("EventOrganizer")
-  appointments             Appointment[]                @relation("AppointmentAppointee")
-  appointmentsMade         Appointment[]                @relation("AppointmentAppointedBy")
-  appointmentsEnded        Appointment[]                @relation("AppointmentEndedBy")
-  organizerEventXp         OrganizerEventXp[]
-  serviceTransactions      EventServiceTransaction[]    @relation("ServiceProvider")
-  eventTemplates           EventTemplate[]
-  packageApplications      PackageApplication[]
-  venueTransactions        EventVenueTransaction[]      @relation("VenueProvider")
-  favorites                Favorite[]
-  files                    File[]
-  passport                 Passport?
-  reviews                  Review[]
-  reviewReplies            ReviewReply[]
-  reviewHelpfulVotes       ReviewHelpfulVote[]
-  assets                   Asset[]
-  reviewsGiven             RoleRequest[]                @relation("Reviewer")
-  roleRequests             RoleRequest[]                @relation("Applicant")
-  services                 Service[]
-  venues                   Venue[]
-  places                   Place[]
-  bookingAttendees         BookingAttendee[]
-  invitedAttendees         BookingAttendee[]            @relation("Inviter")
-  publicAgreements         PublicEventAgreement[]       @relation("PublicAgreementParty")
-  notifications            Notification[]
-  waitlistEntries          Waitlist[]
+  bookings                Booking[]
+  serviceBookings         ServiceBooking[]
+  assetBookings           AssetBooking[]
+  assetTransactions       EventAssetTransaction[]       @relation("AssetProvider")
+  clientEvents            Event[]                       @relation("EventClient")
+  organizedEvents         Event[]                       @relation("EventOrganizer")
+  appointments            Appointment[]                 @relation("AppointmentAppointee")
+  appointmentsMade        Appointment[]                 @relation("AppointmentAppointedBy")
+  appointmentsEnded       Appointment[]                 @relation("AppointmentEndedBy")
+  organizerEventXp        OrganizerEventXp[]
+  serviceTransactions     EventServiceTransaction[]     @relation("ServiceProvider")
+  eventTemplates          EventTemplate[]
+  packageApplications     PackageApplication[]
+  venueTransactions       EventVenueTransaction[]       @relation("VenueProvider")
+  favorites               Favorite[]
+  files                   File[]
+  passport                Passport?
+  reviews                 Review[]
+  reviewReplies           ReviewReply[]
+  reviewHelpfulVotes      ReviewHelpfulVote[]
+  assets                  Asset[]
+  reviewsGiven            RoleRequest[]                 @relation("Reviewer")
+  roleRequests            RoleRequest[]                 @relation("Applicant")
+  services                Service[]
+  venues                  Venue[]
+  places                  Place[]
+  bookingAttendees        BookingAttendee[]
+  invitedAttendees        BookingAttendee[]             @relation("Inviter")
+  publicAgreements        PublicEventAgreement[]        @relation("PublicAgreementParty")
+  publicDepartures        PublicEventDeparture[]
+  notifications           Notification[]
+  waitlistEntries         Waitlist[]
   // Set when an admin approves an IdentityVerification. Display-only — a
   // "Verified" badge, never a booking requirement (booking needs only a
   // verified email).
-  identityVerifiedAt       DateTime?
+  identityVerifiedAt      DateTime?
   // Shared with friends to refer them (RR-7). Made the first time it is asked
   // for, so most accounts never have one.
-  referralCode             String?                      @unique
-  identityVerifications    IdentityVerification[]       @relation("IdentityApplicant")
-  identityReviews          IdentityVerification[]       @relation("IdentityReviewer")
-  payouts                  Payout[]
-  ownPromotions            Promotion[]
-  foxerSpecializations     FoxerSpecialization[]
-  conversationsAsA         Conversation[]               @relation("ConversationUserA")
-  conversationsAsB         Conversation[]               @relation("ConversationUserB")
-  inboxConversations       Conversation[]               @relation("ConversationGuest")
-  messagesSent             Message[]
-  posts                    Post[]
-  postComments             PostComment[]
-  postLikes                PostLike[]
-  partnerInvestments       PartnerInvestment[]
-  acceptedInvestments      PartnerInvestment[]          @relation("PartnerInvestmentOwnerAcceptedBy")
-  fundingRequests          FundingRequest[]
-  partnerProfile           PartnerProfile?
-  partnershipProposals     PartnershipProposal[]
-  followers                Follow[]                     @relation("Following")
-  following                Follow[]                     @relation("Follower")
-  voucherRedemptions       VoucherRedemption[]
-  blockedUsers             Block[]                      @relation("Blocker")
-  blockedByUsers           Block[]                      @relation("Blocked")
-  commentLikes             CommentLike[]
-  savedPosts               SavedPost[]
-  hiddenPosts              HiddenPost[]
-  postViews                PostView[]
-  postShares               PostShare[]
-  postMediaTags            PostMediaTag[]
-  pollVotes                PollVote[]
-  reportsFiled             Report[]
-  reportsResolved          Report[]                     @relation("ReportResolvedBy")
-  groupConversations       ConversationParticipant[]
-  messageReactions         MessageReaction[]
-  conversationReads        ConversationRead[]
-  conversationSettings     ConversationSettings[]
-  eventServiceBids         EventServiceBid[]
-  eventAssetBids           EventAssetBid[]
-  invoices                 Invoice[]
-  bookingEditRequests      BookingEditRequest[]
-  eventEditProposals       EventEditProposal[]
-  venueAffiliations        VenueEventFoxerAffiliation[] @relation("VenueAffiliationEventFoxer")
-  venueAffiliationReviews  VenueEventFoxerAffiliation[] @relation("VenueAffiliationReviewer")
-  rewardEvents             RewardEvent[]
-  referralsMade           Referral[]                   @relation("ReferralReferrer")
-  referredBy               Referral?                    @relation("ReferralReferred")
-  rewardLifecycles         RewardLifecycle[]
-  onboardings              UserOnboarding[]
-  ownedVouchers            Voucher[]                    @relation("UserVouchers")
-  coinRedemptions          CoinRedemption[]
-  perkRedemptions          PerkRedemption[]
-  facebookConnection       FacebookConnection?
-  facebookShares           FacebookShare[]
-  specialtySuggestions     ProviderSpecialtySuggestion[] @relation("SpecialtySuggester")
-  specialtyReviews         ProviderSpecialtySuggestion[] @relation("SpecialtyReviewer")
+  referralCode            String?                       @unique
+  identityVerifications   IdentityVerification[]        @relation("IdentityApplicant")
+  identityReviews         IdentityVerification[]        @relation("IdentityReviewer")
+  payouts                 Payout[]
+  ownPromotions           Promotion[]
+  foxerSpecializations    FoxerSpecialization[]
+  conversationsAsA        Conversation[]                @relation("ConversationUserA")
+  conversationsAsB        Conversation[]                @relation("ConversationUserB")
+  inboxConversations      Conversation[]                @relation("ConversationGuest")
+  messagesSent            Message[]
+  posts                   Post[]
+  postComments            PostComment[]
+  postLikes               PostLike[]
+  partnerInvestments      PartnerInvestment[]
+  acceptedInvestments     PartnerInvestment[]           @relation("PartnerInvestmentOwnerAcceptedBy")
+  fundingRequests         FundingRequest[]
+  partnerProfile          PartnerProfile?
+  partnershipProposals    PartnershipProposal[]
+  followers               Follow[]                      @relation("Following")
+  following               Follow[]                      @relation("Follower")
+  voucherRedemptions      VoucherRedemption[]
+  blockedUsers            Block[]                       @relation("Blocker")
+  blockedByUsers          Block[]                       @relation("Blocked")
+  commentLikes            CommentLike[]
+  savedPosts              SavedPost[]
+  hiddenPosts             HiddenPost[]
+  postViews               PostView[]
+  postShares              PostShare[]
+  postMediaTags           PostMediaTag[]
+  pollVotes               PollVote[]
+  reportsFiled            Report[]
+  reportsResolved         Report[]                      @relation("ReportResolvedBy")
+  groupConversations      ConversationParticipant[]
+  messageReactions        MessageReaction[]
+  conversationReads       ConversationRead[]
+  conversationSettings    ConversationSettings[]
+  eventServiceBids        EventServiceBid[]
+  eventAssetBids          EventAssetBid[]
+  invoices                Invoice[]
+  bookingEditRequests     BookingEditRequest[]
+  eventEditProposals      EventEditProposal[]
+  venueAffiliations       VenueEventFoxerAffiliation[]  @relation("VenueAffiliationEventFoxer")
+  venueAffiliationReviews VenueEventFoxerAffiliation[]  @relation("VenueAffiliationReviewer")
+  rewardEvents            RewardEvent[]
+  referralsMade           Referral[]                    @relation("ReferralReferrer")
+  referredBy              Referral?                     @relation("ReferralReferred")
+  rewardLifecycles        RewardLifecycle[]
+  onboardings             UserOnboarding[]
+  ownedVouchers           Voucher[]                     @relation("UserVouchers")
+  coinRedemptions         CoinRedemption[]
+  perkRedemptions         PerkRedemption[]
+  facebookConnection      FacebookConnection?
+  facebookShares          FacebookShare[]
+  specialtySuggestions    ProviderSpecialtySuggestion[] @relation("SpecialtySuggester")
+  specialtyReviews        ProviderSpecialtySuggestion[] @relation("SpecialtyReviewer")
   // Days they've marked themselves unavailable (prisma/schema/availability.prisma).
-  unavailability           FoxerUnavailability[]
+  unavailability          FoxerUnavailability[]
   // Seeded demo/test account (api#524): set by the seeders, or by
   // `pnpm seed:mark-users` after a person checks the list. Its activity never
   // earns Tokens or stamps and never moves milestones, achievements,
   // leaderboards or analytics (src/utils/seed-activity.ts).
-  isSeed                   Boolean                      @default(false)
+  isSeed                  Boolean                       @default(false)
   // Match requests (api#525)
-  matchRequestsSent        MatchRequest[]        @relation("MatchRequestClient")
-  matchRequestsReceived    MatchRequest[]        @relation("MatchRequestFoxer")
-  matchRequestsAsMayor     MatchRequest[]        @relation("MatchRequestMayor")
-  matchRequestSteps        MatchRequestHistory[] @relation("MatchRequestHistoryActor")
+  matchRequestsSent       MatchRequest[]                @relation("MatchRequestClient")
+  matchRequestsReceived   MatchRequest[]                @relation("MatchRequestFoxer")
+  matchRequestsAsMayor    MatchRequest[]                @relation("MatchRequestMayor")
+  matchRequestSteps       MatchRequestHistory[]         @relation("MatchRequestHistoryActor")
 
   @@map("users")
 }
@@ -173,7 +174,7 @@ model UserProfile {
   createdAt DateTime @default(now())
   updatedAt DateTime @default(now()) @updatedAt
 
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_profiles")
 }
@@ -185,7 +186,7 @@ model UserSettings {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @default(now()) @updatedAt
 
-  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_settings")
 }
@@ -201,7 +202,7 @@ model PaymentAccount {
   createdAt                DateTime @default(now())
   updatedAt                DateTime @default(now()) @updatedAt
 
-  user                     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("payment_accounts")
 }
@@ -214,35 +215,35 @@ model UserActivity {
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @default(now()) @updatedAt
 
-  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("user_activity")
 }
 
 model RoleRequest {
-  id                        String                     @id @default(uuid())
-  userId                    String
-  roleType                  RoleType
-  status                    RequestStatus              @default(pending)
-  reviewedBy                String?
-  reviewedAt                DateTime?
-  rejectionReason           String?
+  id                       String                    @id @default(uuid())
+  userId                   String
+  roleType                 RoleType
+  status                   RequestStatus             @default(pending)
+  reviewedBy               String?
+  reviewedAt               DateTime?
+  rejectionReason          String?
   // Set only when status is revision_requested: the specific document field
   // names (validId1, nbiFile, tinIdFile, birPermitFile, selfieFile,
   // portfolioFile) an admin flagged as the problem, plus one note explaining
   // why. Everything else on the application stands — the applicant only
   // needs to replace what's flagged, via resubmitDocuments.
-  flaggedDocuments          String[]                   @default([])
-  revisionNote              String?
-  createdAt                 DateTime                   @default(now())
-  updatedAt                 DateTime                   @updatedAt
-  providerFoxerApplication   ProviderFoxerApplication?
-  eventFoxerApplication     EventFoxerApplication?
-  investorApplication       InvestorApplication?
-  organizerApplication      OrganizerApplication?
-  venueFoxerApplication     VenueFoxerApplication?
-  reviewer                  User?                      @relation("Reviewer", fields: [reviewedBy], references: [id])
-  user                      User                       @relation("Applicant", fields: [userId], references: [id], onDelete: Cascade)
+  flaggedDocuments         String[]                  @default([])
+  revisionNote             String?
+  createdAt                DateTime                  @default(now())
+  updatedAt                DateTime                  @updatedAt
+  providerFoxerApplication ProviderFoxerApplication?
+  eventFoxerApplication    EventFoxerApplication?
+  investorApplication      InvestorApplication?
+  organizerApplication     OrganizerApplication?
+  venueFoxerApplication    VenueFoxerApplication?
+  reviewer                 User?                     @relation("Reviewer", fields: [reviewedBy], references: [id])
+  user                     User                      @relation("Applicant", fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, roleType])
   @@map("role_requests")
@@ -292,52 +293,52 @@ model VenueFoxerApplication {
 }
 
 model ProviderFoxerApplication {
-  id                   String      @id @default(uuid())
-  requestId            String      @unique
-  businessName         String?
-  assetTypes           String[]    @default([])
-  serviceTypes         String[]    @default([])
-  specializations      String[]    @default([])
-  portfolioUrls        String[]    @default([])
-  experience           Int?
+  id                        String                         @id @default(uuid())
+  requestId                 String                         @unique
+  businessName              String?
+  assetTypes                String[]                       @default([])
+  serviceTypes              String[]                       @default([])
+  specializations           String[]                       @default([])
+  portfolioUrls             String[]                       @default([])
+  experience                Int?
   // More than 30 years, as the applicant claimed it; they must attach a CV
   // with references (portfolioFile). An admin who can't confirm it lowers
   // `experience` to 30 and keeps this, so it can be restored (api#423).
-  claimedExperience    Int?
-  nbiClearanceIdNumber String?
-  tinNumber            String?
+  claimedExperience         Int?
+  nbiClearanceIdNumber      String?
+  tinNumber                 String?
   // See VenueFoxerApplication.tinCountry.
-  tinCountry           String?
-  validId1FileId       String?
-  nbiFileId            String?
-  tinIdFileId          String?
-  birPermitFileId      String?
-  selfieFileId         String?
+  tinCountry                String?
+  validId1FileId            String?
+  nbiFileId                 String?
+  tinIdFileId               String?
+  birPermitFileId           String?
+  selfieFileId              String?
   // The CV behind a claim of more than 30 years (api#423).
-  portfolioFileId      String?
+  portfolioFileId           String?
   // Required when event_coordinators is picked (api#527).
   backgroundClearanceFileId String?
-  createdAt            DateTime    @default(now())
-  updatedAt            DateTime    @updatedAt
-  birPermitFile        File?       @relation("ProviderFoxerBirPermit", fields: [birPermitFileId], references: [id])
-  portfolioFile        File?       @relation("ProviderFoxerPortfolio", fields: [portfolioFileId], references: [id])
-  nbiFile              File?       @relation("ProviderFoxerNBI", fields: [nbiFileId], references: [id])
-  request              RoleRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
-  selfieFile           File?       @relation("ProviderFoxerSelfie", fields: [selfieFileId], references: [id])
-  tinIdFile            File?       @relation("ProviderFoxerTinId", fields: [tinIdFileId], references: [id])
-  validId1             File?       @relation("ProviderFoxerValidId1", fields: [validId1FileId], references: [id])
-  backgroundClearanceFile File?    @relation("ProviderFoxerBackgroundClearance", fields: [backgroundClearanceFileId], references: [id])
+  createdAt                 DateTime                       @default(now())
+  updatedAt                 DateTime                       @updatedAt
+  birPermitFile             File?                          @relation("ProviderFoxerBirPermit", fields: [birPermitFileId], references: [id])
+  portfolioFile             File?                          @relation("ProviderFoxerPortfolio", fields: [portfolioFileId], references: [id])
+  nbiFile                   File?                          @relation("ProviderFoxerNBI", fields: [nbiFileId], references: [id])
+  request                   RoleRequest                    @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  selfieFile                File?                          @relation("ProviderFoxerSelfie", fields: [selfieFileId], references: [id])
+  tinIdFile                 File?                          @relation("ProviderFoxerTinId", fields: [tinIdFileId], references: [id])
+  validId1                  File?                          @relation("ProviderFoxerValidId1", fields: [validId1FileId], references: [id])
+  backgroundClearanceFile   File?                          @relation("ProviderFoxerBackgroundClearance", fields: [backgroundClearanceFileId], references: [id])
   // The Provider wizard (mobile#487, api#440). All optional, so applications
   // sent before it, and from clients that do not ask, still save.
-  basedIn              String?
+  basedIn                   String?
   // Where the device was when the applicant tapped "use my location", for
   // finding Providers near a venue later. Both or neither.
-  basedInLat           Float?
-  basedInLng           Float?
-  travelRange          ProviderTravelRange?
+  basedInLat                Float?
+  basedInLng                Float?
+  travelRange               ProviderTravelRange?
   // One of `specializations`: the one they are known for.
-  mainSpecialty        String?
-  specialtyDetails     ProviderApplicationSpecialty[]
+  mainSpecialty             String?
+  specialtyDetails          ProviderApplicationSpecialty[]
 
   @@map("provider_foxer_applications")
 }
@@ -351,9 +352,9 @@ enum ProviderTravelRange {
 // What a Provider applicant wrote about one of their specialties, with photos
 // of their work, for the reviewer (api#440). The photos are private uploads.
 model ProviderApplicationSpecialty {
-  id            String                             @id @default(uuid())
+  id            String                              @id @default(uuid())
   applicationId String
-  application   ProviderFoxerApplication           @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  application   ProviderFoxerApplication            @relation(fields: [applicationId], references: [id], onDelete: Cascade)
   slug          String
   description   String
   photos        ProviderApplicationSpecialtyPhoto[]
@@ -391,32 +392,32 @@ model InvestorApplication {
 }
 
 model EventFoxerApplication {
-  id              String      @id @default(uuid())
-  requestId       String      @unique
-  bio             String?
-  experience      String?
+  id                String      @id @default(uuid())
+  requestId         String      @unique
+  bio               String?
+  experience        String?
   // See ProviderFoxerApplication.claimedExperience.
   claimedExperience Int?
-  location        String?
-  specializations String[]
+  location          String?
+  specializations   String[]
   // Links to work hosted elsewhere, like ProviderFoxerApplication's (app#371).
-  portfolioUrls   String[]    @default([])
-  validId1FileId  String?
-  nbiFileId       String?
-  tinIdFileId     String?
-  birPermitFileId String?
-  selfieFileId    String?
-  portfolioFileId String?
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
-  birPermitFile   File?       @relation("EventFoxerBirPermit", fields: [birPermitFileId], references: [id])
-  nbiFile         File?       @relation("EventFoxerNBI", fields: [nbiFileId], references: [id])
-  portfolioFile   File?       @relation("EventFoxerPortfolio", fields: [portfolioFileId], references: [id])
-  request         RoleRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
-  selfieFile      File?       @relation("EventFoxerSelfie", fields: [selfieFileId], references: [id])
-  tinIdFile       File?       @relation("EventFoxerTinId", fields: [tinIdFileId], references: [id])
-  validId1        File?       @relation("EventFoxerValidId1", fields: [validId1FileId], references: [id])
-  files           File[]      @relation("EventFoxerPortfolioMany")
+  portfolioUrls     String[]    @default([])
+  validId1FileId    String?
+  nbiFileId         String?
+  tinIdFileId       String?
+  birPermitFileId   String?
+  selfieFileId      String?
+  portfolioFileId   String?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  birPermitFile     File?       @relation("EventFoxerBirPermit", fields: [birPermitFileId], references: [id])
+  nbiFile           File?       @relation("EventFoxerNBI", fields: [nbiFileId], references: [id])
+  portfolioFile     File?       @relation("EventFoxerPortfolio", fields: [portfolioFileId], references: [id])
+  request           RoleRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  selfieFile        File?       @relation("EventFoxerSelfie", fields: [selfieFileId], references: [id])
+  tinIdFile         File?       @relation("EventFoxerTinId", fields: [tinIdFileId], references: [id])
+  validId1          File?       @relation("EventFoxerValidId1", fields: [validId1FileId], references: [id])
+  files             File[]      @relation("EventFoxerPortfolioMany")
 
   @@map("event_foxer_applications")
 }

@@ -5,6 +5,7 @@ import { bookingLink } from "../../utils/notification-links";
 import BlockRepo from "../block/block.repository";
 import NotificationSvc from "../notifications/user-notification.service";
 import PublicEventRepo, {
+  type ListFilters,
   LISTED_STATUSES,
   type JoinCheckRow,
   type JoinedPlace,
@@ -37,7 +38,12 @@ const closed = () =>
  * saying why.
  */
 export default class PublicEventSvc {
-  static async list(page: number, limit: number, userId: string) {
+  static async list(
+    page: number,
+    limit: number,
+    userId: string,
+    filters: ListFilters = {},
+  ) {
     const take = Math.min(Math.max(1, limit), MAX_PAGE_SIZE);
     const current = Math.max(1, page);
     if (!publicEventsOn()) {
@@ -48,6 +54,7 @@ export default class PublicEventSvc {
       (current - 1) * take,
       take,
       await BlockRepo.getBlockedEitherWayIds(userId),
+      filters,
     );
     return {
       items: rows.map((row) => this.toListing(row)),
@@ -270,6 +277,12 @@ export default class PublicEventSvc {
       houseRules: listing?.notes ?? null,
       isPublic: listing !== null,
       hostFirstName: (row.user.name ?? "").trim().split(/\s+/)[0] || null,
+      // The package's photo, else the venue's (api#601).
+      photoUrl:
+        row.event.template?.images[0]?.url ??
+        row.venueTransactions[0]?.venue.images[0]?.url ??
+        row.event.venueTransactions[0]?.venue.images[0]?.url ??
+        null,
     };
   }
 
