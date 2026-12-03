@@ -118,3 +118,38 @@ export async function sendGuestEventCancelledEmail({
     html: wrapEmail(inner, false),
   });
 }
+
+export interface SendGuestEventMovedParams {
+  to: string;
+  firstName: string;
+  eventName: string;
+  startDate: string;
+}
+
+/** For a guest on a booking's list, with no account, when its date changes. */
+export async function sendGuestEventMovedEmail({
+  to,
+  firstName,
+  eventName,
+  startDate,
+}: SendGuestEventMovedParams): Promise<boolean> {
+  const inner = `
+    <h1 style="margin: 0 0 8px; font-size: 26px; font-weight: 800; color: #111114; letter-spacing: -0.5px;">
+      This event has a new date
+    </h1>
+
+    <p style="margin: 0 0 16px; font-size: 15px; color: #55555c; line-height: 1.6;">
+      Hi ${escapeHtml(firstName)}, <strong style="color:#111114;">${escapeHtml(eventName)}</strong> moved to <strong style="color:#111114;">${escapeHtml(formatDate(startDate))}</strong>.
+    </p>
+
+    <p style="margin: 0; font-size: 14px; color: #55555c; line-height: 1.6;">
+      You're still on its guest list, and your ticket still works.
+    </p>
+  `;
+
+  return sendResendEmail({
+    to,
+    subject: `New Date — ${eventName}`,
+    html: wrapEmail(inner, false),
+  });
+}
