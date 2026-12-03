@@ -463,11 +463,19 @@ export default class BookingRepo {
     return this.retiring(prisma.refund.create({ data }));
   }
 
+  /**
+   * Checks a guest in once: null when they were already in, so two scans of
+   * the same code at the same moment can't both let someone through.
+   */
   static async markAttendeeCheckedIn(attendeeId: string) {
     return this.retiring(
-      prisma.bookingAttendee.update({
-        where: { id: attendeeId },
-        data: { checkedIn: true },
+      prisma.$transaction(async (tx) => {
+        const { count } = await tx.bookingAttendee.updateMany({
+          where: { id: attendeeId, checkedIn: false },
+          data: { checkedIn: true },
+        });
+        if (count === 0) return null;
+        return tx.bookingAttendee.findUnique({ where: { id: attendeeId } });
       }),
     );
   }
