@@ -20,7 +20,13 @@ const LISTING_SELECT = {
   endAt: true,
   user: { select: { name: true } },
   publicListing: {
-    select: { name: true, description: true, openSpots: true },
+    select: {
+      name: true,
+      description: true,
+      openSpots: true,
+      notes: true,
+      agreedAt: true,
+    },
   },
   event: {
     select: {
@@ -66,7 +72,7 @@ export default class PublicEventRepo {
   static async list(now: Date, skip: number, take: number) {
     const where: Prisma.BookingWhereInput = {
       ...listedWhere(now),
-      publicListing: { openSpots: { gt: 0 } },
+      publicListing: { openSpots: { gt: 0 }, agreedAt: { not: null } },
     };
     const [rows, total] = await prisma.$transaction([
       prisma.booking.findMany({

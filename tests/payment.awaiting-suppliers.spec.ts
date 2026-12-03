@@ -46,6 +46,8 @@ vi.mock("../src/utils/prisma", () => ({
     eventVenueTransaction: { findFirst: m.venue },
     eventAssetTransaction: { findFirst: m.asset },
     eventServiceTransaction: { findFirst: m.service },
+    // No public listing waiting for the owner (api#578).
+    bookingPublicListing: { findUnique: async () => null },
   },
 }));
 

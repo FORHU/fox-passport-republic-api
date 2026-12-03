@@ -63,7 +63,16 @@ describe("public event turned private (HTTP)", () => {
       .set("Authorization", auth(owner))
       .send(body);
   const makePrivate = () => visibility({ visibility: "private" });
-  const makePublic = () => visibility(listing);
+  const makePublic = async () => {
+    const res = await visibility(listing);
+    if (res.status === 200) {
+      await prisma.bookingPublicListing.update({
+        where: { bookingId },
+        data: { agreedAt: new Date() },
+      });
+    }
+    return res;
+  };
   const asked = (u: Person) =>
     prisma.notification.count({
       where: { userId: u.id, type: "PUBLIC_EVENT_TURNED_PRIVATE" },

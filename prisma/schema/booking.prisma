@@ -37,6 +37,7 @@ model Booking {
   reviews               Review[]
   refunds               Refund[]
   editRequests          BookingEditRequest[]
+  publicAgreements      PublicEventAgreement[]
   eventEditProposals    EventEditProposal[]
   stamp                 PassportStamp?
   locationAcknowledgements EventLocationAcknowledgement[]
@@ -57,6 +58,13 @@ model BookingPublicListing {
   name        String   @db.VarChar(100)
   description String   @db.VarChar(1000)
   openSpots   Int
+  // When everyone who must agree did (api#578); null while waiting. Not
+  // listed, joinable or payable until then.
+  agreedAt    DateTime?
+  // The time to pay after everyone agreed, for an unpaid booking.
+  payBy       DateTime?
+  // House rules agreed with the venue owner.
+  notes       String?  @db.VarChar(500)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   booking     Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
@@ -256,4 +264,43 @@ enum ItemBookingStatus {
   completed
   cancelled
   disputed
+}
+
+/// Someone who must agree before a booking's event goes public (api#578): the
+/// venue owner, and for a package the Event Foxer.
+model PublicEventAgreement {
+  id                String                @id @default(uuid())
+  bookingId         String
+  partyId           String
+  role              PublicAgreementRole
+  status            PublicAgreementStatus @default(pending)
+  /// Changed terms the party proposes (status countered).
+  proposedOpenSpots Int?
+  proposedNotes     String?               @db.VarChar(500)
+  reason            String?               @db.VarChar(300)
+  deadlineAt        DateTime
+  remindedAt        DateTime?
+  answeredAt        DateTime?
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  booking           Booking               @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  party             User                  @relation("PublicAgreementParty", fields: [partyId], references: [id], onDelete: Cascade)
+
+  @@unique([bookingId, partyId])
+  @@index([partyId, status])
+  @@index([status, deadlineAt])
+  @@map("public_event_agreements")
+}
+
+enum PublicAgreementRole {
+  venue_owner
+  event_foxer
+}
+
+enum PublicAgreementStatus {
+  pending
+  agreed
+  declined
+  countered
+  expired
 }
