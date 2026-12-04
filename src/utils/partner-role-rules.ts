@@ -203,6 +203,10 @@ export const COORDINATOR_USER_SELECT = {
 export const COORDINATOR_NOT_APPROVED =
   "Event coordinators needs an approved Event Coordinator application with a background clearance.";
 
+/** A second Event Coordinator application from an approved one (api#614). */
+export const ALREADY_A_COORDINATOR =
+  "You're already an approved Event Coordinator.";
+
 export const COORDINATOR_IS_A_SPECIALTY =
   "Event Coordinator is a Provider specialty. Apply as a Provider Foxer and pick Event coordinators.";
 

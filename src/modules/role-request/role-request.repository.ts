@@ -1,5 +1,6 @@
 import { prisma } from "../../utils/prisma";
 import { Prisma, RoleType, RequestStatus } from "@prisma/client";
+import { COORDINATOR_USER_SELECT } from "../../utils/partner-role-rules";
 
 /** A role request no admin has decided yet, which its applicant can withdraw. */
 export const OPEN_REQUEST_STATUSES: RequestStatus[] = [
@@ -28,6 +29,17 @@ export default class RoleRequestRepo {
       include: {
         [applicationModel]: true,
       },
+    });
+  }
+
+  /**
+   * The account's Provider role, Event coordinators specialty and approved
+   * Coordinator applications, for `isEventCoordinator` (api#608, api#614).
+   */
+  static async findCoordinatorApproval(userId: string) {
+    return prisma.user.findUnique({
+      where: { id: userId },
+      select: COORDINATOR_USER_SELECT,
     });
   }
 
