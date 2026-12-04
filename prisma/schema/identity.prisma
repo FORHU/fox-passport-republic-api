@@ -158,6 +158,8 @@ model User {
   matchRequestSteps        MatchRequestHistory[] @relation("MatchRequestHistoryActor")
 
   @@map("users")
+  matchQuotesSent          MatchQuote[]          @relation("MatchQuoteFoxer")
+  matchQuoteLinesProvided  MatchQuoteLine[]      @relation("MatchQuoteLineProvider")
 }
 
 model UserProfile {

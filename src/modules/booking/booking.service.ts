@@ -1,4 +1,5 @@
 import { bookingDays } from "../../utils/booking-days";
+import { venueItemsTotal } from "../pricing/venue-price";
 import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
@@ -311,30 +312,14 @@ export default class BookingSvc {
     guestCount: number,
     voucherCode?: string,
   ) {
-    // Also refuses an end before the start, and over 60 days.
-    const days = bookingDays(startAt, endAt);
-    const rateMultiplier =
-      venue.billingRate === "hourly"
-        ? days * 24
-        : venue.billingRate === "daily"
-          ? days
-          : venue.billingRate === "weekly"
-            ? Math.ceil(days / 7)
-            : venue.billingRate === "monthly"
-              ? Math.ceil(days / 30)
-              : 1;
-
-    const extraGuests = Math.max(0, guestCount - venue.capacity);
-    if (extraGuests > 0 && !venue.extraGuestRate) {
-      throw new AppError(
-        `This venue only accommodates ${venue.capacity} guests and does not accept requests beyond capacity.`,
-        400,
-      );
-    }
-    const overageAmount = venue.extraGuestRate
-      ? venue.extraGuestRate.mul(rateMultiplier).mul(extraGuests)
-      : new Prisma.Decimal(0);
-    const itemsTotal = venue.price.mul(rateMultiplier).add(overageAmount);
+    // The venue's own price for the dates and guests: the one rule a
+    // quotation's venue line uses too (api#526).
+    const { itemsTotal, extraGuests } = venueItemsTotal(
+      venue,
+      startAt,
+      endAt,
+      guestCount,
+    );
     const needsApproval = extraGuests > 0;
 
     let discountAmount = new Prisma.Decimal(0);

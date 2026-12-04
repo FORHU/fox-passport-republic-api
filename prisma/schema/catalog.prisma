@@ -33,6 +33,7 @@ model Asset {
   eventAssetBids       EventAssetBid[]
 
   @@map("assets")
+  matchQuoteLines      MatchQuoteLine[]
 }
 
 model Service {
@@ -68,6 +69,7 @@ model Service {
   recommendedByVenues  Venue[]                   @relation("VenueRecommendedServices")
 
   @@map("services")
+  matchQuoteLines      MatchQuoteLine[]
 }
 
 model Venue {
@@ -173,6 +175,7 @@ model Venue {
   matchRequests MatchRequest[]
 
   @@map("venues")
+  matchQuoteLines      MatchQuoteLine[]
 }
 
 enum ServiceCategory {
