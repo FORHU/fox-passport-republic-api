@@ -160,6 +160,14 @@ router.patch(
   authenticate,
   EventTemplateCtrl.respondToMatch,
 );
+// The whole package, for the Supplier asked to join it (api#600); the
+// service checks the line is theirs and shows no one else's prices.
+router.get(
+  "/matches/:matchId/preview",
+  authenticate,
+  requirePermissionAny(["venue:manage", "asset:manage", "service:manage"]),
+  EventTemplateCtrl.getMatchPreview,
+);
 // A Supplier leaves a package they joined (api#461); the service checks the
 // line is theirs.
 router.post(

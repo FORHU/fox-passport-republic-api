@@ -636,6 +636,29 @@ export default class EventTemplateCtrl {
     }
   }
 
+  /**
+   * The whole package, as the Supplier asked to join it previews it before
+   * answering (api#600). `type` says which kind of line `matchId` is.
+   */
+  static async getMatchPreview(req: Request, res: Response) {
+    const { error, value } = Joi.object({
+      type: Joi.string().valid("asset", "service", "venue").required(),
+    }).validate(req.query, { allowUnknown: true });
+    if (error) return res.status(400).json({ message: error.message });
+    try {
+      const data = await EventTemplateSvc.getMatchPreview({
+        matchId: req.params.matchId,
+        type: value.type,
+        supplierId: req.user!.userId,
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      if (e instanceof AppError) return sendAppError(res, e);
+      const error = e as Error;
+      return res.status(500).json({ message: error.message });
+    }
+  }
+
   /** A Supplier leaves a package they joined, with a reason (api#461). */
   static async leaveMatch(req: Request, res: Response) {
     const { error, value } = Joi.object({
