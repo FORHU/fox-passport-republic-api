@@ -94,3 +94,37 @@ describe("NotificationService.create", () => {
     );
   });
 });
+
+describe("NotificationService.create links (api#600)", () => {
+  it("stores the link a type leads to when the sender stored only ids", async () => {
+    const NotificationService = await loadServiceWith(undefined);
+
+    await NotificationService.create({
+      ...input,
+      type: "waitlist_spot_available",
+      metadata: { templateId: "t1" },
+    });
+
+    expect(repo.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: { templateId: "t1", link: "/event/t1" },
+      }),
+    );
+  });
+
+  it("keeps a link the sender stored", async () => {
+    const NotificationService = await loadServiceWith(undefined);
+
+    await NotificationService.create({
+      ...input,
+      type: "BOOKING_HOST_DECLINED",
+      metadata: { link: "/booking/b1", bookingId: "b1" },
+    });
+
+    expect(repo.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: { link: "/booking/b1", bookingId: "b1" },
+      }),
+    );
+  });
+});
