@@ -49,6 +49,7 @@ const INVITATION_SELECT = {
   inviteStatus: true,
   invitedAt: true,
   respondedAt: true,
+  user: { select: { email: true } },
   booking: {
     select: {
       id: true,
@@ -85,7 +86,15 @@ export default class InvitationRepo {
         venueTransactions: BOOKING_VENUE,
         attendees: {
           where: { ...ON_LIST, invitedAt: null, joinedAt: null },
-          select: { id: true, userId: true, email: true, firstName: true },
+          select: {
+            id: true,
+            userId: true,
+            email: true,
+            firstName: true,
+            // A guest picked from the app has no email on the list: their
+            // account's address carries the invitation email too.
+            user: { select: { email: true } },
+          },
         },
       },
     });
@@ -100,15 +109,48 @@ export default class InvitationRepo {
     tokenHash: string,
     now: Date,
     tx: AppTransactionClient = prisma,
+    linkUserId?: string,
   ) {
+    // Connecting an account only while none holds the guest.
     const { count } = await tx.bookingAttendee.updateMany({
-      where: { id: attendeeId, ...ON_LIST, invitedAt: null },
+      where: {
+        id: attendeeId,
+        ...ON_LIST,
+        invitedAt: null,
+        ...(linkUserId ? { userId: null } : {}),
+      },
       data: {
         invitationTokenHash: tokenHash,
         invitedAt: now,
+        ...(linkUserId ? { userId: linkUserId } : {}),
       },
     });
     return count === 1;
+  }
+
+  /**
+   * The FoxPassport account with this email, verified or not: an unverified
+   * account can't sign in until its owner enters the code sent to that
+   * inbox, so nobody else can read what reaches it.
+   */
+  static async findUserByEmail(email: string) {
+    return prisma.user.findFirst({
+      where: { email: { equals: email, mode: "insensitive" } },
+      select: { id: true, email: true },
+    });
+  }
+
+  /** Their "You're invited" notice no longer needs action once answered. */
+  static async markInvitationNoticeRead(userId: string, attendeeId: string) {
+    await prisma.notification.updateMany({
+      where: {
+        userId,
+        type: "BOOKING_INVITATION",
+        isRead: false,
+        metadata: { path: ["attendeeId"], equals: attendeeId },
+      },
+      data: { isRead: true },
+    });
   }
 
   /** A new link for a guest already invited; the old one stops working. */

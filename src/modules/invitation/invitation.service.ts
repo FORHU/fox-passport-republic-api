@@ -58,6 +58,8 @@ type Recipient = {
   userId: string | null;
   email: string | null;
   firstName: string;
+  /** The guest's account, when they have one: its email carries the invite too. */
+  user?: { email: string } | null;
 };
 
 type Occasion = {
@@ -146,9 +148,18 @@ export default class InvitationSvc {
     for (const guest of booking.attendees) {
       // The citizen who booked may be on their own list; they need no invite.
       if (guest.userId && guest.userId === booking.userId) continue;
+      // Invited by an email that already has an account: connect it, so the
+      // invitation reaches them in the app as well as by email.
+      const account =
+        !guest.userId && guest.email
+          ? await this.accountFor(guest.email, booking)
+          : null;
+      const recipient: Recipient = account
+        ? { ...guest, userId: account.id, user: { email: account.email } }
+        : guest;
       const token = newToken();
-      const invited = await this.invite(guest, token, occasion, (tx) =>
-        InvitationRepo.claim(guest.id, hashToken(token), now, tx),
+      const invited = await this.invite(recipient, token, occasion, (tx) =>
+        InvitationRepo.claim(guest.id, hashToken(token), now, tx, account?.id),
       );
       if (invited) sent++;
     }
@@ -222,6 +233,22 @@ export default class InvitationSvc {
   private static async canClaim(guest: InvitationRow, userId: string) {
     if (guest.booking.userId === userId) return false;
     return !(await InvitationRepo.isOnBooking(guest.booking.id, userId));
+  }
+
+  /**
+   * The account behind an invited email, verified or not (decided
+   * 2026-12-04): an unverified account can't sign in until its owner enters
+   * the code sent to that inbox, so nobody else sees the invitation. Never
+   * the citizen who booked, or someone already on the booking.
+   */
+  private static async accountFor(
+    email: string,
+    booking: { id: string; userId: string },
+  ) {
+    const user = await InvitationRepo.findUserByEmail(email);
+    if (!user || user.id === booking.userId) return null;
+    if (await InvitationRepo.isOnBooking(booking.id, user.id)) return null;
+    return user;
   }
 
   /**
@@ -302,6 +329,14 @@ export default class InvitationSvc {
     });
     if (!answered) throw notFound();
     await InvitationRepo.invalidate();
+    // Answered (by email, web or app): their "You're invited" notice no
+    // longer needs action. Never fails the answer.
+    const accountId = linkUserId ?? guest.userId;
+    if (accountId) {
+      InvitationRepo.markInvitationNoticeRead(accountId, guest.id).catch((e) =>
+        console.error(`Invitation notice for ${guest.id} not marked read`, e),
+      );
+    }
     if (!changed) return;
 
     // A decline changes nothing on the booking: no refund, same total.
@@ -365,11 +400,13 @@ export default class InvitationSvc {
         },
       });
     }
-    if (status === "accepted" && guest.email) {
+    // The address on the list, else the guest's account's.
+    const guestEmail = guest.email ?? guest.user?.email ?? null;
+    if (status === "accepted" && guestEmail) {
       const where = whereOf(booking);
       emails.push({
         kind: "guest_going",
-        to: guest.email,
+        to: guestEmail,
         dedupeKey: `guest_going:${guest.id}`,
         data: {
           guestFirstName: guest.firstName,
@@ -383,6 +420,7 @@ export default class InvitationSvc {
           // Claimed with this answer: no sign-up hint.
           inviteEmail:
             guest.userId || linkUserId ? null : maskEmail(guest.email),
+          hasAccount: !!(guest.userId || linkUserId),
         },
       });
     }
@@ -425,14 +463,18 @@ export default class InvitationSvc {
     o: Occasion,
     write: (tx: AppTransactionClient) => Promise<boolean>,
   ) {
+    // Every guest gets the email: the address on the list, else their
+    // account's. A guest with an account also gets the in-app notice.
+    const to = guest.email ?? guest.user?.email ?? null;
+    const hasAccount = guest.userId !== null;
     const done = await InvitationRepo.transaction(async (tx) => {
       if (!(await write(tx))) return false;
-      if (!guest.userId && guest.email) {
+      if (to) {
         await EmailOutboxSvc.enqueue(
           [
             {
               kind: "guest_invitation",
-              to: guest.email,
+              to,
               dedupeKey: `${inviteKey(guest.id)}${o.now.toISOString()}`,
               data: {
                 guestFirstName: guest.firstName,
@@ -445,7 +487,9 @@ export default class InvitationSvc {
                 hostPhotoUrl: o.hostPhotoUrl,
                 category: o.category,
                 link: `${FRONTEND_URL}/invite/${token}`,
-                inviteEmail: maskEmail(guest.email),
+                // No sign-up hint for someone already on FoxPassport.
+                inviteEmail: hasAccount ? null : maskEmail(to),
+                hasAccount,
               },
             },
           ],
@@ -495,8 +539,13 @@ export default class InvitationSvc {
         startAt: booking.startAt,
         city: where.city,
         placeName: where.name,
+        // The ticket's picture (design A2): the event's photo, else its
+        // category's band on the page (app#456).
+        photoUrl: publicImage(photoOf(booking)),
+        category: booking.event?.eventCategory ?? null,
       },
       hostFirstName: firstName(booking.user?.name),
+      hostPhotoUrl: publicImage(booking.user?.imgId),
       guestFirstName: guest.firstName,
       status: guest.inviteStatus,
       invitedAt: guest.invitedAt,

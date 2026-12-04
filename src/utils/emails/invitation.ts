@@ -82,7 +82,7 @@ function wrapInvite(inner: string, preheader: string): string {
         <tr>
           <td style="padding:24px 32px 0;">
             <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
-              <td style="vertical-align:middle;"><img src="cid:${LOGO_CID}" width="22" height="22" alt="" style="display:block;border:0;border-radius:50%;"></td>
+              <td style="vertical-align:middle;"><img src="cid:${LOGO_CID}" width="22" height="22" alt="" style="display:block;width:22px;height:22px;max-width:22px;border:0;border-radius:50%;"></td>
               <td style="vertical-align:middle;padding-left:8px;font-family:${SANS};font-size:15px;font-weight:800;color:${INK};letter-spacing:-0.2px;">FoxPassport</td>
             </tr></table>
           </td>
@@ -193,7 +193,7 @@ const ticketTop = (
         <div style="font-family:${MONO};font-size:11px;letter-spacing:2px;text-transform:uppercase;color:${INK};">${esc(band.label)}</div>
         <table role="presentation" align="center" cellpadding="0" cellspacing="0" border="0" style="margin:6px auto 0;"><tr>
           <td width="60" height="60" align="center" style="width:60px;height:60px;border:2px solid ${INK};border-radius:50%;vertical-align:middle;">
-            <img src="cid:${categoryIconCid(icon.key)}" width="30" height="30" alt="" style="display:block;margin:0 auto;border:0;">
+            <img src="cid:${categoryIconCid(icon.key)}" width="30" height="30" alt="" style="display:block;width:30px;height:30px;max-width:30px;margin:0 auto;border:0;">
           </td>
         </tr></table>
       </td>
@@ -219,7 +219,7 @@ const tearLine = () => `
         <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
           <td width="14" height="28" style="width:14px;height:28px;background:#ffffff;border-radius:0 14px 14px 0;font-size:0;line-height:0;">&nbsp;</td>
           <td style="vertical-align:middle;padding-left:10px;"><div style="border-top:2px dashed ${CARD_LINE};height:0;line-height:0;font-size:0;">&nbsp;</div></td>
-          <td width="34" align="center" style="vertical-align:middle;padding:0 6px;"><img src="cid:${LOGO_CID}" width="22" height="22" alt="" style="display:block;border:0;border-radius:50%;"></td>
+          <td width="34" align="center" style="vertical-align:middle;padding:0 6px;"><img src="cid:${LOGO_CID}" width="22" height="22" alt="" style="display:block;width:22px;height:22px;max-width:22px;border:0;border-radius:50%;"></td>
           <td style="vertical-align:middle;padding-right:10px;"><div style="border-top:2px dashed ${CARD_LINE};height:0;line-height:0;font-size:0;">&nbsp;</div></td>
           <td width="14" height="28" style="width:14px;height:28px;background:#ffffff;border-radius:14px 0 0 14px;font-size:0;line-height:0;">&nbsp;</td>
         </tr></table>
@@ -302,6 +302,8 @@ export interface GuestInvitationParams {
   category?: string | null;
   /** The host's profile photo; without one, their initial. */
   hostPhotoUrl?: string | null;
+  /** Already on FoxPassport: no sign-up step, the pass is in their app. */
+  hasAccount?: boolean;
 }
 
 /**
@@ -317,6 +319,14 @@ export function renderGuestInvitationEmail(
   const day = dayOf(p.startDate);
   const time = timeOf(p.startDate);
   const signUpTo = p.inviteEmail ? ` with ${p.inviteEmail}` : "";
+  const passHtml = p.hasAccount
+    ? "Say yes and your pass is ready in your FoxPassport app, plus a stamp for your passport after the event."
+    : `Say yes, then sign up in the FoxPassport app${
+        p.inviteEmail ? ` with ${bEmail(p.inviteEmail)}` : ""
+      }. Your pass will be waiting there for the door, plus a stamp for your FoxPassport after the event.`;
+  const passText = p.hasAccount
+    ? "Your pass is your FoxPassport QR. Say yes and it's ready in your FoxPassport app."
+    : `Your pass is your FoxPassport QR. Say yes, then sign up in the FoxPassport app${signUpTo}.`;
   const inner = `
     ${hostHeading(`${host} invited you`, `Hi ${p.guestFirstName}, you're on the guest list.`, host, p.hostPhotoUrl)}
     ${ticket(
@@ -335,11 +345,7 @@ export function renderGuestInvitationEmail(
     )}
     ${button(withAnswer(p.link, "accepted"), "I'm going")}
     ${textLink(withAnswer(p.link, "declined"), "Can't make it")}
-    ${passBox(
-      `Say yes, then sign up in the FoxPassport app${
-        p.inviteEmail ? ` with ${bEmail(p.inviteEmail)}` : ""
-      }. Your pass will be waiting there for the door, plus a stamp for your FoxPassport after the event.`,
-    )}
+    ${passBox(passHtml)}
     ${small("Not you? You can ignore this email.")}
   `;
   const text = [
@@ -355,7 +361,7 @@ export function renderGuestInvitationEmail(
     `I'm going: ${withAnswer(p.link, "accepted")}`,
     `Can't make it: ${withAnswer(p.link, "declined")}`,
     "",
-    `Your pass is your FoxPassport QR. Say yes, then sign up in the FoxPassport app${signUpTo}.`,
+    passText,
     "",
     "Not you? You can ignore this email.",
   ]
@@ -418,6 +424,8 @@ export interface GuestGoingParams {
   inviteEmail: string | null;
   photoUrl?: string | null;
   category?: string | null;
+  /** Already on FoxPassport: their pass is in the app, no sign-up. */
+  hasAccount?: boolean;
 }
 
 /**
@@ -429,9 +437,10 @@ export function renderGuestGoingEmail(p: GuestGoingParams): EmailPayload {
   const host = p.hostFirstName ?? "the host";
   const day = dayOf(p.startDate);
   const time = timeOf(p.startDate);
-  const signUp = p.inviteEmail
-    ? `Get the FoxPassport app and sign up with ${bEmail(p.inviteEmail)}. Your pass is there, ready to be scanned at the door.`
-    : "Open the FoxPassport app: your pass is there, ready to be scanned at the door.";
+  const signUp =
+    p.inviteEmail && !p.hasAccount
+      ? `Get the FoxPassport app and sign up with ${bEmail(p.inviteEmail)}. Your pass is there, ready to be scanned at the door.`
+      : "Open the FoxPassport app: your pass is there, ready to be scanned at the door.";
   const inner = `
     ${heading("You're going")}
     ${para(`Hi ${esc(p.guestFirstName)}, ${esc(host)} knows you're coming. See you there.`, "0")}

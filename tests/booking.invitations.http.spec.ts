@@ -403,6 +403,72 @@ describe("guest invitations (HTTP)", () => {
     });
   });
 
+  describe("guests already on FoxPassport", () => {
+    const outboxTo = (email: string) =>
+      prisma.emailOutbox.findMany({
+        where: { to: { equals: email, mode: "insensitive" } },
+      });
+
+    it("an invited email with an account, even unverified, is connected, notified in the app and emailed", async () => {
+      const existing = await makeUser(`existing${Date.now()}`, false);
+      try {
+        const a = await makeGuest({ email: existing.email.toUpperCase() });
+        expect((await lock()).body.data.invited).toBe(1);
+        expect((await reload(a.id)).userId).toBe(existing.id);
+        await expectNotes(existing, "BOOKING_INVITATION", 1);
+        const [mail] = await outboxTo(existing.email);
+        expect(mail.kind).toBe("guest_invitation");
+        expect(mail.payload).toMatchObject({
+          hasAccount: true,
+          inviteEmail: null,
+        });
+      } finally {
+        await prisma.emailOutbox.deleteMany({
+          where: { to: { equals: existing.email, mode: "insensitive" } },
+        });
+        await prisma.notification.deleteMany({
+          where: { userId: existing.id },
+        });
+        await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
+        await prisma.user.delete({ where: { id: existing.id } });
+      }
+    });
+
+    it("a guest picked from the app is emailed at their account's address too", async () => {
+      await makeGuest({ userId: guest.id });
+      await lock();
+      await expectNotes(guest, "BOOKING_INVITATION", 1);
+      const [mail] = await outboxTo(guest.email);
+      expect(mail.kind).toBe("guest_invitation");
+      expect(mail.payload).toMatchObject({ hasAccount: true });
+      await prisma.emailOutbox.deleteMany({ where: { to: guest.email } });
+    });
+
+    it("answering marks their invitation notice read", async () => {
+      const { row, token } = await invited({ userId: guest.id });
+      const note = await prisma.notification.create({
+        data: {
+          userId: guest.id,
+          type: "BOOKING_INVITATION",
+          title: "You're invited",
+          message: "test",
+          metadata: { bookingId, attendeeId: row.id },
+        },
+      });
+      expect((await respond(token, "accepted")).status).toBe(200);
+      await vi.waitFor(async () =>
+        expect(
+          (
+            await prisma.notification.findUniqueOrThrow({
+              where: { id: note.id },
+            })
+          ).isRead,
+        ).toBe(true),
+      );
+      await prisma.emailOutbox.deleteMany({ where: { to: guest.email } });
+    });
+  });
+
   describe("registering with the invited email", () => {
     it("links the invitation once the email is verified, not before", async () => {
       const a = await invited({ email: newcomer.email });
