@@ -97,6 +97,9 @@ const ALLOW_LIST = new Set([
   // Guest list (api#550). Only the citizen who booked reopens their own list
   // (BookingSvc). Ownership, not a capability, so no permission applies.
   "booking.routes.ts POST /:id/reopen-guests",
+  // Guest invitations (api#569). Only the citizen who booked sends a guest a
+  // new link (InvitationSvc). Ownership, not a capability.
+  "booking.routes.ts POST /attendees/:id/invitation/resend",
 
   // Account setup (api#419). A Google account sets the username and password
   // it lacks. Both act only on the session user: the availability check

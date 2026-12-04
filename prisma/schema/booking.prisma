@@ -93,6 +93,12 @@ model BookingAttendee {
   // and their answer: true = still going, null = no answer (keeps the place).
   askedToStayAt      DateTime?
   staysAfterPrivate  Boolean?
+  // The invitation (api#569). Only the SHA-256 of the link token is kept; it
+  // works until the booking's start, whatever that is now, and a resend
+  // replaces it.
+  invitationTokenHash String?     @unique
+  invitedAt           DateTime?
+  respondedAt         DateTime?
   createdAt          DateTime     @default(now())
   updatedAt          DateTime     @updatedAt
   booking            Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
@@ -256,6 +262,8 @@ enum InviteStatus {
   pending
   accepted
   declined
+  // The citizen who booked took the guest off after inviting them (api#569).
+  cancelled
 }
 
 enum ItemBookingStatus {

@@ -5,6 +5,7 @@ import {
   PublicAgreementStatus,
 } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { ON_LIST } from "../booking/attendee.where";
 import { notFound } from "../../utils/errors";
 import { bookingCache } from "../../utils/cache-namespaces";
 
@@ -69,7 +70,7 @@ const BOOKING_SELECT = {
     orderBy: { createdAt: "asc" },
     select: { venue: { select: { name: true, mayorId: true } } },
   },
-  _count: { select: { attendees: true } },
+  _count: { select: { attendees: { where: ON_LIST } } },
   publicAgreements: { select: AGREEMENT_SELECT, orderBy: { role: "asc" } },
 } satisfies Prisma.BookingSelect;
 

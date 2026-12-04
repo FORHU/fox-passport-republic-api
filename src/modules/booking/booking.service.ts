@@ -79,6 +79,7 @@ import {
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
 import { hasAgreed } from "../event-template/template-partners";
+import InvitationSvc from "../invitation/invitation.service";
 
 /*
  * Every cached booking read hangs off one version counter, and every write
@@ -1184,7 +1185,9 @@ export default class BookingSvc {
 
   static async removeAttendee(attendeeId: string, userId: string) {
     const attendee = await BookingRepo.findAttendeeById(attendeeId);
-    if (!attendee) throw notFound("Attendee");
+    if (!attendee || attendee.inviteStatus === InviteStatus.cancelled) {
+      throw notFound("Attendee");
+    }
 
     const booking = attendee.booking;
     if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
@@ -1220,9 +1223,14 @@ export default class BookingSvc {
     return removed;
   }
 
+  /**
+   * Closes the list and invites everyone on it not invited yet (api#569). A
+   * booking still waiting for payment invites them once it is confirmed.
+   */
   static async finalizeGuestList(bookingId: string, userId: string) {
     await this.setGuestListLocked(bookingId, userId, true);
-    return { message: "Guest list finalized and visible to host" };
+    const invited = await InvitationSvc.sendForBooking(bookingId);
+    return { message: "Guest list finalized and visible to host", invited };
   }
 
   /** Opens a closed list again; the host no longer sees who is on it. */
@@ -1249,48 +1257,18 @@ export default class BookingSvc {
   }
 
   /**
-   * Answers an invitation. The ticket code is the invitation itself, so whoever
-   * holds it may answer, signed in or not. An attendee id is not a secret, so
-   * by id only the invited account may. Once an account is linked, only that
-   * account answers; one is linked only when its verified email is the one that
-   * was invited, because a linked guest can read the booking.
+   * Answers an invitation as a signed-in Citizen, by guest id (api#569): only
+   * the invited account, or the account whose verified email was invited,
+   * which is then linked. The ticket code no longer answers: it is the door
+   * ticket, and the link token (InvitationSvc.respondByToken) is the
+   * invitation now.
    */
   static async respondToInvite(
-    identifier: string,
-    status: InviteStatus,
+    attendeeId: string,
+    status: "accepted" | "declined",
     userId?: string,
   ) {
-    const byCode = await BookingRepo.findAttendeeByTicketCode(identifier);
-    const attendee = byCode ?? (await BookingRepo.findAttendeeById(identifier));
-    if (!attendee) throw notFound("Attendee");
-
-    const isLinked = !!userId && attendee.userId === userId;
-    const isInvited =
-      isLinked ||
-      (!attendee.userId &&
-        (await this.hasInvitedEmail(attendee.email, userId)));
-
-    if (!isInvited && (!byCode || attendee.userId)) {
-      throw notFound("Attendee");
-    }
-
-    return BookingRepo.updateAttendee(attendee.id, {
-      inviteStatus: status,
-      ...(isInvited ? { userId } : {}),
-    });
-  }
-
-  /** Whether `userId`'s verified email is the one that was invited. */
-  private static async hasInvitedEmail(email: string | null, userId?: string) {
-    if (!email || !userId) return false;
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { email: true, isEmailVerified: true },
-    });
-    return (
-      user?.isEmailVerified === true &&
-      user.email.toLowerCase() === email.toLowerCase()
-    );
+    return InvitationSvc.respondAsAccount(attendeeId, status, userId);
   }
 
   static async getUserBookings(userId: string, page = 1, limit = 10) {

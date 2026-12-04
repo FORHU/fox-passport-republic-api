@@ -290,7 +290,8 @@ describe("booking guest list (HTTP)", () => {
   describe("answering", () => {
     it("by id: refuses a signed-out caller, others and an unverified email", async () => {
       const a = await makeGuest({ email: unverified.email });
-      for (const u of [null, other, owner, unverified]) {
+      expect((await respond(a.id, null)).status).toBe(401);
+      for (const u of [other, owner, unverified]) {
         expect((await respond(a.id, u)).status).toBe(404);
       }
       expect(await reload(a.id)).toMatchObject({
@@ -310,36 +311,26 @@ describe("booking guest list (HTTP)", () => {
       expect((await reload(a.id)).inviteStatus).toBe("accepted");
     });
 
-    it("by ticket code: the holder answers, but only the invited email is linked", async () => {
+    // The ticket code is the door ticket; the invitation link answers now
+    // (api#569, tests/booking.invitations.http.spec.ts).
+    it("the ticket code no longer answers, signed in or not", async () => {
       const a = await makeGuest({ email: guest.email });
-      expect((await respond(a.ticketCode!, null, "declined")).status).toBe(200);
-      expect((await respond(a.ticketCode!, other)).status).toBe(200);
+      expect((await respond(a.ticketCode!, null)).status).toBe(401);
+      for (const u of [other, guest]) {
+        expect((await respond(a.ticketCode!, u)).status).toBe(404);
+      }
       expect(await reload(a.id)).toMatchObject({
-        inviteStatus: "accepted",
+        inviteStatus: "pending",
         userId: null,
       });
-      expect((await respond(a.ticketCode!, guest)).status).toBe(200);
-      expect((await reload(a.id)).userId).toBe(guest.id);
     });
 
-    it("by ticket code: once linked, only that account answers", async () => {
+    it("records when the guest answered", async () => {
       const a = await makeGuest({ userId: guest.id });
-      expect((await respond(a.ticketCode!, null)).status).toBe(404);
-      expect((await respond(a.ticketCode!, other)).status).toBe(404);
-      expect((await respond(a.ticketCode!, guest)).status).toBe(200);
-      expect(await reload(a.id)).toMatchObject({
-        inviteStatus: "accepted",
-        userId: guest.id,
-      });
-    });
-
-    it("answering by code alone does not open the booking", async () => {
-      const a = await makeGuest();
-      expect((await respond(a.ticketCode!, other)).status).toBe(200);
-      const res = await request(app)
-        .get(`/api/v1/bookings/${bookingId}`)
-        .set("Authorization", auth(other));
-      expect(res.status).toBe(404);
+      expect((await respond(a.id, guest, "declined")).status).toBe(200);
+      const after = await reload(a.id);
+      expect(after.inviteStatus).toBe("declined");
+      expect(after.respondedAt).toBeInstanceOf(Date);
     });
   });
 });

@@ -43,6 +43,18 @@ const PASSWORD_RESET_REQUEST_PATHS = new Set([
 export const NO_ACCOUNT_MESSAGE =
   "No account found with this email. Please double-check your email and try again.";
 
+/** Better Auth hands hooks its own field name; the column is isEmailVerified. */
+function isVerified(user: Record<string, unknown>) {
+  return user.emailVerified === true || user.isEmailVerified === true;
+}
+
+/** Loaded on demand: auth must not pull the booking modules in at startup. */
+async function linkInvitations(userId: string) {
+  const { default: InvitationSvc } =
+    await import("../../modules/invitation/invitation.service");
+  await InvitationSvc.linkVerifiedEmail(userId);
+}
+
 function checkUsername<T extends Record<string, unknown>>(user: T): T {
   if (user.username === undefined || user.username === null) return user;
   const username = normalizeUsername(user.username);
@@ -172,9 +184,24 @@ export const auth = betterAuth({
   databaseHooks: {
     // Sign-up takes `username` straight from the request body, so the rule is
     // enforced here too, not only in the web form.
+    //
+    // After: once an email is verified as someone's (the sign-up code, or
+    // Google or Facebook), the invitations sent to it are linked to their
+    // account (api#569). linkVerifiedEmail re-reads the account and never
+    // throws.
     user: {
-      create: { before: async (user) => ({ data: checkUsername(user) }) },
-      update: { before: async (user) => ({ data: checkUsername(user) }) },
+      create: {
+        before: async (user) => ({ data: checkUsername(user) }),
+        after: async (user) => {
+          if (isVerified(user)) await linkInvitations(user.id);
+        },
+      },
+      update: {
+        before: async (user) => ({ data: checkUsername(user) }),
+        after: async (user) => {
+          if (isVerified(user)) await linkInvitations(user.id);
+        },
+      },
     },
   },
   hooks: {

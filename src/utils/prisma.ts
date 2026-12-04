@@ -38,11 +38,18 @@ const adapter = new PrismaPg(pool);
  *
  * A new query cannot leak it by forgetting a `select`; it can only leak it by
  * deliberately asking, which is reviewable.
+ *
+ * A guest's invitation token hash (api#569) is held back the same way: the
+ * booking reads hand whole guest rows to the citizen who booked, and nothing
+ * needs to read the hash back, only to look a guest up by it.
  */
 const createPrismaClient = () =>
   new PrismaClient({
     adapter,
-    omit: { user: { password: true } },
+    omit: {
+      user: { password: true },
+      bookingAttendee: { invitationTokenHash: true },
+    },
   });
 
 // Derived from the factory rather than written as `PrismaClient`: the omit
