@@ -215,7 +215,7 @@ export default class AppointmentService {
       !isEventCoordinator(person)
     ) {
       throw new AppointmentError(
-        "Only Event Coordinators (Providers with the Event coordinators specialty) can be invited as organizers. You can add this person as a check-in helper instead.",
+        "Only approved Event Coordinators (Providers with the Event coordinators specialty and an approved background clearance) can be invited as organizers. You can add this person as a check-in helper instead.",
       );
     }
 
@@ -498,15 +498,19 @@ export default class AppointmentService {
       excludeUserId: caller.userId,
       limit: 20,
     });
-    return rows.map((u) => {
-      return {
-        id: u.id,
-        name: u.name,
-        imgId: u.imgId,
-        city: u.city,
-        specializations: u.foxerSpecializations.map((s) => s.category),
-      };
-    });
+    // The query already narrows to approved Coordinators; this also checks
+    // the clearance's uploader and deletion (api#608).
+    return rows
+      .filter((u) => isEventCoordinator(u))
+      .map((u) => {
+        return {
+          id: u.id,
+          name: u.name,
+          imgId: u.imgId,
+          city: u.city,
+          specializations: u.foxerSpecializations.map((s) => s.category),
+        };
+      });
   }
 
   static async accept(appointmentId: string, userId: string) {

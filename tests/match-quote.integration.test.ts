@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { RoleType } from "@prisma/client";
 import { prisma } from "../src/utils/prisma";
 import MatchRequestSvc, {
   QUOTE_WINDOW_MS,
@@ -32,7 +33,8 @@ describe("a quotation", () => {
     othersService: "",
   };
 
-  const makeUser = async (name: string) =>
+  // Only a Citizen sends and only an Event Foxer receives (api#608).
+  const makeUser = async (name: string, roleType: RoleType[] = []) =>
     (
       await prisma.user.create({
         data: {
@@ -41,6 +43,7 @@ describe("a quotation", () => {
           password: "pw",
           name,
           isEmailVerified: true,
+          roleType,
         },
       })
     ).id;
@@ -104,7 +107,7 @@ describe("a quotation", () => {
 
   beforeAll(async () => {
     ids.client = await makeUser("client");
-    ids.foxer = await makeUser("foxer");
+    ids.foxer = await makeUser("foxer", [RoleType.eventFoxer]);
     ids.mayor = await makeUser("mayor");
     ids.other = await makeUser("other");
     ids.venue = (

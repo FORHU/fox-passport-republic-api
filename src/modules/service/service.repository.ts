@@ -1,6 +1,7 @@
 import { prisma } from "../../utils/prisma";
 import { serviceCache } from "../../utils/cache-namespaces";
 import { cityNeedle } from "../../utils/search-terms";
+import { COORDINATOR_USER_SELECT } from "../../utils/partner-role-rules";
 import {
   BillingRate,
   ServiceStatus,
@@ -14,6 +15,14 @@ export default class ServiceRepo {
     const result = await write;
     await serviceCache.invalidateAll();
     return result;
+  }
+
+  /** What `isEventCoordinator` reads about a listing's owner (api#608). */
+  static findOwnerCoordinator(ownerId: string) {
+    return prisma.user.findUnique({
+      where: { id: ownerId },
+      select: COORDINATOR_USER_SELECT,
+    });
   }
 
   // READ ALL (public — available only)
