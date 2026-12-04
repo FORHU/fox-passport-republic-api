@@ -3,6 +3,7 @@ import { Prisma, BookingStatus, PaymentStatus } from "@prisma/client";
 import { BookingWithRelations } from "../../types/prisma.d";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { notFound } from "../../utils/errors";
+import { ON_LIST } from "./attendee.where";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import {
   ARRIVABLE_STATUSES,
@@ -121,7 +122,9 @@ export default class BookingRepo {
           },
         },
         user: { select: { id: true, name: true, email: true } },
+        // Guests taken off after their invitation (api#569) are not on it.
         attendees: {
+          where: ON_LIST,
           include: {
             invitedBy: { select: { id: true, name: true } },
           },
@@ -213,10 +216,9 @@ export default class BookingRepo {
   }
 
   /**
-   * Separate from `findAttendeeByTicketCode` on purpose: this one carries the
-   * booking and its event because the check-in path authorises against the
-   * organiser, and `respondToInvite` - the other caller of that name - needs
-   * neither and should not start loading them.
+   * Carries the booking and its event because the check-in path authorises
+   * against the organiser. A guest taken off the list (api#569) has no
+   * ticket code left, so this never finds them.
    */
   static async findAttendeeByTicketCodeForCheckIn(ticketCode: string) {
     return prisma.bookingAttendee.findUnique({
@@ -524,7 +526,7 @@ export default class BookingRepo {
       prisma.booking.update({
         where: { id },
         data,
-        include: { attendees: true },
+        include: { attendees: { where: ON_LIST } },
       }),
     );
   }
@@ -553,7 +555,7 @@ export default class BookingRepo {
             userId: true,
             guestCount: true,
             isGuestListLocked: true,
-            attendees: { select: { email: true } },
+            attendees: { where: ON_LIST, select: { email: true } },
             publicListing: { select: { openSpots: true } },
           },
         });
@@ -579,7 +581,7 @@ export default class BookingRepo {
       select: {
         userId: true,
         attendees: {
-          where: { inviteStatus: { not: "declined" } },
+          where: { inviteStatus: { notIn: ["declined", "cancelled"] } },
           select: { userId: true, email: true, firstName: true },
         },
       },
@@ -592,13 +594,28 @@ export default class BookingRepo {
    * Takes a guest off the list. Someone who joined a public event gives their
    * spot back to the listing, as leaving does (api#590), so the open spots
    * and the guest list still add up to the booked guests.
+   *
+   * A guest who was already invited stays as `cancelled` (api#569), with no
+   * ticket and no invitation link left: the record of the invitation is kept,
+   * but nothing it handed out works. Anyone else is deleted.
    */
   static async removeAttendee(attendeeId: string) {
     return this.retiring(
       prisma.$transaction(async (tx) => {
-        const row = await tx.bookingAttendee.delete({
+        const current = await tx.bookingAttendee.findUniqueOrThrow({
           where: { id: attendeeId },
+          select: { invitedAt: true },
         });
+        const row = current.invitedAt
+          ? await tx.bookingAttendee.update({
+              where: { id: attendeeId },
+              data: {
+                inviteStatus: "cancelled",
+                ticketCode: null,
+                invitationTokenHash: null,
+              },
+            })
+          : await tx.bookingAttendee.delete({ where: { id: attendeeId } });
         if (row.joinedAt) {
           await tx.bookingPublicListing.updateMany({
             where: { bookingId: row.bookingId },
@@ -616,12 +633,6 @@ export default class BookingRepo {
       include: {
         booking: { include: { event: { select: { name: true } } } },
       },
-    });
-  }
-
-  static async findAttendeeByTicketCode(ticketCode: string) {
-    return prisma.bookingAttendee.findUnique({
-      where: { ticketCode },
     });
   }
 

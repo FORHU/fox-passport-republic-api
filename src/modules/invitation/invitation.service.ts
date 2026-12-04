@@ -1,0 +1,346 @@
+import crypto from "crypto";
+import { BookingStatus, InviteStatus } from "@prisma/client";
+import { AppError } from "../../utils/errors";
+import NotificationService from "../notifications/user-notification.service";
+import InvitationRepo, { InvitationRow } from "./invitation.repository";
+
+/**
+ * Guest invitations (api#569). The guest record is the invitation: one per
+ * guest, whichever way it reaches them. Its link carries a random token of its
+ * own, never the door ticket; only the token's SHA-256 is kept, it stops
+ * working when the booking starts (its start now, if it was moved), and a
+ * resend replaces it.
+ */
+
+type Answer = "accepted" | "declined";
+
+/** One answer for every link that doesn't work, so a link reveals nothing. */
+const notFound = () =>
+  new AppError("This invitation was not found.", 404, "INVITATION_NOT_FOUND");
+
+const closed = () =>
+  new AppError(
+    "This event has started, so its invitation can no longer be answered.",
+    409,
+    "INVITATION_CLOSED",
+  );
+
+export const hashToken = (token: string) =>
+  crypto.createHash("sha256").update(token).digest("hex");
+
+const newToken = () => crypto.randomBytes(32).toString("base64url");
+
+const firstName = (name: string | null | undefined) =>
+  (name ?? "").trim().split(/\s+/)[0] || null;
+
+/** "ana.cruz@company.com" → "a***@company.com"; the domain stays readable. */
+export const maskEmail = (email: string | null) => {
+  if (!email) return null;
+  const at = email.lastIndexOf("@");
+  if (at < 1) return null;
+  return `${email[0]}***${email.slice(at)}`;
+};
+
+const day = (at: Date) =>
+  at.toLocaleDateString("en-PH", {
+    timeZone: "Asia/Manila",
+    dateStyle: "medium",
+  });
+
+/** A guest a link or an invitation can be delivered to. */
+type Recipient = {
+  id: string;
+  userId: string | null;
+  email: string | null;
+  firstName: string;
+};
+
+type Occasion = {
+  bookingId: string;
+  eventName: string;
+  hostFirstName: string | null;
+  startAt: Date;
+};
+
+export default class InvitationSvc {
+  /**
+   * Invites every guest on a booking not invited yet. Only once the citizen
+   * who booked has closed the list and the booking is confirmed (decided
+   * 2026-12-04), so locking a booking still waiting for payment sends nothing
+   * until the payment confirms it. Safe to call any number of times: a guest
+   * is only ever invited once. Returns how many were invited now.
+   */
+  static async sendForBooking(bookingId: string): Promise<number> {
+    const booking = await InvitationRepo.findForSending(bookingId);
+    const now = new Date();
+    if (
+      !booking ||
+      !booking.isGuestListLocked ||
+      booking.status !== BookingStatus.confirmed ||
+      booking.startAt <= now
+    ) {
+      return 0;
+    }
+    const occasion: Occasion = {
+      bookingId: booking.id,
+      eventName: booking.event?.name ?? "an event",
+      hostFirstName: firstName(booking.user?.name),
+      startAt: booking.startAt,
+    };
+
+    let sent = 0;
+    for (const guest of booking.attendees) {
+      // The citizen who booked may be on their own list; they need no invite.
+      if (guest.userId && guest.userId === booking.userId) continue;
+      const token = newToken();
+      const claimed = await InvitationRepo.claim(
+        guest.id,
+        hashToken(token),
+        now,
+      );
+      if (!claimed) continue;
+      sent++;
+      this.deliver(guest, token, occasion);
+    }
+    if (sent > 0) await InvitationRepo.invalidate();
+    return sent;
+  }
+
+  /** A new link for one guest; the old one stops working at once. */
+  static async resend(attendeeId: string, userId: string) {
+    const guest = await InvitationRepo.findById(attendeeId);
+    if (!guest) throw notFound();
+    const { booking } = guest;
+    if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
+    if (guest.inviteStatus === InviteStatus.cancelled || !guest.invitedAt) {
+      throw new AppError(
+        "This guest hasn't been sent an invitation yet.",
+        409,
+        "NOT_INVITED",
+      );
+    }
+    if (booking.startAt <= new Date()) throw closed();
+
+    const now = new Date();
+    const token = newToken();
+    const replaced = await InvitationRepo.replaceToken(
+      guest.id,
+      hashToken(token),
+      now,
+    );
+    if (!replaced) throw notFound();
+    this.deliver(guest, token, {
+      bookingId: booking.id,
+      eventName: booking.event?.name ?? "an event",
+      hostFirstName: firstName(booking.user?.name),
+      startAt: booking.startAt,
+    });
+    return { invitedAt: now };
+  }
+
+  /** What the invitation page shows, to whoever holds the link. */
+  static async view(token: string) {
+    return this.toView(await this.findLive(token));
+  }
+
+  /**
+   * Answers by link: no sign-in needed, since the link is the invitation.
+   *
+   * Signed in, the link also claims the invitation for that account when no
+   * account holds it yet (decided 2026-12-04): holding the link is the proof,
+   * so a guest who signed up with another email than the invited one still
+   * gets their pass. The citizen who booked, or someone already on the
+   * booking, never claims one. Answering again with the same answer is how
+   * the app claims an invitation answered before the guest had an account.
+   */
+  static async respondByToken(token: string, status: Answer, userId?: string) {
+    const guest = await this.findLive(token);
+    const link =
+      userId && !guest.userId && (await this.canClaim(guest, userId))
+        ? userId
+        : undefined;
+    await this.answer(guest, status, link);
+    return this.toView({
+      ...guest,
+      userId: link ?? guest.userId,
+      inviteStatus: status,
+      respondedAt: new Date(),
+    });
+  }
+
+  /** Not the citizen who booked, and not on the booking already. */
+  private static async canClaim(guest: InvitationRow, userId: string) {
+    if (guest.booking.userId === userId) return false;
+    return !(await InvitationRepo.isOnBooking(guest.booking.id, userId));
+  }
+
+  /**
+   * Answers as a signed-in Citizen, by guest id: only the invited account, or
+   * the account whose verified email was invited, which is then linked. An id
+   * is not a secret, so anyone else gets "not found".
+   */
+  static async respondAsAccount(
+    attendeeId: string,
+    status: Answer,
+    userId?: string,
+  ) {
+    if (!userId) {
+      throw new AppError("Sign in to answer this invitation.", 401);
+    }
+    const guest = await InvitationRepo.findById(attendeeId);
+    if (!guest || guest.inviteStatus === InviteStatus.cancelled) {
+      throw notFound();
+    }
+    const isLinked = guest.userId === userId;
+    const byEmail =
+      !guest.userId && (await this.hasInvitedEmail(guest.email, userId));
+    if (!isLinked && !byEmail) throw notFound();
+
+    await this.answer(guest, status, byEmail ? userId : undefined);
+    return {
+      id: guest.id,
+      inviteStatus: status,
+      invitedAt: guest.invitedAt,
+      respondedAt: new Date(),
+    };
+  }
+
+  /**
+   * Links the email-only invitations to a Citizen once that email is
+   * verified as theirs. Never fails the caller: verifying an email must not
+   * break over an invitation.
+   */
+  static async linkVerifiedEmail(userId: string) {
+    try {
+      const user = await InvitationRepo.findUserEmail(userId);
+      if (!user?.isEmailVerified || !user.email) return 0;
+      return await InvitationRepo.linkByEmail(userId, user.email, new Date());
+    } catch (e) {
+      console.error(`Invitations for ${userId} were not linked`, e);
+      return 0;
+    }
+  }
+
+  private static async answer(
+    guest: InvitationRow,
+    status: Answer,
+    linkUserId?: string,
+  ) {
+    const { booking } = guest;
+    if (booking.startAt <= new Date()) throw closed();
+    if (booking.status === BookingStatus.cancelled) {
+      throw new AppError("This event was cancelled.", 409, "INVITATION_CLOSED");
+    }
+    const answered = await InvitationRepo.answer(
+      guest.id,
+      status,
+      new Date(),
+      linkUserId,
+    );
+    if (!answered) throw notFound();
+    // The same answer again (claiming with the app) tells the booker nothing.
+    if (guest.respondedAt && guest.inviteStatus === status) return;
+
+    // A decline changes nothing on the booking: no refund, same total.
+    const name = guest.firstName || "A guest";
+    NotificationService.create({
+      userId: booking.userId,
+      type:
+        status === "accepted"
+          ? "BOOKING_INVITATION_ACCEPTED"
+          : "BOOKING_INVITATION_DECLINED",
+      title:
+        status === "accepted" ? `${name} is coming` : `${name} can't make it`,
+      message: `${name} ${status === "accepted" ? "accepted" : "declined"} your invitation to ${booking.event?.name ?? "your event"} on ${day(booking.startAt)}.`,
+      metadata: { bookingId: booking.id, attendeeId: guest.id },
+    }).catch((e) =>
+      console.error(`Booker ${booking.userId} was not told of an answer`, e),
+    );
+  }
+
+  /**
+   * A guest found by a link that still works. A link works until the
+   * booking's start as it is now, so a booking moved to another date keeps
+   * its links until the new start.
+   */
+  private static async findLive(token: string) {
+    if (!token || token.length > 128) throw notFound();
+    const guest = await InvitationRepo.findByTokenHash(hashToken(token));
+    if (!guest || guest.inviteStatus === InviteStatus.cancelled) {
+      throw notFound();
+    }
+    if (guest.booking.startAt <= new Date()) throw closed();
+    return guest;
+  }
+
+  /**
+   * Hands a new link to the guest. In the app for a Citizen with an account;
+   * by email through the outbox in api#570, which plugs in here and is the
+   * only place the raw token goes. Never fails the caller.
+   */
+  private static deliver(guest: Recipient, _token: string, o: Occasion) {
+    if (!guest.userId) return;
+    NotificationService.create({
+      userId: guest.userId,
+      type: "BOOKING_INVITATION",
+      title: "You're invited",
+      message: `${o.hostFirstName ?? "Someone"} invited you to ${o.eventName} on ${day(o.startAt)}.`,
+      metadata: { bookingId: o.bookingId, attendeeId: guest.id },
+    }).catch((e) =>
+      console.error(`Guest ${guest.userId} was not told of an invitation`, e),
+    );
+  }
+
+  /** Whether `userId`'s verified email is the one that was invited. */
+  private static async hasInvitedEmail(email: string | null, userId?: string) {
+    if (!email || !userId) return false;
+    const user = await InvitationRepo.findUserEmail(userId);
+    return (
+      user?.isEmailVerified === true &&
+      user.email.toLowerCase() === email.toLowerCase()
+    );
+  }
+
+  /**
+   * Never other guests, contact details or the payment. The address only
+   * once the guest has accepted.
+   */
+  private static toView(guest: InvitationRow) {
+    const { booking } = guest;
+    const where = this.where(guest);
+    return {
+      event: {
+        name: booking.event?.name ?? null,
+        startAt: booking.startAt,
+        city: where.city,
+        placeName: where.name,
+      },
+      hostFirstName: firstName(booking.user?.name),
+      guestFirstName: guest.firstName,
+      status: guest.inviteStatus,
+      invitedAt: guest.invitedAt,
+      respondedAt: guest.respondedAt,
+      eventCancelled: booking.status === BookingStatus.cancelled,
+      // Whether an account holds this invitation (its pass), and, while
+      // none does, which email to sign up with, masked: "a***@company.com".
+      hasAccount: guest.userId !== null,
+      inviteEmail: guest.userId === null ? maskEmail(guest.email) : null,
+      address:
+        guest.inviteStatus === InviteStatus.accepted ? where.address : null,
+    };
+  }
+
+  private static where(guest: InvitationRow) {
+    const { booking } = guest;
+    const place = booking.event?.place;
+    if (place) {
+      return { name: place.name, city: place.city, address: place.addressLine };
+    }
+    const venue =
+      booking.venueTransactions[0]?.venue ??
+      booking.event?.venueTransactions[0]?.venue;
+    return venue
+      ? { name: venue.name, city: venue.city, address: venue.address }
+      : { name: null, city: null, address: null };
+  }
+}

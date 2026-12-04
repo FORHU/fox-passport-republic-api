@@ -17,6 +17,7 @@ import PricingSvc from "../pricing/pricing.service";
 import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
 import NotificationService from "../notifications/user-notification.service";
 import { tellGuestsNewDate } from "../booking/booking-guest-notice";
+import { isOnList } from "../booking/attendee.where";
 import {
   announceToAdmins,
   announceToUser,
@@ -291,7 +292,7 @@ export default class BookingEditRequestSvc {
       if (proposedGuestCount != null) {
         const visibility = await BookingVisibilityRepo.find(bookingId);
         const taken =
-          booking.attendees.length +
+          booking.attendees.filter(isOnList).length +
           (visibility?.publicListing?.openSpots ?? 0);
         if (proposedGuestCount < taken) {
           throw new Error(

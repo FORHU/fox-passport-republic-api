@@ -2,6 +2,7 @@ import { BookingStatus, EventStatus, Prisma } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { notFound } from "../../utils/errors";
 import { bookingCache } from "../../utils/cache-namespaces";
+import { ON_LIST } from "../booking/attendee.where";
 
 /** Paid bookings whose event is still to come (as PlaceLocationRepo reads it). */
 export const LISTED_STATUSES: BookingStatus[] = [
@@ -250,7 +251,7 @@ export default class PublicEventRepo {
       where: { id: bookingId },
       select: {
         ...LISTING_SELECT,
-        attendees: { select: { userId: true, email: true } },
+        attendees: { where: ON_LIST, select: { userId: true, email: true } },
       },
     });
     if (!booking) throw notFound("Event");

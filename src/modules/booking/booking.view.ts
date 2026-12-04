@@ -1,5 +1,6 @@
 import type { InviteStatus } from "@prisma/client";
 import { can } from "../../types/permissions";
+import { isOnList } from "./attendee.where";
 
 interface Viewer {
   userId?: string;
@@ -63,8 +64,8 @@ export function bookingForDoor<
   return {
     ...bookingForViewer(booking, viewer),
     attendees: booking.isGuestListLocked
-      ? booking.attendees.map(guestForDoor)
+      ? booking.attendees.filter(isOnList).map(guestForDoor)
       : [],
-    attendeeCount: booking.attendees.length,
+    attendeeCount: booking.attendees.filter(isOnList).length,
   };
 }

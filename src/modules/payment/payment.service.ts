@@ -656,6 +656,7 @@ export default class PaymentSvc {
       confirmed = await BookingRepo.markConfirmed(bookingId);
       if (confirmed) {
         await this.awardFirstBookingBadge(bookingId);
+        await this.sendGuestInvitations(bookingId);
         announceToUser(booking.userId, "bookings");
         announceToUser(booking.event?.organizerId, "bookings");
         announceToAdmins("bookings");
@@ -679,6 +680,21 @@ export default class PaymentSvc {
       await PassportSvc.awardFirstBookingBadge(bookingId);
     } catch (e) {
       console.warn("[PaymentSvc] First Booking badge failed:", e);
+    }
+  }
+
+  /**
+   * Invitations held back because the guest list was closed before the
+   * booking was paid go out once it is confirmed (api#569). Fenced off like
+   * the badge: an invitation must never fail or undo a payment.
+   */
+  private static async sendGuestInvitations(bookingId: string): Promise<void> {
+    try {
+      const { default: InvitationSvc } =
+        await import("../invitation/invitation.service");
+      await InvitationSvc.sendForBooking(bookingId);
+    } catch (e) {
+      console.warn("[PaymentSvc] Guest invitations failed:", e);
     }
   }
 

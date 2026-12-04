@@ -23,6 +23,7 @@ import matchRequestRoutes from "../modules/match-request/match-request.routes";
 import bookingRoutes from "../modules/booking/booking.routes";
 import publicEventRoutes from "../modules/public-event/public-event.routes";
 import publicAgreementRoutes from "../modules/public-agreement/public-agreement.routes";
+import invitationRoutes from "../modules/invitation/invitation.routes";
 import notificationRoutes from "../modules/notifications/user-notification.routes";
 import stripeConnectRoutes from "../modules/stripe-connect/stripe-connect.routes";
 import payoutRoutes from "../modules/payout/payout.routes";
@@ -120,6 +121,8 @@ router.use("/v1/match-requests", matchRequestRoutes);
 router.use("/v1/bookings/public", publicEventRoutes);
 // The owner's agreement before an event goes public (api#578).
 router.use("/v1/public-agreements", publicAgreementRoutes);
+// Guest invitations by link (api#569); public, the token is the invitation.
+router.use("/v1/invitations", invitationRoutes);
 router.use("/v1/bookings", bookingRoutes);
 router.use("/v1/cancellation-policies", cancellationPolicyRoutes);
 router.use("/v1/admin/platform-fee-configs", platformFeeConfigRoutes);

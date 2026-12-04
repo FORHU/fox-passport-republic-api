@@ -18,7 +18,9 @@ export type BookingWithRelations = Prisma.BookingGetPayload<{
       };
     };
     user: { select: { id: true; name: true; email: true } };
+    // The client omits the invitation token hash (utils/prisma.ts).
     attendees: {
+      omit: { invitationTokenHash: true };
       include: {
         invitedBy: { select: { id: true; name: true } };
       };
