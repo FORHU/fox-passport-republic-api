@@ -3,11 +3,26 @@ import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { ON_LIST } from "../booking/attendee.where";
 
-const VENUE = { select: { name: true, city: true, address: true } } as const;
+/** The first public photo, for the invitation email's picture (api#570). */
+const FIRST_PHOTO = {
+  where: { isPrivate: false, deletedAt: null },
+  orderBy: { createdAt: "asc" },
+  take: 1,
+  select: { url: true },
+} as const;
 
-/** The event's name and where it is: its Place, else its own venue. */
+const VENUE = {
+  select: { name: true, city: true, address: true, images: FIRST_PHOTO },
+} as const;
+
+/**
+ * The event's name, kind and where it is: its Place, else its own venue,
+ * and its package's photo.
+ */
 const EVENT_PLACE = {
   name: true,
+  eventCategory: true,
+  template: { select: { images: FIRST_PHOTO } },
   place: { select: { name: true, city: true, addressLine: true } },
   venueTransactions: {
     where: { status: "approved", included: true },
@@ -40,7 +55,7 @@ const INVITATION_SELECT = {
       userId: true,
       status: true,
       startAt: true,
-      user: { select: { name: true, email: true } },
+      user: { select: { name: true, email: true, imgId: true } },
       event: { select: EVENT_PLACE },
       venueTransactions: BOOKING_VENUE,
     },
@@ -65,7 +80,7 @@ export default class InvitationRepo {
         status: true,
         startAt: true,
         isGuestListLocked: true,
-        user: { select: { name: true } },
+        user: { select: { name: true, imgId: true } },
         event: { select: EVENT_PLACE },
         venueTransactions: BOOKING_VENUE,
         attendees: {

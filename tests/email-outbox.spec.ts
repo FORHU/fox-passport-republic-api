@@ -260,7 +260,8 @@ describe("email outbox", () => {
       expect(email.html).toContain(`Mail party ${run}`);
       expect(email.html).toContain("Makati");
       expect(email.html).not.toContain("Secret St");
-      expect(email.html).toContain("o***@test.com");
+      // Zero-width spaces stop inboxes linking the masked address.
+      expect(email.html.replace(/&#8203;/g, "")).toContain("o***@test.com");
 
       // The link in the email is the one the invitation answers to.
       const token = email.html.match(/\/invite\/([A-Za-z0-9_-]{43})/)![1];

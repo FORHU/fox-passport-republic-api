@@ -67,22 +67,44 @@ type Occasion = {
   startAt: Date;
   city: string | null;
   placeName: string | null;
+  photoUrl: string | null;
+  hostPhotoUrl: string | null;
+  category: string | null;
   now: Date;
 };
+
+type Photo = { images: { url: string }[] };
+type LocatedVenue = {
+  name: string;
+  city: string | null;
+  address: string | null;
+} & Photo;
 
 /** Where a booking is: its event's Place, else its venue line, else the event's venue. */
 type Located = {
   event: {
     name: string;
+    eventCategory: string;
+    template: Photo | null;
     place: { name: string; city: string; addressLine: string | null } | null;
-    venueTransactions: {
-      venue: { name: string; city: string | null; address: string | null };
-    }[];
+    venueTransactions: { venue: LocatedVenue }[];
   } | null;
-  venueTransactions: {
-    venue: { name: string; city: string | null; address: string | null };
-  }[];
+  venueTransactions: { venue: LocatedVenue }[];
 };
+
+/** The event's picture: its package's photo, else its venue's (as api#601). */
+function photoOf(booking: Located): string | null {
+  return (
+    booking.event?.template?.images[0]?.url ??
+    booking.venueTransactions[0]?.venue.images[0]?.url ??
+    booking.event?.venueTransactions[0]?.venue.images[0]?.url ??
+    null
+  );
+}
+
+/** A profile photo an inbox can load: a public https address, else none. */
+const publicImage = (url: string | null | undefined) =>
+  url && /^https:\/\//i.test(url) ? url : null;
 
 function whereOf(booking: Located) {
   const place = booking.event?.place;
@@ -356,6 +378,8 @@ export default class InvitationSvc {
           startDate,
           placeName: where.name,
           address: where.address,
+          photoUrl: publicImage(photoOf(booking)),
+          category: booking.event?.eventCategory ?? null,
           // Claimed with this answer: no sign-up hint.
           inviteEmail:
             guest.userId || linkUserId ? null : maskEmail(guest.email),
@@ -369,7 +393,7 @@ export default class InvitationSvc {
     booking: Located & {
       id: string;
       startAt: Date;
-      user: { name: string } | null;
+      user: { name: string; imgId: string | null } | null;
     },
     now: Date,
   ): Occasion {
@@ -381,6 +405,9 @@ export default class InvitationSvc {
       startAt: booking.startAt,
       city: where.city,
       placeName: where.name,
+      photoUrl: publicImage(photoOf(booking)),
+      hostPhotoUrl: publicImage(booking.user?.imgId),
+      category: booking.event?.eventCategory ?? null,
       now,
     };
   }
@@ -414,6 +441,9 @@ export default class InvitationSvc {
                 startDate: o.startAt.toISOString(),
                 city: o.city,
                 placeName: o.placeName,
+                photoUrl: o.photoUrl,
+                hostPhotoUrl: o.hostPhotoUrl,
+                category: o.category,
                 link: `${FRONTEND_URL}/invite/${token}`,
                 inviteEmail: maskEmail(guest.email),
               },

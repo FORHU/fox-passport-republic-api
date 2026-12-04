@@ -15,6 +15,15 @@ export interface EmailPayload {
   to: string;
   subject: string;
   html: string;
+  /** A plain-text version, shown by inboxes that prefer it (outbox emails). */
+  text?: string;
+  /** Images sent inside the email, shown by `<img src="cid:<cid>">`. */
+  inlineImages?: {
+    filename: string;
+    content: Buffer;
+    contentType: string;
+    cid: string;
+  }[];
 }
 
 export function formatDate(iso: string): string {
@@ -151,15 +160,31 @@ export async function sendResendEmail({
  * key (local development) it uses the SMTP fallback. Returns the provider's id.
  */
 export async function deliverEmail(
-  { to, subject, html }: EmailPayload,
+  { to, subject, html, text, inlineImages }: EmailPayload,
   idempotencyKey: string,
 ): Promise<string | null> {
   if (!resend) {
-    await sendViaMailer({ to, subject, html });
+    await sendViaMailer({ to, subject, html, text, attachments: inlineImages });
     return null;
   }
   const { data, error } = await resend.emails.send(
-    { from: FROM_ADDRESS, to, subject, html },
+    {
+      from: FROM_ADDRESS,
+      to,
+      subject,
+      html,
+      ...(text ? { text } : {}),
+      ...(inlineImages?.length
+        ? {
+            attachments: inlineImages.map((i) => ({
+              filename: i.filename,
+              content: i.content,
+              contentType: i.contentType,
+              contentId: i.cid,
+            })),
+          }
+        : {}),
+    },
     { idempotencyKey },
   );
   if (error) throw new Error(`${error.name}: ${error.message}`);
