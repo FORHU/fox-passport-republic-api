@@ -36,6 +36,13 @@ function paging(req: Request) {
   };
 }
 
+/**
+ * Why an admin changed someone's roles (api#608), recorded in the audit log.
+ * Optional for now so the current admin screen keeps working; app#476 makes
+ * the screen ask for it, then the API will require it.
+ */
+const ADMIN_REASON = Joi.string().trim().max(500).allow("").optional();
+
 export default class AdminCtrl {
   // ─── ROLE ASSIGNMENT ─────────────────────────────────────────────────────
 
@@ -46,7 +53,10 @@ export default class AdminCtrl {
    * were just revoked they will be re-authenticating shortly anyway.
    */
   static async changeSystemRole(req: Request, res: Response) {
-    const schema = Joi.object({ systemRole: Joi.string().required() });
+    const schema = Joi.object({
+      systemRole: Joi.string().required(),
+      reason: ADMIN_REASON,
+    });
     const { error, value } = schema.validate(req.body);
     if (error)
       return res.status(400).json({ success: false, message: error.message });
@@ -56,6 +66,7 @@ export default class AdminCtrl {
         { userId: req.user!.userId, email: req.user!.email },
         req.params.id,
         value.systemRole,
+        value.reason,
       );
       return res.status(200).json({ success: true, data: result.target });
     } catch (e: unknown) {
@@ -72,6 +83,7 @@ export default class AdminCtrl {
   static async changeRoleTypes(req: Request, res: Response) {
     const schema = Joi.object({
       roleType: Joi.array().items(Joi.string()).required(),
+      reason: ADMIN_REASON,
     });
     const { error, value } = schema.validate(req.body);
     if (error)
@@ -82,6 +94,7 @@ export default class AdminCtrl {
         { userId: req.user!.userId, email: req.user!.email },
         req.params.id,
         value.roleType,
+        value.reason,
       );
       return res.status(200).json({ success: true, data: result.target });
     } catch (e: unknown) {

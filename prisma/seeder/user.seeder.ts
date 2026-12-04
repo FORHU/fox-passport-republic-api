@@ -250,6 +250,19 @@ export async function seedUsers(prisma: PrismaClient) {
         state: "Cebu",
         country: "Philippines",
       },
+      // An approved Event Coordinator (api#608): the application, clearance
+      // and specialty come from coordinator.seeder.
+      {
+        email: "coordinator@example.com",
+        password: SEED_PASSWORD,
+        name: "Coco Coordinator",
+        username: "foxer_coordinator",
+        systemRole: "user",
+        roleType: ["providerFoxer"],
+        city: "Davao City",
+        state: "Davao del Sur",
+        country: "Philippines",
+      },
       // ── Bulk foxers for search/pagination testing ─────────────────────────
       ...generateBulkFoxers("ef", ["eventFoxer"], 16),
       ...generateBulkFoxers("gf", ["providerFoxer"], 60),

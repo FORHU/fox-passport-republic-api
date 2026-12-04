@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { RoleType } from "@prisma/client";
 import { prisma } from "../src/utils/prisma";
 import MatchRequestSvc, {
   MAYOR_WINDOW_MS,
@@ -29,7 +30,8 @@ describe("a match request", () => {
     svcPkg: "",
   };
 
-  const makeUser = async (name: string) =>
+  // Only a Citizen sends and only an Event Foxer receives (api#608).
+  const makeUser = async (name: string, roleType: RoleType[] = []) =>
     (
       await prisma.user.create({
         data: {
@@ -38,6 +40,7 @@ describe("a match request", () => {
           password: "pw",
           name,
           isEmailVerified: true,
+          roleType,
         },
       })
     ).id;
@@ -113,7 +116,7 @@ describe("a match request", () => {
 
   beforeAll(async () => {
     ids.client = await makeUser("client");
-    ids.foxer = await makeUser("foxer");
+    ids.foxer = await makeUser("foxer", [RoleType.eventFoxer]);
     ids.mayor = await makeUser("mayor");
     ids.other = await makeUser("other");
     ids.venue = await makeVenue(ids.mayor, "Mayor Hall");
@@ -256,6 +259,53 @@ describe("a match request", () => {
       await expect(submit({ foxerId: ids.client })).rejects.toMatchObject({
         status: 400,
       });
+    });
+  });
+
+  // api#608: a match request is a Citizen asking an Event Foxer, checked on
+  // the stored accounts, never on what the request says.
+  describe("only a Citizen sends and only an Event Foxer receives", () => {
+    const sendAs = (senderId: string, foxerId = ids.foxer) =>
+      MatchRequestSvc.submit(senderId, {
+        foxerId,
+        kind: "package",
+        templateId: ids.pkg,
+        startAt,
+        guestCount: 10,
+      });
+
+    it("refuses a recipient who isn't an Event Foxer (403)", async () => {
+      await expect(submit({ foxerId: ids.other })).rejects.toMatchObject({
+        status: 403,
+      });
+    });
+
+    it.each([
+      ["a Provider", [RoleType.providerFoxer]],
+      ["an Investor", [RoleType.providerFoxer, RoleType.investor]],
+      ["a Venue Foxer", [RoleType.venueFoxer]],
+      ["an Event Foxer", [RoleType.eventFoxer]],
+    ])(
+      "refuses %s as the sender (403), and stores nothing",
+      async (label, roles) => {
+        const sender = await makeUser(
+          `sender-${label.replace(/\W/g, "")}`,
+          roles as RoleType[],
+        );
+        await expect(sendAs(sender)).rejects.toMatchObject({ status: 403 });
+        expect(
+          await prisma.matchRequest.count({ where: { clientId: sender } }),
+        ).toBe(0);
+      },
+    );
+
+    it("refuses an admin as the sender (403)", async () => {
+      const admin = await makeUser("sender-admin");
+      await prisma.user.update({
+        where: { id: admin },
+        data: { systemRole: "admin" },
+      });
+      await expect(sendAs(admin)).rejects.toMatchObject({ status: 403 });
     });
   });
 

@@ -1,5 +1,11 @@
 import type { MatchRequestKind, MatchRequestState } from "@prisma/client";
-import { badRequest, conflict, notFound } from "../../utils/errors";
+import { badRequest, conflict, forbidden, notFound } from "../../utils/errors";
+import {
+  ONLY_CITIZENS_SEND,
+  ONLY_EVENT_FOXERS_RECEIVE,
+  mayReceiveMatchRequest,
+  maySendMatchRequest,
+} from "../../utils/match-request-roles";
 import { prisma } from "../../utils/prisma";
 import { bookingCache, eventTemplateCache } from "../../utils/cache-namespaces";
 import MatchRequestRepo from "./match-request.repository";
@@ -183,8 +189,15 @@ export default class MatchRequestSvc {
   static async submit(clientId: string, input: SubmitInput, now = new Date()) {
     if (input.foxerId === clientId)
       throw badRequest("You can't send a match request to yourself.");
+    // Only a Citizen sends; only an Event Foxer receives (api#608). Both
+    // read from the stored accounts, never from the request.
+    const sender = await MatchRequestRepo.findSender(clientId);
+    if (!sender || !maySendMatchRequest(sender))
+      throw forbidden(ONLY_CITIZENS_SEND);
     const foxer = await MatchRequestRepo.findFoxer(input.foxerId);
     if (!foxer) throw notFound("Foxer");
+    if (!mayReceiveMatchRequest(foxer))
+      throw forbidden(ONLY_EVENT_FOXERS_RECEIVE);
 
     const endAt =
       input.endAt ?? new Date(input.startAt.getTime() + DEFAULT_LENGTH_MS);
