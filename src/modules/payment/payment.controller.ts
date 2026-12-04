@@ -195,8 +195,10 @@ export default class PaymentController {
         return res.status(400).json({ message: error.message });
       }
 
-      await PaymentSvc.assertCanViewBookingPayments(value.bookingId, req.user!);
-      const balance = await PaymentSvc.getRemainingBalance(value.bookingId);
+      const balance = await PaymentSvc.getRemainingBalance(
+        value.bookingId,
+        req.user!,
+      );
       return res.status(200).json({
         success: true,
         data: balance,
