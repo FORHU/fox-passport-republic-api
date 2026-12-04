@@ -1,9 +1,29 @@
 import { InviteStatus, Prisma } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
+import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { ON_LIST } from "../booking/attendee.where";
 
 const VENUE = { select: { name: true, city: true, address: true } } as const;
+
+/** The event's name and where it is: its Place, else its own venue. */
+const EVENT_PLACE = {
+  name: true,
+  place: { select: { name: true, city: true, addressLine: true } },
+  venueTransactions: {
+    where: { status: "approved", included: true },
+    orderBy: { createdAt: "asc" },
+    take: 1,
+    select: { venue: VENUE },
+  },
+} satisfies Prisma.EventSelect;
+
+/** The booking's own venue line, which comes first. */
+const BOOKING_VENUE = {
+  where: { included: true },
+  orderBy: { createdAt: "asc" },
+  take: 1,
+  select: { venue: VENUE },
+} satisfies Prisma.Booking$venueTransactionsArgs;
 
 /** One guest's invitation, with what its page may show and its rules read. */
 const INVITATION_SELECT = {
@@ -20,25 +40,9 @@ const INVITATION_SELECT = {
       userId: true,
       status: true,
       startAt: true,
-      user: { select: { name: true } },
-      event: {
-        select: {
-          name: true,
-          place: { select: { name: true, city: true, addressLine: true } },
-          venueTransactions: {
-            where: { status: "approved", included: true },
-            orderBy: { createdAt: "asc" },
-            take: 1,
-            select: { venue: VENUE },
-          },
-        },
-      },
-      venueTransactions: {
-        where: { included: true },
-        orderBy: { createdAt: "asc" },
-        take: 1,
-        select: { venue: VENUE },
-      },
+      user: { select: { name: true, email: true } },
+      event: { select: EVENT_PLACE },
+      venueTransactions: BOOKING_VENUE,
     },
   },
 } satisfies Prisma.BookingAttendeeSelect;
@@ -62,7 +66,8 @@ export default class InvitationRepo {
         startAt: true,
         isGuestListLocked: true,
         user: { select: { name: true } },
-        event: { select: { name: true } },
+        event: { select: EVENT_PLACE },
+        venueTransactions: BOOKING_VENUE,
         attendees: {
           where: { ...ON_LIST, invitedAt: null, joinedAt: null },
           select: { id: true, userId: true, email: true, firstName: true },
@@ -75,8 +80,13 @@ export default class InvitationRepo {
    * Gives a guest their first invitation, once: two sends at the same moment
    * can't both claim the same guest.
    */
-  static async claim(attendeeId: string, tokenHash: string, now: Date) {
-    const { count } = await prisma.bookingAttendee.updateMany({
+  static async claim(
+    attendeeId: string,
+    tokenHash: string,
+    now: Date,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const { count } = await tx.bookingAttendee.updateMany({
       where: { id: attendeeId, ...ON_LIST, invitedAt: null },
       data: {
         invitationTokenHash: tokenHash,
@@ -87,15 +97,19 @@ export default class InvitationRepo {
   }
 
   /** A new link for a guest already invited; the old one stops working. */
-  static async replaceToken(attendeeId: string, tokenHash: string, now: Date) {
-    const { count } = await prisma.bookingAttendee.updateMany({
+  static async replaceToken(
+    attendeeId: string,
+    tokenHash: string,
+    now: Date,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const { count } = await tx.bookingAttendee.updateMany({
       where: { id: attendeeId, ...ON_LIST, invitedAt: { not: null } },
       data: {
         invitationTokenHash: tokenHash,
         invitedAt: now,
       },
     });
-    await bookingCache.invalidateAll();
     return count === 1;
   }
 
@@ -122,10 +136,11 @@ export default class InvitationRepo {
     status: InviteStatus,
     now: Date,
     linkUserId?: string,
+    tx: AppTransactionClient = prisma,
   ) {
     // Linking only while no account holds it, so two claims at once can't
     // both win.
-    const { count } = await prisma.bookingAttendee.updateMany({
+    const { count } = await tx.bookingAttendee.updateMany({
       where: {
         id: attendeeId,
         ...ON_LIST,
@@ -137,7 +152,6 @@ export default class InvitationRepo {
         ...(linkUserId ? { userId: linkUserId } : {}),
       },
     });
-    await bookingCache.invalidateAll();
     return count === 1;
   }
 
@@ -180,7 +194,16 @@ export default class InvitationRepo {
     });
   }
 
+  /** Booking reads are cached; call after a write here commits. */
   static async invalidate() {
     await bookingCache.invalidateAll();
+  }
+
+  /**
+   * Runs `fn` in one transaction, so an invitation and the email that
+   * carries it (api#570) are written together or not at all.
+   */
+  static transaction<T>(fn: (tx: AppTransactionClient) => Promise<T>) {
+    return prisma.$transaction(fn);
   }
 }

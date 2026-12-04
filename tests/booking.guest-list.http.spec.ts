@@ -1,4 +1,12 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  beforeEach,
+  vi,
+} from "vitest";
 import request from "supertest";
 import { prisma } from "../src/utils/prisma";
 import { createTestToken } from "./setup";
@@ -245,8 +253,13 @@ describe("booking guest list (HTTP)", () => {
       });
       expect((await remove(joined.id)).status).toBe(200);
       expect(await spots()).toBe(2);
-      const [note] = await prisma.notification.findMany({
-        where: { userId: guest.id, type: "PUBLIC_EVENT_REMOVED" },
+      // The notice is sent without holding up the removal: wait for it.
+      const note = await vi.waitFor(async () => {
+        const [row] = await prisma.notification.findMany({
+          where: { userId: guest.id, type: "PUBLIC_EVENT_REMOVED" },
+        });
+        expect(row).toBeDefined();
+        return row;
       });
       expect(note.message).toContain(`Guest list ${run}`);
       expect(note.message).toContain("your ticket no longer works");

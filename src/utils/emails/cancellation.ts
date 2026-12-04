@@ -1,4 +1,10 @@
-import { sendResendEmail, wrapEmail, escapeHtml, formatDate } from "./base";
+import {
+  sendResendEmail,
+  wrapEmail,
+  escapeHtml,
+  formatDate,
+  EmailPayload,
+} from "./base";
 
 export interface SendBookingCancelledParams {
   to: string;
@@ -91,12 +97,19 @@ export interface SendGuestEventCancelledParams {
 }
 
 /** For a guest on a cancelled booking's list who has no account. */
-export async function sendGuestEventCancelledEmail({
+export async function sendGuestEventCancelledEmail(
+  params: SendGuestEventCancelledParams,
+): Promise<boolean> {
+  return sendResendEmail(renderGuestEventCancelledEmail(params));
+}
+
+/** The same email, rendered for the outbox (api#570). */
+export function renderGuestEventCancelledEmail({
   to,
   firstName,
   eventName,
   startDate,
-}: SendGuestEventCancelledParams): Promise<boolean> {
+}: SendGuestEventCancelledParams): EmailPayload {
   const when = startDate ? ` on ${escapeHtml(formatDate(startDate))}` : "";
   const inner = `
     <h1 style="margin: 0 0 8px; font-size: 26px; font-weight: 800; color: #111114; letter-spacing: -0.5px;">
@@ -112,11 +125,11 @@ export async function sendGuestEventCancelledEmail({
     </p>
   `;
 
-  return sendResendEmail({
+  return {
     to,
     subject: `Event Cancelled — ${eventName}`,
     html: wrapEmail(inner, false),
-  });
+  };
 }
 
 export interface SendGuestEventMovedParams {
@@ -127,12 +140,19 @@ export interface SendGuestEventMovedParams {
 }
 
 /** For a guest on a booking's list, with no account, when its date changes. */
-export async function sendGuestEventMovedEmail({
+export async function sendGuestEventMovedEmail(
+  params: SendGuestEventMovedParams,
+): Promise<boolean> {
+  return sendResendEmail(renderGuestEventMovedEmail(params));
+}
+
+/** The same email, rendered for the outbox (api#570). */
+export function renderGuestEventMovedEmail({
   to,
   firstName,
   eventName,
   startDate,
-}: SendGuestEventMovedParams): Promise<boolean> {
+}: SendGuestEventMovedParams): EmailPayload {
   const inner = `
     <h1 style="margin: 0 0 8px; font-size: 26px; font-weight: 800; color: #111114; letter-spacing: -0.5px;">
       This event has a new date
@@ -147,9 +167,9 @@ export async function sendGuestEventMovedEmail({
     </p>
   `;
 
-  return sendResendEmail({
+  return {
     to,
     subject: `New Date — ${eventName}`,
     html: wrapEmail(inner, false),
-  });
+  };
 }

@@ -141,3 +141,27 @@ export async function sendResendEmail({
     }
   }
 }
+
+/**
+ * Sends one email from the outbox (api#570). Unlike `sendResendEmail`, it
+ * throws on failure so the outbox can retry, passes `idempotencyKey` so a
+ * retry after a send that went through isn't delivered twice, never logs the
+ * body (it can hold an invitation link), and doesn't fall back to SMTP when
+ * Resend is configured: an SMTP send can't be deduplicated. Without a Resend
+ * key (local development) it uses the SMTP fallback. Returns the provider's id.
+ */
+export async function deliverEmail(
+  { to, subject, html }: EmailPayload,
+  idempotencyKey: string,
+): Promise<string | null> {
+  if (!resend) {
+    await sendViaMailer({ to, subject, html });
+    return null;
+  }
+  const { data, error } = await resend.emails.send(
+    { from: FROM_ADDRESS, to, subject, html },
+    { idempotencyKey },
+  );
+  if (error) throw new Error(`${error.name}: ${error.message}`);
+  return data?.id ?? null;
+}

@@ -1,4 +1,5 @@
 import * as dotenv from "dotenv";
+import crypto from "crypto";
 import { requireSecret } from "./utils/require-secret";
 import { readPercentEnv } from "./utils/percent-env";
 import { readStripeEnv } from "./utils/stripe-env";
@@ -327,6 +328,28 @@ if (
   );
 }
 export const FACEBOOK_TOKEN_ENCRYPTION_KEY = facebookTokenKeyRaw;
+// Encrypts what an email waiting in the outbox must not hold in plain text,
+// such as an invitation link (api#570): 32 random bytes, base64. Unset, a key
+// is derived from BETTER_AUTH_SECRET so a deploy without it keeps sending; set
+// it to keep the two secrets apart. A key that is set but not 32 bytes stops
+// the API at boot. Changing it only affects emails still waiting.
+const outboxKeyRaw = process.env.OUTBOX_ENCRYPTION_KEY?.trim() || undefined;
+if (outboxKeyRaw && Buffer.from(outboxKeyRaw, "base64").length !== 32) {
+  throw new Error(
+    "OUTBOX_ENCRYPTION_KEY must be 32 bytes, base64-encoded (openssl rand -base64 32).",
+  );
+}
+export const OUTBOX_ENCRYPTION_KEY =
+  outboxKeyRaw ??
+  Buffer.from(
+    crypto.hkdfSync(
+      "sha256",
+      BETTER_AUTH_SECRET,
+      Buffer.alloc(0),
+      "foxpassport:email-outbox:v1",
+      32,
+    ),
+  ).toString("base64");
 // The Graph API version every call is pinned to.
 export const FACEBOOK_GRAPH_VERSION =
   process.env.FACEBOOK_GRAPH_VERSION?.trim() || "v26.0";
