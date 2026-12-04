@@ -58,6 +58,21 @@ const m = prisma as unknown as {
 };
 
 const HOUR = 60 * 60 * 1000;
+
+/**
+ * An approved Event Coordinator application with a valid clearance (api#608):
+ * the request `isEventCoordinator` needs besides the role and the specialty.
+ */
+const approvedCoordinator = (userId: string) => [
+  {
+    status: "approved",
+    roleType: "organizer",
+    organizerApplication: {
+      backgroundClearanceFile: { uploadedBy: userId, deletedAt: null },
+    },
+    providerFoxerApplication: null,
+  },
+];
 const NOW = new Date("2026-10-10T12:00:00Z");
 const at = (offsetMs: number) => new Date(NOW.getTime() + offsetMs);
 
@@ -392,6 +407,7 @@ describe("AppointmentService.appoint", () => {
       foxerSpecializations: [
         { roleType: "providerFoxer", category: "event_coordinators" },
       ],
+      roleRequests: approvedCoordinator("ben"),
     });
     const before = Date.now();
     await AppointmentService.appoint({ eventId: "ev1" }, owner, {
@@ -422,7 +438,7 @@ describe("AppointmentService.appoint", () => {
           kind: "organizer",
           email: "sam@example.com",
         }),
-      ).rejects.toThrow(/Only Event Coordinators/);
+      ).rejects.toThrow(/Only approved Event Coordinators/);
       expect(m.appointment.create).not.toHaveBeenCalled();
     },
   );
@@ -467,6 +483,102 @@ describe("AppointmentService.appoint", () => {
     expect(m.appointment.create).toHaveBeenCalled();
   });
 
+  // api#608: the specialty alone, however it was got (earned from bookings
+  // and reviews, or a clearance that isn't valid), never makes a Coordinator.
+  it.each([
+    ["no approved application", []],
+    [
+      "a pending application",
+      [{ ...approvedCoordinator("sam")[0], status: "pending" }],
+    ],
+    [
+      "a clearance uploaded by someone else",
+      [
+        {
+          ...approvedCoordinator("sam")[0],
+          organizerApplication: {
+            backgroundClearanceFile: { uploadedBy: "eve", deletedAt: null },
+          },
+        },
+      ],
+    ],
+    [
+      "a deleted clearance",
+      [
+        {
+          ...approvedCoordinator("sam")[0],
+          organizerApplication: {
+            backgroundClearanceFile: {
+              uploadedBy: "sam",
+              deletedAt: new Date(),
+            },
+          },
+        },
+      ],
+    ],
+    [
+      "an approved Provider application without the specialty",
+      [
+        {
+          status: "approved",
+          roleType: "providerFoxer",
+          organizerApplication: null,
+          providerFoxerApplication: {
+            specializations: ["photography"],
+            backgroundClearanceFile: { uploadedBy: "sam", deletedAt: null },
+          },
+        },
+      ],
+    ],
+  ])(
+    "refuses a Provider holding the specialty with %s",
+    async (_label, roleRequests) => {
+      m.user.findUnique.mockResolvedValue({
+        id: "sam",
+        email: "sam@example.com",
+        roleType: ["providerFoxer"],
+        foxerSpecializations: [
+          { roleType: "providerFoxer", category: "event_coordinators" },
+        ],
+        roleRequests,
+      });
+      await expect(
+        AppointmentService.appoint({ eventId: "ev1" }, owner, {
+          kind: "organizer",
+          email: "sam@example.com",
+        }),
+      ).rejects.toThrow(/Only approved Event Coordinators/);
+      expect(m.appointment.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it("invites a Provider approved through a Provider application that picked the specialty with a clearance", async () => {
+    m.user.findUnique.mockResolvedValue({
+      id: "kim",
+      email: "kim@example.com",
+      roleType: ["providerFoxer"],
+      foxerSpecializations: [
+        { roleType: "providerFoxer", category: "event_coordinators" },
+      ],
+      roleRequests: [
+        {
+          status: "approved",
+          roleType: "providerFoxer",
+          organizerApplication: null,
+          providerFoxerApplication: {
+            specializations: ["event_coordinators"],
+            backgroundClearanceFile: { uploadedBy: "kim", deletedAt: null },
+          },
+        },
+      ],
+    });
+    await AppointmentService.appoint({ eventId: "ev1" }, owner, {
+      kind: "organizer",
+      email: "kim@example.com",
+    });
+    expect(m.appointment.create).toHaveBeenCalled();
+  });
+
   it("refuses to appoint the Owner to their own Event", async () => {
     m.user.findUnique.mockResolvedValue({
       id: "juan",
@@ -476,6 +588,7 @@ describe("AppointmentService.appoint", () => {
       foxerSpecializations: [
         { roleType: "providerFoxer", category: "event_coordinators" },
       ],
+      roleRequests: approvedCoordinator("juan"),
     });
     await expect(
       AppointmentService.appoint({ eventId: "ev1" }, owner, {
@@ -524,6 +637,7 @@ describe("AppointmentService.accept", () => {
       foxerSpecializations: [
         { roleType: "providerFoxer", category: "event_coordinators" },
       ],
+      roleRequests: approvedCoordinator("ben"),
     });
     m.appointment.update.mockResolvedValue(invitation({ status: "active" }));
     await AppointmentService.accept("a1", "ben");
@@ -665,6 +779,7 @@ describe("Organizer requests", () => {
     foxerSpecializations: [
       { roleType: "providerFoxer", category: "event_coordinators" },
     ],
+    roleRequests: approvedCoordinator("ben"),
   };
 
   beforeEach(() => {
@@ -793,7 +908,12 @@ describe("Organizer requests", () => {
         name: "Ben",
         imgId: null,
         city: "Davao",
-        foxerSpecializations: [{ category: "wedding" }],
+        roleType: ["providerFoxer"],
+        foxerSpecializations: [
+          { roleType: "providerFoxer", category: "event_coordinators" },
+          { roleType: "providerFoxer", category: "wedding" },
+        ],
+        roleRequests: approvedCoordinator("ben"),
       },
     ]);
     const [card] = await AppointmentService.searchOrganizers(
@@ -805,7 +925,7 @@ describe("Organizer requests", () => {
       name: "Ben",
       imgId: null,
       city: "Davao",
-      specializations: ["wedding"],
+      specializations: ["event_coordinators", "wedding"],
     });
     expect(card).not.toHaveProperty("email");
     expect(card).not.toHaveProperty("level");

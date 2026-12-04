@@ -18,5 +18,9 @@ router.post("/:id/mayor-response", authenticate, MatchRequestCtrl.mayorRespond);
 router.post("/:id/foxer-response", authenticate, MatchRequestCtrl.foxerRespond);
 router.post("/:id/cancel", authenticate, MatchRequestCtrl.cancel);
 router.post("/:id/pay", authenticate, MatchRequestCtrl.pay);
+// Quotations (api#526): the Foxer sends; the Citizen accepts or declines.
+router.post("/:id/quote", authenticate, MatchRequestCtrl.sendQuote);
+router.post("/:id/quote/accept", authenticate, MatchRequestCtrl.acceptQuote);
+router.post("/:id/quote/decline", authenticate, MatchRequestCtrl.declineQuote);
 
 export default router;

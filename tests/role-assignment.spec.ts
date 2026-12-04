@@ -194,6 +194,62 @@ describe("changing a system role", () => {
   });
 });
 
+// api#608: an admin override records why, when the admin says; optional so
+// the current admin screen keeps working (app#476 makes it required there).
+describe("the admin's reason for a role change", () => {
+  it("records a given reason, trimmed, on a role type change", async () => {
+    await RoleAssignmentSvc.changeRoleTypes(
+      admin,
+      "user-1",
+      ["eventFoxer"],
+      "  Approved offline after an ID check  ",
+    );
+    expect(lastAudit()).toMatchObject({ outcome: "allowed" });
+    expect(lastAudit().metadata).toMatchObject({
+      adminReason: "Approved offline after an ID check",
+    });
+  });
+
+  it("records a given reason on a system role change", async () => {
+    await RoleAssignmentSvc.changeSystemRole(
+      admin,
+      "user-1",
+      "admin_secretary",
+      "Joins the review team",
+    );
+    expect(lastAudit().metadata).toMatchObject({
+      adminReason: "Joins the review team",
+    });
+  });
+
+  it.each([[undefined], [""], ["   "]])(
+    "leaves the reason out of the audit when there is none (%j), never an empty string",
+    async (reason) => {
+      await RoleAssignmentSvc.changeRoleTypes(
+        admin,
+        "user-1",
+        ["eventFoxer"],
+        reason,
+      );
+      expect(lastAudit()).toMatchObject({ outcome: "allowed" });
+      expect(lastAudit().metadata).not.toHaveProperty("adminReason");
+    },
+  );
+
+  it("still applies every prerequisite and incompatibility check to an override", async () => {
+    await expect(
+      RoleAssignmentSvc.changeRoleTypes(
+        admin,
+        "user-1",
+        ["investor"],
+        "Trusted partner",
+      ),
+    ).rejects.toThrow(RoleAssignmentError);
+    expect(lastAudit()).toMatchObject({ outcome: "refused" });
+    expect(db.users.find((u) => u.id === "user-1")!.roleType).toEqual([]);
+  });
+});
+
 describe("changing role types", () => {
   it("sets them, de-duplicates, revokes sessions and records it", async () => {
     const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [

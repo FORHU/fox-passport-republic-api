@@ -4,6 +4,7 @@ import type { BookingStatus, SystemRole } from "@prisma/client";
 import { prisma } from "../src/utils/prisma";
 import { createTestToken } from "./setup";
 import app from "../src/app";
+import ReportsService from "../src/modules/reports/reports.service";
 
 /**
  * Free public events (api#566): citizens find events others made public
@@ -206,6 +207,7 @@ describe("public events (HTTP)", () => {
         hostFirstName: "Olga",
         houseRules: null,
         isPublic: true,
+        photoUrl: null,
       });
       const body = JSON.stringify(res.body);
       expect(body).not.toContain("7 Secret Street");
@@ -591,6 +593,172 @@ describe("public events (HTTP)", () => {
       expect(mine.status).toBe(200);
       expect(mine.body.data.joined).toBe(true);
       expect((await leave(joiner)).status).toBe(200);
+    });
+  });
+
+  describe("photo, search, reports and who left (api#601)", () => {
+    const files: string[] = [];
+    let templateId: string | null = null;
+    const photo = (data: object) =>
+      prisma.file
+        .create({
+          data: {
+            url: `https://cdn.test/${run}/${files.length}.jpg`,
+            name: "p.jpg",
+            type: "image/jpeg",
+            ...data,
+          },
+        })
+        .then((f) => {
+          files.push(f.id);
+          return f;
+        });
+    const search = (u: Person, query: string) =>
+      request(app)
+        .get(`${base}?limit=50&${query}`)
+        .set("Authorization", auth(u));
+    const ids = (res: { body: { data: { id: string }[] } }) =>
+      res.body.data.map((e) => e.id);
+    const report = (u: Person, body: object) =>
+      request(app)
+        .post("/api/v1/reports")
+        .set("Authorization", auth(u))
+        .send({ targetType: "event", targetId: bookingId, ...body });
+
+    afterAll(async () => {
+      await prisma.report.deleteMany({ where: { targetId: bookingId } });
+      await prisma.publicEventDeparture.deleteMany({ where: { bookingId } });
+      await prisma.event.update({
+        where: { id: eventId },
+        data: { templateId: null },
+      });
+      await prisma.file.deleteMany({ where: { id: { in: files } } });
+      if (templateId) {
+        await prisma.eventTemplate.delete({ where: { id: templateId } });
+      }
+    });
+
+    it("shows the package's photo, else the venue's", async () => {
+      expect((await detail(second)).body.data.photoUrl).toBeNull();
+      const venuePhoto = await photo({ venueId });
+      // A deleted or private file is never shown.
+      await photo({ venueId, isPrivate: true });
+      const listed = (await list(second)).body.data.find(
+        (e: { id: string }) => e.id === bookingId,
+      );
+      expect(listed.photoUrl).toBe(venuePhoto.url);
+
+      templateId = (
+        await prisma.eventTemplate.create({
+          data: {
+            ownerId: host.id,
+            name: `Package ${run}`,
+            description: "d",
+            category: "social",
+          },
+        })
+      ).id;
+      const packagePhoto = await photo({ templateId });
+      await prisma.event.update({
+        where: { id: eventId },
+        data: { templateId },
+      });
+      expect((await detail(second)).body.data.photoUrl).toBe(packagePhoto.url);
+      await prisma.event.update({
+        where: { id: eventId },
+        data: { templateId: null },
+      });
+    });
+
+    it("finds events by words, city and date", async () => {
+      expect(
+        ids(
+          await search(
+            second,
+            `q=${("ROOFTOP PARTY " + run).replace(/ /g, "+")}`,
+          ),
+        ),
+      ).toContain(bookingId);
+      expect(ids(await search(second, `q=nothing-like-${run}`))).not.toContain(
+        bookingId,
+      );
+      expect(ids(await search(second, "city=cebu+city"))).toContain(bookingId);
+      expect(ids(await search(second, "city=Davao+City"))).not.toContain(
+        bookingId,
+      );
+      const day = startAt.toISOString().slice(0, 10);
+      // `to` is a whole day: an event later that day still counts.
+      expect(ids(await search(second, `from=${day}&to=${day}`))).toContain(
+        bookingId,
+      );
+      const after = new Date(startAt.getTime() + 2 * DAY)
+        .toISOString()
+        .slice(0, 10);
+      expect(ids(await search(second, `from=${after}`))).not.toContain(
+        bookingId,
+      );
+      expect((await search(second, `from=${after}&to=${day}`)).status).toBe(
+        400,
+      );
+    });
+
+    it("takes a report on a public event, into the admin queue", async () => {
+      const res = await report(second, { reason: "misleading" });
+      expect(res.status).toBe(201);
+      const { rows, counts } = await ReportsService.getAdminReports(
+        1,
+        50,
+        "event",
+      );
+      const mine = rows.find((r) => r.id === res.body.data.id);
+      expect(mine?.target).toMatchObject({
+        id: bookingId,
+        name: `Rooftop party ${run}`,
+        host: { id: owner.id },
+      });
+      expect(counts.event).toBeGreaterThanOrEqual(1);
+
+      const own = await report(owner, { reason: "spam" });
+      expect(own.status).toBe(400);
+      expect(own.body.message).toBe("You cannot report your own event");
+
+      // Private, and they never joined: there's nothing for them to report.
+      await prisma.bookingPublicListing.delete({ where: { bookingId } });
+      expect((await report(second, { reason: "spam" })).status).toBe(404);
+    });
+
+    it("counts who left for the host, but not who the host took off", async () => {
+      await prisma.publicEventDeparture.deleteMany({ where: { bookingId } });
+      const visibility = () =>
+        request(app)
+          .get(`/api/v1/bookings/${bookingId}/visibility`)
+          .set("Authorization", auth(owner));
+      expect((await visibility()).body.data.leftCount).toBe(0);
+
+      expect((await join(joiner)).status).toBe(201);
+      expect((await leave(joiner)).status).toBe(200);
+
+      // Asked whether they still go after it turned private, and said no.
+      expect((await join(second)).status).toBe(201);
+      await prisma.bookingAttendee.updateMany({
+        where: { bookingId, userId: second.id },
+        data: { askedToStayAt: new Date() },
+      });
+      const answer = await request(app)
+        .post(`${base}/${bookingId}/answer`)
+        .set("Authorization", auth(second))
+        .send({ stay: false });
+      expect(answer.status).toBe(200);
+
+      const rows = await prisma.publicEventDeparture.findMany({
+        where: { bookingId },
+        orderBy: { leftAt: "asc" },
+      });
+      expect(rows.map((r) => [r.userId, r.afterTurnedPrivate])).toEqual([
+        [joiner.id, false],
+        [second.id, true],
+      ]);
+      expect((await visibility()).body.data.leftCount).toBe(2);
     });
   });
 });

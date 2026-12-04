@@ -30,6 +30,8 @@ import {
   INVESTOR_EXCLUSIVE,
   INVESTOR_NEEDS_PROVIDER,
   COORDINATOR_IS_A_SPECIALTY,
+  hasApprovedCoordinatorClearance,
+  holdsCoordinatorSpecialty,
   isEventCoordinator,
   partnerRoleChangeError,
   picksCoordinatorSpecialty,
@@ -118,28 +120,112 @@ describe("applying for a role", () => {
 describe("Event Coordinator as a Provider specialty", () => {
   const tag = { roleType: "providerFoxer", category: "event_coordinators" };
 
-  it("is a Provider holding the specialty, and nothing less", () => {
+  // api#608: and an approved application with a valid clearance.
+  const approved = [
+    {
+      status: "approved",
+      roleType: "organizer",
+      organizerApplication: {
+        backgroundClearanceFile: { uploadedBy: "u1", deletedAt: null },
+      },
+      providerFoxerApplication: null,
+    },
+  ];
+
+  it("is an approved Provider holding the specialty, and nothing less", () => {
     expect(
       isEventCoordinator({
+        id: "u1",
+        roleType: ["providerFoxer"],
+        foxerSpecializations: [tag],
+        roleRequests: approved,
+      }),
+    ).toBe(true);
+    expect(
+      isEventCoordinator({
+        id: "u1",
+        roleType: ["organizer"],
+        foxerSpecializations: [],
+        roleRequests: approved,
+      }),
+    ).toBe(false);
+    expect(
+      isEventCoordinator({
+        id: "u1",
+        roleType: [],
+        foxerSpecializations: [tag],
+        roleRequests: approved,
+      }),
+    ).toBe(false);
+    expect(
+      isEventCoordinator({
+        id: "u1",
+        roleType: ["providerFoxer"],
+        foxerSpecializations: [
+          { roleType: "organizer", category: "event_coordinators" },
+        ],
+        roleRequests: approved,
+      }),
+    ).toBe(false);
+    expect(isEventCoordinator(null)).toBe(false);
+  });
+
+  it("needs the approval: the specialty alone (earned or declared) is not enough", () => {
+    const provider = {
+      id: "u1",
+      roleType: ["providerFoxer"],
+      foxerSpecializations: [tag],
+    };
+    expect(isEventCoordinator({ ...provider, roleRequests: [] })).toBe(false);
+    expect(isEventCoordinator(provider)).toBe(false);
+    // The clearance must be the applicant's own, and not deleted.
+    expect(
+      hasApprovedCoordinatorClearance({
+        id: "someone-else",
+        roleRequests: approved,
+      }),
+    ).toBe(false);
+    expect(
+      hasApprovedCoordinatorClearance({
+        id: "u1",
+        roleRequests: [
+          {
+            ...approved[0],
+            organizerApplication: {
+              backgroundClearanceFile: {
+                uploadedBy: "u1",
+                deletedAt: new Date(),
+              },
+            },
+          },
+        ],
+      }),
+    ).toBe(false);
+    expect(
+      hasApprovedCoordinatorClearance({
+        id: "u1",
+        roleRequests: [{ ...approved[0], status: "rejected" }],
+      }),
+    ).toBe(false);
+    // An organizer request's clearance never counts through another type.
+    expect(
+      hasApprovedCoordinatorClearance({
+        id: "u1",
+        roleRequests: [{ ...approved[0], roleType: "investor" }],
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps the specialty test on its own, for ending Appointments as before", () => {
+    expect(
+      holdsCoordinatorSpecialty({
         roleType: ["providerFoxer"],
         foxerSpecializations: [tag],
       }),
     ).toBe(true);
     expect(
-      isEventCoordinator({ roleType: ["organizer"], foxerSpecializations: [] }),
+      holdsCoordinatorSpecialty({ roleType: [], foxerSpecializations: [tag] }),
     ).toBe(false);
-    expect(
-      isEventCoordinator({ roleType: [], foxerSpecializations: [tag] }),
-    ).toBe(false);
-    expect(
-      isEventCoordinator({
-        roleType: ["providerFoxer"],
-        foxerSpecializations: [
-          { roleType: "organizer", category: "event_coordinators" },
-        ],
-      }),
-    ).toBe(false);
-    expect(isEventCoordinator(null)).toBe(false);
   });
 
   it("spots the specialty wherever a Provider application names it", () => {

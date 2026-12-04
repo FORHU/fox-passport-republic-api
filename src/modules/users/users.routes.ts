@@ -19,8 +19,9 @@ router.get("/profile/:id", optionalAuth, UsersCtrl.getPublicProfile);
 router.get("/:id/public", optionalAuth, UsersCtrl.getPublicProfile);
 router.get("/:id/presence", authenticate, UsersCtrl.getPresence);
 
-// Authenticated routes
-router.post("/become-host", authenticate, UsersCtrl.becomeHost);
+// `POST /become-host` was removed (api#608): it let any signed-in account
+// give itself `eventFoxer` with no application. Event Foxer comes only from
+// an approved Event Foxer application (role requests).
 
 // Individual profile lookup.
 //

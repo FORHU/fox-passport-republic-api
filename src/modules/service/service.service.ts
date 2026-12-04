@@ -12,9 +12,33 @@ import {
   canSeeUnlistedService,
   ownerCreateStatus,
 } from "./service-status";
+import { forbidden } from "../../utils/errors";
+import {
+  COORDINATOR_NOT_APPROVED,
+  EVENT_COORDINATOR_SPECIALTY,
+  isEventCoordinator,
+} from "../../utils/partner-role-rules";
 
 /** Five minutes, matching the other two listing types. */
 const SERVICE_TTL = 300;
+
+/** Statuses that only take a listing off the market. */
+const OFF_MARKET: readonly ServiceStatus[] = [
+  ServiceStatus.draft,
+  ServiceStatus.paused,
+  ServiceStatus.archived,
+];
+
+/**
+ * Offering Event coordinators as a service needs an approved Event
+ * Coordinator application with a background clearance (api#608): the
+ * category is operational authority, not a marketing tag, and before api#608
+ * its bookings and reviews could earn the specialty itself.
+ */
+async function assertMayOfferCoordination(ownerId: string) {
+  const owner = await ServiceRepo.findOwnerCoordinator(ownerId);
+  if (!isEventCoordinator(owner)) throw forbidden(COORDINATOR_NOT_APPROVED);
+}
 
 export default class ServiceSvc {
   static async createService(data: {
@@ -50,6 +74,9 @@ export default class ServiceSvc {
     const imgIds = data.imgIds ?? [];
     assertListingImages(normalized.status, imgIds.length);
     assertListingDescription(normalized.status, normalized.description);
+    if (data.category === EVENT_COORDINATOR_SPECIALTY) {
+      await assertMayOfferCoordination(data.ownerId);
+    }
 
     const serviceData = {
       ...normalized,
@@ -161,6 +188,19 @@ export default class ServiceSvc {
     // Approval is the admin's: the owner can't move a service live on their
     // own (service-status.ts).
     if (data.status) assertOwnerServiceMove(existing.status, data.status);
+    // An Event coordinators listing, new or edited, needs an approved
+    // Coordinator (api#608). Only taking it off the market is always allowed,
+    // so an existing listing can't get stuck live.
+    const onlyTakesOff =
+      !!data.status &&
+      OFF_MARKET.includes(data.status) &&
+      Object.keys(data).every((k) => k === "status");
+    if (
+      (data.category ?? existing.category) === EVENT_COORDINATOR_SPECIALTY &&
+      !onlyTakesOff
+    ) {
+      await assertMayOfferCoordination(ownerId);
+    }
     // Checked when the status changes, i.e. on publish, so an older listing
     // that predates the image rule can still be edited in place.
     if (data.status && data.status !== existing.status) {

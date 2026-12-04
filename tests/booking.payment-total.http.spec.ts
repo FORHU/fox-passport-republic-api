@@ -72,6 +72,13 @@ describe("booking payments follow the total (HTTP)", () => {
       .send(body);
   const startPay = (u: Person, body: object) =>
     call(u, "/payments/create-intent", body);
+  const balance = (u: Person, bookingId: string) =>
+    request(app)
+      .get(`/api/v1/payments/booking/${bookingId}/balance`)
+      .set(
+        "Authorization",
+        `Bearer ${createTestToken(u.id, u.email, [], u.systemRole)}`,
+      );
   const intent = (bookingId: string, amount: number, currency = "php") => ({
     id: `pi_${run}_${amount}_${currency}`,
     status: "succeeded",
@@ -304,7 +311,11 @@ describe("booking payments follow the total (HTTP)", () => {
     it("charges the server's amount, in the country's currency", async () => {
       const res = await startPay(client, { bookingId: bk.ph, amount: 100 });
       expect(res.status).toBe(200);
-      expect(res.body.data.clientSecret).toBe("cs_1");
+      expect(res.body.data).toMatchObject({
+        clientSecret: "cs_1",
+        amount: 100,
+        currency: "PHP",
+      });
       const [params, options] = stripeApi.create.mock.calls[0];
       expect(params).toMatchObject({
         amount: 10_000,
@@ -336,6 +347,7 @@ describe("booking payments follow the total (HTTP)", () => {
         amount: 100,
         currency: "jpy",
       });
+      expect(res.body.data).toMatchObject({ amount: 100, currency: "JPY" });
     });
 
     it("asks only for what is left after an earlier payment", async () => {
@@ -355,6 +367,7 @@ describe("booking payments follow the total (HTTP)", () => {
       const res = await startPay(client, { bookingId: bk.ph, amount: 60 });
       expect(res.status).toBe(200);
       expect(stripeApi.create.mock.calls[0][0].amount).toBe(6_000);
+      expect(res.body.data).toMatchObject({ amount: 60, currency: "PHP" });
     });
 
     it("is refused for a booking that is no longer open", async () => {
@@ -405,6 +418,68 @@ describe("booking payments follow the total (HTTP)", () => {
         amount: 100,
       });
       expect(res.status).toBe(404);
+    });
+  });
+
+  describe("the balance", () => {
+    it("shows what is left after an earlier payment, which is what is charged", async () => {
+      await PaymentSvc.createPayment({
+        bookingId: bk.ph,
+        amount: 40,
+        currency: "PHP",
+        method: "stripe",
+        paymentType: "deposit",
+        paymentStatus: "paid",
+        transactionId: `pi_bal_${run}`,
+      });
+      const res = await balance(client, bk.ph);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({
+        totalAmount: 100,
+        paidAmount: 40,
+        remainingBalance: 60,
+        currency: "PHP",
+        payable: true,
+      });
+      const pay = await startPay(client, { bookingId: bk.ph });
+      expect(pay.body.data.amount).toBe(60);
+    });
+
+    it("is in the currency of the event's country", async () => {
+      const res = await balance(client, bk.jp);
+      expect(res.body.data).toMatchObject({
+        remainingBalance: 100,
+        currency: "JPY",
+      });
+    });
+
+    it("says a booking that is no longer open can't be paid", async () => {
+      await prisma.booking.update({
+        where: { id: bk.ph },
+        data: { status: "confirmed" },
+      });
+      const res = await balance(client, bk.ph);
+      expect(res.status).toBe(200);
+      expect(res.body.data.payable).toBe(false);
+    });
+
+    it("covers gear and services, for their owner only", async () => {
+      for (const id of [items.asset, items.service]) {
+        const mine = await balance(client, id);
+        expect(mine.status).toBe(200);
+        expect(mine.body.data).toEqual({
+          totalAmount: 100,
+          paidAmount: 0,
+          remainingBalance: 100,
+          currency: "PHP",
+          payable: true,
+        });
+        expect((await balance(stranger, id)).status).toBe(404);
+      }
+    });
+
+    it("is not found for someone else's booking", async () => {
+      expect((await balance(stranger, bk.ph)).status).toBe(404);
     });
   });
 

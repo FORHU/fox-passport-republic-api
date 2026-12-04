@@ -73,7 +73,10 @@ export default class ProfileSvc {
       permissions: permissionsForUser(profile),
       ...(specialties ? { specialties } : {}),
       // Event Coordinator is a Provider specialty (api#527); the apps read
-      // this instead of the legacy `organizer` role.
+      // this instead of the legacy `organizer` role. Still the specialty
+      // alone: the apps show existing Appointments by it, and api#608 leaves
+      // those untouched. New appointments need an approved application with a
+      // clearance (`isEventCoordinator`), enforced server-side.
       isEventCoordinator: !!specialties?.some(
         (s) => s.slug === EVENT_COORDINATOR_SPECIALTY,
       ),

@@ -55,6 +55,12 @@ vi.mock("../src/modules/booking/booking.repository", () => ({
   default: bookingRepo,
 }));
 
+const payableRepo = vi.hoisted(() => ({ find: vi.fn() }));
+
+vi.mock("../src/modules/payment/payable.repository", () => ({
+  default: payableRepo,
+}));
+
 vi.mock("../src/modules/refund/refund.service", () => ({ default: class {} }));
 vi.mock("../src/modules/stripe-connect/stripe-connect.service", () => ({
   default: class {},
@@ -140,34 +146,42 @@ describe("sharing the booking namespace", () => {
     // that changes a payment already bumps this counter, so there is no second
     // invalidation for anyone to forget.
     await PaymentSvc.getBookingPayments("b1");
-    await PaymentSvc.getRemainingBalance("b1");
+    await PaymentSvc.getBookingPayments("b1");
 
     await bookingCache.invalidateAll();
 
     await PaymentSvc.getBookingPayments("b1");
-    await PaymentSvc.getRemainingBalance("b1");
 
-    // `getRemainingBalance` now calls `getBookingPayments` itself too —
-    // `Booking` carries no `payments` relation any more, so it can't read
-    // them off `bookingRepo.findById` the way it used to. Each round is
-    // one direct call plus one from inside `getRemainingBalance`.
-    expect(paymentRepo.getBookingPayments).toHaveBeenCalledTimes(4);
-    expect(bookingRepo.findById).toHaveBeenCalledTimes(2);
+    expect(paymentRepo.getBookingPayments).toHaveBeenCalledTimes(2);
   });
 });
 
 describe("the remaining balance", () => {
-  it("caches the computed answer, not its inputs", async () => {
-    const first = await PaymentSvc.getRemainingBalance("b1");
-    const second = await PaymentSvc.getRemainingBalance("b1");
+  it("is read fresh every time", async () => {
+    // Gear, service and event-checkout payments don't retire the booking
+    // namespace, so a cached balance could ask a citizen to pay twice.
+    payableRepo.find.mockResolvedValue({
+      kind: "event",
+      id: "b1",
+      userId: "u1",
+      open: true,
+      total: 2000,
+      paid: 1500,
+      country: "Philippines",
+      listingCurrencies: [],
+    });
+    const viewer = { userId: "u1" };
+    const first = await PaymentSvc.getRemainingBalance("b1", viewer);
+    const second = await PaymentSvc.getRemainingBalance("b1", viewer);
 
     expect(first).toEqual({
       totalAmount: 2000,
       paidAmount: 1500,
       remainingBalance: 500,
       currency: "PHP",
+      payable: true,
     });
     expect(second).toEqual(first);
-    expect(bookingRepo.findById).toHaveBeenCalledTimes(1);
+    expect(payableRepo.find).toHaveBeenCalledTimes(2);
   });
 });

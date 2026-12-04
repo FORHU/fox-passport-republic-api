@@ -85,6 +85,8 @@ export default class BookingVisibilitySvc {
       description: listing?.description ?? null,
       openSpots: listing?.openSpots ?? 0,
       maxOpenSpots: this.room(booking),
+      // How many left it on their own; for the host only (api#601).
+      leftCount: booking._count.publicDepartures,
     };
   }
 }
