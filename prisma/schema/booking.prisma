@@ -38,6 +38,7 @@ model Booking {
   refunds               Refund[]
   editRequests          BookingEditRequest[]
   publicAgreements      PublicEventAgreement[]
+  publicDepartures      PublicEventDeparture[]
   eventEditProposals    EventEditProposal[]
   stamp                 PassportStamp?
   locationAcknowledgements EventLocationAcknowledgement[]
@@ -303,4 +304,21 @@ enum PublicAgreementStatus {
   declined
   countered
   expired
+}
+
+/// Someone who joined a public event and left it on their own (api#601):
+/// kept so the host can see how many left, while the guest list and open
+/// spots stay as they are. Removed by the host is not leaving.
+model PublicEventDeparture {
+  id                 String   @id @default(uuid())
+  bookingId          String
+  userId             String
+  leftAt             DateTime @default(now())
+  /// They said they won't go after the event turned private (api#577).
+  afterTurnedPrivate Boolean  @default(false)
+  booking            Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId])
+  @@map("public_event_departures")
 }

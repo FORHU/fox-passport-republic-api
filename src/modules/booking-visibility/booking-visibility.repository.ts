@@ -7,7 +7,8 @@ const BOOKING_SELECT = {
   startAt: true,
   guestCount: true,
   publicListing: { select: { name: true, description: true, openSpots: true } },
-  _count: { select: { attendees: true } },
+  // People who left a public event on their own (api#601).
+  _count: { select: { attendees: true, publicDepartures: true } },
 } as const;
 
 const read = (client: AppTransactionClient, bookingId: string) =>

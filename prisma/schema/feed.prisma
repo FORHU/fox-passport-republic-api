@@ -36,6 +36,8 @@ enum ReportTargetType {
   post
   user
   venue
+  /// A public event, by its booking's id (api#601).
+  event
 }
 
 // open: filed, not yet looked at. dismissed: reviewed, no violation found —

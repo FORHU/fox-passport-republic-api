@@ -81,6 +81,7 @@ model User {
   bookingAttendees         BookingAttendee[]
   invitedAttendees         BookingAttendee[]            @relation("Inviter")
   publicAgreements         PublicEventAgreement[]       @relation("PublicAgreementParty")
+  publicDepartures         PublicEventDeparture[]
   notifications            Notification[]
   waitlistEntries          Waitlist[]
   // Set when an admin approves an IdentityVerification. Display-only — a

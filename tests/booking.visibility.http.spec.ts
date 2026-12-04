@@ -154,14 +154,19 @@ describe("booking visibility (HTTP)", () => {
       description: null,
       openSpots: 0,
       maxOpenSpots: 5,
+      leftCount: 0,
     });
   });
 
   it("stores, changes and takes back the choice", async () => {
     const res = await put(owner, { ...open, name: `  ${listing.name} ` });
     expect(res.status).toBe(200);
-    expect(res.body.data).toEqual({ ...open, maxOpenSpots: 5 });
-    expect((await get(owner)).body.data).toEqual({ ...open, maxOpenSpots: 5 });
+    expect(res.body.data).toEqual({ ...open, maxOpenSpots: 5, leftCount: 0 });
+    expect((await get(owner)).body.data).toEqual({
+      ...open,
+      maxOpenSpots: 5,
+      leftCount: 0,
+    });
 
     await put(owner, { ...open, openSpots: 1 });
     expect((await stored())?.openSpots).toBe(1);
