@@ -76,8 +76,14 @@ describe("POST /api/v1/matches (#264 T10)", () => {
       .send(body);
 
     expect(res.status).toBe(201);
+    // The amount is the booking's own (its total is the request's, set in
+    // MatchSvc), worked out by PaymentSvc for its citizen: none is passed.
     expect(payments.createPaymentIntent).toHaveBeenCalledWith(
-      expect.objectContaining({ amount: 17750, bookingId: "booking-1" }),
+      expect.not.objectContaining({ amount: expect.anything() }),
+      { userId: "match-client" },
     );
+    expect(payments.createPaymentIntent.mock.calls[0][0]).toMatchObject({
+      bookingId: "booking-1",
+    });
   });
 });

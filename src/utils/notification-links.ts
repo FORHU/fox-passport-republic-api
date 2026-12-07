@@ -49,3 +49,125 @@ export function invoiceRefundLink(item: {
  * confirm, reject or decline a line on a booked event.
  */
 export const providerRequestsLink = (): string => "/foxer/marketplace-requests";
+
+/** A package's page for its Event Foxer: lines, Suppliers' answers, applications. */
+export const packageEditLink = (templateId: string): string =>
+  `/creator-dashboard/events/${templateId}/edit`;
+
+/** The public page of an event package, where it is booked. */
+export const eventPageLink = (templateId: string): string =>
+  `/event/${templateId}`;
+
+/** The Passport, which opens on Matches: a Supplier's incoming package requests. */
+export const passportLink = (): string => "/user/passport";
+
+/** An Event Foxer's affiliations with venues (applications and invitations). */
+export const affiliationsLink = (): string => "/foxer/affiliations";
+
+/** A venue's edit page, where its mayor answers affiliations. */
+export const venueEditLink = (venueId: string): string =>
+  `/creator-dashboard/venues/${venueId}/edit`;
+
+/** The ID check and its Verified badge. */
+export const verificationLink = (): string => "/kyc";
+
+/** Where an applicant fixes the documents an admin flagged. */
+export const roleResubmitLink = (requestId: string): string =>
+  `/foxer/resubmit/${requestId}`;
+
+/** Where a role is applied for (again). */
+export const roleApplyLink = (): string => "/foxer/apply";
+
+/** The studio home a new role opens. */
+export const creatorDashboardLink = (): string => "/creator-dashboard";
+
+/** The studio list for a listing an admin decided on, by `notifyDecision`'s noun. */
+const SUBMISSION_LISTS: Record<string, string> = {
+  venue: "/creator-dashboard/venues",
+  item: "/creator-dashboard/assets",
+  service: "/creator-dashboard/services",
+  "event template": "/creator-dashboard/events",
+  event: "/creator-dashboard/events",
+};
+
+export const submissionListLink = (entity: string): string | null =>
+  SUBMISSION_LISTS[entity] ?? null;
+
+const id = (metadata: Record<string, unknown>, key: string): string | null => {
+  const value = metadata[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+};
+
+/**
+ * The link a notification of `type` leads to, worked out from the ids in its
+ * metadata, for notifications whose sender stores none (api#600). Used when a
+ * notification is written without a link, and when one from before this was
+ * read. Null when there is no page to open, or when the ids can't say which
+ * page (a venue affiliation decision reaches either side).
+ *
+ * A guest taken off a public event (`PUBLIC_EVENT_REMOVED`) has nowhere to go
+ * on purpose: the booking is no longer theirs. The apps explain that instead.
+ */
+export function linkForNotification(
+  type: string,
+  metadata: Record<string, unknown> | null | undefined,
+): string | null {
+  const m = metadata ?? {};
+  const templateId = id(m, "templateId");
+  switch (type) {
+    // Sent to the Suppliers; the guest's copy stores the booking link.
+    case "BOOKING_HOST_DECLINED":
+    case "EVENT_ITEM_REQUEST":
+      return providerRequestsLink();
+    case "PACKAGE_INVITE":
+    case "PACKAGE_INVITE_REMINDER":
+    case "PACKAGE_INVITE_EXPIRED":
+      return passportLink();
+    case "PACKAGE_ANSWER":
+    case "PACKAGE_APPLICATION":
+      return templateId ? packageEditLink(templateId) : null;
+    case "PACKAGE_APPLICATION_ANSWERED":
+    case "waitlist_spot_available":
+      return templateId ? eventPageLink(templateId) : null;
+    case "venue_affiliation_applied": {
+      const venueId = id(m, "venueId");
+      return venueId ? venueEditLink(venueId) : null;
+    }
+    case "venue_affiliation_invited":
+    case "venue_affiliation_revoked":
+      return affiliationsLink();
+    case "role_request_approved":
+      return creatorDashboardLink();
+    case "role_request_rejected":
+      return roleApplyLink();
+    case "role_request_revision_requested": {
+      const requestId = id(m, "requestId");
+      return requestId ? roleResubmitLink(requestId) : roleApplyLink();
+    }
+    case "submission_approved":
+    case "submission_rejected": {
+      const entity = id(m, "entity");
+      return entity ? submissionListLink(entity) : null;
+    }
+    case "identity_verification_approved":
+    case "identity_verification_rejected":
+      return verificationLink();
+    default:
+      return null;
+  }
+}
+
+/**
+ * `metadata` with its `link` filled from {@link linkForNotification} when the
+ * sender left it out. A stored link always wins.
+ */
+export function withNotificationLink(
+  type: string,
+  metadata: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null | undefined {
+  if (typeof metadata?.link === "string" && metadata.link.length > 0) {
+    return metadata;
+  }
+  const link = linkForNotification(type, metadata);
+  return link ? { ...(metadata ?? {}), link } : metadata;
+}

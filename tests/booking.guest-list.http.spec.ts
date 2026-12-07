@@ -203,10 +203,95 @@ describe("booking guest list (HTTP)", () => {
     expect(await list()).toHaveLength(0);
   });
 
+  describe("removing someone who joined a public event (api#590)", () => {
+    const remove = (id: string) =>
+      request(app)
+        .delete(`/api/v1/bookings/attendees/${id}`)
+        .set("Authorization", auth(owner));
+    const spots = async () =>
+      (await prisma.bookingPublicListing.findUnique({ where: { bookingId } }))
+        ?.openSpots;
+
+    beforeEach(async () => {
+      await prisma.notification.deleteMany({ where: { userId: guest.id } });
+      await prisma.bookingPublicListing.upsert({
+        where: { bookingId },
+        create: {
+          bookingId,
+          name: "Open night",
+          description: "d",
+          openSpots: 1,
+        },
+        update: { openSpots: 1 },
+      });
+    });
+    afterAll(async () => {
+      await prisma.bookingPublicListing.deleteMany({ where: { bookingId } });
+      await prisma.notification.deleteMany({ where: { userId: guest.id } });
+    });
+
+    it("gives their spot back and tells them", async () => {
+      const joined = await prisma.bookingAttendee.create({
+        data: {
+          bookingId,
+          firstName: "Joined",
+          lastName: "Person",
+          userId: guest.id,
+          isDraft: false,
+          inviteStatus: "accepted",
+          joinedAt: new Date(),
+          ticketCode: `TKT-J${run}`,
+        },
+      });
+      expect((await remove(joined.id)).status).toBe(200);
+      expect(await spots()).toBe(2);
+      const [note] = await prisma.notification.findMany({
+        where: { userId: guest.id, type: "PUBLIC_EVENT_REMOVED" },
+      });
+      expect(note.message).toContain(`Guest list ${run}`);
+      expect(note.message).toContain("your ticket no longer works");
+    });
+
+    it("leaves the open spots alone for an invited guest", async () => {
+      const invited = await makeGuest({ userId: guest.id });
+      expect((await remove(invited.id)).status).toBe(200);
+      expect(await spots()).toBe(1);
+      expect(
+        await prisma.notification.count({
+          where: { userId: guest.id, type: "PUBLIC_EVENT_REMOVED" },
+        }),
+      ).toBe(0);
+    });
+  });
+
+  it("keeps the guest list once the event has started", async () => {
+    const a = await makeGuest();
+    const { startAt } = await prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+    });
+    await prisma.booking.update({
+      where: { id: bookingId },
+      data: { startAt: new Date(Date.now() - 60_000) },
+    });
+    try {
+      const res = await request(app)
+        .delete(`/api/v1/bookings/attendees/${a.id}`)
+        .set("Authorization", auth(owner));
+      expect(res.status).toBe(409);
+      expect(await list()).toHaveLength(1);
+    } finally {
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt },
+      });
+    }
+  });
+
   describe("answering", () => {
     it("by id: refuses a signed-out caller, others and an unverified email", async () => {
       const a = await makeGuest({ email: unverified.email });
-      for (const u of [null, other, owner, unverified]) {
+      expect((await respond(a.id, null)).status).toBe(401);
+      for (const u of [other, owner, unverified]) {
         expect((await respond(a.id, u)).status).toBe(404);
       }
       expect(await reload(a.id)).toMatchObject({
@@ -226,36 +311,26 @@ describe("booking guest list (HTTP)", () => {
       expect((await reload(a.id)).inviteStatus).toBe("accepted");
     });
 
-    it("by ticket code: the holder answers, but only the invited email is linked", async () => {
+    // The ticket code is the door ticket; the invitation link answers now
+    // (api#569, tests/booking.invitations.http.spec.ts).
+    it("the ticket code no longer answers, signed in or not", async () => {
       const a = await makeGuest({ email: guest.email });
-      expect((await respond(a.ticketCode!, null, "declined")).status).toBe(200);
-      expect((await respond(a.ticketCode!, other)).status).toBe(200);
+      expect((await respond(a.ticketCode!, null)).status).toBe(401);
+      for (const u of [other, guest]) {
+        expect((await respond(a.ticketCode!, u)).status).toBe(404);
+      }
       expect(await reload(a.id)).toMatchObject({
-        inviteStatus: "accepted",
+        inviteStatus: "pending",
         userId: null,
       });
-      expect((await respond(a.ticketCode!, guest)).status).toBe(200);
-      expect((await reload(a.id)).userId).toBe(guest.id);
     });
 
-    it("by ticket code: once linked, only that account answers", async () => {
+    it("records when the guest answered", async () => {
       const a = await makeGuest({ userId: guest.id });
-      expect((await respond(a.ticketCode!, null)).status).toBe(404);
-      expect((await respond(a.ticketCode!, other)).status).toBe(404);
-      expect((await respond(a.ticketCode!, guest)).status).toBe(200);
-      expect(await reload(a.id)).toMatchObject({
-        inviteStatus: "accepted",
-        userId: guest.id,
-      });
-    });
-
-    it("answering by code alone does not open the booking", async () => {
-      const a = await makeGuest();
-      expect((await respond(a.ticketCode!, other)).status).toBe(200);
-      const res = await request(app)
-        .get(`/api/v1/bookings/${bookingId}`)
-        .set("Authorization", auth(other));
-      expect(res.status).toBe(404);
+      expect((await respond(a.id, guest, "declined")).status).toBe(200);
+      const after = await reload(a.id);
+      expect(after.inviteStatus).toBe("declined");
+      expect(after.respondedAt).toBeInstanceOf(Date);
     });
   });
 });

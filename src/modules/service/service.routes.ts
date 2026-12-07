@@ -2,15 +2,17 @@ import express from "express";
 import ServiceCtrl from "./service.controller";
 import {
   authenticate,
+  optionalAuth,
   requirePermissionAny,
 } from "../../middleware/auth.middleware";
 
 const router = express.Router();
 
-// Public routes
-router.get("/", ServiceCtrl.getServices);
+// Public routes. Signed-in is optional: only a service's owner (or an admin
+// working the queue) sees it while it's paused, archived or not yet approved.
+router.get("/", optionalAuth, ServiceCtrl.getServices);
 router.get("/browse", ServiceCtrl.browseServices);
-router.get("/:id", ServiceCtrl.getServiceById);
+router.get("/:id", optionalAuth, ServiceCtrl.getServiceById);
 
 // Protected routes. `performer:manage` sits alongside `service:manage` since
 // performer-category Service rows need `performer:manage` — the

@@ -206,11 +206,6 @@ export default class UsersSvc {
     return updated;
   }
 
-  // BECOME HOST — adds "host" to roleType array
-  static async becomeHost(userId: string) {
-    return UsersRepo.addRoleType(userId, "eventFoxer");
-  }
-
   // FOXER STATS
   static async getFoxerStats(userId: string) {
     const user = await UsersRepo.findUserById(userId);

@@ -56,19 +56,27 @@ model PartnerInvestment {
   targetVenueId String?
   targetEventId String?
 
-  status    String   @default("active") // "active", "allocated", "depleted"
+  // Owner consent (api#537): a revenue share on a target is paid only once the
+  // Venue's Mayor or the Event's Owner accepts it. Null means not accepted.
+  ownerAcceptedAt   DateTime?
+  ownerAcceptedById String?
+
+  status    String   @default("active") // "active", "allocated", "depleted", "declined"
   mediaUrls String[] @default([])
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   // Relations
-  partner     User   @relation(fields: [partnerId], references: [id], onDelete: Cascade)
-  targetVenue Venue? @relation(fields: [targetVenueId], references: [id], onDelete: SetNull)
-  targetEvent Event? @relation(fields: [targetEventId], references: [id], onDelete: SetNull)
+  partner         User   @relation(fields: [partnerId], references: [id], onDelete: Cascade)
+  ownerAcceptedBy User?  @relation("PartnerInvestmentOwnerAcceptedBy", fields: [ownerAcceptedById], references: [id], onDelete: SetNull)
+  targetVenue     Venue? @relation(fields: [targetVenueId], references: [id], onDelete: SetNull)
+  targetEvent     Event? @relation(fields: [targetEventId], references: [id], onDelete: SetNull)
 
   @@index([partnerId])
   @@index([lat, lng])
   @@index([type, status])
+  @@index([targetVenueId])
+  @@index([targetEventId])
   @@map("partner_investments")
 }
 
@@ -100,18 +108,62 @@ model PartnershipProposal {
   proposedAmount       Decimal? @db.Decimal(12, 2)
   proposedContribution String?  @db.Text
   proposedBenefits     String?  @db.Text
+  // Investment proposals only: the share the owner agrees to by accepting.
+  revenueSharePercent  Float?
+  // Set when the proposal answers an Event Foxer's funding request (api#537).
+  fundingRequestId     String?
 
   status PartnershipProposalStatus @default(pending)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  partner     User   @relation(fields: [partnerId], references: [id], onDelete: Cascade)
-  targetEvent Event? @relation(fields: [targetEventId], references: [id], onDelete: SetNull)
-  targetVenue Venue? @relation(fields: [targetVenueId], references: [id], onDelete: SetNull)
+  partner        User            @relation(fields: [partnerId], references: [id], onDelete: Cascade)
+  targetEvent    Event?          @relation(fields: [targetEventId], references: [id], onDelete: SetNull)
+  targetVenue    Venue?          @relation(fields: [targetVenueId], references: [id], onDelete: SetNull)
+  fundingRequest FundingRequest? @relation(fields: [fundingRequestId], references: [id], onDelete: SetNull)
 
   @@index([partnerId])
   @@index([targetEventId])
   @@index([targetVenueId])
+  @@index([fundingRequestId])
   @@map("partnership_proposals")
+}
+
+enum FundingNeed {
+  funds
+  services
+  both
+}
+
+enum FundingRequestStatus {
+  open // no answer yet
+  answered // at least one Investor proposed; still open to more
+  closed // the Event Foxer closed it
+}
+
+/// An Event Foxer asking every Investor for funds or services for one of their
+/// Events, e.g. to cover a Venue's price (api#537 phase 4). Investors answer
+/// with a PartnershipProposal that points back here.
+model FundingRequest {
+  id             String               @id @default(uuid())
+  requesterId    String
+  eventId        String
+  purpose        String               @db.Text
+  needs          FundingNeed
+  amountNeeded   Decimal?             @db.Decimal(12, 2)
+  servicesNeeded String[]             @default([]) // specialty slugs
+  status         FundingRequestStatus @default(open)
+  closedAt       DateTime?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  requester User                  @relation(fields: [requesterId], references: [id], onDelete: Cascade)
+  event     Event                 @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  proposals PartnershipProposal[]
+
+  @@index([requesterId])
+  @@index([eventId])
+  @@index([status, createdAt])
+  @@map("funding_requests")
 }

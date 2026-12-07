@@ -15,6 +15,32 @@ import {
 import { toEnum } from "../../utils/enums";
 import { cityNeedle, eventCategoriesMatching } from "../../utils/search-terms";
 
+/** A package line's answer and price, with the Supplier who gives it. */
+export interface LineSupplier {
+  templateId: string;
+  matched: boolean;
+  matchRequestStatus: string;
+  agreedPrice: Prisma.Decimal;
+  currency: string;
+  supplierId: string | null;
+}
+
+const LINE_SUPPLIER_SELECT = {
+  templateId: true,
+  matched: true,
+  matchRequestStatus: true,
+  agreedPrice: true,
+  currency: true,
+} as const;
+
+const pickLine = (r: Omit<LineSupplier, "supplierId">) => ({
+  templateId: r.templateId,
+  matched: r.matched,
+  matchRequestStatus: r.matchRequestStatus,
+  agreedPrice: r.agreedPrice,
+  currency: r.currency,
+});
+
 /**
  * Template update payload. `imgIds` is not a column — callers pass image IDs
  * and this repository translates them into a relation `set`.
@@ -778,6 +804,102 @@ export default class EventTemplateRepo {
         return t ? { ...t, bookingCount } : null;
       })
       .filter((t): t is NonNullable<typeof t> => t !== null);
+  }
+
+  /**
+   * A package line with the Supplier who answers it: the item's owner, or
+   * the venue's Mayor. For checking that a preview is asked by its Supplier.
+   */
+  static async findLineSupplier(
+    type: "asset" | "service" | "venue",
+    lineId: string,
+  ): Promise<LineSupplier | null> {
+    if (type === "asset") {
+      const r = await prisma.eventTemplateAsset.findUnique({
+        where: { id: lineId },
+        select: {
+          ...LINE_SUPPLIER_SELECT,
+          asset: { select: { ownerId: true } },
+        },
+      });
+      return r && { ...pickLine(r), supplierId: r.asset?.ownerId ?? null };
+    }
+    if (type === "service") {
+      const r = await prisma.eventTemplateService.findUnique({
+        where: { id: lineId },
+        select: {
+          ...LINE_SUPPLIER_SELECT,
+          service: { select: { ownerId: true } },
+        },
+      });
+      return r && { ...pickLine(r), supplierId: r.service?.ownerId ?? null };
+    }
+    const r = await prisma.eventTemplateVenue.findUnique({
+      where: { id: lineId },
+      select: { ...LINE_SUPPLIER_SELECT, venue: { select: { mayorId: true } } },
+    });
+    return r && { ...pickLine(r), supplierId: r.venue?.mayorId ?? null };
+  }
+
+  /**
+   * A package as an invited Supplier previews it (api#600): the plan and who
+   * is in it, with no prices, markup or fees. The Supplier's own price is
+   * added by the service from their line alone.
+   */
+  static async findForSupplierPreview(id: string) {
+    const line = {
+      id: true,
+      description: true,
+      isOptional: true,
+      matched: true,
+      matchRequestStatus: true,
+    } as const;
+    return prisma.eventTemplate.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        name: true,
+        description: true,
+        category: true,
+        status: true,
+        targetCity: true,
+        targetState: true,
+        targetCountry: true,
+        maxAttendees: true,
+        // Private documents keep `url` empty; only pictures are shown.
+        images: { where: { url: { not: "" } }, select: { url: true }, take: 6 },
+        owner: { select: { id: true, name: true, imgId: true } },
+        place: { select: { id: true, name: true, city: true, state: true } },
+        cancellationPolicy: { select: { name: true, description: true } },
+        templateVenues: {
+          select: {
+            ...line,
+            venue: {
+              select: {
+                id: true,
+                name: true,
+                city: true,
+                state: true,
+                capacity: true,
+              },
+            },
+          },
+        },
+        templateAssets: {
+          select: {
+            ...line,
+            quantity: true,
+            asset: { select: { id: true, name: true, category: true } },
+          },
+        },
+        templateServices: {
+          select: {
+            ...line,
+            service: { select: { id: true, name: true, category: true } },
+          },
+        },
+      },
+    });
   }
 
   // DELETE TEMPLATE

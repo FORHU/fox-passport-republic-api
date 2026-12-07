@@ -21,6 +21,7 @@ import {
   approvedVenuePartners,
 } from "../event-template/template-partners";
 import { announceToUser } from "../../infrastructure/socket/invalidate";
+import { tellGuestsNewDate } from "../booking/booking-guest-notice";
 
 /**
  * Moving a booked package event to another date (ADR 0010 decision 6). The
@@ -713,6 +714,12 @@ export default class EventRescheduleSvc {
 
     await this.announceApplied(p.id, event, range, moving).catch((e) =>
       console.error(`Reschedule ${p.id} answer not announced`, e),
+    );
+    // Everyone on the guest list hears the new date too (api#588).
+    await tellGuestsNewDate(
+      p.bookingId,
+      event.name,
+      new Date(booking.startAt.getTime() + shift),
     );
     return {
       proposalId: p.id,

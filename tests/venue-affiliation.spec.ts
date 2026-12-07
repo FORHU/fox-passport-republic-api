@@ -25,6 +25,7 @@ vi.mock("../src/modules/notifications/user-notification.service", () => ({
 }));
 
 import VenueAffiliationSvc from "../src/modules/venue-affiliation/venue-affiliation.service";
+import NotificationService from "../src/modules/notifications/user-notification.service";
 import { prisma } from "../src/utils/prisma";
 
 describe("VenueAffiliationSvc", () => {
@@ -232,6 +233,13 @@ describe("VenueAffiliationSvc", () => {
 
       const result = await VenueAffiliationSvc.approve("aff1", "mayor1");
       expect(result.status).toBe("approved");
+      // api#600: the Event Foxer is told, and opens their affiliations.
+      expect(NotificationService.create).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          userId: "organizer1",
+          metadata: expect.objectContaining({ link: "/foxer/affiliations" }),
+        }),
+      );
     });
 
     it("refuses the invited event foxer approving their own application (only the mayor may)", async () => {
@@ -245,9 +253,10 @@ describe("VenueAffiliationSvc", () => {
     });
 
     it("lets the invited event foxer approve an invite", async () => {
-      (prisma.venueEventFoxerAffiliation.findUnique as any).mockResolvedValue(
-        inviteRow,
-      );
+      (prisma.venueEventFoxerAffiliation.findUnique as any).mockResolvedValue({
+        ...inviteRow,
+        venueId: "v1",
+      });
       (prisma.venueEventFoxerAffiliation.update as any).mockResolvedValue({
         ...inviteRow,
         status: "approved",
@@ -255,6 +264,15 @@ describe("VenueAffiliationSvc", () => {
 
       const result = await VenueAffiliationSvc.approve("aff2", "organizer1");
       expect(result.status).toBe("approved");
+      // api#600: the mayor is told, and opens the venue that invited.
+      expect(NotificationService.create).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          userId: "mayor1",
+          metadata: expect.objectContaining({
+            link: "/creator-dashboard/venues/v1/edit",
+          }),
+        }),
+      );
     });
 
     it("refuses the inviting mayor approving their own invite (only the invitee may)", async () => {

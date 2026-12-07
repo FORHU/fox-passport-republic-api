@@ -7,6 +7,13 @@ import { revokeAllSessions } from "../auth/sessions.service";
 import AppointmentService from "../appointment/appointment.service";
 import AdminSvc from "./admin.service";
 import {
+  COORDINATOR_SPECIALTY_SELECT,
+  INVESTOR_EXCLUSIVE,
+  holdsCoordinatorSpecialty,
+  lacksProviderForInvestor,
+  mixesInvestorAndOwner,
+} from "../../utils/partner-role-rules";
+import {
   announceAdminQueueChanged,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
@@ -101,11 +108,25 @@ async function refuse(
   throw new RoleAssignmentError(message, reason, status);
 }
 
+/**
+ * Adds the admin's reason for a role change to its audit entry (api#608):
+ * trimmed, and left out entirely when omitted or blank, never stored as "".
+ * Kept as `adminReason` because refusals already use `reason` for their code.
+ */
+export function withAdminReason(
+  metadata: Record<string, unknown>,
+  adminReason?: string | null,
+): Record<string, unknown> {
+  const trimmed = adminReason?.trim();
+  return trimmed ? { ...metadata, adminReason: trimmed } : metadata;
+}
+
 export default class RoleAssignmentSvc {
   static async changeSystemRole(
     actor: Actor,
     targetId: string,
     nextRole: string,
+    adminReason?: string,
   ) {
     const action = "systemRole.change";
 
@@ -178,7 +199,10 @@ export default class RoleAssignmentSvc {
       targetId: target.id,
       targetEmail: target.email,
       outcome: "allowed",
-      metadata: { previous, next: nextRole, sessionsRevoked: revoked },
+      metadata: withAdminReason(
+        { previous, next: nextRole, sessionsRevoked: revoked },
+        adminReason,
+      ),
     });
 
     await announceRoleChange(updated.id);
@@ -189,6 +213,7 @@ export default class RoleAssignmentSvc {
     actor: Actor,
     targetId: string,
     nextRoles: string[],
+    adminReason?: string,
   ) {
     const action = "roleType.change";
     const unique = [...new Set(nextRoles)];
@@ -238,6 +263,31 @@ export default class RoleAssignmentSvc {
       );
     }
 
+    // Partner role rules (api#537). Rule 2 refuses only a new conflict:
+    // accounts that held both before the rule keep them for now.
+    if (lacksProviderForInvestor(unique)) {
+      await refuse(
+        actor,
+        action,
+        target.id,
+        target.email,
+        "investor_needs_provider",
+        "An Investor must also hold Provider Foxer. Keep Provider Foxer, or remove Investor too.",
+        { previous, attempted: unique },
+      );
+    }
+    if (mixesInvestorAndOwner(unique) && !mixesInvestorAndOwner(previous)) {
+      await refuse(
+        actor,
+        action,
+        target.id,
+        target.email,
+        "investor_exclusive",
+        INVESTOR_EXCLUSIVE,
+        { previous, attempted: unique },
+      );
+    }
+
     const updated = await prisma.user.update({
       where: { id: target.id },
       data: { roleType: unique as RoleType[] },
@@ -251,8 +301,27 @@ export default class RoleAssignmentSvc {
     // with the role that made them one.
     const lost = (role: RoleType) =>
       previous.includes(role) && !unique.includes(role);
-    if (lost(RoleType.organizer)) {
-      await AppointmentService.endForRevokedOrganizer(target.id, actor.userId);
+    // Coordinators are Providers with a specialty (api#527). Their
+    // Appointments end when they stop being one: losing Provider does that.
+    // Removing only the legacy `organizer` role tidies it up and leaves a
+    // Provider who holds the specialty a Coordinator, Appointments and all.
+    if (lost(RoleType.organizer) || lost(RoleType.providerFoxer)) {
+      // The specialty test, not the full approval check (api#608): ending
+      // Appointments follows losing Provider or the specialty, as before, so
+      // existing Appointments aren't ended by the stricter rule for new ones.
+      const stillCoordinator = holdsCoordinatorSpecialty({
+        roleType: unique,
+        foxerSpecializations: await prisma.foxerSpecialization.findMany({
+          where: { userId: target.id, ...COORDINATOR_SPECIALTY_SELECT.where },
+          select: COORDINATOR_SPECIALTY_SELECT.select,
+        }),
+      });
+      if (!stillCoordinator) {
+        await AppointmentService.endForRevokedOrganizer(
+          target.id,
+          actor.userId,
+        );
+      }
     }
     await AppointmentService.endForRevokedOwner(
       target.id,
@@ -272,7 +341,10 @@ export default class RoleAssignmentSvc {
       targetId: target.id,
       targetEmail: target.email,
       outcome: "allowed",
-      metadata: { previous, next: unique, sessionsRevoked: revoked },
+      metadata: withAdminReason(
+        { previous, next: unique, sessionsRevoked: revoked },
+        adminReason,
+      ),
     });
 
     await announceRoleChange(updated.id);

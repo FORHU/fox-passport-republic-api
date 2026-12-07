@@ -1,3 +1,5 @@
+import { bookingDays } from "../../utils/booking-days";
+import { venueItemsTotal } from "../pricing/venue-price";
 import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
@@ -39,8 +41,10 @@ import {
   STRIPE_SECRET_KEY,
 } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
+import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
+import { tellGuestsCancelled } from "./booking-guest-notice";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import { prisma } from "../../utils/prisma";
 import AvailabilitySvc from "../availability/availability.service";
@@ -64,6 +68,10 @@ import {
 } from "@prisma/client";
 import { can } from "../../types/permissions";
 import { bookingCache } from "../../utils/cache-namespaces";
+import {
+  assertFoxerNotBlocked,
+  blockedDayKeys,
+} from "../availability/foxer-unavailability";
 import { fingerprint } from "../../utils/cache.util";
 import {
   announceAdminQueueChanged,
@@ -71,6 +79,7 @@ import {
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
 import { hasAgreed } from "../event-template/template-partners";
+import InvitationSvc from "../invitation/invitation.service";
 
 /*
  * Every cached booking read hangs off one version counter, and every write
@@ -96,6 +105,14 @@ const AVAILABILITY_TTL = 300;
  * bump is ever missed, not the mechanism keeping them right.
  */
 const BOOKING_TTL = 30;
+
+/**
+ * When the door may check a booking's guests in: from 12 hours before it
+ * starts (early arrivals, and a wide margin for time zones) to 12 hours after
+ * it ends (late check-ins at a long night).
+ */
+const GUEST_DOOR_OPENS_BEFORE_MS = 12 * 3_600_000;
+const GUEST_DOOR_CLOSES_AFTER_MS = 12 * 3_600_000;
 
 /**
  * A booking is on three screens at once: the guest's, the host's, and the admin
@@ -296,32 +313,14 @@ export default class BookingSvc {
     guestCount: number,
     voucherCode?: string,
   ) {
-    const days = Math.max(
-      1,
-      Math.ceil((endAt.getTime() - startAt.getTime()) / (1000 * 60 * 60 * 24)),
+    // The venue's own price for the dates and guests: the one rule a
+    // quotation's venue line uses too (api#526).
+    const { itemsTotal, extraGuests } = venueItemsTotal(
+      venue,
+      startAt,
+      endAt,
+      guestCount,
     );
-    const rateMultiplier =
-      venue.billingRate === "hourly"
-        ? days * 24
-        : venue.billingRate === "daily"
-          ? days
-          : venue.billingRate === "weekly"
-            ? Math.ceil(days / 7)
-            : venue.billingRate === "monthly"
-              ? Math.ceil(days / 30)
-              : 1;
-
-    const extraGuests = Math.max(0, guestCount - venue.capacity);
-    if (extraGuests > 0 && !venue.extraGuestRate) {
-      throw new AppError(
-        `This venue only accommodates ${venue.capacity} guests and does not accept requests beyond capacity.`,
-        400,
-      );
-    }
-    const overageAmount = venue.extraGuestRate
-      ? venue.extraGuestRate.mul(rateMultiplier).mul(extraGuests)
-      : new Prisma.Decimal(0);
-    const itemsTotal = venue.price.mul(rateMultiplier).add(overageAmount);
     const needsApproval = extraGuests > 0;
 
     let discountAmount = new Prisma.Decimal(0);
@@ -544,6 +543,15 @@ export default class BookingSvc {
         include: { mayor: true },
       });
       if (!venue) throw notFound("Venue");
+      // Only a venue its Mayor offers right now: not one in review, archived
+      // or rejected.
+      if (venue.status !== "available") {
+        throw new AppError(
+          "This venue isn't currently taking bookings",
+          409,
+          "LISTING_UNAVAILABLE",
+        );
+      }
 
       // A direct venue booking has no event to inherit dates from, so the
       // caller must supply them.
@@ -955,9 +963,17 @@ export default class BookingSvc {
       `availability:${templateId}`,
       AVAILABILITY_TTL,
       async () => {
-        const [bookings, venueTaken] = await Promise.all([
+        const now = new Date();
+        const [bookings, venueTaken, ownerBlocked] = await Promise.all([
           BookingRepo.findBookedStartsByTemplate(templateId),
           BookingRepo.findVenueTakenByTemplate(templateId),
+          // Days the package's Event Foxer marked themselves unavailable.
+          // Blocking or unblocking clears this cache (FoxerAvailabilitySvc).
+          BookingRepo.findTemplateOwnerBlocked(
+            templateId,
+            now,
+            new Date(now.getFullYear() + 3, 0, 1),
+          ),
         ]);
         // Every day this package's venue is taken elsewhere or blocked, so
         // the date picker closes it up front instead of the booking failing
@@ -974,6 +990,7 @@ export default class BookingSvc {
             ...new Set([
               ...bookings.map((b) => dayKey(b.startAt)),
               ...venueDays,
+              ...blockedDayKeys(ownerBlocked, { from: today }),
             ]),
           ].sort(),
         };
@@ -1168,19 +1185,52 @@ export default class BookingSvc {
 
   static async removeAttendee(attendeeId: string, userId: string) {
     const attendee = await BookingRepo.findAttendeeById(attendeeId);
-    if (!attendee) throw notFound("Attendee");
+    if (!attendee || attendee.inviteStatus === InviteStatus.cancelled) {
+      throw notFound("Attendee");
+    }
 
     const booking = attendee.booking;
     if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
     if (booking.isGuestListLocked)
       throw new AppError("Guest list is locked", 409);
+    // The door team works from this list once the event is on (api#590).
+    if (booking.startAt <= new Date()) {
+      throw new AppError(
+        "The event has started, so its guest list can't change.",
+        409,
+      );
+    }
 
-    return BookingRepo.removeAttendee(attendeeId);
+    const removed = await BookingRepo.removeAttendee(attendeeId);
+
+    // Someone who joined a public event is a stranger to the citizen: they
+    // hear they were taken off, rather than finding out at the door.
+    if (attendee.joinedAt && attendee.userId) {
+      const day = booking.startAt.toLocaleDateString("en-PH", {
+        timeZone: "Asia/Manila",
+        dateStyle: "medium",
+      });
+      NotificationService.create({
+        userId: attendee.userId,
+        type: "PUBLIC_EVENT_REMOVED",
+        title: "You were taken off an event",
+        message: `The host took you off ${booking.event?.name ?? "an event"} on ${day}, so your ticket no longer works.`,
+        metadata: { bookingId: booking.id },
+      }).catch((e) =>
+        console.error(`Removed guest ${attendee.userId} was not told`, e),
+      );
+    }
+    return removed;
   }
 
+  /**
+   * Closes the list and invites everyone on it not invited yet (api#569). A
+   * booking still waiting for payment invites them once it is confirmed.
+   */
   static async finalizeGuestList(bookingId: string, userId: string) {
     await this.setGuestListLocked(bookingId, userId, true);
-    return { message: "Guest list finalized and visible to host" };
+    const invited = await InvitationSvc.sendForBooking(bookingId);
+    return { message: "Guest list finalized and visible to host", invited };
   }
 
   /** Opens a closed list again; the host no longer sees who is on it. */
@@ -1207,48 +1257,18 @@ export default class BookingSvc {
   }
 
   /**
-   * Answers an invitation. The ticket code is the invitation itself, so whoever
-   * holds it may answer, signed in or not. An attendee id is not a secret, so
-   * by id only the invited account may. Once an account is linked, only that
-   * account answers; one is linked only when its verified email is the one that
-   * was invited, because a linked guest can read the booking.
+   * Answers an invitation as a signed-in Citizen, by guest id (api#569): only
+   * the invited account, or the account whose verified email was invited,
+   * which is then linked. The ticket code no longer answers: it is the door
+   * ticket, and the link token (InvitationSvc.respondByToken) is the
+   * invitation now.
    */
   static async respondToInvite(
-    identifier: string,
-    status: InviteStatus,
+    attendeeId: string,
+    status: "accepted" | "declined",
     userId?: string,
   ) {
-    const byCode = await BookingRepo.findAttendeeByTicketCode(identifier);
-    const attendee = byCode ?? (await BookingRepo.findAttendeeById(identifier));
-    if (!attendee) throw notFound("Attendee");
-
-    const isLinked = !!userId && attendee.userId === userId;
-    const isInvited =
-      isLinked ||
-      (!attendee.userId &&
-        (await this.hasInvitedEmail(attendee.email, userId)));
-
-    if (!isInvited && (!byCode || attendee.userId)) {
-      throw notFound("Attendee");
-    }
-
-    return BookingRepo.updateAttendee(attendee.id, {
-      inviteStatus: status,
-      ...(isInvited ? { userId } : {}),
-    });
-  }
-
-  /** Whether `userId`'s verified email is the one that was invited. */
-  private static async hasInvitedEmail(email: string | null, userId?: string) {
-    if (!email || !userId) return false;
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { email: true, isEmailVerified: true },
-    });
-    return (
-      user?.isEmailVerified === true &&
-      user.email.toLowerCase() === email.toLowerCase()
-    );
+    return InvitationSvc.respondAsAccount(attendeeId, status, userId);
   }
 
   static async getUserBookings(userId: string, page = 1, limit = 10) {
@@ -1586,16 +1606,31 @@ export default class BookingSvc {
       }
     }
 
+    // The Event Foxer runs this event, so a day they marked themselves
+    // unavailable can't be booked. Checked before the Event exists, so a
+    // refusal leaves nothing behind.
+    await assertFoxerNotBlocked(
+      prisma,
+      template.ownerId,
+      input.startAt,
+      input.endAt,
+      "This Event Foxer isn't available on one of those days",
+    );
+
     // The new price breakdown (#264 T8.1): Foxer prices + the EventFoxer's
     // commission + the FoxPassport fee per category + the processing fee.
     // The rate used is stored on the Event (T8.2), so this Event's price
     // never moves when the EventFoxer later changes their rate.
     const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
+    // A package booked over several days costs its price for each day.
     const breakdown = await PricingSvc.calculateEventBreakdown(
       template,
       commissionPct,
       { excludedAssetIds, excludedServiceIds, excludedVenueIds },
-      { eventFoxerId: template.ownerId },
+      {
+        eventFoxerId: template.ownerId,
+        days: bookingDays(input.startAt, input.endAt),
+      },
     );
     const {
       itemsTotal,
@@ -1995,6 +2030,14 @@ export default class BookingSvc {
           if (!asset || asset.deletedAt) {
             throw new BookingError("Asset not found or unavailable", 404);
           }
+          // Only gear its owner offers right now (`reserved` stays live).
+          if (asset.status !== "available" && asset.status !== "reserved") {
+            throw new BookingError(
+              "This item isn't currently offered",
+              409,
+              "LISTING_UNAVAILABLE",
+            );
+          }
           const quantity = input.quantity ?? 1;
           return tx.eventAssetTransaction.create({
             data: {
@@ -2024,6 +2067,14 @@ export default class BookingSvc {
         });
         if (!service || service.deletedAt) {
           throw new BookingError("Service not found or unavailable", 404);
+        }
+        // A paused, archived or unapproved service can't be added.
+        if (service.status !== "available") {
+          throw new BookingError(
+            "This service isn't currently offered",
+            409,
+            "LISTING_UNAVAILABLE",
+          );
         }
         return tx.eventServiceTransaction.create({
           data: {
@@ -2252,7 +2303,8 @@ export default class BookingSvc {
       refunds.push(refund);
     }
 
-    const updated = await BookingRepo.cancel(id);
+    // Its venue, gear and service dates open again (api#545).
+    const updated = await BookingRepo.cancelAndFreeDates(id);
     await EventRequestSvc.syncStatusFromBookings(booking.eventId);
     await this.recordForPackage(
       requesterId,
@@ -2316,10 +2368,11 @@ export default class BookingSvc {
 
   /**
    * In-app notifications mirroring the booking-cancelled email: the guest who
-   * booked, and the host or organizer.
+   * booked, and the host or organizer. Everyone on its guest list is told too.
    */
   private static notifyBookingCancelled(
     booking: {
+      startAt?: Date | null;
       user?: { id: string } | null;
       event?: {
         host?: { id: string } | null;
@@ -2331,6 +2384,8 @@ export default class BookingSvc {
   ) {
     const guestId = booking?.user?.id;
     const hostId = booking?.event?.host?.id ?? booking?.event?.organizerId;
+
+    void tellGuestsCancelled(bookingId, eventName, booking?.startAt);
 
     if (guestId) {
       NotificationService.create({
@@ -2412,7 +2467,24 @@ export default class BookingSvc {
     if (paymentIntent.metadata.bookingId !== bookingId) {
       throw new AppError("This payment was not made for this booking", 403);
     }
-    const verifiedAmount = paymentIntent.amount / 100;
+    // Short or in another currency: the money is kept, the booking is not
+    // confirmed, and a person decides (api#559).
+    const shortfall = await PaymentSvc.intentShortfall(
+      bookingId,
+      paymentIntent,
+    );
+    if (shortfall) {
+      await PaymentSvc.recordShortPayment(bookingId, paymentIntent);
+      console.error(
+        "[PAYMENT-ATTENTION] Booking payment does not cover the booking",
+        { bookingId, paymentIntentId: paymentIntent.id, reason: shortfall },
+      );
+      throw new AppError("This payment does not cover the booking", 409);
+    }
+    const verifiedAmount = fromStripeAmount(
+      paymentIntent.amount,
+      paymentIntent.currency,
+    );
     const verifiedCurrency = paymentIntent.currency.toUpperCase();
 
     const payments = await PaymentSvc.getBookingPayments(bookingId);
@@ -2465,6 +2537,13 @@ export default class BookingSvc {
       // Ensure returned payment includes latest booking data
       payment = await PaymentSvc.getPaymentById(payment.id);
     }
+
+    // Paid, so no longer a payment under way; then confirm the booking and
+    // approve its lines, from whichever branch recorded the payment (the
+    // fresh-payment branch confirmed nothing before). Idempotent with the
+    // webhook's own settlement (api#562).
+    await PaymentSvc.paymentIntentPaid(bookingId, input.transactionId);
+    await PaymentSvc.settleBooking(bookingId);
 
     // No bump here: every write above went through `PaymentRepo` or
     // `BookingRepo`, both of which retire the cache before they return. That
@@ -2623,11 +2702,35 @@ export default class BookingSvc {
       );
     }
 
+    // A guest gets in only on a paid booking, as the booking's own code does,
+    // and only around the event: a cancelled booking's code, or an old one on
+    // another day, is refused.
+    const { booking } = attendee;
+    if (booking.status === "cancelled") {
+      throw new BookingError("This booking was cancelled.", 409);
+    }
+    if (booking.status === "pending" || booking.status === "disputed") {
+      throw new BookingError("This booking isn't confirmed or paid.", 409);
+    }
+    const now = Date.now();
+    if (now < booking.startAt.getTime() - GUEST_DOOR_OPENS_BEFORE_MS) {
+      throw new BookingError(
+        "It's too early to check guests in for this event.",
+        409,
+      );
+    }
+    if (now > booking.endAt.getTime() + GUEST_DOOR_CLOSES_AFTER_MS) {
+      throw new BookingError("This event is over.", 409);
+    }
+
     if (attendee.checkedIn) {
       throw new BookingError("Attendee already checked in", 409);
     }
 
     const updated = await BookingRepo.markAttendeeCheckedIn(attendee.id);
+    if (!updated) {
+      throw new BookingError("Attendee already checked in", 409);
+    }
 
     // The host's door list and the guest's own booking both show this. No admin
     // emit: the admin Bookings tab lists bookings, not attendees.

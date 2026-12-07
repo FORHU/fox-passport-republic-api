@@ -16,6 +16,7 @@ const db = vi.hoisted(() => ({
   serviceUpdate: vi.fn(),
   venueUpdate: vi.fn(),
   stripeCancel: vi.fn(),
+  tellGuests: vi.fn(),
 }));
 
 vi.mock("stripe", () => ({
@@ -24,6 +25,9 @@ vi.mock("stripe", () => ({
   },
 }));
 vi.mock("../src/config", () => ({ STRIPE_SECRET_KEY: "sk_test" }));
+vi.mock("../src/modules/booking/booking-guest-notice", () => ({
+  tellGuestsCancelled: db.tellGuests,
+}));
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
     eventAssetTransaction: {
@@ -71,6 +75,7 @@ const booking = (over: Record<string, unknown> = {}) => ({
   userId: "citizen1",
   eventId: "e1",
   status: "pending",
+  startAt: new Date("2027-01-09T10:00:00Z"),
   event: { name: "Garden wedding", organizerId: "host1", templateId: "t1" },
   ...over,
 });
@@ -134,6 +139,12 @@ describe("BookingHostDeclineSvc.decline", () => {
     expect(sent.filter((n) => n.userId === "prov1")).toHaveLength(1);
     expect(sent.some((n) => n.userId === "mayor1")).toBe(true);
     expect(sent.some((n) => n.userId === "host1")).toBe(false);
+    // Everyone on the guest list too (api#585).
+    expect(db.tellGuests).toHaveBeenCalledWith(
+      "b1",
+      expect.any(String),
+      expect.any(Date),
+    );
   });
 
   it("cancels an open payment intent on an unpaid booking", async () => {

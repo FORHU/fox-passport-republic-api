@@ -21,8 +21,9 @@ import { bookingCache } from "../../utils/cache-namespaces";
  *
  * A `Payment` is invoice-scoped now (`invoiceId`, not `bookingId`), reached
  * through the one-item Invoice `PaymentRepo` lazily creates per booking — but
- * the balance below is still computed from a booking, and they are changed by
- * the same writes. Both repositories already retire that namespace at every write,
+ * they are read per booking, and changed by the same writes as the booking.
+ * (The remaining balance is not cached; see `getRemainingBalance`.) Both
+ * repositories already retire that namespace at every write,
  * so these reads arrive invalidated with no new invalidation point to
  * remember. A `payment` namespace would need every one of those writes to bump
  * two counters instead of one, and the second one is the one somebody forgets.
@@ -45,7 +46,13 @@ function isUniqueViolation(err: unknown): boolean {
     err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002"
   );
 }
-import { toStripeCents } from "../../utils/pricing";
+import {
+  currencyForCountry,
+  fromStripeAmount,
+  toStripeAmount,
+} from "../../utils/currency";
+import PayableRepo from "./payable.repository";
+import PaymentAttemptSvc from "./payment-attempt.service";
 import RefundSvc from "../refund/refund.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
 import PayoutSvc from "../payout/payout.service";
@@ -89,13 +96,31 @@ export default class PaymentSvc {
     return `TXN-${Date.now()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
   }
 
-  // CREATE STRIPE PAYMENT INTENT
-  static async createPaymentIntent(data: {
-    amount: number;
-    currency?: string;
-    bookingId: string;
-    description?: string;
-  }) {
+  /**
+   * Starts paying a booking of any kind (api#559). Only the citizen who made
+   * it, only while it is open, and only for what is left: the total less what
+   * is paid, in the currency of the country where it happens. An amount or
+   * currency the app sends is checked against that, never used. A second tap
+   * gets the same PaymentIntent back (Stripe idempotency key).
+   */
+  static async createPaymentIntent(
+    data: {
+      amount?: number;
+      currency?: string;
+      bookingId: string;
+      description?: string;
+    },
+    viewer: { userId: string },
+  ) {
+    const payable = await PayableRepo.find(data.bookingId);
+    if (!payable) throw notFound("Booking");
+    if (payable.userId !== viewer.userId) {
+      throw new AppError("You can only pay for your own booking.", 403);
+    }
+    if (!payable.open) {
+      throw new AppError("This booking can't be paid now.", 409, "NOT_PAYABLE");
+    }
+
     // A venue booking that exceeded capacity sits in
     // pending_provider_confirmation until the mayor approves it — see
     // BookingSvc.createBooking's venue branch. Nothing about it is payable
@@ -134,9 +159,142 @@ export default class PaymentSvc {
       );
     }
 
-    const paymentIntent = await stripe.paymentIntents.create({
-      amount: toStripeCents(data.amount),
-      currency: (data.currency || "PHP").toLowerCase(),
+    // A public event is paid only once everyone agreed, within the time to
+    // pay (api#578).
+    const listing = await prisma.bookingPublicListing.findUnique({
+      where: { bookingId: data.bookingId },
+      select: { agreedAt: true, payBy: true },
+    });
+    if (listing && !listing.agreedAt) {
+      throw new AppError(
+        "The venue owner hasn't agreed to a public event yet. You can pay once they do.",
+        409,
+        "AWAITING_AGREEMENT",
+      );
+    }
+    if (listing?.payBy && listing.payBy <= new Date()) {
+      throw new AppError(
+        "The time to pay for this public event is over.",
+        409,
+        "PAY_DEADLINE_PASSED",
+      );
+    }
+
+    const currency = currencyForCountry(payable.country);
+    if (payable.listingCurrencies.some((c) => c.toUpperCase() !== currency)) {
+      throw new AppError(
+        `Something on this booking is priced in another currency than ${currency}, so it can't be paid yet.`,
+        409,
+        "CURRENCY_MISMATCH",
+      );
+    }
+    // Gear and service bookings have one way of paying: nothing to share.
+    if (payable.kind !== "event") {
+      const due = this.dueOrRefuse(
+        payable.total - payable.paid,
+        currency,
+        data,
+      );
+      const intent = await this.makeIntent(data, due, currency);
+      return this.intentResult(intent, due, currency);
+    }
+
+    // An event booking can also be paid by the event checkout (api#562): one
+    // lock for every start of a payment on this booking, the balance read
+    // from the shared ledger under it, and any other attempt still under way
+    // resolved at Stripe before this one starts.
+    return prisma.$transaction(
+      async (tx) => {
+        await PayableRepo.lockForPayment(data.bookingId, tx);
+        const paid = await PayableRepo.paidForBooking(
+          data.bookingId,
+          undefined,
+          tx,
+        );
+        const due = this.dueOrRefuse(payable.total - paid, currency, data);
+        const kept = await PaymentAttemptSvc.resolveOpenAttempts(
+          data.bookingId,
+          tx,
+          (intent) =>
+            intent.amount === due &&
+            intent.currency === currency.toLowerCase() &&
+            intent.metadata?.bookingId === data.bookingId,
+        );
+        const intent = kept ?? (await this.makeIntent(data, due, currency));
+        if (!kept) {
+          await PayableRepo.setOpenPaymentIntent(data.bookingId, intent.id, tx);
+        }
+        return this.intentResult(intent, due, currency);
+      },
+      // Waits behind another start on this booking, and asks Stripe.
+      { timeout: 20000 },
+    );
+  }
+
+  /**
+   * What the app gets back: the intent, and what it charges, so checkout
+   * shows the amount the card is charged rather than its own sum.
+   */
+  private static intentResult(
+    intent: Stripe.PaymentIntent,
+    due: number,
+    currency: string,
+  ) {
+    return {
+      clientSecret: intent.client_secret,
+      paymentIntentId: intent.id,
+      amount: fromStripeAmount(due, currency),
+      currency,
+    };
+  }
+
+  /**
+   * What is left to pay, in the currency's smallest unit; refused when
+   * nothing is, or when the app sent another amount or currency.
+   */
+  private static dueOrRefuse(
+    remaining: number,
+    currency: string,
+    sent: { amount?: number; currency?: string },
+  ): number {
+    const due = toStripeAmount(remaining, currency);
+    if (due <= 0) {
+      throw new AppError("This booking is already paid.", 409, "NOT_PAYABLE");
+    }
+    const sentCurrency = sent.currency?.toUpperCase();
+    if (
+      (sent.amount !== undefined &&
+        toStripeAmount(sent.amount, currency) !== due) ||
+      (sentCurrency !== undefined && sentCurrency !== currency)
+    ) {
+      throw new AppError(
+        `The amount to pay is ${fromStripeAmount(due, currency)} ${currency}.`,
+        409,
+        "AMOUNT_MISMATCH",
+      );
+    }
+    return due;
+  }
+
+  /**
+   * A PaymentIntent for [due]. A second tap gets the same intent back
+   * (Stripe idempotency key). An intent that key returns already cancelled
+   * (the event checkout cancelled it, api#562) can't be paid, so a new one
+   * is made under a key that names it.
+   *
+   * Stripe answers a repeated key by replaying its first response, so the
+   * status in it is the one the intent had when it was made, not now: a
+   * replay is read again before its status is trusted. Found in the app
+   * test of api#587: Pay after Pay Now handed back the cancelled intent.
+   */
+  private static async makeIntent(
+    data: { bookingId: string; description?: string },
+    due: number,
+    currency: string,
+  ): Promise<Stripe.PaymentIntent> {
+    const params = {
+      amount: due,
+      currency: currency.toLowerCase(),
       metadata: {
         bookingId: data.bookingId,
       },
@@ -144,12 +302,73 @@ export default class PaymentSvc {
       automatic_payment_methods: {
         enabled: true,
       },
-    });
-
-    return {
-      clientSecret: paymentIntent.client_secret,
-      paymentIntentId: paymentIntent.id,
     };
+    // The same booking, amount and wording: the intent already made.
+    let idempotencyKey = `booking-pay:${crypto
+      .createHash("sha256")
+      .update(JSON.stringify(params))
+      .digest("hex")
+      .slice(0, 32)}`;
+    const create = async (key: string) => {
+      const made = await stripe.paymentIntents.create(params, {
+        idempotencyKey: key,
+      });
+      const replayed =
+        made.lastResponse?.headers?.["idempotent-replayed"] === "true";
+      return replayed ? stripe.paymentIntents.retrieve(made.id) : made;
+    };
+    let intent = await create(idempotencyKey);
+    for (let i = 0; i < 3 && intent.status === "canceled"; i++) {
+      idempotencyKey = `${idempotencyKey}:after:${intent.id}`;
+      intent = await create(idempotencyKey);
+    }
+    return intent;
+  }
+
+  /**
+   * Why a succeeded PaymentIntent doesn't pay what was left on an event
+   * booking, or null when it does (api#559): another currency than the
+   * booking's country, or less than the total less what was paid before it.
+   * Gear and services are checked by `verifyItemPayment`; anything else is
+   * not this check's to judge.
+   */
+  static async intentShortfall(
+    bookingId: string,
+    intent: { id: string; amount: number; currency: string },
+  ): Promise<string | null> {
+    const payable = await PayableRepo.find(bookingId);
+    if (payable?.kind !== "event") return null;
+    const currency = currencyForCountry(payable.country);
+    const paidIn = intent.currency.toUpperCase();
+    if (paidIn !== currency) {
+      return `paid in ${paidIn}, the booking is charged in ${currency}`;
+    }
+    const before = await PayableRepo.paidForBooking(bookingId, intent.id);
+    const due = toStripeAmount(payable.total - before, currency);
+    if (intent.amount < due) {
+      return `paid ${fromStripeAmount(intent.amount, currency)} of ${fromStripeAmount(due, currency)} ${currency}`;
+    }
+    return null;
+  }
+
+  /**
+   * Keeps the money of a payment that doesn't cover its booking without
+   * confirming anything, so a person can refund it or settle the rest.
+   */
+  static async recordShortPayment(
+    bookingId: string,
+    intent: { id: string; amount: number; currency: string },
+  ): Promise<void> {
+    if (await PaymentRepo.getPaymentByTransactionId(intent.id)) return;
+    await this.createPayment({
+      bookingId,
+      amount: fromStripeAmount(intent.amount, intent.currency),
+      currency: intent.currency.toUpperCase(),
+      method: "stripe",
+      paymentType: "deposit",
+      paymentStatus: PaymentStatus.paid,
+      transactionId: intent.id,
+    });
   }
 
   // REFUND a captured Stripe payment intent
@@ -394,21 +613,7 @@ export default class PaymentSvc {
     // any payment reaching `paid`; this keeps that behavior without the field.
     const bookingId = updated.invoice?.items[0]?.sourceId;
     if (data.paymentStatus === PaymentStatus.paid && bookingId) {
-      // Full payment means the citizen has paid in full — it does NOT mean the event
-      // has happened yet. Mirrors AssetBooking/ServiceBooking's confirmPayment, which
-      // also lands on "confirmed": confirmArrival ("confirmed"/"pending" -> "active")
-      // and updateStatus(completed) (-> "completed", which triggers provider payouts)
-      // happen afterward, never automatically on payment. See
-      // docs/adr/0002-stripe-connect-payouts.md ("Payout timing: on status -> completed").
-      // The repository retires the cache - the booking page is what the
-      // citizen is looking at when this lands.
-      await BookingRepo.markConfirmed(bookingId);
-      await this.awardFirstBookingBadge(bookingId);
-
-      // Auto-approve all included pending item transactions now that payment is confirmed.
-      // Without this, venue/asset/service transactions stay "pending" forever and
-      // providers won't receive payouts (payout fan-out iterates included txns).
-      await this.approveBookingTransactions(bookingId);
+      await this.settleBooking(bookingId);
 
       // Only when this call is what made it paid: both the webhook and the
       // client's confirmation reach here for the same payment.
@@ -418,6 +623,75 @@ export default class PaymentSvc {
     }
 
     return updated;
+  }
+
+  /**
+   * A booking's PaymentIntent was paid: it is no longer an attempt under way
+   * that another way of paying has to ask Stripe about (api#562). Clears only
+   * that intent, so a newer one stays.
+   */
+  static async paymentIntentPaid(
+    bookingId: string,
+    intentId: string,
+  ): Promise<void> {
+    await PayableRepo.clearOpenPaymentIntent(bookingId, intentId);
+  }
+
+  /**
+   * The one settlement step every way of paying an event booking runs after
+   * a payment is recorded as paid (api#562, api#563): the PaymentIntent
+   * webhook, the client's confirmation, a settled pending payment, and the
+   * event checkout's webhook. Safe to run any number of times.
+   *
+   * - Only a booking still `pending` or `confirmed`: a cancelled, completed
+   *   or refunded one is never changed.
+   * - Only once its payments, from every way of paying, cover its total
+   *   (`PayableRepo.paidForBooking`); a short payment changes nothing (api#559).
+   * - `pending` → `confirmed`, by one caller only (`markConfirmed`); that
+   *   caller awards the First Booking badge and tells the booker, the
+   *   organizer and admins.
+   * - Its included `pending` lines are approved, so its Foxers are paid once
+   *   the booking completes. Also for an already-confirmed booking, which
+   *   repairs one a legacy match payment left with pending lines (api#563).
+   *
+   * Paid in full is not "the event happened": check-in and completion (which
+   * pays the Foxers) come later, never on payment
+   * (docs/adr/0002-stripe-connect-payouts.md). Returns whether this call
+   * confirmed the booking.
+   */
+  static async settleBooking(bookingId: string): Promise<boolean> {
+    const booking = await BookingRepo.findPaymentContext(bookingId);
+    if (
+      !booking ||
+      (booking.status !== BookingStatus.pending &&
+        booking.status !== BookingStatus.confirmed)
+    ) {
+      return false;
+    }
+    const payable = await PayableRepo.find(bookingId);
+    if (payable?.kind !== "event") return false;
+    const currency = currencyForCountry(payable.country);
+    if (toStripeAmount(payable.total - payable.paid, currency) > 0) {
+      return false;
+    }
+
+    let confirmed = false;
+    if (booking.status === BookingStatus.pending) {
+      // The repository retires the cache before this returns, which is what
+      // makes the announcement below safe: the client refetches the booking
+      // the moment the socket message lands, and a booking still reading
+      // "unpaid" is how someone pays twice.
+      confirmed = await BookingRepo.markConfirmed(bookingId);
+      if (confirmed) {
+        await this.awardFirstBookingBadge(bookingId);
+        await this.sendGuestInvitations(bookingId);
+        announceToUser(booking.userId, "bookings");
+        announceToUser(booking.event?.organizerId, "bookings");
+        announceToAdmins("bookings");
+      }
+    }
+    await this.approveBookingTransactions(bookingId);
+    return confirmed;
   }
 
   /**
@@ -438,43 +712,57 @@ export default class PaymentSvc {
   }
 
   /**
-   * What is still owed on a booking.
-   *
-   * Cached as the computed answer rather than as its inputs: the arithmetic is
-   * the expensive-to-get-right part, not the query, and every write that could
-   * change it - a payment completing, a booking cancelling - retires this
-   * namespace.
+   * Invitations held back because the guest list was closed before the
+   * booking was paid go out once it is confirmed (api#569). Fenced off like
+   * the badge: an invitation must never fail or undo a payment.
    */
-  static async getRemainingBalance(bookingId: string) {
-    return bookingCache.cached(
-      `payments:balance:${bookingId}`,
-      PAYMENT_TTL,
-      () => this.computeRemainingBalance(bookingId),
-    );
+  private static async sendGuestInvitations(bookingId: string): Promise<void> {
+    try {
+      const { default: InvitationSvc } =
+        await import("../invitation/invitation.service");
+      await InvitationSvc.sendForBooking(bookingId);
+    } catch (e) {
+      console.warn("[PaymentSvc] Guest invitations failed:", e);
+    }
   }
 
-  private static async computeRemainingBalance(bookingId: string) {
-    const booking = await BookingRepo.findById(bookingId);
-    if (!booking) throw notFound("Booking");
+  /**
+   * What is still owed on a booking of any kind, from the same numbers
+   * `createPaymentIntent` charges: the booking's total less what is paid, in
+   * the currency of the country where it happens. `payable` says whether a
+   * payment can start for it now.
+   *
+   * The booking's citizen, an admin, or (for an event booking) whoever
+   * `assertCanViewBookingPayments` lets see it; everyone else gets "not found".
+   *
+   * Not cached: gear, service and event-checkout payments don't retire the
+   * booking namespace, and a citizen shown a stale balance pays the wrong
+   * amount or is told to pay what they already paid.
+   */
+  static async getRemainingBalance(bookingId: string, viewer: PaymentViewer) {
+    const payable = await PayableRepo.find(bookingId);
+    if (!payable) throw notFound("Booking");
+    if (payable.userId !== viewer.userId) {
+      if (payable.kind === "event") {
+        await this.assertCanViewBookingPayments(bookingId, viewer);
+      } else if (!can(viewer.systemRole, "payments:read:all")) {
+        throw notFound("Booking");
+      }
+    }
 
-    // Use the server-computed, trustworthy Event.totalAmount (itemsTotal +
-    // hostMarkupAmount + platformFeeAmount) rather than re-summing only the item
-    // transactions — re-summing silently excluded Host markup and platform fee.
-    // These columns are Prisma `Decimal`, not `number`. decimal.js defines
-    // valueOf() as a *string*, so `0 + amount` concatenates instead of adding —
-    // the previous `any` casts hid that. Convert explicitly before arithmetic.
-    const totalAgreed = Number(booking.event?.totalAmount ?? 0);
-
-    const payments = await PaymentRepo.getBookingPayments(bookingId);
-    const paidAmount = payments
-      .filter((p) => p.status === PaymentStatus.paid)
-      .reduce((sum, p) => sum + Number(p.amount), 0);
-
+    const currency = currencyForCountry(payable.country);
+    // Rounded to the currency's smallest unit, as the charge is.
+    const due = Math.max(
+      0,
+      toStripeAmount(payable.total - payable.paid, currency),
+    );
+    const remainingBalance = fromStripeAmount(due, currency);
     return {
-      totalAmount: totalAgreed,
-      paidAmount,
-      remainingBalance: Math.max(0, totalAgreed - paidAmount),
-      currency: "PHP",
+      totalAmount: payable.total,
+      paidAmount: payable.paid,
+      remainingBalance,
+      currency,
+      payable: payable.open && due > 0,
     };
   }
 
@@ -659,6 +947,18 @@ export default class PaymentSvc {
     );
 
     try {
+      // Short or in another currency: kept, the booking left as it is, and a
+      // person told below (api#559).
+      const shortfall = await this.intentShortfall(bookingId, paymentIntent);
+      if (shortfall) {
+        await this.recordShortPayment(bookingId, paymentIntent);
+        throw new AppError(
+          `Payment does not cover the booking: ${shortfall}`,
+          409,
+          "SHORT_PAYMENT",
+        );
+      }
+
       // Loaded before anything is mutated, so the decisions below are made
       // against the state Stripe's delivery arrived at.
       const booking = await BookingRepo.findPaymentContext(bookingId);
@@ -700,7 +1000,10 @@ export default class PaymentSvc {
         // If no pending payment found, create a completed one
         await this.createPayment({
           bookingId,
-          amount: paymentIntent.amount / 100,
+          amount: fromStripeAmount(
+            paymentIntent.amount,
+            paymentIntent.currency,
+          ),
           currency: paymentIntent.currency.toUpperCase(),
           method: "stripe",
           paymentType: "full",
@@ -724,23 +1027,14 @@ export default class PaymentSvc {
         }
       }
 
-      // Mark the booking confirmed so it can later be checked-in/settled.
-      // Only when it's still pending - never un-complete or un-cancel a booking.
-      if (booking && booking.status === BookingStatus.pending) {
-        // The repository retires the cache before this returns, which is
-        // what makes the announcement below safe: the client refetches the
-        // booking the moment the socket message lands, and a webhook that
-        // leaves it reading "unpaid" is how someone pays twice.
-        await BookingRepo.markConfirmed(bookingId);
-        await this.awardFirstBookingBadge(bookingId);
+      // Paid, so no longer a payment under way (api#562).
+      await this.paymentIntentPaid(bookingId, paymentIntent.id);
 
-        // Inside the status check on purpose: Stripe retries deliveries, and
-        // a redelivery for an already-confirmed intent has changed nothing
-        // worth telling anyone about.
-        announceToUser(booking.userId, "bookings");
-        announceToUser(booking.event?.organizerId, "bookings");
-        announceToAdmins("bookings");
-      }
+      // Confirm the booking and approve its lines, whichever branch above
+      // recorded the payment: the one with no pending payment (the legacy
+      // match flow) used to confirm without approving them (api#563). A
+      // redelivery changes nothing and announces nothing.
+      if (booking) await this.settleBooking(bookingId);
     } catch (error) {
       if (error instanceof AppError) {
         console.error(

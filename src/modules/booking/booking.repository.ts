@@ -3,6 +3,7 @@ import { Prisma, BookingStatus, PaymentStatus } from "@prisma/client";
 import { BookingWithRelations } from "../../types/prisma.d";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { notFound } from "../../utils/errors";
+import { ON_LIST } from "./attendee.where";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import {
   ARRIVABLE_STATUSES,
@@ -121,7 +122,9 @@ export default class BookingRepo {
           },
         },
         user: { select: { id: true, name: true, email: true } },
+        // Guests taken off after their invitation (api#569) are not on it.
         attendees: {
+          where: ON_LIST,
           include: {
             invitedBy: { select: { id: true, name: true } },
           },
@@ -213,10 +216,9 @@ export default class BookingRepo {
   }
 
   /**
-   * Separate from `findAttendeeByTicketCode` on purpose: this one carries the
-   * booking and its event because the check-in path authorises against the
-   * organiser, and `respondToInvite` - the other caller of that name - needs
-   * neither and should not start loading them.
+   * Carries the booking and its event because the check-in path authorises
+   * against the organiser. A guest taken off the list (api#569) has no
+   * ticket code left, so this never finds them.
    */
   static async findAttendeeByTicketCodeForCheckIn(ticketCode: string) {
     return prisma.bookingAttendee.findUnique({
@@ -251,6 +253,30 @@ export default class BookingRepo {
         startAt: { gte: new Date() },
       },
       select: { startAt: true },
+    });
+  }
+
+  /**
+   * The package's Event Foxer's blocked ranges (`FoxerUnavailability`) from
+   * `from` to `to` — their days off close the package's calendar too.
+   */
+  static async findTemplateOwnerBlocked(
+    templateId: string,
+    from: Date,
+    to: Date,
+  ) {
+    const template = await prisma.eventTemplate.findUnique({
+      where: { id: templateId },
+      select: { ownerId: true },
+    });
+    if (!template) return [];
+    return prisma.foxerUnavailability.findMany({
+      where: {
+        userId: template.ownerId,
+        startDate: { lte: to },
+        endDate: { gte: from },
+      },
+      select: { startDate: true, endDate: true },
     });
   }
 
@@ -377,6 +403,45 @@ export default class BookingRepo {
   }
 
   /**
+   * Cancels a paid (or unpaid) booking and frees the dates its lines hold
+   * (api#545): calendars follow the lines' status, not the booking's. A
+   * booking that has started (`active`) keeps its lines, and a completed one
+   * is left as it is. No money moves here: payouts are made only when a
+   * booking completes, which a cancelled one never does.
+   */
+  static async cancelAndFreeDates(id: string) {
+    await this.retiring(
+      prisma.$transaction(async (tx) => {
+        const booking = await tx.booking.findUnique({
+          where: { id },
+          select: { status: true },
+        });
+        if (!booking || booking.status === BookingStatus.completed) return;
+        if (
+          booking.status === BookingStatus.pending ||
+          booking.status === BookingStatus.confirmed
+        ) {
+          // Lines before the booking, the order a Supplier's answer takes
+          // them in (TransactionStatusSvc), so the two can't deadlock.
+          const where = {
+            bookingId: id,
+            status: { in: [...RESERVING_TRANSACTION_STATUSES] },
+          };
+          const data = { status: "cancelled" as const };
+          await tx.eventAssetTransaction.updateMany({ where, data });
+          await tx.eventServiceTransaction.updateMany({ where, data });
+          await tx.eventVenueTransaction.updateMany({ where, data });
+        }
+        await tx.booking.updateMany({
+          where: { id, status: { not: BookingStatus.completed } },
+          data: { status: BookingStatus.cancelled },
+        });
+      }),
+    );
+    return prisma.booking.findUniqueOrThrow({ where: { id } });
+  }
+
+  /**
    * Cancels a booking that is still unpaid and frees what it holds: calendars
    * follow its lines' status, not the booking's. False when it was paid or
    * cancelled in the meantime, and then nothing changes.
@@ -439,11 +504,19 @@ export default class BookingRepo {
     return this.retiring(prisma.refund.create({ data }));
   }
 
+  /**
+   * Checks a guest in once: null when they were already in, so two scans of
+   * the same code at the same moment can't both let someone through.
+   */
   static async markAttendeeCheckedIn(attendeeId: string) {
     return this.retiring(
-      prisma.bookingAttendee.update({
-        where: { id: attendeeId },
-        data: { checkedIn: true },
+      prisma.$transaction(async (tx) => {
+        const { count } = await tx.bookingAttendee.updateMany({
+          where: { id: attendeeId, checkedIn: false },
+          data: { checkedIn: true },
+        });
+        if (count === 0) return null;
+        return tx.bookingAttendee.findUnique({ where: { id: attendeeId } });
       }),
     );
   }
@@ -453,7 +526,7 @@ export default class BookingRepo {
       prisma.booking.update({
         where: { id },
         data,
-        include: { attendees: true },
+        include: { attendees: { where: ON_LIST } },
       }),
     );
   }
@@ -482,7 +555,7 @@ export default class BookingRepo {
             userId: true,
             guestCount: true,
             isGuestListLocked: true,
-            attendees: { select: { email: true } },
+            attendees: { where: ON_LIST, select: { email: true } },
             publicListing: { select: { openSpots: true } },
           },
         });
@@ -497,22 +570,69 @@ export default class BookingRepo {
     );
   }
 
+  /**
+   * Who to tell when a booking ends: everyone on its guest list who hasn't
+   * declined, people who joined a public event included, never the citizen
+   * who booked.
+   */
+  static async findGuestsToTell(bookingId: string) {
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        userId: true,
+        attendees: {
+          where: { inviteStatus: { notIn: ["declined", "cancelled"] } },
+          select: { userId: true, email: true, firstName: true },
+        },
+      },
+    });
+    if (!booking) return [];
+    return booking.attendees.filter((a) => a.userId !== booking.userId);
+  }
+
+  /**
+   * Takes a guest off the list. Someone who joined a public event gives their
+   * spot back to the listing, as leaving does (api#590), so the open spots
+   * and the guest list still add up to the booked guests.
+   *
+   * A guest who was already invited stays as `cancelled` (api#569), with no
+   * ticket and no invitation link left: the record of the invitation is kept,
+   * but nothing it handed out works. Anyone else is deleted.
+   */
   static async removeAttendee(attendeeId: string) {
     return this.retiring(
-      prisma.bookingAttendee.delete({ where: { id: attendeeId } }),
+      prisma.$transaction(async (tx) => {
+        const current = await tx.bookingAttendee.findUniqueOrThrow({
+          where: { id: attendeeId },
+          select: { invitedAt: true },
+        });
+        const row = current.invitedAt
+          ? await tx.bookingAttendee.update({
+              where: { id: attendeeId },
+              data: {
+                inviteStatus: "cancelled",
+                ticketCode: null,
+                invitationTokenHash: null,
+              },
+            })
+          : await tx.bookingAttendee.delete({ where: { id: attendeeId } });
+        if (row.joinedAt) {
+          await tx.bookingPublicListing.updateMany({
+            where: { bookingId: row.bookingId },
+            data: { openSpots: { increment: 1 } },
+          });
+        }
+        return row;
+      }),
     );
   }
 
   static async findAttendeeById(id: string) {
     return prisma.bookingAttendee.findUnique({
       where: { id },
-      include: { booking: true },
-    });
-  }
-
-  static async findAttendeeByTicketCode(ticketCode: string) {
-    return prisma.bookingAttendee.findUnique({
-      where: { ticketCode },
+      include: {
+        booking: { include: { event: { select: { name: true } } } },
+      },
     });
   }
 

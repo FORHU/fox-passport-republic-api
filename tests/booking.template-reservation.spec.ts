@@ -56,7 +56,11 @@ vi.mock("../src/modules/availability/availability.service", () => ({
 }));
 
 vi.mock("../src/utils/prisma", () => ({
-  prisma: { $transaction: (fn: (tx: unknown) => unknown) => fn({}) },
+  prisma: {
+    $transaction: (fn: (tx: unknown) => unknown) => fn({}),
+    // The Event Foxer has no days off.
+    foxerUnavailability: { findMany: async () => [] },
+  },
 }));
 vi.mock("../src/infrastructure/socket/invalidate", () => ({
   announceToUser: vi.fn(),
@@ -180,7 +184,7 @@ describe("BookingSvc.bookFromTemplate reservations", () => {
       expect.objectContaining({ id: "t1" }),
       10,
       expect.objectContaining({ excludedVenueIds: ["tv2"] }),
-      { eventFoxerId: "foxer" },
+      { eventFoxerId: "foxer", days: 1 },
     );
     expect(eventRepo.createFromTemplate).toHaveBeenCalledWith(
       expect.objectContaining({

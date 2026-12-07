@@ -103,7 +103,6 @@ const suites: [string, string, Write[]][] = [
         () => UsersRepo.createUser({ email: "someone@example.com" } as never),
       ],
       ["updateUser", () => UsersRepo.updateUser("u1", {})],
-      ["addRoleType", () => UsersRepo.addRoleType("u1", "eventFoxer" as never)],
       ["deleteUser", () => UsersRepo.deleteUser("u1")],
     ],
   ],

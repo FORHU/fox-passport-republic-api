@@ -80,6 +80,8 @@ model User {
   places                   Place[]
   bookingAttendees         BookingAttendee[]
   invitedAttendees         BookingAttendee[]            @relation("Inviter")
+  publicAgreements         PublicEventAgreement[]       @relation("PublicAgreementParty")
+  publicDepartures         PublicEventDeparture[]
   notifications            Notification[]
   waitlistEntries          Waitlist[]
   // Set when an admin approves an IdentityVerification. Display-only — a
@@ -102,6 +104,8 @@ model User {
   postComments             PostComment[]
   postLikes                PostLike[]
   partnerInvestments       PartnerInvestment[]
+  acceptedInvestments      PartnerInvestment[]          @relation("PartnerInvestmentOwnerAcceptedBy")
+  fundingRequests          FundingRequest[]
   partnerProfile           PartnerProfile?
   partnershipProposals     PartnershipProposal[]
   followers                Follow[]                     @relation("Following")
@@ -141,13 +145,22 @@ model User {
   facebookShares           FacebookShare[]
   specialtySuggestions     ProviderSpecialtySuggestion[] @relation("SpecialtySuggester")
   specialtyReviews         ProviderSpecialtySuggestion[] @relation("SpecialtyReviewer")
+  // Days they've marked themselves unavailable (prisma/schema/availability.prisma).
+  unavailability           FoxerUnavailability[]
   // Seeded demo/test account (api#524): set by the seeders, or by
   // `pnpm seed:mark-users` after a person checks the list. Its activity never
   // earns Tokens or stamps and never moves milestones, achievements,
   // leaderboards or analytics (src/utils/seed-activity.ts).
   isSeed                   Boolean                      @default(false)
+  // Match requests (api#525)
+  matchRequestsSent        MatchRequest[]        @relation("MatchRequestClient")
+  matchRequestsReceived    MatchRequest[]        @relation("MatchRequestFoxer")
+  matchRequestsAsMayor     MatchRequest[]        @relation("MatchRequestMayor")
+  matchRequestSteps        MatchRequestHistory[] @relation("MatchRequestHistoryActor")
 
   @@map("users")
+  matchQuotesSent          MatchQuote[]          @relation("MatchQuoteFoxer")
+  matchQuoteLinesProvided  MatchQuoteLine[]      @relation("MatchQuoteLineProvider")
 }
 
 model UserProfile {
@@ -305,6 +318,8 @@ model ProviderFoxerApplication {
   selfieFileId         String?
   // The CV behind a claim of more than 30 years (api#423).
   portfolioFileId      String?
+  // Required when event_coordinators is picked (api#527).
+  backgroundClearanceFileId String?
   createdAt            DateTime    @default(now())
   updatedAt            DateTime    @updatedAt
   birPermitFile        File?       @relation("ProviderFoxerBirPermit", fields: [birPermitFileId], references: [id])
@@ -314,6 +329,7 @@ model ProviderFoxerApplication {
   selfieFile           File?       @relation("ProviderFoxerSelfie", fields: [selfieFileId], references: [id])
   tinIdFile            File?       @relation("ProviderFoxerTinId", fields: [tinIdFileId], references: [id])
   validId1             File?       @relation("ProviderFoxerValidId1", fields: [validId1FileId], references: [id])
+  backgroundClearanceFile File?    @relation("ProviderFoxerBackgroundClearance", fields: [backgroundClearanceFileId], references: [id])
   // The Provider wizard (mobile#487, api#440). All optional, so applications
   // sent before it, and from clients that do not ask, still save.
   basedIn              String?

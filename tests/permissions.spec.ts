@@ -79,6 +79,7 @@ const SUPPLY_ONLY = [
   "bid:submit-asset",
   "partnership:propose",
   "promotions:manage-own",
+  "calendar:self",
 ] as const;
 
 const ADMIN_HOLDS = PERMISSIONS.filter(
@@ -186,6 +187,12 @@ describe("the supply side", () => {
     expect(can(provider, "promotions:manage-own")).toBe(true);
     expect(can(provider, "venue:manage")).toBe(false);
     expect(can(provider, "template:manage")).toBe(false);
+  });
+
+  it("lets a Provider and an Event Foxer block their own days, not a Mayor", () => {
+    expect(can({ roleType: ["providerFoxer"] }, "calendar:self")).toBe(true);
+    expect(can({ roleType: ["eventFoxer"] }, "calendar:self")).toBe(true);
+    expect(can({ roleType: ["venueFoxer"] }, "calendar:self")).toBe(false);
   });
 
   it("gives investor partnership:propose and payouts:onboard, no other supply capability", () => {

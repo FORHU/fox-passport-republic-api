@@ -16,6 +16,8 @@ import { calculateItemsTotal, toStripeCents } from "../../utils/pricing";
 import PricingSvc from "../pricing/pricing.service";
 import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
 import NotificationService from "../notifications/user-notification.service";
+import { tellGuestsNewDate } from "../booking/booking-guest-notice";
+import { isOnList } from "../booking/attendee.where";
 import {
   announceToAdmins,
   announceToUser,
@@ -290,7 +292,7 @@ export default class BookingEditRequestSvc {
       if (proposedGuestCount != null) {
         const visibility = await BookingVisibilityRepo.find(bookingId);
         const taken =
-          booking.attendees.length +
+          booking.attendees.filter(isOnList).length +
           (visibility?.publicListing?.openSpots ?? 0);
         if (proposedGuestCount < taken) {
           throw new Error(
@@ -742,7 +744,7 @@ export default class BookingEditRequestSvc {
     // platform fee back out of the new total so the venue's
     // EventVenueTransaction.agreedPrice — what PayoutSvc actually pays out
     // — moves together with the price change instead of going stale.
-    await prisma.$transaction(async (tx) => {
+    const moved = await prisma.$transaction(async (tx) => {
       const booking = await tx.booking.update({
         where: { id: request.bookingId! },
         data: {
@@ -755,7 +757,7 @@ export default class BookingEditRequestSvc {
       // Places may have been filled or opened since this was asked for.
       await BookingVisibilityRepo.fitToGuests(tx, booking.id);
 
-      await tx.event.update({
+      const event = await tx.event.update({
         where: { id: booking.eventId },
         data: {
           guestCount: request.proposedGuestCount ?? undefined,
@@ -770,7 +772,12 @@ export default class BookingEditRequestSvc {
         where: { eventId: booking.eventId },
         data: { agreedPrice: discountedItemsTotal },
       });
+      return { id: booking.id, startAt: booking.startAt, name: event.name };
     });
+    // A new start date: the guest list hears it too (api#588).
+    if (request.proposedStartDate) {
+      await tellGuestsNewDate(moved.id, moved.name, moved.startAt);
+    }
   }
 
   static async confirmDeltaPayment(id: string, requesterId: string) {

@@ -16,6 +16,8 @@
     "seed:venues": "pnpm exec tsx prisma/seeder/venues-only.seeder.ts",
     "seed:perks": "pnpm exec tsx prisma/seeder/perks.seeder.ts",
     "seed:organizers": "pnpm exec tsx prisma/seeder/organizer-scenario.seeder.ts",
+    "seed:door-guests": "pnpm exec tsx prisma/seeder/door-guests-scenario.seeder.ts",
+    "seed:public-events": "pnpm exec tsx prisma/seeder/public-events-scenario.seeder.ts",
     "seed:declines": "pnpm exec tsx prisma/seeder/decline-scenario.seeder.ts",
     "seed:reels": "pnpm exec tsx prisma/seeder/reels.seeder.ts",
     "seed:reels:remote": "pnpm exec tsx prisma/seeder/reels-remote.seeder.ts",

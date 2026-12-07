@@ -1,6 +1,7 @@
 import { prisma } from "../../utils/prisma";
 import { serviceCache } from "../../utils/cache-namespaces";
 import { cityNeedle } from "../../utils/search-terms";
+import { COORDINATOR_USER_SELECT } from "../../utils/partner-role-rules";
 import {
   BillingRate,
   ServiceStatus,
@@ -16,6 +17,14 @@ export default class ServiceRepo {
     return result;
   }
 
+  /** What `isEventCoordinator` reads about a listing's owner (api#608). */
+  static findOwnerCoordinator(ownerId: string) {
+    return prisma.user.findUnique({
+      where: { id: ownerId },
+      select: COORDINATOR_USER_SELECT,
+    });
+  }
+
   // READ ALL (public — available only)
   static async getAllServices(filters?: {
     ownerId?: string;
@@ -24,6 +33,8 @@ export default class ServiceRepo {
     city?: string;
     page?: number;
     limit?: number;
+    /** Someone other than the owner is looking: bookable services only. */
+    publicOnly?: boolean;
   }) {
     const page = filters?.page ?? 1;
     const limit = filters?.limit ?? 50;
@@ -36,7 +47,9 @@ export default class ServiceRepo {
       ...(filters?.city && {
         city: { contains: filters.city, mode: "insensitive" as const },
       }),
-      ...(filters?.ownerId ? {} : { status: ServiceStatus.available }),
+      ...(filters?.ownerId && !filters.publicOnly
+        ? {}
+        : { status: ServiceStatus.available }),
       deletedAt: null,
     };
 

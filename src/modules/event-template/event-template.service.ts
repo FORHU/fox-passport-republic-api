@@ -1429,6 +1429,81 @@ export default class EventTemplateSvc {
     return { id: params.matchId, type: params.type, ...data };
   }
 
+  /**
+   * The whole package as the Supplier asked to join it sees it before
+   * answering (api#600): what the event is, where, for how many, and who
+   * else is in it. Only that line's Supplier may look, and the only price
+   * shown is their own line's: never another Supplier's, the host's markup
+   * or the fees.
+   */
+  static async getMatchPreview(params: {
+    matchId: string;
+    type: LineKind;
+    supplierId: string;
+  }) {
+    const line = await EventTemplateRepo.findLineSupplier(
+      params.type,
+      params.matchId,
+    );
+    if (!line || !line.matched || line.supplierId !== params.supplierId) {
+      throw notFound("Package request");
+    }
+    const pkg = await EventTemplateRepo.findForSupplierPreview(line.templateId);
+    if (!pkg) throw notFound("Package request");
+
+    // A line with no listing yet is a placeholder the host still has to fill.
+    const item = (
+      type: LineKind,
+      l: {
+        id: string;
+        description: string | null;
+        isOptional: boolean;
+        matchRequestStatus: string;
+      },
+      listing: { name: string; category?: string | null } | null,
+      quantity?: number,
+    ) => ({
+      id: l.id,
+      type,
+      name: listing?.name ?? l.description ?? "To be chosen",
+      category: listing?.category ?? null,
+      quantity: quantity ?? null,
+      isOptional: l.isOptional,
+      status: listing ? l.matchRequestStatus : "open",
+      isYours: type === params.type && l.id === params.matchId,
+    });
+
+    return {
+      request: {
+        id: params.matchId,
+        type: params.type,
+        status: line.matchRequestStatus,
+        agreedPrice: line.agreedPrice.toString(),
+        currency: line.currency,
+      },
+      package: {
+        id: pkg.id,
+        name: pkg.name,
+        description: pkg.description,
+        category: pkg.category,
+        status: pkg.status,
+        city: pkg.place?.city ?? pkg.targetCity,
+        state: pkg.place?.state ?? pkg.targetState,
+        country: pkg.targetCountry,
+        placeName: pkg.place?.name ?? null,
+        maxAttendees: pkg.maxAttendees,
+        images: pkg.images.map((i) => i.url),
+        cancellationPolicy: pkg.cancellationPolicy,
+        host: pkg.owner,
+      },
+      items: [
+        ...pkg.templateVenues.map((l) => item("venue", l, l.venue)),
+        ...pkg.templateAssets.map((l) => item("asset", l, l.asset, l.quantity)),
+        ...pkg.templateServices.map((l) => item("service", l, l.service)),
+      ],
+    };
+  }
+
   /** Tells a package's Event Foxer something about it (api#462). */
   static async tellEventFoxer(
     templateId: string,

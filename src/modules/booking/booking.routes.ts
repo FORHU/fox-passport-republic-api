@@ -2,6 +2,7 @@ import express from "express";
 import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
 import BookingVisibilityCtrl from "../booking-visibility/booking-visibility.controller";
+import InvitationCtrl from "../invitation/invitation.controller";
 import { authenticate, optionalAuth } from "../../middleware/auth.middleware";
 
 const router = express.Router();
@@ -37,6 +38,13 @@ router.post("/:id/reopen-guests", authenticate, BookingCtrl.reopenGuests);
 router.post("/:bookingId/attendees", authenticate, AttendeeCtrl.addGuest);
 router.put("/:id/attendees", authenticate, BookingCtrl.appendAttendees);
 router.delete("/attendees/:id", authenticate, AttendeeCtrl.removeGuest);
+// A new invitation link for one guest (api#569); InvitationSvc checks the
+// session user made the booking. On validate-rbac-guards' allow-list.
+router.post(
+  "/attendees/:id/invitation/resend",
+  authenticate,
+  InvitationCtrl.resend,
+);
 // static routes must come before /:id dynamic routes
 // Check-in is authorized per Event in BookingSvc via AppointmentAccess — the
 // Event Owner, their Organizers and Check-in Helpers, and the staff of the

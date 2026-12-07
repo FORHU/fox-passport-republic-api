@@ -7,9 +7,38 @@ import {
   assertListingDescription,
   assertListingImages,
 } from "../../utils/listing-images";
+import {
+  assertOwnerServiceMove,
+  canSeeUnlistedService,
+  ownerCreateStatus,
+} from "./service-status";
+import { forbidden } from "../../utils/errors";
+import {
+  COORDINATOR_NOT_APPROVED,
+  EVENT_COORDINATOR_SPECIALTY,
+  isEventCoordinator,
+} from "../../utils/partner-role-rules";
 
 /** Five minutes, matching the other two listing types. */
 const SERVICE_TTL = 300;
+
+/** Statuses that only take a listing off the market. */
+const OFF_MARKET: readonly ServiceStatus[] = [
+  ServiceStatus.draft,
+  ServiceStatus.paused,
+  ServiceStatus.archived,
+];
+
+/**
+ * Offering Event coordinators as a service needs an approved Event
+ * Coordinator application with a background clearance (api#608): the
+ * category is operational authority, not a marketing tag, and before api#608
+ * its bookings and reviews could earn the specialty itself.
+ */
+async function assertMayOfferCoordination(ownerId: string) {
+  const owner = await ServiceRepo.findOwnerCoordinator(ownerId);
+  if (!isEventCoordinator(owner)) throw forbidden(COORDINATOR_NOT_APPROVED);
+}
 
 export default class ServiceSvc {
   static async createService(data: {
@@ -37,13 +66,17 @@ export default class ServiceSvc {
       isWillingToTravel: data.isWillingToTravel ?? false,
       tags: data.tags ?? [],
       currency: data.currency ?? "USD",
-      status: data.status ?? ServiceStatus.draft,
+      // Never live straight away: anything but a draft goes for review.
+      status: ownerCreateStatus(data.status),
       billingRate: data.billingRate ?? BillingRate.daily,
     };
 
     const imgIds = data.imgIds ?? [];
     assertListingImages(normalized.status, imgIds.length);
     assertListingDescription(normalized.status, normalized.description);
+    if (data.category === EVENT_COORDINATOR_SPECIALTY) {
+      await assertMayOfferCoordination(data.ownerId);
+    }
 
     const serviceData = {
       ...normalized,
@@ -60,6 +93,7 @@ export default class ServiceSvc {
     city?: string;
     page?: number;
     limit?: number;
+    publicOnly?: boolean;
   }) {
     // The perk sort and badge enrichment stay outside - they are `passport`'s.
     const { services, total } = await serviceCache.cached(
@@ -97,11 +131,24 @@ export default class ServiceSvc {
     );
   }
 
-  static async getServiceById(id: string) {
+  /**
+   * One service. While it isn't `available` (paused, archived, in review,
+   * rejected) only its owner, or an admin reviewing it, can see it; anyone
+   * else is told it doesn't exist.
+   */
+  static async getServiceById(
+    id: string,
+    viewer?: { userId: string; canReview: boolean } | null,
+  ) {
     const service = await serviceCache.cached(`byId:${id}`, SERVICE_TTL, () =>
       ServiceRepo.getServiceById(id),
     );
     if (!service || service.deletedAt) throw new Error("Service not found");
+    if (
+      service.status !== ServiceStatus.available &&
+      !canSeeUnlistedService(service, viewer)
+    )
+      throw new Error("Service not found");
     const { default: PassportSvc } =
       await import("../passport/passport.service");
     const [enriched] = await PassportSvc.enrichWithOwnerBadge(
@@ -137,6 +184,22 @@ export default class ServiceSvc {
     }
     if (existing.ownerId !== ownerId) {
       throw new Error("Unauthorized");
+    }
+    // Approval is the admin's: the owner can't move a service live on their
+    // own (service-status.ts).
+    if (data.status) assertOwnerServiceMove(existing.status, data.status);
+    // An Event coordinators listing, new or edited, needs an approved
+    // Coordinator (api#608). Only taking it off the market is always allowed,
+    // so an existing listing can't get stuck live.
+    const onlyTakesOff =
+      !!data.status &&
+      OFF_MARKET.includes(data.status) &&
+      Object.keys(data).every((k) => k === "status");
+    if (
+      (data.category ?? existing.category) === EVENT_COORDINATOR_SPECIALTY &&
+      !onlyTakesOff
+    ) {
+      await assertMayOfferCoordination(ownerId);
     }
     // Checked when the status changes, i.e. on publish, so an older listing
     // that predates the image rule can still be edited in place.

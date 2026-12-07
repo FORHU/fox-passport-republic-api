@@ -18,18 +18,46 @@ vi.mock("stripe", () => ({
     paymentIntents = { create: m.createIntent };
   },
 }));
+// The citizen's own open booking of 1000 pesos, so only the Supplier checks
+// below can refuse it (api#559).
+vi.mock("../src/modules/payment/payable.repository", () => ({
+  default: {
+    find: async () => ({
+      kind: "event",
+      id: "b1",
+      userId: "u1",
+      open: true,
+      total: 1000,
+      paid: 0,
+      country: "Philippines",
+      listingCurrencies: [],
+    }),
+    // One ledger and one payment at a time (api#562): nothing paid and no
+    // other attempt under way.
+    lockForPayment: async () => undefined,
+    paidForBooking: async () => 0,
+    openAttempts: async () => ({ intentId: null, sessionIds: [] }),
+    setOpenPaymentIntent: async () => undefined,
+  },
+}));
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
+    $transaction: async (run: (tx: unknown) => unknown) => run({}),
     eventVenueTransaction: { findFirst: m.venue },
     eventAssetTransaction: { findFirst: m.asset },
     eventServiceTransaction: { findFirst: m.service },
+    // No public listing waiting for the owner (api#578).
+    bookingPublicListing: { findUnique: async () => null },
   },
 }));
 
 import PaymentSvc from "../src/modules/payment/payment.service";
 
 const pay = () =>
-  PaymentSvc.createPaymentIntent({ amount: 1000, bookingId: "b1" });
+  PaymentSvc.createPaymentIntent(
+    { amount: 1000, bookingId: "b1" },
+    { userId: "u1" },
+  );
 
 beforeEach(() => {
   Object.values(m).forEach((f) => f.mockReset());
@@ -71,6 +99,8 @@ describe("paying a booking with Suppliers still to answer", () => {
     await expect(pay()).resolves.toEqual({
       clientSecret: "cs",
       paymentIntentId: "pi_1",
+      amount: 1000,
+      currency: "PHP",
     });
   });
 });

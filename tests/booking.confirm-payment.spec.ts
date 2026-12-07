@@ -33,6 +33,12 @@ const paymentSvc = vi.hoisted(() => ({
   createPayment: vi.fn(async () => ({ id: "pay1" })),
   getPaymentById: vi.fn(async () => ({ id: "pay1", status: "paid" })),
   sweepExpiredPayments: vi.fn(),
+  // Covered in tests/booking.payment-total.http.spec.ts (api#559).
+  intentShortfall: vi.fn(async () => null),
+  recordShortPayment: vi.fn(),
+  // Confirming the booking is the settlement step's job (api#562).
+  settleBooking: vi.fn(async () => false),
+  paymentIntentPaid: vi.fn(async () => undefined),
 }));
 vi.mock("../src/modules/payment/payment.service", () => ({
   default: paymentSvc,

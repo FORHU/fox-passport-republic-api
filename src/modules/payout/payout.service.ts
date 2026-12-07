@@ -695,6 +695,9 @@ export default class PayoutSvc {
    * total or the platform's fee. Combined investor shares are capped at
    * 100% so the owner's remaining cut never goes negative.
    *
+   * Only investments the owner accepted count (api#537): without
+   * `ownerAcceptedAt` an investor takes nothing, however its share was set.
+   *
    * Read-only: does not create or fire any Payout. Callers own that, since
    * one fires a Stripe transfer immediately (`createAndFire`) and the other
    * defers it until after its own DB transaction commits.
@@ -714,6 +717,7 @@ export default class PayoutSvc {
         ...target,
         status: "active",
         revenueSharePercent: { not: null, gt: 0 },
+        ownerAcceptedAt: { not: null },
       },
       select: { partnerId: true, revenueSharePercent: true },
     });

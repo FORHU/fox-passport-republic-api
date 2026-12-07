@@ -1,4 +1,5 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { ON_LIST } from "../booking/attendee.where";
 import { notFound } from "../../utils/errors";
 
 const BOOKING_SELECT = {
@@ -7,7 +8,8 @@ const BOOKING_SELECT = {
   startAt: true,
   guestCount: true,
   publicListing: { select: { name: true, description: true, openSpots: true } },
-  _count: { select: { attendees: true } },
+  // People who left a public event on their own (api#601).
+  _count: { select: { attendees: { where: ON_LIST }, publicDepartures: true } },
 } as const;
 
 const read = (client: AppTransactionClient, bookingId: string) =>

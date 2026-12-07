@@ -550,21 +550,96 @@ export default class VenueCtrl {
     );
   }
 
+  /** The longest range one block or unblock can cover. */
+  private static readonly MAX_RANGE_DAYS = 366;
+
+  /** Every UTC day from `start` to `end`, inclusive; null if too long. */
+  private static daysBetween(start: Date, end: Date): Date[] | null {
+    const days: Date[] = [];
+    const cursor = VenueCtrl.toUtcMidnight(start);
+    const last = VenueCtrl.toUtcMidnight(end);
+    while (cursor <= last) {
+      if (days.length >= VenueCtrl.MAX_RANGE_DAYS) return null;
+      days.push(new Date(cursor));
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+    return days;
+  }
+
+  /**
+   * POST /venues/:id/blocked-dates — `{ date }` blocks one day;
+   * `{ startDate, endDate }` blocks every day of the range (inclusive).
+   */
   static async blockDate(req: Request, res: Response) {
-    const schema = Joi.object({ date: Joi.date().iso().required() });
+    const schema = Joi.alternatives().try(
+      Joi.object({ date: Joi.date().iso().required() }),
+      Joi.object({
+        startDate: Joi.date().iso().required(),
+        endDate: Joi.date().iso().min(Joi.ref("startDate")).required(),
+      }),
+    );
     const { error, value } = schema.validate(req.body);
     if (error) return res.status(400).json({ message: error.message });
+
+    const dates =
+      "date" in value
+        ? [VenueCtrl.toUtcMidnight(value.date)]
+        : VenueCtrl.daysBetween(value.startDate, value.endDate);
+    if (!dates)
+      return res.status(400).json({
+        message: `Block at most ${VenueCtrl.MAX_RANGE_DAYS} days at a time`,
+      });
 
     try {
       const requesterId = req.user?.userId;
       if (!requesterId)
         return res.status(401).json({ message: "Unauthorized" });
-      const venue = await VenueSvc.addBlockedDate({
+      const venue = await VenueSvc.addBlockedDates({
         venueId: req.params.id,
         requesterId,
-        date: VenueCtrl.toUtcMidnight(value.date),
+        dates,
       });
-      return res.status(200).json({ message: "Date blocked", venue });
+      return res.status(200).json({
+        message: dates.length > 1 ? "Dates blocked" : "Date blocked",
+        venue,
+      });
+    } catch (e: unknown) {
+      if (e instanceof AppError) return sendAppError(res, e);
+      const err = e as Error;
+      const status = err.message.includes("Unauthorized")
+        ? 403
+        : err.message.includes("not found")
+          ? 404
+          : 400;
+      return res.status(status).json({ message: err.message });
+    }
+  }
+
+  /** DELETE /venues/:id/blocked-dates?start=&end= — unblocks a whole range. */
+  static async unblockRange(req: Request, res: Response) {
+    const schema = Joi.object({
+      start: Joi.date().iso().required(),
+      end: Joi.date().iso().min(Joi.ref("start")).required(),
+    });
+    const { error, value } = schema.validate(req.query, { stripUnknown: true });
+    if (error) return res.status(400).json({ message: error.message });
+
+    const dates = VenueCtrl.daysBetween(value.start, value.end);
+    if (!dates)
+      return res.status(400).json({
+        message: `Unblock at most ${VenueCtrl.MAX_RANGE_DAYS} days at a time`,
+      });
+
+    try {
+      const requesterId = req.user?.userId;
+      if (!requesterId)
+        return res.status(401).json({ message: "Unauthorized" });
+      const venue = await VenueSvc.removeBlockedDates({
+        venueId: req.params.id,
+        requesterId,
+        dates,
+      });
+      return res.status(200).json({ message: "Dates unblocked", venue });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const err = e as Error;

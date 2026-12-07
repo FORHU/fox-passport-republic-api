@@ -7,6 +7,7 @@ import {
 } from "@prisma/client";
 import { can, permissionsForAppointment } from "../../types/permissions";
 import { AppError } from "../../utils/errors";
+import { isEventCoordinator } from "../../utils/partner-role-rules";
 import NotificationService from "../notifications/user-notification.service";
 import AppointmentRepo, { AppointmentTarget } from "./appointment.repository";
 
@@ -211,10 +212,10 @@ export default class AppointmentService {
     }
     if (
       input.kind === AppointmentKind.organizer &&
-      !person.roleType.includes(RoleType.organizer)
+      !isEventCoordinator(person)
     ) {
       throw new AppointmentError(
-        "Only approved Organizers can be invited as organizers. They can apply for the role, or you can add them as a check-in helper.",
+        "Only approved Event Coordinators (Providers with the Event coordinators specialty and an approved background clearance) can be invited as organizers. You can add this person as a check-in helper instead.",
       );
     }
 
@@ -283,7 +284,7 @@ export default class AppointmentService {
    */
   static async openToRequests(userId: string) {
     const person = await AppointmentRepo.findUserById(userId);
-    if (!person?.roleType.includes(RoleType.organizer)) {
+    if (!isEventCoordinator(person)) {
       return { venues: [], events: [] };
     }
     return AppointmentRepo.openToRequests(userId, new Date(), 20);
@@ -303,7 +304,7 @@ export default class AppointmentService {
     const reason =
       resolved.ownerId === userId
         ? "owner"
-        : !person?.roleType.includes(RoleType.organizer)
+        : !isEventCoordinator(person)
           ? "not_organizer"
           : existing?.status === AppointmentStatus.active
             ? "on_team"
@@ -329,7 +330,7 @@ export default class AppointmentService {
         owner:
           "You already run this — owners are always organizers of what they own",
         not_organizer:
-          "Only approved Organizers can ask to join. Apply for the role first.",
+          "Only Event Coordinators can ask to join. Providers add the Event coordinators specialty through the Event Coordinator application.",
         on_team: "You're already on this team",
         invited: "You've already been invited — accept the invitation instead",
         requested: "You've already asked to join",
@@ -408,9 +409,9 @@ export default class AppointmentService {
     if (accept) {
       // The role can be taken away while a request waits.
       const person = await AppointmentRepo.findUserById(appointment.userId);
-      if (!person?.roleType.includes(RoleType.organizer)) {
+      if (!isEventCoordinator(person)) {
         throw new AppointmentError(
-          "This person no longer holds the Organizer role",
+          "This person is no longer an Event Coordinator",
           409,
         );
       }
@@ -497,15 +498,19 @@ export default class AppointmentService {
       excludeUserId: caller.userId,
       limit: 20,
     });
-    return rows.map((u) => {
-      return {
-        id: u.id,
-        name: u.name,
-        imgId: u.imgId,
-        city: u.city,
-        specializations: u.foxerSpecializations.map((s) => s.category),
-      };
-    });
+    // The query already narrows to approved Coordinators; this also checks
+    // the clearance's uploader and deletion (api#608).
+    return rows
+      .filter((u) => isEventCoordinator(u))
+      .map((u) => {
+        return {
+          id: u.id,
+          name: u.name,
+          imgId: u.imgId,
+          city: u.city,
+          specializations: u.foxerSpecializations.map((s) => s.category),
+        };
+      });
   }
 
   static async accept(appointmentId: string, userId: string) {
@@ -519,9 +524,9 @@ export default class AppointmentService {
     }
     // The role can be taken away while an invitation is open.
     const person = await AppointmentRepo.findUserById(userId);
-    if (!person?.roleType.includes(RoleType.organizer)) {
+    if (!isEventCoordinator(person)) {
       throw new AppointmentError(
-        "You need the Organizer role to accept this invitation",
+        "You need to be an Event Coordinator to accept this invitation",
         403,
       );
     }

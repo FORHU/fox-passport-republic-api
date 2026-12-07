@@ -25,7 +25,7 @@ describe("Partnership Integration Tests", () => {
         email: `partner_${runId}@test.com`,
         username: `partner_${runId}`,
         password: "pw",
-        roleType: ["investor"],
+        roleType: ["investor", "providerFoxer"],
         name: "Partner",
       },
     });
@@ -90,7 +90,7 @@ describe("Partnership Integration Tests", () => {
       userId: partnerUser.id,
       email: partnerUser.email,
       systemRole: "user",
-      roleType: ["investor"],
+      roleType: ["investor", "providerFoxer"],
     };
     regularAuth = {
       userId: regularUser.id,
@@ -336,6 +336,28 @@ describe("Partnership Integration Tests", () => {
       expect(investment?.partnerId).toBe(partnerUser.id);
       expect(Number(investment?.monetaryValue)).toBe(100000);
       expect(investment?.targetEventId).toBe(targetEvent.id);
+    });
+
+    // api#537: accepting is the owner's consent, so the share carries over
+    // and the investment starts accepted.
+    it("Accepted investment proposal carries its revenue share and the owner's consent", async () => {
+      const proposal = await PartnershipSvc.createProposal(partnerUser.id, {
+        targetVenueId: targetVenue.id,
+        partnershipType: PartnershipType.investment,
+        title: "Shared Venue Upgrade",
+        description: "Upgrade for a share",
+        proposedAmount: 20000,
+        revenueSharePercent: 15,
+      });
+
+      await PartnershipSvc.acceptProposal(proposal.id, venueOwnerAuth);
+
+      const investment = await prisma.partnerInvestment.findFirst({
+        where: { title: "Investment: Shared Venue Upgrade" },
+      });
+      expect(investment?.revenueSharePercent).toBe(15);
+      expect(investment?.ownerAcceptedAt).toBeInstanceOf(Date);
+      expect(investment?.ownerAcceptedById).toBe(venueOwner.id);
     });
 
     it("Accepted sponsorship does NOT create PartnerInvestment", async () => {

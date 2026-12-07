@@ -38,6 +38,7 @@ export default class ReportsService {
       post: 0,
       user: 0,
       venue: 0,
+      event: 0,
     };
     for (const row of counts) countByType[row.targetType] = row._count._all;
     const ids = {
@@ -50,8 +51,11 @@ export default class ReportsService {
       venue: reports
         .filter((r) => r.targetType === ReportTargetType.venue)
         .map((r) => r.targetId),
+      event: reports
+        .filter((r) => r.targetType === ReportTargetType.event)
+        .map((r) => r.targetId),
     };
-    const [posts, users, venues] = await Promise.all([
+    const [posts, users, venues, events] = await Promise.all([
       prisma.post.findMany({
         where: { id: { in: ids.post } },
         select: { id: true, content: true, author: { select: { name: true } } },
@@ -64,11 +68,33 @@ export default class ReportsService {
         where: { id: { in: ids.venue } },
         select: { id: true, name: true, status: true },
       }),
+      // A public event is reported by its booking's id (api#601).
+      prisma.booking
+        .findMany({
+          where: { id: { in: ids.event } },
+          select: {
+            id: true,
+            startAt: true,
+            publicListing: { select: { name: true } },
+            event: { select: { name: true } },
+            user: { select: { id: true, name: true } },
+          },
+        })
+        .then((rows) =>
+          rows.map((b) => ({
+            id: b.id,
+            name: b.publicListing?.name ?? b.event.name,
+            startAt: b.startAt,
+            host: b.user,
+            isPublic: b.publicListing !== null,
+          })),
+        ),
     ]);
     const byId = {
       post: new Map(posts.map((target) => [target.id, target])),
       user: new Map(users.map((target) => [target.id, target])),
       venue: new Map(venues.map((target) => [target.id, target])),
+      event: new Map(events.map((target) => [target.id, target])),
     };
 
     return {
@@ -113,6 +139,28 @@ export default class ReportsService {
     } else if (targetType === ReportTargetType.venue) {
       const venue = await prisma.venue.findUnique({ where: { id: targetId } });
       if (!venue) throw new Error("Venue not found");
+    } else if (targetType === ReportTargetType.event) {
+      // A public event someone can see, or one they joined (api#601).
+      const booking = await prisma.booking.findUnique({
+        where: { id: targetId },
+        select: {
+          userId: true,
+          publicListing: { select: { bookingId: true } },
+          attendees: {
+            where: { userId: user.userId, joinedAt: { not: null } },
+            select: { id: true },
+          },
+        },
+      });
+      if (
+        !booking ||
+        (!booking.publicListing && booking.attendees.length === 0)
+      ) {
+        throw new Error("Event not found");
+      }
+      if (booking.userId === user.userId) {
+        throw new Error("You cannot report your own event");
+      }
     } else {
       const target = await prisma.user.findUnique({ where: { id: targetId } });
       if (!target) throw new Error("User not found");

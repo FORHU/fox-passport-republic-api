@@ -33,6 +33,7 @@ model Asset {
   eventAssetBids       EventAssetBid[]
 
   @@map("assets")
+  matchQuoteLines      MatchQuoteLine[]
 }
 
 model Service {
@@ -68,6 +69,7 @@ model Service {
   recommendedByVenues  Venue[]                   @relation("VenueRecommendedServices")
 
   @@map("services")
+  matchQuoteLines      MatchQuoteLine[]
 }
 
 model Venue {
@@ -170,8 +172,10 @@ model Venue {
   inboxConversations Conversation[]
   // Seeded demo/test Venue (api#524), set by the seeders.
   isSeed Boolean @default(false)
+  matchRequests MatchRequest[]
 
   @@map("venues")
+  matchQuoteLines      MatchQuoteLine[]
 }
 
 enum ServiceCategory {

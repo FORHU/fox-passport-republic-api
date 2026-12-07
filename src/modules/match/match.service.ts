@@ -11,6 +11,7 @@ import { prisma } from "../../utils/prisma";
 import BookingRepo from "../booking/booking.repository";
 import AppointmentAccess from "../appointment/appointment.access";
 import { venueRequired } from "../event-template/package-venue";
+import { assertFoxerNotBlocked } from "../availability/foxer-unavailability";
 
 export default class MatchSvc {
   static async createMatchRequest(data: {
@@ -36,6 +37,14 @@ export default class MatchSvc {
       select: { id: true },
     });
     if (!foxer) throw notFound("Foxer");
+
+    // A day the Foxer marked themselves unavailable can't be requested.
+    await assertFoxerNotBlocked(
+      prisma,
+      data.foxerId,
+      data.date,
+      data.endDate ?? data.date,
+    );
 
     if (data.venueId) {
       venue = await prisma.venue.findUnique({ where: { id: data.venueId } });
@@ -261,7 +270,8 @@ export default class MatchSvc {
       if (booking.stripePaymentId) {
         await PaymentSvc.refundPayment(booking.stripePaymentId);
       }
-      await BookingRepo.cancel(booking.id);
+      // Paid or not, its dates open again (api#545).
+      await BookingRepo.cancelAndFreeDates(booking.id);
     }
     await EventRequestSvc.syncStatusFromBookings(eventId);
 

@@ -3,6 +3,7 @@ import AssetBookingRepo from "./asset-booking.repository";
 import { prisma } from "../../utils/prisma";
 import {
   AssetBooking,
+  AssetStatus,
   BillingRate,
   ItemBookingStatus,
   RefundStatus,
@@ -50,6 +51,20 @@ function announceBookingChanged(
   // than `admin:pending`: both invalidate ["admin-data"], but only one of them
   // says what actually happened.
   announceToAdmins("bookings");
+}
+
+/**
+ * Only gear its owner offers right now can be booked or priced — `deletedAt`
+ * alone let a draft, archived or rejected asset be booked by id. `reserved`
+ * stays bookable, as it is for package applications.
+ */
+function assertAssetBookable(status: AssetStatus) {
+  if (status !== AssetStatus.available && status !== AssetStatus.reserved)
+    throw new AppError(
+      "This item isn't currently offered",
+      409,
+      "LISTING_UNAVAILABLE",
+    );
 }
 
 export default class AssetBookingSvc {
@@ -180,6 +195,7 @@ export default class AssetBookingSvc {
     });
     if (!asset || asset.deletedAt)
       throw new Error("Asset not found or unavailable");
+    assertAssetBookable(asset.status);
     if (data.quantity > asset.quantity) {
       throw new Error(`Only ${asset.quantity} unit(s) available`);
     }
@@ -215,6 +231,7 @@ export default class AssetBookingSvc {
     });
     if (!asset || asset.deletedAt)
       throw new Error("Asset not found or unavailable");
+    assertAssetBookable(asset.status);
 
     if (data.quantity > asset.quantity) {
       throw new Error(`Only ${asset.quantity} unit(s) available`);
@@ -305,7 +322,7 @@ export default class AssetBookingSvc {
       b.paymentStatus === "paid" && b.paymentTransactionId === transactionId;
     if (sameConfirmed(booking)) return booking;
 
-    await verifyItemPayment(booking, transactionId, booking.asset?.currency);
+    await verifyItemPayment(booking, transactionId, booking.asset);
 
     // Recorded first: the money was taken whatever happens to the booking.
     await prisma.payment.upsert({

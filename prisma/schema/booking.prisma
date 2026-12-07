@@ -11,6 +11,10 @@ model Booking {
   // This booking's share of the 3% processing fee that pays Stripe.
   processingFee         Decimal                   @default(0) @db.Decimal(12, 2)
   stripePaymentId       String?                   @unique
+  // The PaymentIntent last made to pay this booking (api#562), paid or not,
+  // so another way of paying can ask Stripe whether it is still under way.
+  // Not the paid one: that is stripePaymentId.
+  openPaymentIntentId   String?
   status                BookingStatus             @default(pending)
   startAt               DateTime
   endAt                 DateTime
@@ -33,6 +37,8 @@ model Booking {
   reviews               Review[]
   refunds               Refund[]
   editRequests          BookingEditRequest[]
+  publicAgreements      PublicEventAgreement[]
+  publicDepartures      PublicEventDeparture[]
   eventEditProposals    EventEditProposal[]
   stamp                 PassportStamp?
   locationAcknowledgements EventLocationAcknowledgement[]
@@ -40,6 +46,7 @@ model Booking {
   // booking on a seeded event is real: only this flag or a seeded user makes
   // a booking seeded activity (src/utils/seed-activity.ts).
   isSeed                Boolean                   @default(false)
+  matchRequest MatchRequest?
 
   @@map("bookings")
 }
@@ -52,6 +59,13 @@ model BookingPublicListing {
   name        String   @db.VarChar(100)
   description String   @db.VarChar(1000)
   openSpots   Int
+  // When everyone who must agree did (api#578); null while waiting. Not
+  // listed, joinable or payable until then.
+  agreedAt    DateTime?
+  // The time to pay after everyone agreed, for an unpaid booking.
+  payBy       DateTime?
+  // House rules agreed with the venue owner.
+  notes       String?  @db.VarChar(500)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   booking     Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
@@ -73,6 +87,18 @@ model BookingAttendee {
   reasonForRejection String?
   ticketCode         String?      @unique
   checkedIn          Boolean      @default(false)
+  // Set when the citizen joined from the public list (api#566).
+  joinedAt           DateTime?
+  // Asked whether they still go after the event turned private (api#577),
+  // and their answer: true = still going, null = no answer (keeps the place).
+  askedToStayAt      DateTime?
+  staysAfterPrivate  Boolean?
+  // The invitation (api#569). Only the SHA-256 of the link token is kept; it
+  // works until the booking's start, whatever that is now, and a resend
+  // replaces it.
+  invitationTokenHash String?     @unique
+  invitedAt           DateTime?
+  respondedAt         DateTime?
   createdAt          DateTime     @default(now())
   updatedAt          DateTime     @updatedAt
   booking            Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
@@ -236,6 +262,8 @@ enum InviteStatus {
   pending
   accepted
   declined
+  // The citizen who booked took the guest off after inviting them (api#569).
+  cancelled
 }
 
 enum ItemBookingStatus {
@@ -245,4 +273,60 @@ enum ItemBookingStatus {
   completed
   cancelled
   disputed
+}
+
+/// Someone who must agree before a booking's event goes public (api#578): the
+/// venue owner, and for a package the Event Foxer.
+model PublicEventAgreement {
+  id                String                @id @default(uuid())
+  bookingId         String
+  partyId           String
+  role              PublicAgreementRole
+  status            PublicAgreementStatus @default(pending)
+  /// Changed terms the party proposes (status countered).
+  proposedOpenSpots Int?
+  proposedNotes     String?               @db.VarChar(500)
+  reason            String?               @db.VarChar(300)
+  deadlineAt        DateTime
+  remindedAt        DateTime?
+  answeredAt        DateTime?
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  booking           Booking               @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  party             User                  @relation("PublicAgreementParty", fields: [partyId], references: [id], onDelete: Cascade)
+
+  @@unique([bookingId, partyId])
+  @@index([partyId, status])
+  @@index([status, deadlineAt])
+  @@map("public_event_agreements")
+}
+
+enum PublicAgreementRole {
+  venue_owner
+  event_foxer
+}
+
+enum PublicAgreementStatus {
+  pending
+  agreed
+  declined
+  countered
+  expired
+}
+
+/// Someone who joined a public event and left it on their own (api#601):
+/// kept so the host can see how many left, while the guest list and open
+/// spots stay as they are. Removed by the host is not leaving.
+model PublicEventDeparture {
+  id                 String   @id @default(uuid())
+  bookingId          String
+  userId             String
+  leftAt             DateTime @default(now())
+  /// They said they won't go after the event turned private (api#577).
+  afterTurnedPrivate Boolean  @default(false)
+  booking            Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId])
+  @@map("public_event_departures")
 }

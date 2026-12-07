@@ -17,6 +17,8 @@ const db = vi.hoisted(() => ({
   }[],
   audits: [] as Record<string, unknown>[],
   revoked: [] as string[],
+  // Provider specialties, for the Event Coordinator check (api#527).
+  specialties: [] as { userId: string; roleType: string; category: string }[],
 }));
 
 vi.mock("../src/utils/prisma", () => ({
@@ -42,6 +44,21 @@ vi.mock("../src/utils/prisma", () => ({
           Object.assign(u, data);
           return u;
         },
+      ),
+    },
+    foxerSpecialization: {
+      findMany: vi.fn(
+        async ({
+          where,
+        }: {
+          where: { userId: string; roleType: string; category: string };
+        }) =>
+          db.specialties.filter(
+            (x) =>
+              x.userId === where.userId &&
+              x.roleType === where.roleType &&
+              x.category === where.category,
+          ),
       ),
     },
     auditLog: {
@@ -99,6 +116,8 @@ beforeEach(() => {
   ];
   db.audits = [];
   db.revoked = [];
+  db.specialties = [];
+  appointments.endForRevokedOrganizer.mockClear();
 });
 
 const lastAudit = () => db.audits[db.audits.length - 1];
@@ -175,6 +194,62 @@ describe("changing a system role", () => {
   });
 });
 
+// api#608: an admin override records why, when the admin says; optional so
+// the current admin screen keeps working (app#476 makes it required there).
+describe("the admin's reason for a role change", () => {
+  it("records a given reason, trimmed, on a role type change", async () => {
+    await RoleAssignmentSvc.changeRoleTypes(
+      admin,
+      "user-1",
+      ["eventFoxer"],
+      "  Approved offline after an ID check  ",
+    );
+    expect(lastAudit()).toMatchObject({ outcome: "allowed" });
+    expect(lastAudit().metadata).toMatchObject({
+      adminReason: "Approved offline after an ID check",
+    });
+  });
+
+  it("records a given reason on a system role change", async () => {
+    await RoleAssignmentSvc.changeSystemRole(
+      admin,
+      "user-1",
+      "admin_secretary",
+      "Joins the review team",
+    );
+    expect(lastAudit().metadata).toMatchObject({
+      adminReason: "Joins the review team",
+    });
+  });
+
+  it.each([[undefined], [""], ["   "]])(
+    "leaves the reason out of the audit when there is none (%j), never an empty string",
+    async (reason) => {
+      await RoleAssignmentSvc.changeRoleTypes(
+        admin,
+        "user-1",
+        ["eventFoxer"],
+        reason,
+      );
+      expect(lastAudit()).toMatchObject({ outcome: "allowed" });
+      expect(lastAudit().metadata).not.toHaveProperty("adminReason");
+    },
+  );
+
+  it("still applies every prerequisite and incompatibility check to an override", async () => {
+    await expect(
+      RoleAssignmentSvc.changeRoleTypes(
+        admin,
+        "user-1",
+        ["investor"],
+        "Trusted partner",
+      ),
+    ).rejects.toThrow(RoleAssignmentError);
+    expect(lastAudit()).toMatchObject({ outcome: "refused" });
+    expect(db.users.find((u) => u.id === "user-1")!.roleType).toEqual([]);
+  });
+});
+
 describe("changing role types", () => {
   it("sets them, de-duplicates, revokes sessions and records it", async () => {
     const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
@@ -206,6 +281,55 @@ describe("changing role types", () => {
       ]),
     ).rejects.toThrow(/not a role type/i);
     expect(lastAudit().metadata).toMatchObject({ reason: "unknown_role_type" });
+  });
+
+  // api#537: an Investor is a Provider, and can't also own Venues or Events.
+  describe("partner role rules", () => {
+    it("refuses Investor without Provider, and records it", async () => {
+      await expect(
+        RoleAssignmentSvc.changeRoleTypes(admin, "user-1", ["investor"]),
+      ).rejects.toMatchObject({ reason: "investor_needs_provider" });
+      expect(lastAudit()).toMatchObject({ outcome: "refused" });
+    });
+
+    it("refuses taking Provider away from an Investor", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "providerFoxer",
+        "investor",
+      ];
+      await expect(
+        RoleAssignmentSvc.changeRoleTypes(admin, "user-1", ["investor"]),
+      ).rejects.toMatchObject({ reason: "investor_needs_provider" });
+    });
+
+    it("refuses a new mix of Investor and Venue Foxer", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "providerFoxer",
+        "investor",
+      ];
+      await expect(
+        RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
+          "providerFoxer",
+          "investor",
+          "venueFoxer",
+        ]),
+      ).rejects.toMatchObject({ reason: "investor_exclusive" });
+    });
+
+    it("leaves an account that already mixed them editable", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "providerFoxer",
+        "investor",
+        "venueFoxer",
+      ];
+      const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
+        "providerFoxer",
+        "investor",
+        "venueFoxer",
+        "eventFoxer",
+      ]);
+      expect(r.target.roleType).toContain("eventFoxer");
+    });
   });
 
   // api#463: Event Coordinator comes from an approved application only.
@@ -246,6 +370,50 @@ describe("changing role types", () => {
       ]);
 
       expect(r.target.roleType).toEqual(["providerFoxer"]);
+      expect(appointments.endForRevokedOrganizer).toHaveBeenCalledWith(
+        "user-1",
+        "admin-1",
+      );
+    });
+
+    // api#527: a Coordinator is a Provider with the event_coordinators
+    // specialty; the legacy role decides nothing.
+    it("leaves a Provider with the specialty a Coordinator when only the legacy role goes", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "organizer",
+        "providerFoxer",
+      ];
+      db.specialties = [
+        {
+          userId: "user-1",
+          roleType: "providerFoxer",
+          category: "event_coordinators",
+        },
+      ];
+
+      const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
+        "providerFoxer",
+      ]);
+
+      expect(r.target.roleType).toEqual(["providerFoxer"]);
+      expect(appointments.endForRevokedOrganizer).not.toHaveBeenCalled();
+    });
+
+    it("ends a Coordinator's Appointments when Provider goes", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "organizer",
+        "providerFoxer",
+      ];
+      db.specialties = [
+        {
+          userId: "user-1",
+          roleType: "providerFoxer",
+          category: "event_coordinators",
+        },
+      ];
+
+      await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", ["organizer"]);
+
       expect(appointments.endForRevokedOrganizer).toHaveBeenCalledWith(
         "user-1",
         "admin-1",

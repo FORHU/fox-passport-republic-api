@@ -19,6 +19,7 @@ import {
   seedBadges,
   seedPassports,
   seedSpecializations,
+  seedApprovedCoordinator,
   seedCancellationPolicies,
   seedPlatformFees,
   seedPartners,
@@ -156,6 +157,9 @@ async function main() {
 
   // 11. Seed Specializations (declared + earned tags per foxer)
   await seedSpecializations(prisma, users);
+
+  // 11b. One approved Event Coordinator (api#608)
+  await seedApprovedCoordinator(prisma, users);
 
   // 12. Seed Partners (multi-role partner user with owned venues, assets, and gear)
   await seedPartners(prisma);

@@ -625,31 +625,6 @@ export default class UsersRepo {
     );
   }
 
-  // ADD ROLE TYPE (e.g. become host)
-  static async addRoleType(id: string, roleType: RoleType) {
-    const user = await prisma.user.findUnique({
-      where: { id },
-      select: { roleType: true },
-    });
-    if (!user) throw new Error("User not found");
-    if (user.roleType.includes(roleType))
-      return prisma.user.findUnique({ where: { id } });
-    return this.retiring(
-      prisma.user.update({
-        where: { id },
-        data: { roleType: { push: roleType } },
-        select: {
-          id: true,
-          email: true,
-          username: true,
-          name: true,
-          systemRole: true,
-          roleType: true,
-        },
-      }),
-    );
-  }
-
   // FOXER STATS — bookings + revenue + avg rating for owned services/assets
   static async getFoxerStats(userId: string) {
     const [serviceAgg, assetAgg, eventBookingAgg, userItems] =

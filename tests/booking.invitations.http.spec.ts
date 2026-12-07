@@ -1,0 +1,420 @@
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  beforeEach,
+  vi,
+} from "vitest";
+import request from "supertest";
+import { prisma } from "../src/utils/prisma";
+import { createTestToken } from "./setup";
+import app from "../src/app";
+import InvitationSvc, {
+  hashToken,
+} from "../src/modules/invitation/invitation.service";
+
+/** Guest invitations: one record, a secure link, accept or decline (api#569). */
+describe("guest invitations (HTTP)", () => {
+  const run = Math.random().toString(36).slice(2, 8);
+  type Person = { id: string; email: string };
+  let host: Person, booker: Person, guest: Person, other: Person;
+  let newcomer: Person;
+  let eventId: string, bookingId: string, placeId: string;
+  let startAt: Date;
+
+  const makeUser = (name: string, isEmailVerified = true) =>
+    prisma.user.create({
+      data: {
+        email: `invite_${name}_${run}@test.com`,
+        password: "pw",
+        name: `${name} Person`,
+        isEmailVerified,
+      },
+      select: { id: true, email: true },
+    });
+  const auth = (u: Person) => `Bearer ${createTestToken(u.id, u.email)}`;
+  const makeGuest = (data: Record<string, unknown> = {}) =>
+    prisma.bookingAttendee.create({
+      data: {
+        bookingId,
+        firstName: "Ana",
+        lastName: "Guest",
+        ticketCode: `TKT-${Math.random().toString(16).slice(2, 10)}`,
+        ...data,
+      },
+    });
+  /** A guest already invited, with a link token we know. */
+  const invited = async (data: Record<string, unknown> = {}) => {
+    const token = `tok-${Math.random().toString(36).slice(2)}-${run}`;
+    const row = await makeGuest({
+      invitationTokenHash: hashToken(token),
+      invitedAt: new Date(),
+      ...data,
+    });
+    return { row, token };
+  };
+  const reload = (id: string) =>
+    prisma.bookingAttendee.findUniqueOrThrow({
+      where: { id },
+      omit: { invitationTokenHash: false },
+    });
+  const view = (token: string) =>
+    request(app).get(`/api/v1/invitations/${token}`);
+  const respond = (token: string, status: string, u?: Person) => {
+    const req = request(app).patch(`/api/v1/invitations/${token}/respond`);
+    if (u) req.set("Authorization", auth(u));
+    return req.send({ status });
+  };
+  const lock = () =>
+    request(app)
+      .post(`/api/v1/bookings/${bookingId}/finalize`)
+      .set("Authorization", auth(booker));
+  const reopen = () =>
+    request(app)
+      .post(`/api/v1/bookings/${bookingId}/reopen-guests`)
+      .set("Authorization", auth(booker));
+  const notes = (u: Person, type: string) =>
+    prisma.notification.findMany({ where: { userId: u.id, type } });
+  // Notifications are sent without holding up the answer.
+  const expectNotes = (u: Person, type: string, n: number) =>
+    vi.waitFor(async () => expect(await notes(u, type)).toHaveLength(n));
+  const setStatus = (status: "pending" | "confirmed") =>
+    prisma.booking.update({ where: { id: bookingId }, data: { status } });
+
+  beforeAll(async () => {
+    host = await makeUser("host");
+    booker = await makeUser("booker");
+    guest = await makeUser("guest");
+    other = await makeUser("other");
+    newcomer = await makeUser("newcomer", false);
+    startAt = new Date(Date.now() + 10 * 86_400_000);
+    const endAt = new Date(startAt.getTime() + 6 * 3_600_000);
+    placeId = (
+      await prisma.place.create({
+        data: {
+          creatorId: host.id,
+          name: `Garden ${run}`,
+          city: "Makati",
+          country: "Philippines",
+          addressLine: `12 Secret St ${run}`,
+          lat: 14.55,
+          lng: 121.02,
+        },
+      })
+    ).id;
+    eventId = (
+      await prisma.event.create({
+        data: {
+          clientId: booker.id,
+          organizerId: host.id,
+          placeId,
+          name: `Invite party ${run}`,
+          description: "d",
+          eventCategory: "other",
+          startAt,
+          endAt,
+          guestCount: 3,
+          totalAmount: 100,
+        },
+      })
+    ).id;
+    bookingId = (
+      await prisma.booking.create({
+        data: {
+          eventId,
+          userId: booker.id,
+          guestCount: 3,
+          totalAmount: 100,
+          startAt,
+          endAt,
+          status: "confirmed",
+        },
+      })
+    ).id;
+  });
+
+  beforeEach(async () => {
+    await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
+    await prisma.notification.deleteMany({
+      where: { userId: { in: [booker.id, guest.id] } },
+    });
+    await prisma.booking.update({
+      where: { id: bookingId },
+      data: { isGuestListLocked: false, status: "confirmed", startAt },
+    });
+  });
+
+  afterAll(async () => {
+    await prisma.notification.deleteMany({
+      where: { userId: { in: [booker.id, guest.id] } },
+    });
+    await prisma.booking.deleteMany({ where: { eventId } });
+    await prisma.event.deleteMany({ where: { id: eventId } });
+    await prisma.place.deleteMany({ where: { id: placeId } });
+    await prisma.user.deleteMany({
+      where: {
+        id: { in: [host, booker, guest, other, newcomer].map((u) => u.id) },
+      },
+    });
+  });
+
+  describe("sending", () => {
+    it("invites each guest once when the list is locked, never twice", async () => {
+      const citizen = await makeGuest({ userId: guest.id });
+      const byEmail = await makeGuest({ email: `friend_${run}@test.com` });
+      const res = await lock();
+      expect(res.status).toBe(200);
+      expect(res.body.data.invited).toBe(2);
+
+      const first = await reload(citizen.id);
+      expect(first.invitedAt).toBeInstanceOf(Date);
+      expect(first.invitationTokenHash).toMatch(/^[0-9a-f]{64}$/);
+      expect((await reload(byEmail.id)).invitedAt).toBeInstanceOf(Date);
+
+      expect((await reopen()).status).toBe(200);
+      const again = await lock();
+      expect(again.body.data.invited).toBe(0);
+      expect(await reload(citizen.id)).toMatchObject({
+        invitedAt: first.invitedAt,
+        invitationTokenHash: first.invitationTokenHash,
+      });
+      await expectNotes(guest, "BOOKING_INVITATION", 1);
+    });
+
+    it("waits for a pending booking to be confirmed", async () => {
+      await setStatus("pending");
+      const a = await makeGuest({ userId: guest.id });
+      expect((await lock()).body.data.invited).toBe(0);
+      expect((await reload(a.id)).invitedAt).toBeNull();
+
+      await setStatus("confirmed");
+      expect(await InvitationSvc.sendForBooking(bookingId)).toBe(1);
+      expect((await reload(a.id)).invitedAt).toBeInstanceOf(Date);
+      expect(await InvitationSvc.sendForBooking(bookingId)).toBe(0);
+    });
+
+    it("never invites someone who joined a public event", async () => {
+      const joined = await makeGuest({
+        userId: other.id,
+        joinedAt: new Date(),
+        inviteStatus: "accepted",
+      });
+      expect((await lock()).body.data.invited).toBe(0);
+      expect((await reload(joined.id)).invitedAt).toBeNull();
+    });
+
+    it("never shows the token hash in the booking", async () => {
+      await invited({ userId: guest.id });
+      const res = await request(app)
+        .get(`/api/v1/bookings/${bookingId}`)
+        .set("Authorization", auth(booker));
+      expect(res.status).toBe(200);
+      const [row] = res.body.data.attendees;
+      expect(row.invitedAt).toBeTruthy();
+      expect(row).not.toHaveProperty("invitationTokenHash");
+    });
+  });
+
+  describe("reading by link", () => {
+    it("shows the event, date, city and host's first name, never the address before accepting", async () => {
+      const { token } = await invited({ email: `friend_${run}@test.com` });
+      await makeGuest({ firstName: "Other", email: `x_${run}@test.com` });
+      const res = await view(token);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({
+        event: { name: `Invite party ${run}`, city: "Makati" },
+        hostFirstName: "booker",
+        status: "pending",
+        address: null,
+      });
+      expect(JSON.stringify(res.body)).not.toContain("Secret St");
+      expect(JSON.stringify(res.body)).not.toContain(`x_${run}`);
+      expect(JSON.stringify(res.body)).not.toContain("totalAmount");
+    });
+
+    it("refuses an unknown or removed guest's link alike", async () => {
+      expect((await view("not-a-real-token")).status).toBe(404);
+      const removed = await invited({ inviteStatus: "cancelled" });
+      expect((await view(removed.token)).status).toBe(404);
+      expect((await respond(removed.token, "accepted")).status).toBe(404);
+    });
+  });
+
+  describe("answering by link", () => {
+    it("accepts without signing in, shows the address, and tells the booker", async () => {
+      const { row, token } = await invited({ email: `friend_${run}@test.com` });
+      const res = await respond(token, "accepted");
+      expect(res.status).toBe(200);
+      expect(res.body.data.address).toBe(`12 Secret St ${run}`);
+      const after = await reload(row.id);
+      expect(after.inviteStatus).toBe("accepted");
+      expect(after.respondedAt).toBeInstanceOf(Date);
+      expect(after.userId).toBeNull();
+      await expectNotes(booker, "BOOKING_INVITATION_ACCEPTED", 1);
+    });
+
+    it("shows which email to sign up with, masked, until an account holds it", async () => {
+      const { token } = await invited({ email: `ana.cruz_${run}@company.com` });
+      const res = await view(token);
+      expect(res.body.data).toMatchObject({
+        hasAccount: false,
+        inviteEmail: "a***@company.com",
+      });
+      expect(JSON.stringify(res.body)).not.toContain("ana.cruz");
+    });
+
+    it("signed in, the link claims the invitation whatever the account's email", async () => {
+      const { row, token } = await invited({
+        email: `work_${run}@company.com`,
+      });
+      const res = await respond(token, "accepted", other);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({
+        hasAccount: true,
+        inviteEmail: null,
+      });
+      expect((await reload(row.id)).userId).toBe(other.id);
+
+      // Held now: nobody else takes it over.
+      await respond(token, "accepted", guest);
+      expect((await reload(row.id)).userId).toBe(other.id);
+    });
+
+    it("claims an invitation answered before the account existed, telling the booker once", async () => {
+      const { row, token } = await invited({ email: `friend_${run}@test.com` });
+      expect((await respond(token, "accepted")).status).toBe(200);
+      await expectNotes(booker, "BOOKING_INVITATION_ACCEPTED", 1);
+
+      expect((await respond(token, "accepted", guest)).status).toBe(200);
+      expect((await reload(row.id)).userId).toBe(guest.id);
+      // Give a second notification the chance to land before counting.
+      await new Promise((r) => setTimeout(r, 300));
+      expect(await notes(booker, "BOOKING_INVITATION_ACCEPTED")).toHaveLength(
+        1,
+      );
+    });
+
+    it("never lets the booker, or someone already on the booking, claim one", async () => {
+      const { row, token } = await invited({ email: `friend_${run}@test.com` });
+      await respond(token, "accepted", booker);
+      expect((await reload(row.id)).userId).toBeNull();
+
+      await makeGuest({ userId: guest.id, firstName: "Already" });
+      await respond(token, "accepted", guest);
+      expect((await reload(row.id)).userId).toBeNull();
+    });
+
+    it("a decline leaves the booking's total alone", async () => {
+      const { token } = await invited({ userId: guest.id });
+      expect((await respond(token, "declined")).status).toBe(200);
+      const booking = await prisma.booking.findUniqueOrThrow({
+        where: { id: bookingId },
+      });
+      expect(Number(booking.totalAmount)).toBe(100);
+      await expectNotes(booker, "BOOKING_INVITATION_DECLINED", 1);
+    });
+
+    it("the link stops working once the event has started", async () => {
+      const { token } = await invited();
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt: new Date(Date.now() - 60_000) },
+      });
+      expect((await view(token)).status).toBe(409);
+      expect((await respond(token, "accepted")).status).toBe(409);
+    });
+
+    it("a booking moved to a later date keeps its links until the new start", async () => {
+      const { token } = await invited();
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt: new Date(startAt.getTime() + 7 * 86_400_000) },
+      });
+      expect((await respond(token, "accepted")).status).toBe(200);
+    });
+  });
+
+  describe("resending", () => {
+    it("replaces the link for the booker only; the old one stops working", async () => {
+      const { row, token } = await invited({ userId: guest.id });
+      const path = `/api/v1/bookings/attendees/${row.id}/invitation/resend`;
+      for (const u of [other, guest]) {
+        const res = await request(app).post(path).set("Authorization", auth(u));
+        expect(res.status).toBe(403);
+      }
+      const res = await request(app)
+        .post(path)
+        .set("Authorization", auth(booker));
+      expect(res.status).toBe(200);
+      expect((await view(token)).status).toBe(404);
+      expect((await reload(row.id)).invitationTokenHash).not.toBe(
+        hashToken(token),
+      );
+    });
+  });
+
+  describe("removing an invited guest", () => {
+    it("keeps them as cancelled, frees their place and kills their ticket and link", async () => {
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { guestCount: 1 },
+      });
+      try {
+        const { row, token } = await invited({ userId: guest.id });
+        const del = await request(app)
+          .delete(`/api/v1/bookings/attendees/${row.id}`)
+          .set("Authorization", auth(booker));
+        expect(del.status).toBe(200);
+        expect(await reload(row.id)).toMatchObject({
+          inviteStatus: "cancelled",
+          ticketCode: null,
+          invitationTokenHash: null,
+        });
+        expect((await view(token)).status).toBe(404);
+
+        const add = await request(app)
+          .post(`/api/v1/bookings/${bookingId}/attendees`)
+          .set("Authorization", auth(booker))
+          .send({ firstName: "New", lastName: "Guest" });
+        expect(add.status).toBe(201);
+
+        const res = await request(app)
+          .get(`/api/v1/bookings/${bookingId}`)
+          .set("Authorization", auth(guest));
+        expect(res.status).toBe(404);
+      } finally {
+        await prisma.booking.update({
+          where: { id: bookingId },
+          data: { guestCount: 3 },
+        });
+      }
+    });
+
+    it("still deletes a guest who was never invited", async () => {
+      const a = await makeGuest();
+      await request(app)
+        .delete(`/api/v1/bookings/attendees/${a.id}`)
+        .set("Authorization", auth(booker));
+      expect(
+        await prisma.bookingAttendee.findUnique({ where: { id: a.id } }),
+      ).toBeNull();
+    });
+  });
+
+  describe("registering with the invited email", () => {
+    it("links the invitation once the email is verified, not before", async () => {
+      const a = await invited({ email: newcomer.email });
+      expect(await InvitationSvc.linkVerifiedEmail(newcomer.id)).toBe(0);
+      expect((await reload(a.row.id)).userId).toBeNull();
+
+      await prisma.user.update({
+        where: { id: newcomer.id },
+        data: { isEmailVerified: true },
+      });
+      expect(await InvitationSvc.linkVerifiedEmail(newcomer.id)).toBe(1);
+      expect((await reload(a.row.id)).userId).toBe(newcomer.id);
+    });
+  });
+});

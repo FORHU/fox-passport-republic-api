@@ -438,11 +438,6 @@ export default class PassportSvc {
     }
     const { country, ...where } = at;
 
-    // Custom venue seal or automatic vintage circular stamp
-    const fallbackSeal = `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(
-      `${at.locationName}-${at.locationCity}`,
-    )}&backgroundColor=b45309,d97706`;
-
     try {
       await PassportRepo.createStamp({
         passportId,
@@ -452,7 +447,9 @@ export default class PassportSvc {
         eventDate: booking.startAt,
         location: [at.locationCity, country].filter(Boolean).join(", "),
         ...where,
-        imageUrl: venue?.stampIconUrl || fallbackSeal,
+        // Every stamp is the one fox stamp, drawn by the apps from its
+        // location name and date (api#579): no picture is stored.
+        imageUrl: null,
         xpEarned: XP_REWARDS.attendEvent,
       });
     } catch (err) {

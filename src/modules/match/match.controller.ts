@@ -59,12 +59,11 @@ export default class MatchController {
       // Only create a Stripe payment intent when the server-computed total is
       // above 0 (#264 T10.3): a Match with no Foxers yet costs nothing (Q6).
       if (eventRequest.totalAmount.gt(0)) {
-        const { clientSecret } = await PaymentSvc.createPaymentIntent({
-          amount: eventRequest.totalAmount.toNumber(),
-          currency: "php",
-          bookingId: booking.id,
-          description: `Match Request: ${style}`,
-        });
+        // Amount and currency are the booking's own, worked out by the server.
+        const { clientSecret } = await PaymentSvc.createPaymentIntent(
+          { bookingId: booking.id, description: `Match Request: ${style}` },
+          { userId: clientId },
+        );
         return res.status(201).json({
           message: "Match request created",
           bookingId: booking.id,

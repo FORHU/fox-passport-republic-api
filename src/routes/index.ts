@@ -19,7 +19,11 @@ import eventTemplateRoutes from "../modules/event-template/event-template.routes
 import eventRequestRoutes from "../modules/event-request/event-request.routes";
 import eventTransactionRoutes from "../modules/event-transaction/event-transaction.routes";
 import matchRoutes from "../modules/match/match.routes";
+import matchRequestRoutes from "../modules/match-request/match-request.routes";
 import bookingRoutes from "../modules/booking/booking.routes";
+import publicEventRoutes from "../modules/public-event/public-event.routes";
+import publicAgreementRoutes from "../modules/public-agreement/public-agreement.routes";
+import invitationRoutes from "../modules/invitation/invitation.routes";
 import notificationRoutes from "../modules/notifications/user-notification.routes";
 import stripeConnectRoutes from "../modules/stripe-connect/stripe-connect.routes";
 import payoutRoutes from "../modules/payout/payout.routes";
@@ -48,6 +52,7 @@ import placeRoutes from "../modules/place/place.routes";
 import reportsRoutes from "../modules/reports/reports.routes";
 import biddingRoutes from "../modules/bidding/bidding.routes";
 import partnershipRoutes from "../modules/partnership/partnership.routes";
+import fundingRequestRoutes from "../modules/funding-request/funding-request.routes";
 import bookingEditRequestRoutes from "../modules/booking-edit-request/booking-edit-request.routes";
 import checkoutRoutes from "../modules/checkout/checkout.routes";
 import platformFeeConfigRoutes from "../modules/platform-fee-config/platform-fee-config.routes";
@@ -60,6 +65,7 @@ import venueAffiliationRoutes from "../modules/venue-affiliation/venue-affiliati
 import packageApplicationRoutes from "../modules/package-application/package-application.routes";
 import appointmentRoutes from "../modules/appointment/appointment.routes";
 import calendarRoutes from "../modules/calendar/calendar.routes";
+import foxerAvailabilityRoutes from "../modules/foxer-availability/foxer-availability.routes";
 import identityVerificationRoutes from "../modules/identity-verification/identity-verification.routes";
 import redisUtil from "../utils/redis.util";
 
@@ -107,7 +113,16 @@ router.use("/v1/event-transactions", eventTransactionRoutes);
 // Feature Routes (Reviews & Favorites)
 router.use("/v1/reviews", reviewRoutes);
 router.use("/v1/favorites", favoriteRoutes);
+// Legacy match flow: creates the Event and charges at once. Replaced by
+// /v1/match-requests (api#525); kept until the apps move (phase 6).
 router.use("/v1/matches", matchRoutes);
+router.use("/v1/match-requests", matchRequestRoutes);
+// Public events (api#566): before /v1/bookings, whose /:id would take "public".
+router.use("/v1/bookings/public", publicEventRoutes);
+// The owner's agreement before an event goes public (api#578).
+router.use("/v1/public-agreements", publicAgreementRoutes);
+// Guest invitations by link (api#569); public, the token is the invitation.
+router.use("/v1/invitations", invitationRoutes);
 router.use("/v1/bookings", bookingRoutes);
 router.use("/v1/cancellation-policies", cancellationPolicyRoutes);
 router.use("/v1/admin/platform-fee-configs", platformFeeConfigRoutes);
@@ -144,8 +159,10 @@ router.use("/v1/venue-affiliations", venueAffiliationRoutes);
 router.use("/v1/package-applications", packageApplicationRoutes);
 router.use("/v1/appointments", appointmentRoutes);
 router.use("/v1/calendar", calendarRoutes);
+router.use("/v1/availability", foxerAvailabilityRoutes);
 router.use("/v1/identity-verification", identityVerificationRoutes);
 router.use("/v1/partnerships", partnershipRoutes);
+router.use("/v1/funding-requests", fundingRequestRoutes);
 router.use("/v1/booking-edit-requests", bookingEditRequestRoutes);
 // Central Payment checkout — mounted at bare /v1, not nested under events/
 // partnerships, so it stays a self-contained module. See checkout.routes.ts.

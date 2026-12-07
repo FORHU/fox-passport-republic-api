@@ -3,8 +3,14 @@ import {
   AppointmentKind,
   AppointmentStatus,
   Prisma,
+  RoleType,
 } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
+import {
+  COORDINATOR_APPROVAL_SELECT,
+  COORDINATOR_SPECIALTY_SELECT,
+  COORDINATOR_USER_SELECT,
+} from "../../utils/partner-role-rules";
 
 // Invited, requested or active: each still holds the one place a person has on
 // a Venue's or Event's team.
@@ -105,10 +111,34 @@ export default class AppointmentRepo {
     limit: number;
   }) {
     const q = filter.q?.trim();
+    // Coordinators are Providers with the event_coordinators specialty
+    // (api#527). Specialties declared on the old Organizer application stay
+    // under `organizer`, so both are searched and shown.
+    const tagRoles = { in: [RoleType.organizer, RoleType.providerFoxer] };
     return prisma.user.findMany({
       where: {
-        roleType: { has: "organizer" },
+        roleType: { has: RoleType.providerFoxer },
         id: { not: filter.excludeUserId },
+        AND: [
+          {
+            foxerSpecializations: { some: COORDINATOR_SPECIALTY_SELECT.where },
+          },
+          // Approved with a clearance (api#608); the uploader and deletion
+          // are checked by `isEventCoordinator` in the service.
+          { roleRequests: { some: COORDINATOR_APPROVAL_SELECT.where } },
+          ...(filter.specialization
+            ? [
+                {
+                  foxerSpecializations: {
+                    some: {
+                      roleType: tagRoles,
+                      category: filter.specialization,
+                    },
+                  },
+                },
+              ]
+            : []),
+        ],
         ...(q && {
           OR: [
             { name: { contains: q, mode: "insensitive" } },
@@ -116,17 +146,12 @@ export default class AppointmentRepo {
             {
               foxerSpecializations: {
                 some: {
-                  roleType: "organizer",
+                  roleType: tagRoles,
                   category: { contains: q, mode: "insensitive" },
                 },
               },
             },
           ],
-        }),
-        ...(filter.specialization && {
-          foxerSpecializations: {
-            some: { roleType: "organizer", category: filter.specialization },
-          },
         }),
       },
       select: {
@@ -134,10 +159,12 @@ export default class AppointmentRepo {
         name: true,
         imgId: true,
         city: true,
+        roleType: true,
         foxerSpecializations: {
-          where: { roleType: "organizer" },
-          select: { category: true },
+          where: { roleType: tagRoles },
+          select: { roleType: true, category: true },
         },
+        roleRequests: COORDINATOR_APPROVAL_SELECT,
       },
       orderBy: { name: "asc" },
       take: filter.limit,
@@ -192,14 +219,14 @@ export default class AppointmentRepo {
   static findUserByEmail(email: string) {
     return prisma.user.findUnique({
       where: { email },
-      select: { id: true, name: true, email: true, roleType: true },
+      select: { name: true, email: true, ...COORDINATOR_USER_SELECT },
     });
   }
 
   static findUserById(id: string) {
     return prisma.user.findUnique({
       where: { id },
-      select: { id: true, name: true, email: true, roleType: true },
+      select: { name: true, email: true, ...COORDINATOR_USER_SELECT },
     });
   }
 

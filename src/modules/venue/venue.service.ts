@@ -815,16 +815,26 @@ export default class VenueSvc {
     requesterId: string;
     date: Date;
   }) {
-    const { venueId, requesterId, date } = params;
+    return this.addBlockedDates({ ...params, dates: [params.date] });
+  }
+
+  /** Blocks every day in `dates` (one day, or a range expanded to days). */
+  static async addBlockedDates(params: {
+    venueId: string;
+    requesterId: string;
+    dates: Date[];
+  }) {
+    const { venueId, requesterId, dates } = params;
     await this.assertCanBlockCalendar(venueId, requesterId);
-    const venue = await VenueRepo.addBlockedDate(venueId, date);
+    const venue = await VenueRepo.addBlockedDates(venueId, dates);
     if (!venue) throw notFound("Venue");
     // A block is allowed even over a booked day (a Mayor refused a day off is
     // worse than an event that needs a swap); the Event Foxer is told instead.
     await import("../event-transaction/event-conflict.service")
-      .then(({ default: ConflictSvc }) =>
-        ConflictSvc.notifyDayBlocked(venueId, date),
-      )
+      .then(async ({ default: ConflictSvc }) => {
+        for (const date of dates)
+          await ConflictSvc.notifyDayBlocked(venueId, date);
+      })
       .catch((err) =>
         console.error(`Conflict alert failed for venue ${venueId}`, err),
       );
@@ -836,9 +846,18 @@ export default class VenueSvc {
     requesterId: string;
     date: Date;
   }) {
-    const { venueId, requesterId, date } = params;
+    return this.removeBlockedDates({ ...params, dates: [params.date] });
+  }
+
+  /** Unblocks every day in `dates`. */
+  static async removeBlockedDates(params: {
+    venueId: string;
+    requesterId: string;
+    dates: Date[];
+  }) {
+    const { venueId, requesterId, dates } = params;
     await this.assertCanBlockCalendar(venueId, requesterId);
-    const venue = await VenueRepo.removeBlockedDate(venueId, date);
+    const venue = await VenueRepo.removeBlockedDates(venueId, dates);
     if (!venue) throw notFound("Venue");
     return venue;
   }

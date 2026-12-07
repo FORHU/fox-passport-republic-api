@@ -9,6 +9,10 @@ import { Prisma } from "@prisma/client";
  * controller is real.
  */
 
+// Applying is allowed unless a test says otherwise (api#527).
+const whyCannotApply = vi.hoisted(() =>
+  vi.fn(async (): Promise<string | null> => null),
+);
 const submitApplication = vi.hoisted(() =>
   vi.fn(async (_userId: string, _roleType: string, data: object) => ({
     id: "app-1",
@@ -16,7 +20,7 @@ const submitApplication = vi.hoisted(() =>
   })),
 );
 vi.mock("../src/modules/role-request/role-request.service", () => ({
-  default: { submitApplication },
+  default: { submitApplication, whyCannotApply },
   retiredRoleError: () => null,
 }));
 const storePrivateDocument = vi.hoisted(() =>
@@ -401,5 +405,20 @@ describe("Years of experience: 0 to 30, or up to 50 with a CV (api#423)", () => 
       experience: "",
     });
     expect(res.statusCode).toBe(201);
+  });
+});
+
+// api#527: someone who can't apply hears it first, before any field is
+// checked or any upload stored.
+describe("Who may apply is checked first", () => {
+  it("refuses before checking fields or storing a document", async () => {
+    whyCannotApply.mockResolvedValueOnce(
+      "Event Coordinator is a Provider specialty. Apply as a Provider Foxer and pick Event coordinators.",
+    );
+    const res = await apply("organizer", {}, { withFile: true });
+    expect(res.statusCode).toBe(400);
+    expect(res.body.message).toMatch(/Provider specialty/);
+    expect(storePrivateDocument).not.toHaveBeenCalled();
+    expect(submitApplication).not.toHaveBeenCalled();
   });
 });

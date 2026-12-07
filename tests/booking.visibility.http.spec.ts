@@ -154,14 +154,19 @@ describe("booking visibility (HTTP)", () => {
       description: null,
       openSpots: 0,
       maxOpenSpots: 5,
+      leftCount: 0,
     });
   });
 
   it("stores, changes and takes back the choice", async () => {
     const res = await put(owner, { ...open, name: `  ${listing.name} ` });
     expect(res.status).toBe(200);
-    expect(res.body.data).toEqual({ ...open, maxOpenSpots: 5 });
-    expect((await get(owner)).body.data).toEqual({ ...open, maxOpenSpots: 5 });
+    expect(res.body.data).toEqual({ ...open, maxOpenSpots: 5, leftCount: 0 });
+    expect((await get(owner)).body.data).toEqual({
+      ...open,
+      maxOpenSpots: 5,
+      leftCount: 0,
+    });
 
     await put(owner, { ...open, openSpots: 1 });
     expect((await stored())?.openSpots).toBe(1);
@@ -324,10 +329,12 @@ describe("booking visibility (HTTP)", () => {
     }
   });
 
-  it("the database refuses an event with no open spots", async () => {
+  // 0 is allowed since api#566: a full event (every spot joined) stays
+  // public. The citizen still has to open at least one (Joi, above).
+  it("the database refuses fewer than zero open spots", async () => {
     await expect(
       prisma.bookingPublicListing.create({
-        data: { bookingId, name: "n", description: "d", openSpots: 0 },
+        data: { bookingId, name: "n", description: "d", openSpots: -1 },
       }),
     ).rejects.toThrow("openSpots_check");
   });
