@@ -137,15 +137,22 @@ export default class EventTemplateCtrl {
     try {
       const { ownerId, isPublic, category, city, targetCity, page, limit } =
         req.query;
-      const { templates, total } = await EventTemplateSvc.getTemplates({
-        ownerId: ownerId as string,
-        isPublic:
-          isPublic === "true" ? true : isPublic === "false" ? false : undefined,
-        category: category as string | undefined,
-        city: (city ?? targetCity) as string | undefined,
-        page: page ? Number(page) : undefined,
-        limit: limit ? Math.min(Number(limit), 50) : undefined,
-      });
+      const { templates, total } = await EventTemplateSvc.getTemplatesForViewer(
+        {
+          ownerId: ownerId as string,
+          isPublic:
+            isPublic === "true"
+              ? true
+              : isPublic === "false"
+                ? false
+                : undefined,
+          category: category as string | undefined,
+          city: (city ?? targetCity) as string | undefined,
+          page: page ? Number(page) : undefined,
+          limit: limit ? Math.min(Number(limit), 50) : undefined,
+        },
+        req.user!,
+      );
       return res.status(200).json({ templates, total });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
@@ -207,7 +214,10 @@ export default class EventTemplateCtrl {
 
   static async getTemplateById(req: Request, res: Response) {
     try {
-      const template = await EventTemplateSvc.getTemplateById(req.params.id);
+      const template = await EventTemplateSvc.getTemplateForViewer(
+        req.params.id,
+        req.user!,
+      );
       return res.status(200).json({ template });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
