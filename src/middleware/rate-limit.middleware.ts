@@ -233,3 +233,20 @@ export const otpVerifyRateLimit = [
     failuresOnly: true,
   }),
 ];
+
+/**
+ * Answers to a guest invitation (api#570). The link is the identity, so the
+ * budget is per link, not per IP: whoever holds a forwarded link shares it.
+ * Ten answers an hour is far more than anyone changing their mind needs, and
+ * stops a link from being flipped to pester the host with an email and a
+ * notice each time. Successful answers count: the success is the abuse.
+ */
+export const invitationAnswerRateLimit = rateLimit({
+  windowMs: ONE_HOUR,
+  limit: 10,
+  store: createRateLimitStore("invitation-answer:token"),
+  keyGenerator: (req) => String(req.params.token ?? ""),
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  handler: reject("You've changed this answer too many times."),
+});

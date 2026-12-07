@@ -123,6 +123,9 @@ function whereOf(booking: Located) {
 
 const inviteKey = (attendeeId: string) => `guest_invitation:${attendeeId}:`;
 
+/** How long the booker's email waits for the guest to settle on an answer. */
+const ANSWER_EMAIL_SETTLE_MS = 2 * 60_000;
+
 export default class InvitationSvc {
   /**
    * Invites every guest on a booking not invited yet. Only once the citizen
@@ -349,6 +352,15 @@ export default class InvitationSvc {
         tx,
       );
       if (ok) {
+        // A newer answer replaces one still waiting to be sent, so the
+        // booker gets one email with the last answer.
+        if (bookerHears) {
+          await EmailOutboxSvc.cancelPending(
+            `invitation_answer:${guest.id}:`,
+            "replaced by a newer answer",
+            tx,
+          );
+        }
         const emails = [
           ...(bookerHears ? this.bookerEmail(guest, status, now) : []),
           ...(changed ? this.guestEmail(guest, status, linkUserId) : []),
@@ -375,19 +387,28 @@ export default class InvitationSvc {
     const { booking } = guest;
     // A decline changes nothing on the booking: no refund, same total.
     const name = guest.firstName || "A guest";
-    NotificationService.create({
-      userId: booking.userId,
-      type:
-        status === "accepted"
-          ? "BOOKING_INVITATION_ACCEPTED"
-          : "BOOKING_INVITATION_DECLINED",
-      title:
-        status === "accepted" ? `${name} is coming` : `${name} can't make it`,
-      message: `${name} ${status === "accepted" ? "accepted" : "declined"} your invitation to ${booking.event?.name ?? "your event"} on ${day(booking.startAt)}.`,
-      metadata: { bookingId: booking.id, attendeeId: guest.id },
-    }).catch((e) =>
-      console.error(`Booker ${booking.userId} was not told of an answer`, e),
-    );
+    InvitationRepo.withdrawUnreadAnswerNotices(booking.userId, guest.id)
+      .catch((e) =>
+        console.error(`Earlier notices for ${guest.id} not withdrawn`, e),
+      )
+      .then(() =>
+        NotificationService.create({
+          userId: booking.userId,
+          type:
+            status === "accepted"
+              ? "BOOKING_INVITATION_ACCEPTED"
+              : "BOOKING_INVITATION_DECLINED",
+          title:
+            status === "accepted"
+              ? `${name} is coming`
+              : `${name} can't make it`,
+          message: `${name} ${status === "accepted" ? "accepted" : "declined"} your invitation to ${booking.event?.name ?? "your event"} on ${day(booking.startAt)}.`,
+          metadata: { bookingId: booking.id, attendeeId: guest.id },
+        }),
+      )
+      .catch((e) =>
+        console.error(`Booker ${booking.userId} was not told of an answer`, e),
+      );
   }
 
   /**
@@ -418,6 +439,9 @@ export default class InvitationSvc {
         kind: "invitation_answer",
         to: booking.user.email,
         dedupeKey: `invitation_answer:${guest.id}:${status}:${now.toISOString()}`,
+        // Waits a moment, so a guest who changes their mind straight away
+        // replaces it instead of sending a second email.
+        sendAfter: new Date(now.getTime() + ANSWER_EMAIL_SETTLE_MS),
         data: {
           bookerFirstName: firstName(booking.user.name),
           guestFirstName: guest.firstName || "A guest",

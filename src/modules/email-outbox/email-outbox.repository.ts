@@ -14,6 +14,8 @@ export type NewOutboxRow = {
   to: string;
   payload: Prisma.InputJsonValue;
   dedupeKey: string;
+  /** Not before this time; default is now. */
+  nextAttemptAt?: Date;
 };
 
 export default class EmailOutboxRepo {

@@ -153,6 +153,24 @@ export default class InvitationRepo {
     });
   }
 
+  /**
+   * The booker's unread notices of this guest's earlier answers: a new answer
+   * replaces them, so the booker sees one notice per guest, with the last
+   * answer, however often the guest changed their mind.
+   */
+  static async withdrawUnreadAnswerNotices(userId: string, attendeeId: string) {
+    await prisma.notification.deleteMany({
+      where: {
+        userId,
+        type: {
+          in: ["BOOKING_INVITATION_ACCEPTED", "BOOKING_INVITATION_DECLINED"],
+        },
+        isRead: false,
+        metadata: { path: ["attendeeId"], equals: attendeeId },
+      },
+    });
+  }
+
   /** A new link for a guest already invited; the old one stops working. */
   static async replaceToken(
     attendeeId: string,

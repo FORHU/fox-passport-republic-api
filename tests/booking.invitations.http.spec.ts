@@ -317,6 +317,47 @@ describe("guest invitations (HTTP)", () => {
       expect((await reload(row.id)).userId).toBeNull();
     });
 
+    it("a guest who changes their mind leaves the booker one email and one notice, with the last answer", async () => {
+      const { row, token } = await invited({ userId: guest.id });
+      for (const status of ["declined", "accepted", "declined", "accepted"]) {
+        expect((await respond(token, status)).status).toBe(200);
+      }
+      // One notice, the last answer; the earlier unread ones were replaced.
+      await vi.waitFor(async () => {
+        expect(await notes(booker, "BOOKING_INVITATION_ACCEPTED")).toHaveLength(
+          1,
+        );
+        expect(await notes(booker, "BOOKING_INVITATION_DECLINED")).toHaveLength(
+          0,
+        );
+      });
+      // One email still waiting, saying yes, and not sent for a couple of minutes.
+      const waiting = await prisma.emailOutbox.findMany({
+        where: {
+          dedupeKey: { startsWith: `invitation_answer:${row.id}:` },
+          status: "pending",
+        },
+      });
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0].payload).toMatchObject({ accepted: true });
+      expect(waiting[0].nextAttemptAt.getTime()).toBeGreaterThan(
+        Date.now() + 60_000,
+      );
+    });
+
+    it("stops one link from being answered over and over", async () => {
+      const { token } = await invited({ userId: guest.id });
+      const statuses = Array.from({ length: 10 }, (_, i) =>
+        i % 2 ? "accepted" : "declined",
+      );
+      for (const status of statuses) {
+        expect((await respond(token, status)).status).toBe(200);
+      }
+      const res = await respond(token, "accepted");
+      expect(res.status).toBe(429);
+      expect(res.body.message).toMatch(/too many times/i);
+    });
+
     it("a decline leaves the booking's total alone", async () => {
       const { token } = await invited({ userId: guest.id });
       expect((await respond(token, "declined")).status).toBe(200);

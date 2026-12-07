@@ -28,7 +28,12 @@ import EmailOutboxRepo, { OutboxRow } from "./email-outbox.repository";
 type Data<T> = Omit<T, "to">;
 
 /** An email to write to the outbox, by kind, with what its template needs. */
-export type OutboxEmail = { to: string; dedupeKey: string } & (
+export type OutboxEmail = {
+  to: string;
+  dedupeKey: string;
+  /** Not sent before this time; default is now. */
+  sendAfter?: Date;
+} & (
   | { kind: "guest_invitation"; data: Data<GuestInvitationParams> }
   | { kind: "invitation_answer"; data: Data<InvitationAnswerParams> }
   | { kind: "guest_going"; data: Data<GuestGoingParams> }
@@ -121,6 +126,7 @@ export default class EmailOutboxSvc {
           kind: e.kind,
           to: e.to,
           dedupeKey: e.dedupeKey,
+          ...(e.sendAfter ? { nextAttemptAt: e.sendAfter } : {}),
           payload: (seal ? seal(data) : data) as Prisma.InputJsonValue,
         };
       }),

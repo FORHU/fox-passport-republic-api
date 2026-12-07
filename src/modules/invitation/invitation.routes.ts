@@ -1,6 +1,7 @@
 import express from "express";
 import InvitationCtrl from "./invitation.controller";
 import { optionalAuth } from "../../middleware/auth.middleware";
+import { invitationAnswerRateLimit } from "../../middleware/rate-limit.middleware";
 
 const router = express.Router();
 
@@ -8,6 +9,11 @@ const router = express.Router();
 // the invitation, and a guest may not have an account yet. Answering signed
 // in claims the invitation for that account if none holds it yet.
 router.get("/:token", optionalAuth, InvitationCtrl.view);
-router.patch("/:token/respond", optionalAuth, InvitationCtrl.respond);
+router.patch(
+  "/:token/respond",
+  invitationAnswerRateLimit,
+  optionalAuth,
+  InvitationCtrl.respond,
+);
 
 export default router;
