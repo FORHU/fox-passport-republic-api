@@ -284,14 +284,35 @@ export default class InvitationSvc {
 
   /**
    * Links the email-only invitations to a Citizen once that email is
-   * verified as theirs. Never fails the caller: verifying an email must not
-   * break over an invitation.
+   * verified as theirs. A guest who had already said yes has now finished
+   * signing up, so the booker is told they're coming. Never fails the
+   * caller: verifying an email must not break over an invitation.
    */
   static async linkVerifiedEmail(userId: string) {
     try {
       const user = await InvitationRepo.findUserEmail(userId);
       if (!user?.isEmailVerified || !user.email) return 0;
-      return await InvitationRepo.linkByEmail(userId, user.email, new Date());
+      const now = new Date();
+      const { count, coming } = await InvitationRepo.transaction(async (tx) => {
+        const linked = await InvitationRepo.linkByEmail(
+          userId,
+          user.email,
+          now,
+          tx,
+        );
+        const coming = await InvitationRepo.findAccepted(
+          linked.map((g) => g.id),
+          tx,
+        );
+        const emails = coming.flatMap((g) =>
+          this.bookerEmail(g, "accepted", now),
+        );
+        if (emails.length) await EmailOutboxSvc.enqueue(emails, tx);
+        return { count: linked.length, coming };
+      });
+      if (count > 0) await InvitationRepo.invalidate();
+      for (const guest of coming) this.tellBooker(guest, "accepted");
+      return count;
     } catch (e) {
       console.error(`Invitations for ${userId} were not linked`, e);
       return 0;
@@ -311,6 +332,14 @@ export default class InvitationSvc {
     const now = new Date();
     // The same answer again (claiming with the app) tells nobody anything.
     const changed = !(guest.respondedAt && guest.inviteStatus === status);
+    // The booker hears of a yes only from a guest with an account (decided
+    // 2026-12-04): right away if they have one, else once they've signed up.
+    // A no is told right away.
+    const hasAccount = !!(guest.userId || linkUserId);
+    const claimedYes =
+      !changed && status === "accepted" && !!linkUserId && !guest.userId;
+    const bookerHears =
+      claimedYes || (changed && (status === "declined" || hasAccount));
     const answered = await InvitationRepo.transaction(async (tx) => {
       const ok = await InvitationRepo.answer(
         guest.id,
@@ -319,11 +348,12 @@ export default class InvitationSvc {
         linkUserId,
         tx,
       );
-      if (ok && changed) {
-        await EmailOutboxSvc.enqueue(
-          this.answerEmails(guest, status, now, linkUserId),
-          tx,
-        );
+      if (ok) {
+        const emails = [
+          ...(bookerHears ? this.bookerEmail(guest, status, now) : []),
+          ...(changed ? this.guestEmail(guest, status, linkUserId) : []),
+        ];
+        if (emails.length) await EmailOutboxSvc.enqueue(emails, tx);
       }
       return ok;
     });
@@ -337,8 +367,12 @@ export default class InvitationSvc {
         console.error(`Invitation notice for ${guest.id} not marked read`, e),
       );
     }
-    if (!changed) return;
+    if (bookerHears) this.tellBooker(guest, status);
+  }
 
+  /** The in-app notice of an answer. Never fails the caller. */
+  private static tellBooker(guest: InvitationRow, status: Answer) {
+    const { booking } = guest;
     // A decline changes nothing on the booking: no refund, same total.
     const name = guest.firstName || "A guest";
     NotificationService.create({
@@ -371,35 +405,43 @@ export default class InvitationSvc {
     return guest;
   }
 
-  /**
-   * The emails an answer sends (api#570): the citizen who booked hears of it,
-   * and a guest who accepted and has an email gets "You're going" with the
-   * address and how to get their pass, once.
-   */
-  private static answerEmails(
+  /** The booker's email about an answer (api#570). */
+  private static bookerEmail(
     guest: InvitationRow,
     status: Answer,
     now: Date,
-    linkUserId?: string,
   ): OutboxEmail[] {
     const { booking } = guest;
-    const eventName = booking.event?.name ?? "your event";
-    const startDate = booking.startAt.toISOString();
-    const emails: OutboxEmail[] = [];
-    if (booking.user?.email) {
-      emails.push({
+    if (!booking.user?.email) return [];
+    return [
+      {
         kind: "invitation_answer",
         to: booking.user.email,
         dedupeKey: `invitation_answer:${guest.id}:${status}:${now.toISOString()}`,
         data: {
           bookerFirstName: firstName(booking.user.name),
           guestFirstName: guest.firstName || "A guest",
-          eventName,
-          startDate,
+          eventName: booking.event?.name ?? "your event",
+          startDate: booking.startAt.toISOString(),
           accepted: status === "accepted",
         },
-      });
-    }
+      },
+    ];
+  }
+
+  /**
+   * A guest who accepted and has an email gets "You're going" with the
+   * address and how to get their pass, once.
+   */
+  private static guestEmail(
+    guest: InvitationRow,
+    status: Answer,
+    linkUserId?: string,
+  ): OutboxEmail[] {
+    const { booking } = guest;
+    const eventName = booking.event?.name ?? "your event";
+    const startDate = booking.startAt.toISOString();
+    const emails: OutboxEmail[] = [];
     // The address on the list, else the guest's account's.
     const guestEmail = guest.email ?? guest.user?.email ?? null;
     if (status === "accepted" && guestEmail) {

@@ -443,7 +443,7 @@ export function renderGuestGoingEmail(p: GuestGoingParams): EmailPayload {
       : "Open the FoxPassport app: your pass is there, ready to be scanned at the door.";
   const inner = `
     ${heading("You're going")}
-    ${para(`Hi ${esc(p.guestFirstName)}, ${esc(host)} knows you're coming. See you there.`, "0")}
+    ${para(p.hasAccount ? `Hi ${esc(p.guestFirstName)}, ${esc(host)} knows you're coming. See you there.` : `Hi ${esc(p.guestFirstName)}, sign up and we'll tell ${esc(host)} you're coming.`, "0")}
     ${ticket(
       "Going · FoxPassport",
       p.eventName,
@@ -461,7 +461,9 @@ export function renderGuestGoingEmail(p: GuestGoingParams): EmailPayload {
   const text = [
     `You're going to ${p.eventName}`,
     "",
-    `Hi ${p.guestFirstName}, ${host} knows you're coming.`,
+    p.hasAccount
+      ? `Hi ${p.guestFirstName}, ${host} knows you're coming.`
+      : `Hi ${p.guestFirstName}, sign up and we'll tell ${host} you're coming.`,
     "",
     `Date:    ${day}`,
     `Time:    ${time}`,

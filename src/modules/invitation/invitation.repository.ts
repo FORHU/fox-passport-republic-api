@@ -226,8 +226,13 @@ export default class InvitationRepo {
    * email: still on the list, before the event, never on the account's own
    * booking or one it is already a guest of.
    */
-  static async linkByEmail(userId: string, email: string, now: Date) {
-    const { count } = await prisma.bookingAttendee.updateMany({
+  static async linkByEmail(
+    userId: string,
+    email: string,
+    now: Date,
+    tx: AppTransactionClient = prisma,
+  ) {
+    return tx.bookingAttendee.updateManyAndReturn({
       where: {
         ...ON_LIST,
         userId: null,
@@ -239,9 +244,21 @@ export default class InvitationRepo {
         },
       },
       data: { userId },
+      select: { id: true },
     });
-    if (count > 0) await bookingCache.invalidateAll();
-    return count;
+  }
+
+  /** Of these guests, those who said yes to an event that is still on. */
+  static async findAccepted(ids: string[], tx: AppTransactionClient = prisma) {
+    if (!ids.length) return [];
+    return tx.bookingAttendee.findMany({
+      where: {
+        id: { in: ids },
+        inviteStatus: "accepted",
+        booking: { status: { not: "cancelled" } },
+      },
+      select: INVITATION_SELECT,
+    });
   }
 
   static async findUserEmail(userId: string) {

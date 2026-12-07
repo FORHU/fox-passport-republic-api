@@ -285,7 +285,7 @@ describe("email outbox", () => {
       expect(await sendAll()).toHaveLength(1);
     });
 
-    it("accepting emails the booker and the guest (with the address), once", async () => {
+    it("accepting without an account emails the guest (with the address) once, and not yet the booker", async () => {
       await prisma.bookingAttendee.create({
         data: { bookingId, firstName: "Ana", lastName: "G", email: guestEmail },
       });
@@ -302,9 +302,7 @@ describe("email outbox", () => {
       expect((await answer()).status).toBe(200);
 
       const sent = await sendAll();
-      expect(sent).toHaveLength(2);
-      const toBooker = sent.find((e) => e.to === booker.email)!;
-      expect(toBooker.subject).toContain("Ana is coming");
+      expect(sent).toHaveLength(1);
       const toGuest = sent.find((e) => e.to === guestEmail)!;
       expect(toGuest.subject).toContain("You're going");
       expect(toGuest.html).toContain(`12 Secret St ${run}`);
