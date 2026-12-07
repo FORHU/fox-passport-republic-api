@@ -297,6 +297,11 @@ const ALLOW_LIST = new Set([
   "match-request.routes.ts POST /:id/foxer-response",
   "match-request.routes.ts POST /:id/cancel",
   "match-request.routes.ts POST /:id/pay",
+  // Quotations (api#526): MatchRequestSvc answers 404 to anyone who isn't the
+  // request's Foxer (send) or its Citizen (accept, decline).
+  "match-request.routes.ts POST /:id/quote",
+  "match-request.routes.ts POST /:id/quote/accept",
+  "match-request.routes.ts POST /:id/quote/decline",
   // Rewards & Wallet (Phase 2): self-service wallet overview, catalog browsing,
   // and coin redemption scoped to caller's own balance and passport
   "reward.routes.ts GET /me",

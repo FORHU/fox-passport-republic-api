@@ -10,7 +10,17 @@ export const LISTED_STATUSES: BookingStatus[] = [
   BookingStatus.active,
 ];
 
-const VENUE = { select: { name: true, city: true, address: true } } as const;
+/** The first photo people can see: public and not deleted (api#601). */
+const FIRST_PHOTO = {
+  where: { isPrivate: false, deletedAt: null },
+  orderBy: { createdAt: "asc" },
+  take: 1,
+  select: { url: true },
+} as const;
+
+const VENUE = {
+  select: { name: true, city: true, address: true, images: FIRST_PHOTO },
+} as const;
 
 /** What a public event shows, and what the join rules read. */
 const LISTING_SELECT = {
@@ -35,6 +45,8 @@ const LISTING_SELECT = {
       name: true,
       eventStatus: true,
       place: { select: { name: true, city: true, addressLine: true } },
+      // The package's photo comes first (api#601).
+      template: { select: { images: FIRST_PHOTO } },
       // The event's own venue, when the booking carries no venue line.
       venueTransactions: {
         where: { status: "approved", included: true },
@@ -69,6 +81,15 @@ const listedWhere = (now: Date): Prisma.BookingWhereInput => ({
 
 export type JoinedPlace = { id: string; askedToStayAt: Date | null };
 
+/** Search and filters on the free events list (api#601). */
+export type ListFilters = {
+  q?: string;
+  city?: string;
+  from?: Date;
+  /** Exclusive: events starting before this. */
+  to?: Date;
+};
+
 export type JoinCheckRow = PublicEventRow & {
   attendees: { userId: string | null; email: string | null }[];
 };
@@ -80,11 +101,60 @@ export default class PublicEventRepo {
     skip: number,
     take: number,
     hiddenHostIds: string[] = [],
+    filters: ListFilters = {},
   ) {
+    const { q, city, from, to } = filters;
+    const insensitive = (value: string) => ({
+      equals: value,
+      mode: "insensitive" as const,
+    });
     const where: Prisma.BookingWhereInput = {
       ...listedWhere(now),
-      publicListing: { openSpots: { gt: 0 }, agreedAt: { not: null } },
+      publicListing: {
+        openSpots: { gt: 0 },
+        agreedAt: { not: null },
+        ...(q
+          ? {
+              OR: [
+                { name: { contains: q, mode: "insensitive" } },
+                { description: { contains: q, mode: "insensitive" } },
+              ],
+            }
+          : {}),
+      },
       ...(hiddenHostIds.length ? { userId: { notIn: hiddenHostIds } } : {}),
+      // Where it is: the event's Place, else a venue line (api#601).
+      ...(city
+        ? {
+            OR: [
+              { event: { place: { city: insensitive(city) } } },
+              {
+                venueTransactions: {
+                  some: { included: true, venue: { city: insensitive(city) } },
+                },
+              },
+              {
+                event: {
+                  venueTransactions: {
+                    some: {
+                      status: "approved",
+                      included: true,
+                      venue: { city: insensitive(city) },
+                    },
+                  },
+                },
+              },
+            ],
+          }
+        : {}),
+      ...(from || to
+        ? {
+            AND: [
+              ...(from ? [{ startAt: { gte: from } }] : []),
+              ...(to ? [{ startAt: { lt: to } }] : []),
+            ],
+          }
+        : {}),
     };
     const [rows, total] = await prisma.$transaction([
       prisma.booking.findMany({
@@ -221,6 +291,14 @@ export default class PublicEventRepo {
       const place = await this.joinedPlace(tx, bookingId, userId);
       check(booking, place);
       await tx.bookingAttendee.delete({ where: { id: place!.id } });
+      // Kept for the host's "Left" count (api#601).
+      await tx.publicEventDeparture.create({
+        data: {
+          bookingId,
+          userId,
+          afterTurnedPrivate: place!.askedToStayAt !== null,
+        },
+      });
       if (booking.publicListing) {
         await tx.bookingPublicListing.update({
           where: { bookingId },
@@ -256,5 +334,10 @@ export default class PublicEventRepo {
     });
     if (!booking) throw notFound("Event");
     return booking;
+  }
+
+  /** How many left a public event on their own (api#601). */
+  static leftCount(bookingId: string) {
+    return prisma.publicEventDeparture.count({ where: { bookingId } });
   }
 }

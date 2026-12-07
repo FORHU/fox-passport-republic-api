@@ -1,5 +1,11 @@
 import type { MatchRequestKind, MatchRequestState } from "@prisma/client";
-import { badRequest, conflict, notFound } from "../../utils/errors";
+import { badRequest, conflict, forbidden, notFound } from "../../utils/errors";
+import {
+  ONLY_CITIZENS_SEND,
+  ONLY_EVENT_FOXERS_RECEIVE,
+  mayReceiveMatchRequest,
+  maySendMatchRequest,
+} from "../../utils/match-request-roles";
 import { prisma } from "../../utils/prisma";
 import { bookingCache, eventTemplateCache } from "../../utils/cache-namespaces";
 import MatchRequestRepo from "./match-request.repository";
@@ -9,6 +15,16 @@ import BookingRepo from "../booking/booking.repository";
 import PaymentSvc from "../payment/payment.service";
 import NotificationSvc from "../notifications/user-notification.service";
 import { hasLivePlace, venueRequired } from "../event-template/package-venue";
+import MatchQuoteRepo, { type QuoteLineData } from "./match-quote.repository";
+import PricingSvc from "../pricing/pricing.service";
+import {
+  breakdownTotals,
+  lineSnapshot,
+  type EventBreakdownInputLine,
+} from "../pricing/event-breakdown";
+import { venueItemsTotal } from "../pricing/venue-price";
+import AvailabilitySvc from "../availability/availability.service";
+import { currencyForCountry } from "../../utils/currency";
 
 /**
  * Match requests (api#525, epic api#517; decisions B11 and B12).
@@ -32,6 +48,22 @@ export const MAYOR_WINDOW_MS = 72 * 60 * 60 * 1000;
 export const MAYOR_REMIND_BEFORE_MS = 24 * 60 * 60 * 1000;
 /** A request without an end is booked for four hours, as before. */
 const DEFAULT_LENGTH_MS = 4 * 60 * 60 * 1000;
+
+/**
+ * A quotation waits 72 hours for the Citizen, the same window as the Mayor's
+ * step (api#526, v1: no configurable expiry).
+ */
+export const QUOTE_WINDOW_MS = MAYOR_WINDOW_MS;
+
+/** One line of a quotation, as the Foxer sends it. */
+export interface QuoteLineInput {
+  kind: "service" | "asset";
+  listingId: string;
+  /** Units; gear can be several, a service is always 1. */
+  quantity?: number;
+  /** The Foxer's price for one unit. */
+  price: number;
+}
 
 export const MATCH_REQUEST_STATE_CHANGED = "MATCH_REQUEST_STATE_CHANGED";
 /** Final states: nothing moves a request out of these. */
@@ -157,8 +189,15 @@ export default class MatchRequestSvc {
   static async submit(clientId: string, input: SubmitInput, now = new Date()) {
     if (input.foxerId === clientId)
       throw badRequest("You can't send a match request to yourself.");
+    // Only a Citizen sends; only an Event Foxer receives (api#608). Both
+    // read from the stored accounts, never from the request.
+    const sender = await MatchRequestRepo.findSender(clientId);
+    if (!sender || !maySendMatchRequest(sender))
+      throw forbidden(ONLY_CITIZENS_SEND);
     const foxer = await MatchRequestRepo.findFoxer(input.foxerId);
     if (!foxer) throw notFound("Foxer");
+    if (!mayReceiveMatchRequest(foxer))
+      throw forbidden(ONLY_EVENT_FOXERS_RECEIVE);
 
     const endAt =
       input.endAt ?? new Date(input.startAt.getTime() + DEFAULT_LENGTH_MS);
@@ -215,12 +254,19 @@ export default class MatchRequestSvc {
     return request;
   }
 
-  /** A request, to its Citizen, Foxer or Mayor only; with its history. */
+  /**
+   * A request, to its Citizen, Foxer or Mayor only; with its history and its
+   * quotations, newest first (api#526). The Mayor isn't shown prices: the
+   * venue's part was agreed before any quotation.
+   */
   static async get(id: string, userId: string) {
     const r = await MatchRequestRepo.findWithHistory(id);
     if (!r || ![r.clientId, r.foxerId, r.mayorId].includes(userId))
       throw notFound("Match request");
-    return present(r);
+    const quotes = [r.clientId, r.foxerId].includes(userId)
+      ? await MatchQuoteRepo.listFor(r.id)
+      : [];
+    return { ...present(r), quotes };
   }
 
   static async listMine(clientId: string) {
@@ -373,6 +419,275 @@ export default class MatchRequestSvc {
   }
 
   /**
+   * The Foxer prices a `venue` or `own_idea` request (api#526, v1): only
+   * their own services and gear, each at their price, plus the request's
+   * venue at the venue's own listed price for the dates and guests (it agreed
+   * through the Mayor step; its price isn't the Foxer's to set). Fees are
+   * FoxPassport's per-category fee and the processing fee, worked out by the
+   * same pricing as packages, with no commission: the Foxer prices their own
+   * lines directly. Everything is snapshotted now and never recomputed, so
+   * what the Citizen accepts is what they pay. Waits 72 hours.
+   */
+  static async sendQuote(
+    id: string,
+    foxerId: string,
+    input: { lines: QuoteLineInput[]; note?: string },
+    now = new Date(),
+  ) {
+    const r = await this.load(id, foxerId, "foxer");
+    if (r.state !== "awaiting_quote")
+      throw conflict(
+        "This request isn't waiting for a quotation.",
+        "REQUEST_CHANGED",
+      );
+
+    const seen = new Set<string>();
+    for (const l of input.lines) {
+      const key = `${l.kind}:${l.listingId}`;
+      if (seen.has(key))
+        throw badRequest("Each listing can be on a quotation once.");
+      seen.add(key);
+      if (!(l.price >= 0)) throw badRequest("A price can't be negative.");
+      if (l.kind === "service" && (l.quantity ?? 1) !== 1)
+        throw badRequest("A service is quoted once; set its price instead.");
+    }
+    if (input.lines.length === 0 && !r.venueId)
+      throw badRequest("Add at least one of your services or gear.");
+
+    // v1: only the Foxer's own, bookable listings.
+    const own = await MatchQuoteRepo.findOwnListings(
+      foxerId,
+      input.lines.filter((l) => l.kind === "service").map((l) => l.listingId),
+      input.lines.filter((l) => l.kind === "asset").map((l) => l.listingId),
+    );
+    const listing = (l: QuoteLineInput) =>
+      (l.kind === "service" ? own.services : own.assets).find(
+        (x) => x.id === l.listingId,
+      );
+    for (const l of input.lines) {
+      const found = listing(l);
+      if (!found)
+        throw badRequest(
+          "A quotation can only include your own services and gear.",
+        );
+      if (found.status !== "available")
+        throw badRequest(`${found.name} can't be booked right now.`);
+    }
+
+    // Priced in the currency of where it happens, as payment requires
+    // (`createPaymentIntent`, CURRENCY_MISMATCH): refused here rather than
+    // after the Citizen accepts.
+    const venue = r.venueId
+      ? await MatchQuoteRepo.findVenueForQuote(r.venueId)
+      : null;
+    const country =
+      (r.placeId ? await MatchQuoteRepo.findPlaceCountry(r.placeId) : null) ??
+      venue?.country ??
+      null;
+    const currency = currencyForCountry(country);
+    for (const l of input.lines) {
+      const found = listing(l)!;
+      if (found.currency.toUpperCase() !== currency)
+        throw conflict(
+          `${found.name} is priced in ${found.currency.toUpperCase()}; this experience is paid in ${currency}.`,
+          "CURRENCY_MISMATCH",
+        );
+    }
+
+    const priced: (EventBreakdownInputLine & { providerId: string })[] =
+      input.lines.map((l) => ({
+        kind: l.kind,
+        listingId: l.listingId,
+        foxerId,
+        providerId: foxerId,
+        category: listing(l)!.category,
+        unitPrice: l.price,
+        quantity: l.kind === "asset" ? (l.quantity ?? 1) : 1,
+      }));
+    if (r.venueId) {
+      if (!venue || venue.status !== "available")
+        throw conflict(
+          "This request's venue can't be booked right now.",
+          "VENUE_UNAVAILABLE",
+        );
+      const { itemsTotal } = venueItemsTotal(
+        venue,
+        r.startAt,
+        r.endAt,
+        r.guestCount,
+      );
+      priced.push({
+        kind: "venue",
+        listingId: venue.id,
+        foxerId: venue.mayorId,
+        providerId: venue.mayorId,
+        category: venue.category,
+        unitPrice: itemsTotal,
+        quantity: 1,
+      });
+    }
+
+    const breakdown = await PricingSvc.calculateEventBreakdownForLines(
+      priced,
+      0,
+    );
+    const totals = breakdownTotals(breakdown);
+    const lines: QuoteLineData[] = breakdown.lines.map((line, i) => {
+      const p = priced[i];
+      const snap = lineSnapshot(line);
+      return {
+        kind: p.kind as "service" | "asset" | "venue",
+        serviceId: p.kind === "service" ? p.listingId : null,
+        assetId: p.kind === "asset" ? p.listingId : null,
+        venueId: p.kind === "venue" ? p.listingId : null,
+        providerId: p.providerId,
+        quantity: line.quantity,
+        agreedPrice: snap.agreedPrice,
+        category: snap.category,
+        commissionPct: snap.commissionPct,
+        commissionAmount: snap.commissionAmount,
+        platformFeePct: snap.platformFeePct,
+        platformFeeAmount: snap.platformFeeAmount,
+        processingFeeAmount: snap.processingFeeAmount,
+      };
+    });
+
+    const quote = await MatchQuoteRepo.createSent(
+      {
+        matchRequestId: r.id,
+        foxerId,
+        expiresAt: new Date(now.getTime() + QUOTE_WINDOW_MS),
+        note: input.note?.trim() || null,
+        itemsTotal: totals.itemsTotal,
+        platformFeeAmount: totals.platformFeeAmount,
+        processingFeeAmount: totals.processingFeeAmount,
+        totalAmount: totals.totalAmount,
+      },
+      lines,
+      foxerId,
+    );
+    if (!quote)
+      throw conflict("This request has already moved on.", "REQUEST_CHANGED");
+    await notify(
+      r.clientId,
+      "You have a quotation",
+      `${r.foxer.name} sent you a quotation. Review it within 72 hours to accept or decline.`,
+      r.id,
+    );
+    return quote;
+  }
+
+  /** The Citizen accepts the quotation: the request can be paid. */
+  static async acceptQuote(id: string, clientId: string, now = new Date()) {
+    const { r, quote } = await this.openQuote(id, clientId, now);
+    if (
+      !(await MatchQuoteRepo.answer(
+        quote.id,
+        "accepted",
+        { id: r.id, to: "accepted" },
+        { actorId: clientId, note: "quotation accepted" },
+        { at: now },
+      ))
+    )
+      throw conflict("This quotation has already moved on.", "REQUEST_CHANGED");
+    await notify(
+      r.foxerId,
+      "Quotation accepted",
+      `${r.client.name} accepted your quotation and can now pay.`,
+      r.id,
+    );
+    return this.get(r.id, clientId);
+  }
+
+  /**
+   * The Citizen declines the quotation, with an optional reason: the request
+   * goes back to the Foxer, who can send a new one. The old one is kept.
+   */
+  static async declineQuote(
+    id: string,
+    clientId: string,
+    reason?: string,
+    now = new Date(),
+  ) {
+    const { r, quote } = await this.openQuote(id, clientId, now);
+    const why = reason?.trim() || null;
+    if (
+      !(await MatchQuoteRepo.answer(
+        quote.id,
+        "declined",
+        { id: r.id, to: "awaiting_quote" },
+        {
+          actorId: clientId,
+          note: why ? `quotation declined: ${why}` : "quotation declined",
+        },
+        { at: now, declineReason: why },
+      ))
+    )
+      throw conflict("This quotation has already moved on.", "REQUEST_CHANGED");
+    await notify(
+      r.foxerId,
+      "Quotation declined",
+      `${r.client.name} declined your quotation${why ? `: "${why}"` : ""}. You can send a new one.`,
+      r.id,
+    );
+    return this.get(r.id, clientId);
+  }
+
+  /**
+   * The Citizen's request and the quotation waiting for them. One that has
+   * run out of time is expired here, as the sweep would, and refused.
+   */
+  private static async openQuote(id: string, clientId: string, now: Date) {
+    const r = await this.load(id, clientId, "client");
+    const quote =
+      r.state === "quoted" ? await MatchQuoteRepo.findSent(r.id) : null;
+    if (!quote)
+      throw conflict(
+        "There's no quotation waiting for you on this request.",
+        "REQUEST_CHANGED",
+      );
+    if (quote.expiresAt <= now) {
+      await this.expireQuote(quote.id, r.id, r.clientId, r.foxerId, now);
+      throw conflict(
+        "This quotation wasn't answered within 72 hours. The Foxer can send a new one.",
+        "QUOTE_EXPIRED",
+      );
+    }
+    return { r, quote };
+  }
+
+  /** A quotation unanswered for 72 hours: back to the Foxer to re-quote. */
+  private static async expireQuote(
+    quoteId: string,
+    requestId: string,
+    clientId: string,
+    foxerId: string,
+    now: Date,
+  ) {
+    const expired = await MatchQuoteRepo.answer(
+      quoteId,
+      "expired",
+      { id: requestId, to: "awaiting_quote" },
+      { actorId: null, note: "the quotation wasn't answered within 72 hours" },
+      { at: now },
+    );
+    if (!expired) return false;
+    await notify(
+      clientId,
+      "Quotation expired",
+      "A quotation wasn't answered within 72 hours. The Foxer can send you a new one.",
+      requestId,
+    );
+    await notify(
+      foxerId,
+      "Quotation expired",
+      "Your quotation wasn't answered within 72 hours. You can send a new one.",
+      requestId,
+    );
+    return true;
+  }
+
+  /**
    * Pays an accepted request. The Event and Booking are made here, once, in
    * one transaction (as the legacy flow made them at submit), then a Stripe
    * payment for the booking. Stripe's `payment_intent.succeeded` confirms the
@@ -391,7 +706,16 @@ export default class MatchRequestSvc {
         "This request can't be paid yet: it hasn't been accepted.",
         "NOT_ACCEPTED",
       );
-    if (r.state === "quoted" || r.kind !== "package" || !r.templateId)
+    if (r.state === "quoted")
+      throw conflict(
+        "Accept the Foxer's quotation before paying.",
+        "QUOTE_REQUIRED",
+      );
+    // A package is priced by its package; anything else by the accepted
+    // quotation (api#526).
+    const fromPackage = r.kind === "package" && !!r.templateId;
+    const quote = fromPackage ? null : await MatchQuoteRepo.findAccepted(r.id);
+    if (!fromPackage && !quote)
       throw conflict(
         "Accept the Foxer's quotation before paying.",
         "QUOTE_REQUIRED",
@@ -411,19 +735,49 @@ export default class MatchRequestSvc {
 
     if (!made) {
       made = await prisma.$transaction(async (tx) => {
-        const event = await EventRequestSvc.spawnRequestFromTemplate(
-          {
-            clientId,
-            templateId: r.templateId!,
-            name: r.template?.name ?? "Match request",
-            description: r.note || `Match request with ${r.foxer.name}`,
-            startAt: r.startAt,
-            endAt: r.endAt,
-            guestCount: r.guestCount,
-          },
-          tx,
-        );
-        await MatchRequestRepo.approveEvent(event.id, tx);
+        const event = quote
+          ? // The accepted quotation's prices and fees, exactly as sent. No
+            // package, so no template; the Citizen at their own Place is the
+            // Event Owner, the Foxer runs it.
+            await MatchQuoteRepo.createEvent(
+              {
+                clientId,
+                organizerId: r.foxerId,
+                name: r.venue?.name
+                  ? `Experience at ${r.venue.name}`
+                  : r.place?.name
+                    ? `Experience at ${r.place.name}`
+                    : `Experience with ${r.foxer.name}`,
+                description: r.note || `Match request with ${r.foxer.name}`,
+                eventCategory: "other",
+                startAt: r.startAt,
+                endAt: r.endAt,
+                guestCount: r.guestCount,
+                placeId: r.placeId,
+                itemsTotal: quote.itemsTotal,
+                hostMarkupAmount: 0,
+                platformFeeAmount: quote.platformFeeAmount,
+                processingFeeAmount: quote.processingFeeAmount,
+                totalAmount: quote.totalAmount,
+                commissionPct: 0,
+                requestStatus: "approved",
+                eventStatus: "pending",
+              },
+              tx,
+            )
+          : await EventRequestSvc.spawnRequestFromTemplate(
+              {
+                clientId,
+                templateId: r.templateId!,
+                name: r.template?.name ?? "Match request",
+                description: r.note || `Match request with ${r.foxer.name}`,
+                startAt: r.startAt,
+                endAt: r.endAt,
+                guestCount: r.guestCount,
+              },
+              tx,
+            );
+        if (!quote) await MatchRequestRepo.approveEvent(event.id, tx);
         const booking = await BookingRepo.createWithIds(
           {
             eventId: event.id,
@@ -439,11 +793,45 @@ export default class MatchRequestSvc {
           },
           tx,
         );
-        await EventTransactionSvc.createTransactionsFromTemplate(
-          event.id,
-          booking.id,
-          tx,
-        );
+        if (quote) {
+          // Take the dates off every quoted listing's calendar first, as the
+          // package path does, so nothing quoted can be booked twice.
+          const dateRange = { start: event.startAt, end: event.endAt };
+          await AvailabilitySvc.reserve(
+            tx,
+            quote.lines.map((l) =>
+              l.kind === "asset"
+                ? {
+                    kind: "asset" as const,
+                    itemId: l.assetId!,
+                    dateRange,
+                    quantity: l.quantity,
+                  }
+                : l.kind === "service"
+                  ? {
+                      kind: "service" as const,
+                      itemId: l.serviceId!,
+                      dateRange,
+                      eventId: event.id,
+                    }
+                  : { kind: "venue" as const, itemId: l.venueId!, dateRange },
+            ),
+          );
+          // One event line per quotation line, with its snapshot, so payouts
+          // and refunds read the prices the Citizen accepted.
+          await MatchQuoteRepo.createLines(
+            event.id,
+            booking.id,
+            quote.lines,
+            tx,
+          );
+        } else {
+          await EventTransactionSvc.createTransactionsFromTemplate(
+            event.id,
+            booking.id,
+            tx,
+          );
+        }
         if (r.venueId)
           await MatchRequestRepo.approveVenueLine(booking.id, r.venueId, tx);
         // Another payment of this request got here first: roll back ours.
@@ -562,6 +950,21 @@ export default class MatchRequestSvc {
       if (await this.expire(r.id, r.clientId, r.foxerId)) expired++;
     }
 
+    // Quotations unanswered for 72 hours go back to the Foxer (api#526).
+    let quotesExpired = 0;
+    for (const q of await MatchQuoteRepo.findExpired(now)) {
+      if (
+        await this.expireQuote(
+          q.id,
+          q.matchRequestId,
+          q.matchRequest.clientId,
+          q.matchRequest.foxerId,
+          now,
+        )
+      )
+        quotesExpired++;
+    }
+
     let paid = 0;
     for (const r of await MatchRequestRepo.findPaidAccepted()) {
       if (
@@ -601,6 +1004,6 @@ export default class MatchRequestSvc {
         );
       }
     }
-    return { reminded, expired, paid, unpaid };
+    return { reminded, expired, quotesExpired, paid, unpaid };
   }
 }

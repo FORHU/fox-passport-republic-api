@@ -21,8 +21,9 @@ import { bookingCache } from "../../utils/cache-namespaces";
  *
  * A `Payment` is invoice-scoped now (`invoiceId`, not `bookingId`), reached
  * through the one-item Invoice `PaymentRepo` lazily creates per booking — but
- * the balance below is still computed from a booking, and they are changed by
- * the same writes. Both repositories already retire that namespace at every write,
+ * they are read per booking, and changed by the same writes as the booking.
+ * (The remaining balance is not cached; see `getRemainingBalance`.) Both
+ * repositories already retire that namespace at every write,
  * so these reads arrive invalidated with no new invalidation point to
  * remember. A `payment` namespace would need every one of those writes to bump
  * two counters instead of one, and the second one is the one somebody forgets.
@@ -195,7 +196,7 @@ export default class PaymentSvc {
         data,
       );
       const intent = await this.makeIntent(data, due, currency);
-      return { clientSecret: intent.client_secret, paymentIntentId: intent.id };
+      return this.intentResult(intent, due, currency);
     }
 
     // An event booking can also be paid by the event checkout (api#562): one
@@ -223,14 +224,28 @@ export default class PaymentSvc {
         if (!kept) {
           await PayableRepo.setOpenPaymentIntent(data.bookingId, intent.id, tx);
         }
-        return {
-          clientSecret: intent.client_secret,
-          paymentIntentId: intent.id,
-        };
+        return this.intentResult(intent, due, currency);
       },
       // Waits behind another start on this booking, and asks Stripe.
       { timeout: 20000 },
     );
+  }
+
+  /**
+   * What the app gets back: the intent, and what it charges, so checkout
+   * shows the amount the card is charged rather than its own sum.
+   */
+  private static intentResult(
+    intent: Stripe.PaymentIntent,
+    due: number,
+    currency: string,
+  ) {
+    return {
+      clientSecret: intent.client_secret,
+      paymentIntentId: intent.id,
+      amount: fromStripeAmount(due, currency),
+      currency,
+    };
   }
 
   /**
@@ -266,6 +281,11 @@ export default class PaymentSvc {
    * (Stripe idempotency key). An intent that key returns already cancelled
    * (the event checkout cancelled it, api#562) can't be paid, so a new one
    * is made under a key that names it.
+   *
+   * Stripe answers a repeated key by replaying its first response, so the
+   * status in it is the one the intent had when it was made, not now: a
+   * replay is read again before its status is trusted. Found in the app
+   * test of api#587: Pay after Pay Now handed back the cancelled intent.
    */
   private static async makeIntent(
     data: { bookingId: string; description?: string },
@@ -289,10 +309,18 @@ export default class PaymentSvc {
       .update(JSON.stringify(params))
       .digest("hex")
       .slice(0, 32)}`;
-    let intent = await stripe.paymentIntents.create(params, { idempotencyKey });
+    const create = async (key: string) => {
+      const made = await stripe.paymentIntents.create(params, {
+        idempotencyKey: key,
+      });
+      const replayed =
+        made.lastResponse?.headers?.["idempotent-replayed"] === "true";
+      return replayed ? stripe.paymentIntents.retrieve(made.id) : made;
+    };
+    let intent = await create(idempotencyKey);
     for (let i = 0; i < 3 && intent.status === "canceled"; i++) {
       idempotencyKey = `${idempotencyKey}:after:${intent.id}`;
-      intent = await stripe.paymentIntents.create(params, { idempotencyKey });
+      intent = await create(idempotencyKey);
     }
     return intent;
   }
@@ -699,43 +727,42 @@ export default class PaymentSvc {
   }
 
   /**
-   * What is still owed on a booking.
+   * What is still owed on a booking of any kind, from the same numbers
+   * `createPaymentIntent` charges: the booking's total less what is paid, in
+   * the currency of the country where it happens. `payable` says whether a
+   * payment can start for it now.
    *
-   * Cached as the computed answer rather than as its inputs: the arithmetic is
-   * the expensive-to-get-right part, not the query, and every write that could
-   * change it - a payment completing, a booking cancelling - retires this
-   * namespace.
+   * The booking's citizen, an admin, or (for an event booking) whoever
+   * `assertCanViewBookingPayments` lets see it; everyone else gets "not found".
+   *
+   * Not cached: gear, service and event-checkout payments don't retire the
+   * booking namespace, and a citizen shown a stale balance pays the wrong
+   * amount or is told to pay what they already paid.
    */
-  static async getRemainingBalance(bookingId: string) {
-    return bookingCache.cached(
-      `payments:balance:${bookingId}`,
-      PAYMENT_TTL,
-      () => this.computeRemainingBalance(bookingId),
+  static async getRemainingBalance(bookingId: string, viewer: PaymentViewer) {
+    const payable = await PayableRepo.find(bookingId);
+    if (!payable) throw notFound("Booking");
+    if (payable.userId !== viewer.userId) {
+      if (payable.kind === "event") {
+        await this.assertCanViewBookingPayments(bookingId, viewer);
+      } else if (!can(viewer.systemRole, "payments:read:all")) {
+        throw notFound("Booking");
+      }
+    }
+
+    const currency = currencyForCountry(payable.country);
+    // Rounded to the currency's smallest unit, as the charge is.
+    const due = Math.max(
+      0,
+      toStripeAmount(payable.total - payable.paid, currency),
     );
-  }
-
-  private static async computeRemainingBalance(bookingId: string) {
-    const booking = await BookingRepo.findById(bookingId);
-    if (!booking) throw notFound("Booking");
-
-    // Use the server-computed, trustworthy Event.totalAmount (itemsTotal +
-    // hostMarkupAmount + platformFeeAmount) rather than re-summing only the item
-    // transactions — re-summing silently excluded Host markup and platform fee.
-    // These columns are Prisma `Decimal`, not `number`. decimal.js defines
-    // valueOf() as a *string*, so `0 + amount` concatenates instead of adding —
-    // the previous `any` casts hid that. Convert explicitly before arithmetic.
-    const totalAgreed = Number(booking.event?.totalAmount ?? 0);
-
-    const payments = await PaymentRepo.getBookingPayments(bookingId);
-    const paidAmount = payments
-      .filter((p) => p.status === PaymentStatus.paid)
-      .reduce((sum, p) => sum + Number(p.amount), 0);
-
+    const remainingBalance = fromStripeAmount(due, currency);
     return {
-      totalAmount: totalAgreed,
-      paidAmount,
-      remainingBalance: Math.max(0, totalAgreed - paidAmount),
-      currency: "PHP",
+      totalAmount: payable.total,
+      paidAmount: payable.paid,
+      remainingBalance,
+      currency,
+      payable: payable.open && due > 0,
     };
   }
 

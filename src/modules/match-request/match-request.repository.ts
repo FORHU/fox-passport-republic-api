@@ -184,7 +184,15 @@ export default class MatchRequestRepo {
   static async findFoxer(id: string) {
     return prisma.user.findUnique({
       where: { id: String(id) },
-      select: { id: true, name: true },
+      select: { id: true, name: true, roleType: true },
+    });
+  }
+
+  /** The sender's roles as stored, for who may send (api#608). */
+  static async findSender(id: string) {
+    return prisma.user.findUnique({
+      where: { id: String(id) },
+      select: { id: true, systemRole: true, roleType: true },
     });
   }
 

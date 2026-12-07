@@ -9,7 +9,7 @@ import AdminSvc from "./admin.service";
 import {
   COORDINATOR_SPECIALTY_SELECT,
   INVESTOR_EXCLUSIVE,
-  isEventCoordinator,
+  holdsCoordinatorSpecialty,
   lacksProviderForInvestor,
   mixesInvestorAndOwner,
 } from "../../utils/partner-role-rules";
@@ -108,11 +108,25 @@ async function refuse(
   throw new RoleAssignmentError(message, reason, status);
 }
 
+/**
+ * Adds the admin's reason for a role change to its audit entry (api#608):
+ * trimmed, and left out entirely when omitted or blank, never stored as "".
+ * Kept as `adminReason` because refusals already use `reason` for their code.
+ */
+export function withAdminReason(
+  metadata: Record<string, unknown>,
+  adminReason?: string | null,
+): Record<string, unknown> {
+  const trimmed = adminReason?.trim();
+  return trimmed ? { ...metadata, adminReason: trimmed } : metadata;
+}
+
 export default class RoleAssignmentSvc {
   static async changeSystemRole(
     actor: Actor,
     targetId: string,
     nextRole: string,
+    adminReason?: string,
   ) {
     const action = "systemRole.change";
 
@@ -185,7 +199,10 @@ export default class RoleAssignmentSvc {
       targetId: target.id,
       targetEmail: target.email,
       outcome: "allowed",
-      metadata: { previous, next: nextRole, sessionsRevoked: revoked },
+      metadata: withAdminReason(
+        { previous, next: nextRole, sessionsRevoked: revoked },
+        adminReason,
+      ),
     });
 
     await announceRoleChange(updated.id);
@@ -196,6 +213,7 @@ export default class RoleAssignmentSvc {
     actor: Actor,
     targetId: string,
     nextRoles: string[],
+    adminReason?: string,
   ) {
     const action = "roleType.change";
     const unique = [...new Set(nextRoles)];
@@ -288,7 +306,10 @@ export default class RoleAssignmentSvc {
     // Removing only the legacy `organizer` role tidies it up and leaves a
     // Provider who holds the specialty a Coordinator, Appointments and all.
     if (lost(RoleType.organizer) || lost(RoleType.providerFoxer)) {
-      const stillCoordinator = isEventCoordinator({
+      // The specialty test, not the full approval check (api#608): ending
+      // Appointments follows losing Provider or the specialty, as before, so
+      // existing Appointments aren't ended by the stricter rule for new ones.
+      const stillCoordinator = holdsCoordinatorSpecialty({
         roleType: unique,
         foxerSpecializations: await prisma.foxerSpecialization.findMany({
           where: { userId: target.id, ...COORDINATOR_SPECIALTY_SELECT.where },
@@ -320,7 +341,10 @@ export default class RoleAssignmentSvc {
       targetId: target.id,
       targetEmail: target.email,
       outcome: "allowed",
-      metadata: { previous, next: unique, sessionsRevoked: revoked },
+      metadata: withAdminReason(
+        { previous, next: unique, sessionsRevoked: revoked },
+        adminReason,
+      ),
     });
 
     await announceRoleChange(updated.id);

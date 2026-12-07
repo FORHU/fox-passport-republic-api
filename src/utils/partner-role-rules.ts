@@ -1,4 +1,4 @@
-import { RoleType } from "@prisma/client";
+import { Prisma, RequestStatus, RoleType } from "@prisma/client";
 
 /**
  * The partner role rules (api#537 phase 2, replacing ADR 0012):
@@ -40,30 +40,100 @@ export const mixesInvestorAndOwner = (roles: readonly string[]) =>
   INVESTOR_EXCLUSIVE_WITH.some((r) => holds(roles, r));
 
 /**
- * Event Coordinator is a Provider specialty (api#527, ADR 0005 as updated):
- * a Provider Foxer holding the `event_coordinators` specialty. Only that makes
- * someone eligible to be appointed to help run a Venue or Event; the legacy
- * `organizer` RoleType grants nothing and is kept only for app versions that
- * still read it, until it leaves the enum.
+ * Event Coordinator is a Provider specialty (api#527, ADR 0005 as updated).
+ * Someone may be appointed to help run a Venue or Event only when all three
+ * hold (api#608):
+ *
+ * 1. they are a Provider Foxer;
+ * 2. they hold the `event_coordinators` specialty (removing it ends their
+ *    Appointments, as before);
+ * 3. an approved application of theirs carries a valid background clearance:
+ *    an Event Coordinator (`organizer`) application, or a Provider application
+ *    that picked `event_coordinators`. Valid means the clearance that
+ *    application itself points to, uploaded by the applicant and not deleted.
+ *
+ * The specialty alone is not enough: before api#608 it could be earned from
+ * completed bookings and reviews, skipping the clearance. Having the
+ * specialty, being approved, and holding an Appointment for one event are
+ * three different things; only an Appointment grants authority over an event.
+ * The legacy `organizer` RoleType grants nothing and is kept only for app
+ * versions that still read it, until it leaves the enum.
  */
 export const EVENT_COORDINATOR_SPECIALTY = "event_coordinators";
 
-type CoordinatorFields = {
-  roleType: readonly string[];
-  foxerSpecializations?: readonly { roleType: string; category: string }[];
+type ClearanceFile = { uploadedBy: string | null; deletedAt: Date | null };
+
+type CoordinatorApproval = {
+  status: string;
+  roleType: string;
+  organizerApplication?: {
+    backgroundClearanceFile: ClearanceFile | null;
+  } | null;
+  providerFoxerApplication?: {
+    specializations: readonly string[];
+    backgroundClearanceFile: ClearanceFile | null;
+  } | null;
 };
 
-export function isEventCoordinator<T extends CoordinatorFields>(
-  person: T | null | undefined,
-): person is T {
+type CoordinatorFields = {
+  id: string;
+  roleType: readonly string[];
+  foxerSpecializations?: readonly { roleType: string; category: string }[];
+  roleRequests?: readonly CoordinatorApproval[];
+};
+
+/** The clearance an approved request's own application points to, if any. */
+function approvedClearance(r: CoordinatorApproval): ClearanceFile | null {
+  if (r.status !== RequestStatus.approved) return null;
+  if (r.roleType === RoleType.organizer) {
+    return r.organizerApplication?.backgroundClearanceFile ?? null;
+  }
+  if (
+    r.roleType === RoleType.providerFoxer &&
+    r.providerFoxerApplication?.specializations.includes(
+      EVENT_COORDINATOR_SPECIALTY,
+    )
+  ) {
+    return r.providerFoxerApplication.backgroundClearanceFile ?? null;
+  }
+  return null;
+}
+
+/** Whether an approved application of theirs carries a valid clearance. */
+export function hasApprovedCoordinatorClearance(
+  person: Pick<CoordinatorFields, "id" | "roleRequests">,
+): boolean {
+  return (person.roleRequests ?? []).some((r) => {
+    const file = approvedClearance(r);
+    return !!file && file.deletedAt === null && file.uploadedBy === person.id;
+  });
+}
+
+/**
+ * Conditions 1 and 2 only: a Provider holding the specialty. Not enough to be
+ * appointed; used where losing it must end Appointments exactly as before.
+ */
+export function holdsCoordinatorSpecialty(
+  person: Pick<CoordinatorFields, "roleType" | "foxerSpecializations">,
+): boolean {
   return (
-    !!person &&
     person.roleType.includes(RoleType.providerFoxer) &&
     (person.foxerSpecializations ?? []).some(
       (s) =>
         s.roleType === RoleType.providerFoxer &&
         s.category === EVENT_COORDINATOR_SPECIALTY,
     )
+  );
+}
+
+/** All three conditions: may be appointed, or accept or renew a place. */
+export function isEventCoordinator<T extends CoordinatorFields>(
+  person: T | null | undefined,
+): person is T {
+  return (
+    !!person &&
+    holdsCoordinatorSpecialty(person) &&
+    hasApprovedCoordinatorClearance(person)
   );
 }
 
@@ -75,6 +145,67 @@ export const COORDINATOR_SPECIALTY_SELECT = {
   },
   select: { roleType: true, category: true },
 } as const;
+
+const CLEARANCE_FILE_SELECT = {
+  select: { uploadedBy: true, deletedAt: true },
+} satisfies Prisma.FileDefaultArgs;
+
+/**
+ * The approved applications `isEventCoordinator` reads (load it as the user's
+ * `roleRequests`). The `where` narrows to approved Coordinator applications
+ * with a clearance; the uploader and deletion are checked in code, since a
+ * query can't compare the file's uploader with the user.
+ */
+export const COORDINATOR_APPROVAL_SELECT = {
+  where: {
+    status: RequestStatus.approved,
+    OR: [
+      {
+        roleType: RoleType.organizer,
+        organizerApplication: {
+          is: { backgroundClearanceFileId: { not: null } },
+        },
+      },
+      {
+        roleType: RoleType.providerFoxer,
+        providerFoxerApplication: {
+          is: {
+            specializations: { has: EVENT_COORDINATOR_SPECIALTY },
+            backgroundClearanceFileId: { not: null },
+          },
+        },
+      },
+    ],
+  },
+  select: {
+    status: true,
+    roleType: true,
+    organizerApplication: {
+      select: { backgroundClearanceFile: CLEARANCE_FILE_SELECT },
+    },
+    providerFoxerApplication: {
+      select: {
+        specializations: true,
+        backgroundClearanceFile: CLEARANCE_FILE_SELECT,
+      },
+    },
+  },
+} satisfies Prisma.User$roleRequestsArgs;
+
+/** Everything `isEventCoordinator` reads, as a Prisma user `select`. */
+export const COORDINATOR_USER_SELECT = {
+  id: true,
+  roleType: true,
+  foxerSpecializations: COORDINATOR_SPECIALTY_SELECT,
+  roleRequests: COORDINATOR_APPROVAL_SELECT,
+} satisfies Prisma.UserSelect;
+
+export const COORDINATOR_NOT_APPROVED =
+  "Event coordinators needs an approved Event Coordinator application with a background clearance.";
+
+/** A second Event Coordinator application from an approved one (api#614). */
+export const ALREADY_A_COORDINATOR =
+  "You're already an approved Event Coordinator.";
 
 export const COORDINATOR_IS_A_SPECIALTY =
   "Event Coordinator is a Provider specialty. Apply as a Provider Foxer and pick Event coordinators.";

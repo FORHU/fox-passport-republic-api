@@ -99,6 +99,8 @@ describe("paying a booking with Suppliers still to answer", () => {
     await expect(pay()).resolves.toEqual({
       clientSecret: "cs",
       paymentIntentId: "pi_1",
+      amount: 1000,
+      currency: "PHP",
     });
   });
 });

@@ -3,6 +3,7 @@ import { RoleType } from "@prisma/client";
 
 const findUserById = vi.fn();
 const findPendingRequest = vi.fn();
+const findCoordinatorApproval = vi.fn();
 const createRequest = vi.fn();
 
 vi.mock("../src/utils/prisma", () => ({ prisma: {} }));
@@ -12,6 +13,7 @@ vi.mock("../src/modules/users/users.repository", () => ({
 vi.mock("../src/modules/role-request/role-request.repository", () => ({
   default: {
     findPendingRequest: (...a: unknown[]) => findPendingRequest(...a),
+    findCoordinatorApproval: (...a: unknown[]) => findCoordinatorApproval(...a),
     createRequest: (...a: unknown[]) => createRequest(...a),
   },
 }));
@@ -38,6 +40,7 @@ describe("retired supply roles", () => {
   beforeEach(() => {
     findUserById.mockReset();
     findPendingRequest.mockReset();
+    findCoordinatorApproval.mockReset().mockResolvedValue(null);
     createRequest.mockReset();
   });
 

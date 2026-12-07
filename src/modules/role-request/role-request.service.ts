@@ -10,8 +10,10 @@ import {
 } from "../../utils/file-signature";
 import { badRequest, notFound } from "../../utils/errors";
 import {
+  ALREADY_A_COORDINATOR,
   COORDINATOR_IS_A_SPECIALTY,
   EVENT_COORDINATOR_SPECIALTY,
+  isEventCoordinator,
   partnerRoleChangeError,
 } from "../../utils/partner-role-rules";
 import NotificationService from "../notifications/user-notification.service";
@@ -218,7 +220,10 @@ export default class RoleRequestService {
     const user = await UsersRepo.findUserById(userId);
     if (!user) return "User not found";
 
-    if (user.roleType.includes(roleType)) {
+    // Event Coordinator is checked below: approval no longer grants the
+    // `organizer` role (api#614), and a legacy holder without an approved
+    // clearance may still apply.
+    if (roleType !== RoleType.organizer && user.roleType.includes(roleType)) {
       return `User already has the ${roleType} role`;
     }
 
@@ -233,11 +238,17 @@ export default class RoleRequestService {
     // Event Coordinator is a Provider specialty (api#527). The application
     // stays as the way an existing Provider asks for it, with its background
     // clearance and admin review; anyone else applies as a Provider.
-    if (
-      roleType === RoleType.organizer &&
-      !user.roleType.includes(RoleType.providerFoxer)
-    ) {
-      return COORDINATOR_IS_A_SPECIALTY;
+    if (roleType === RoleType.organizer) {
+      if (!user.roleType.includes(RoleType.providerFoxer)) {
+        return COORDINATOR_IS_A_SPECIALTY;
+      }
+      // Once already an active Coordinator (Provider + specialty + valid
+      // approved clearance), there's nothing to apply for. Checking full
+      // status avoids locking out someone who later dropped the specialty.
+      const coordinator = await RoleRequestRepo.findCoordinatorApproval(userId);
+      if (isEventCoordinator(coordinator)) {
+        return ALREADY_A_COORDINATOR;
+      }
     }
     return null;
   }
@@ -395,10 +406,19 @@ export default class RoleRequestService {
 
       // 3. If approved, grant the role and copy declared specializations
       if (status === RequestStatus.approved) {
+        // An Event Coordinator application grants Provider and the specialty
+        // below, never the legacy `organizer` role (api#614). Its event and
+        // venue categories stay tagged `organizer`: they say which events the
+        // Coordinator takes (coordinator search reads them), not Provider
+        // services, so they stay out of the Provider's specialty list.
+        const isCoordinatorApp = request.roleType === RoleType.organizer;
         // Grant the role once. Two open applications can end up for the same
         // role (two legacy supply applications both became providerFoxer), and
         // approving the second must not list the role twice.
-        if (!request.user.roleType.includes(request.roleType)) {
+        if (
+          !isCoordinatorApp &&
+          !request.user.roleType.includes(request.roleType)
+        ) {
           await tx.user.update({
             where: { id: request.userId },
             data: { roleType: { push: request.roleType } },
@@ -409,7 +429,7 @@ export default class RoleRequestService {
         // event_coordinators specialty (api#527). Applications sent before
         // that change may come from non-Providers; they become Providers, as
         // every existing Coordinator did in the migration.
-        if (request.roleType === RoleType.organizer) {
+        if (isCoordinatorApp) {
           if (!request.user.roleType.includes(RoleType.providerFoxer)) {
             await tx.user.update({
               where: { id: request.userId },

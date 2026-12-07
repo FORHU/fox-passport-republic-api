@@ -184,39 +184,6 @@ export default class UsersCtrl {
     }
   }
 
-  // BECOME HOST
-  static async becomeHost(req: Request, res: Response) {
-    try {
-      const userId = req.user?.userId;
-      if (!userId)
-        return res
-          .status(401)
-          .json({ success: false, message: "Unauthorized" });
-
-      const user = await UsersSvc.becomeHost(userId);
-      if (!user) {
-        return res
-          .status(404)
-          .json({ success: false, message: "User not found" });
-      }
-      return res.status(200).json({
-        success: true,
-        message: "You are now a host!",
-        data: {
-          id: user.id,
-          email: user.email,
-          username: user.username,
-          name: user.name,
-          role: user.systemRole,
-          isHost: (user.roleType as string[]).includes("host"),
-        },
-      });
-    } catch (e: unknown) {
-      const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
-    }
-  }
-
   // FOXER STATS
   static async getFoxerStats(req: Request, res: Response) {
     try {

@@ -12,14 +12,17 @@ import {
 import { io } from "../../infrastructure/socket/socket.server";
 import { emitToUser } from "../../infrastructure/socket/socket.utils";
 import { SOCKET_EVENTS } from "../../infrastructure/socket/socket.constants";
+import { withNotificationLink } from "../../utils/notification-links";
 
 type NotificationRow = { type: string; metadata: Prisma.JsonValue | null };
 
 export default class NotificationService {
   static async create(input: CreateNotificationInput) {
+    // Senders that store only ids get the link their type leads to (api#600).
+    const metadata = withNotificationLink(input.type, input.metadata);
     const notification = await NotificationRepository.create({
       ...input,
-      metadata: (input.metadata ?? undefined) as Prisma.InputJsonValue,
+      metadata: (metadata ?? undefined) as Prisma.InputJsonValue,
     });
     // Best-effort, like every invalidation in `invalidate.ts`. The row is
     // already written, and `RoleRequestSvc.review` awaits this with no
@@ -46,8 +49,28 @@ export default class NotificationService {
       NotificationRepository.findByUserId(userId, limit),
       NotificationRepository.countUnread(userId),
     ]);
-    const notifications = await NotificationService.withTargets(rows);
+    const notifications = await NotificationService.withTargets(
+      rows.map(NotificationService.withLink),
+    );
     return { notifications, unreadCount };
+  }
+
+  /**
+   * A notification written before its type had a link (api#600) gets the one
+   * it would have today, so tapping an old row opens the same page as a new
+   * one. Nothing is written back.
+   */
+  static withLink<T extends NotificationRow>(row: T): T {
+    const metadata =
+      row.metadata &&
+      typeof row.metadata === "object" &&
+      !Array.isArray(row.metadata)
+        ? (row.metadata as Record<string, unknown>)
+        : null;
+    const filled = withNotificationLink(row.type, metadata);
+    return filled === metadata
+      ? row
+      : { ...row, metadata: filled as Prisma.JsonValue };
   }
 
   /**

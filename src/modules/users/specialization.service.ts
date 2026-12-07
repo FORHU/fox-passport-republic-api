@@ -1,6 +1,7 @@
 import { EventCategory, RoleType } from "@prisma/client";
 import { toEnum } from "../../utils/enums";
 import { prisma } from "../../utils/prisma";
+import { EVENT_COORDINATOR_SPECIALTY } from "../../utils/partner-role-rules";
 
 const EARNED_THRESHOLD = 3;
 const EARNED_MIN_RATING = 4.0;
@@ -60,6 +61,9 @@ export default class SpecializationSvc {
       select: { category: true },
     });
     if (!service) return;
+    // Never earned (api#608): it needs an approved application with a
+    // background clearance, not bookings and reviews.
+    if (service.category === EVENT_COORDINATOR_SPECIALTY) return;
 
     await SpecializationSvc.maybeGrant(
       ownerId,
@@ -159,6 +163,8 @@ export default class SpecializationSvc {
     category: string,
     qualifies: () => Promise<boolean>,
   ) {
+    // Event coordinators is never earned, whatever the path (api#608).
+    if (category === EVENT_COORDINATOR_SPECIALTY) return;
     // Skip if already earned
     const existing = await prisma.foxerSpecialization.findUnique({
       where: { userId_roleType_category: { userId, roleType, category } },
