@@ -13,12 +13,19 @@ function fail(res: Response, e: unknown) {
     .json({ success: false, message: "Something went wrong" });
 }
 
+/**
+ * A record's id, whatever made it. Accounts made by sign-up have Better Auth
+ * ids, not UUIDs, and seeded records can have their own (api#618); an id that
+ * names nothing is answered "not found" by the service.
+ */
+const recordId = Joi.string().trim().min(1).max(100);
+
 const submitSchema = Joi.object({
-  foxerId: Joi.string().uuid().required(),
+  foxerId: recordId.required(),
   kind: Joi.string().valid("package", "venue", "own_idea").required(),
-  templateId: Joi.string().uuid(),
-  venueId: Joi.string().uuid(),
-  placeId: Joi.string().uuid(),
+  templateId: recordId,
+  venueId: recordId,
+  placeId: recordId,
   startAt: Joi.date().iso().required(),
   endAt: Joi.date().iso(),
   guestCount: Joi.number().integer().min(1).max(10000).required(),
@@ -36,7 +43,7 @@ const quoteSchema = Joi.object({
     .items(
       Joi.object({
         kind: Joi.string().valid("service", "asset").required(),
-        listingId: Joi.string().uuid().required(),
+        listingId: recordId.required(),
         quantity: Joi.number().integer().min(1).max(1000),
         price: Joi.number().min(0).max(10_000_000).precision(2).required(),
       }),
