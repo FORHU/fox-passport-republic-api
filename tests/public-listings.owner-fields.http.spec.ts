@@ -93,6 +93,17 @@ describe("public listing responses", () => {
     expect(body).not.toContain(email);
   });
 
+  it("a package names who supplies each gear and service, and nothing more (app#466)", async () => {
+    const res = await request(apiApp).get(
+      `/api/v1/event-templates/browse/${ids.template}`,
+    );
+    expect(res.status).toBe(200);
+    const t = res.body.data;
+    const provider = { id: ids.user, name, username: `owner_${run}` };
+    expect(t.templateAssets[0].asset.owner).toStrictEqual(provider);
+    expect(t.templateServices[0].service.owner).toStrictEqual(provider);
+  });
+
   it("the package list names each package's venue and city, not its address (api#511)", async () => {
     const res = await request(apiApp)
       .get("/api/v1/event-templates/browse")
