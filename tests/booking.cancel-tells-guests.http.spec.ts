@@ -16,14 +16,11 @@ import { bookingCache } from "../src/utils/cache-namespaces";
 import BookingEditRequestSvc from "../src/modules/booking-edit-request/booking-edit-request.service";
 
 const emails = vi.hoisted(() => ({
-  guest: vi.fn(async () => true),
-  moved: vi.fn(async () => true),
   booker: vi.fn(async () => true),
 }));
-vi.mock("../src/utils/emails/cancellation", () => ({
+vi.mock("../src/utils/emails/cancellation", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   sendBookingCancelledEmail: emails.booker,
-  sendGuestEventCancelledEmail: emails.guest,
-  sendGuestEventMovedEmail: emails.moved,
 }));
 
 /**
@@ -57,6 +54,8 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
     [owner, host, invited, joiner, declined, mayor].map((u) => u.id);
   const told = (u: Person, type = "BOOKING_CANCELLED_GUEST") =>
     prisma.notification.findMany({ where: { userId: u.id, type } });
+  const outbox = (kind: string) =>
+    prisma.emailOutbox.findMany({ where: { to: listedEmail, kind } });
   /** The guests are told after the answer: wait for it. */
   const settle = async () => {
     for (let i = 0; i < 40; i++) {
@@ -114,8 +113,7 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
   });
 
   beforeEach(async () => {
-    emails.guest.mockClear();
-    emails.moved.mockClear();
+    await prisma.emailOutbox.deleteMany({ where: { to: listedEmail } });
     await prisma.notification.deleteMany({
       where: { userId: { in: everyone() } },
     });
@@ -181,6 +179,7 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
   });
 
   afterAll(async () => {
+    await prisma.emailOutbox.deleteMany({ where: { to: listedEmail } });
     await prisma.notification.deleteMany({
       where: { userId: { in: everyone() } },
     });
@@ -199,15 +198,13 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
     expect(await told(joiner)).toHaveLength(1);
     expect(await told(declined)).toHaveLength(0);
     expect(await told(owner)).toHaveLength(0);
-    // Listed only by email: an email instead.
-    expect(emails.guest).toHaveBeenCalledTimes(1);
-    expect(emails.guest).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: listedEmail,
-        firstName: "Lee",
-        eventName: `Told ${run}`,
-      }),
-    );
+    // Listed only by email: an email, through the outbox (api#570).
+    const [mail, ...more] = await outbox("guest_event_cancelled");
+    expect(more).toHaveLength(0);
+    expect(mail.payload).toMatchObject({
+      firstName: "Lee",
+      eventName: `Told ${run}`,
+    });
   };
 
   it("when the citizen cancels", async () => {
@@ -260,12 +257,8 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
     expect(await told(joiner, "BOOKING_DATE_CHANGED_GUEST")).toHaveLength(1);
     expect(await told(declined, "BOOKING_DATE_CHANGED_GUEST")).toHaveLength(0);
     expect(await told(owner, "BOOKING_DATE_CHANGED_GUEST")).toHaveLength(0);
-    expect(emails.moved).toHaveBeenCalledTimes(1);
-    expect(emails.moved).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: listedEmail,
-        startDate: newStart.toISOString(),
-      }),
-    );
+    const [mail, ...more] = await outbox("guest_event_moved");
+    expect(more).toHaveLength(0);
+    expect(mail.payload).toMatchObject({ startDate: newStart.toISOString() });
   });
 });
