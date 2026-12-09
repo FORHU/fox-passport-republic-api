@@ -224,6 +224,37 @@ router.post(
   requirePermission("payments:manage"),
   PayoutCtrl.retry,
 );
+// Payout holds (api#609): admins only, not queue secretaries.
+router.get(
+  "/payout-holds",
+  authenticate,
+  requirePermission("payouts:hold"),
+  PayoutCtrl.listHolds,
+);
+router.post(
+  "/payouts/:id/hold",
+  authenticate,
+  requirePermission("payouts:hold"),
+  PayoutCtrl.placeHold,
+);
+router.post(
+  "/payouts/:id/hold/release",
+  authenticate,
+  requirePermission("payouts:hold"),
+  PayoutCtrl.releaseHold,
+);
+router.post(
+  "/users/:id/payout-hold",
+  authenticate,
+  requirePermission("payouts:hold"),
+  PayoutCtrl.placeHold,
+);
+router.post(
+  "/users/:id/payout-hold/release",
+  authenticate,
+  requirePermission("payouts:hold"),
+  PayoutCtrl.releaseHold,
+);
 // Stripe chargebacks (charge.dispute.*), recorded by the webhook.
 router.get(
   "/payment-disputes",
