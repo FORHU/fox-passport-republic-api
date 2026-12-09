@@ -228,11 +228,12 @@ const ALLOW_LIST = new Set([
   "investment.routes.ts DELETE /:id",
   "investment.routes.ts PATCH /:id/archive",
   // Owner consent (api#537): only the target Venue's Mayor or Event's Owner,
-  // checked in InvestmentSvc.findForOwnerDecision; the list is filtered to
-  // what the caller owns.
+  // checked in InvestmentSvc.findForOwnerDecision (and withdrawInvestment,
+  // api#630); the list is filtered to what the caller owns.
   "investment.routes.ts GET /incoming",
   "investment.routes.ts PATCH /:id/accept",
   "investment.routes.ts PATCH /:id/decline",
+  "investment.routes.ts PATCH /:id/withdraw",
   // Funding requests (api#537): "mine" is filtered to the caller; one request
   // is shown to its Event Foxer or an Investor, and closed by its Event Foxer
   // only, checked in FundingRequestSvc.

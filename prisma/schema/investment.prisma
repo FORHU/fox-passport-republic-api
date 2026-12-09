@@ -61,6 +61,15 @@ model PartnerInvestment {
   ownerAcceptedAt   DateTime?
   ownerAcceptedById String?
 
+  // Withdrawal (api#630, ADR 0014): the owner may withdraw an accepted share
+  // with 30 days' notice, and can't cancel it. A booking paid before
+  // `shareEndsAt` still pays the share; one paid at or after it doesn't.
+  withdrawnAt        DateTime?
+  withdrawnById      String?
+  shareEndsAt        DateTime?
+  // Set once the investor has been told the share ended (hourly job).
+  shareEndNotifiedAt DateTime?
+
   status    String   @default("active") // "active", "allocated", "depleted", "declined"
   mediaUrls String[] @default([])
   createdAt DateTime @default(now())

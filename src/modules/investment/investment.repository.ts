@@ -348,6 +348,53 @@ export default class InvestmentRepo {
     return count;
   }
 
+  /**
+   * Withdraws an accepted share (api#630) only if it is still active, accepted
+   * and not withdrawn, in one statement, so two clicks can't both win.
+   * Returns rows changed (0 or 1).
+   */
+  static async withdrawIfAccepted(
+    id: string,
+    ownerId: string,
+    at: Date,
+    shareEndsAt: Date,
+  ) {
+    const { count } = await this.retiring(
+      prisma.partnerInvestment.updateMany({
+        where: {
+          id,
+          status: "active",
+          ownerAcceptedAt: { not: null },
+          withdrawnAt: null,
+        },
+        data: { withdrawnAt: at, withdrawnById: ownerId, shareEndsAt },
+      }),
+    );
+    return count;
+  }
+
+  /** Withdrawn shares whose end date has passed and whose investor wasn't told. */
+  static async findEndedShareUnnotified(now: Date, take = 100) {
+    return prisma.partnerInvestment.findMany({
+      where: { shareEndsAt: { lte: now }, shareEndNotifiedAt: null },
+      include: {
+        targetVenue: { select: { name: true } },
+        targetEvent: { select: { name: true } },
+      },
+      orderBy: { shareEndsAt: "asc" },
+      take,
+    });
+  }
+
+  /** Marks the end notice sent, once. Returns rows changed (0 or 1). */
+  static async markShareEndNotified(id: string, at: Date) {
+    const { count } = await prisma.partnerInvestment.updateMany({
+      where: { id, shareEndNotifiedAt: null },
+      data: { shareEndNotifiedAt: at },
+    });
+    return count;
+  }
+
   // DELETE
   static async deleteInvestment(id: string) {
     return this.retiring(
