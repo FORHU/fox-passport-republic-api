@@ -1,5 +1,11 @@
 import { AppError, badRequest, conflict, notFound } from "../../utils/errors";
 import {
+  canReadTemplate,
+  redactForViewer,
+  type TemplateViewer,
+} from "./template-access";
+import { can } from "../../types/permissions";
+import {
   ACCEPTED_MATCH,
   acceptedMatchListings,
   type LineKind,
@@ -291,9 +297,31 @@ export default class EventTemplateSvc {
     return EventTemplateRepo.submitTemplate(id, ownerId);
   }
 
+  /**
+   * `GET /event-templates` for a signed-in [viewer]. Their own list, or any
+   * list for an admin, is as stored; anyone else's is published packages
+   * only, without the Suppliers' answer details (see `template-access.ts`).
+   */
+  static async getTemplatesForViewer(
+    filters: NonNullable<Parameters<typeof EventTemplateSvc.getTemplates>[0]>,
+    viewer: TemplateViewer,
+  ) {
+    const allOf =
+      (!!filters.ownerId && filters.ownerId === viewer.userId) ||
+      can(viewer, "admin:access");
+    const { templates, total } = await this.getTemplates(
+      allOf ? filters : { ...filters, status: EventTemplateStatus.published },
+    );
+    return {
+      templates: templates.map((t) => redactForViewer(t, viewer)),
+      total,
+    };
+  }
+
   static async getTemplates(filters?: {
     ownerId?: string;
     isPublic?: boolean;
+    status?: EventTemplateStatus;
     category?: string;
     city?: string;
     page?: number;
@@ -416,6 +444,16 @@ export default class EventTemplateSvc {
       location:
         [t.targetCity, t.targetCountry].filter(Boolean).join(", ") || null,
     }));
+  }
+
+  /**
+   * `GET /event-templates/:id` for a signed-in [viewer]: 404 when they may
+   * not read it, as if it didn't exist (see `template-access.ts`).
+   */
+  static async getTemplateForViewer(id: string, viewer: TemplateViewer) {
+    const template = await this.getTemplateById(id);
+    if (!canReadTemplate(template, viewer)) throw notFound("Event template");
+    return redactForViewer(template, viewer);
   }
 
   static async getTemplateById(id: string) {

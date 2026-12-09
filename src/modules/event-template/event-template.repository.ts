@@ -114,6 +114,7 @@ export default class EventTemplateRepo {
   static async findAllTemplates(filters?: {
     ownerId?: string;
     isPublic?: boolean;
+    status?: EventTemplateStatus;
     category?: string;
     city?: string;
     targetCity?: string;
@@ -129,6 +130,7 @@ export default class EventTemplateRepo {
     const where = {
       ...(filters?.ownerId && { ownerId: filters.ownerId }),
       ...(filters?.isPublic !== undefined && { isPublic: filters.isPublic }),
+      ...(filters?.status && { status: filters.status }),
       ...(category && { category }),
       ...((filters?.city || filters?.targetCity) && {
         targetCity: {
