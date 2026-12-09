@@ -263,8 +263,8 @@ export default class RoleAssignmentSvc {
       );
     }
 
-    // Partner role rules (api#537). Rule 2 refuses only a new conflict:
-    // accounts that held both before the rule keep them for now.
+    // Partner role rules (api#537). The database holds both as well
+    // (api#628); refusing here first gives a clear message and an audit row.
     if (lacksProviderForInvestor(unique)) {
       await refuse(
         actor,
@@ -276,7 +276,7 @@ export default class RoleAssignmentSvc {
         { previous, attempted: unique },
       );
     }
-    if (mixesInvestorAndOwner(unique) && !mixesInvestorAndOwner(previous)) {
+    if (mixesInvestorAndOwner(unique)) {
       await refuse(
         actor,
         action,

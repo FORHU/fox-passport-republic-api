@@ -28,12 +28,7 @@ export async function seedPartners(prisma: PrismaClient) {
         username: "fox_partner",
         password: hashedPassword,
         systemRole: "user" as any,
-        roleType: [
-          "venueFoxer",
-          "eventFoxer",
-          "providerFoxer",
-          "investor",
-        ] as any,
+        roleType: ["venueFoxer", "eventFoxer", "providerFoxer"] as any,
         city: "Makati",
         state: "Metro Manila",
         country: "Philippines",
@@ -45,12 +40,7 @@ export async function seedPartners(prisma: PrismaClient) {
         name: "Fox Partner",
         username: "fox_partner",
         systemRole: "user" as any,
-        roleType: [
-          "venueFoxer",
-          "eventFoxer",
-          "providerFoxer",
-          "investor",
-        ] as any,
+        roleType: ["venueFoxer", "eventFoxer", "providerFoxer"] as any,
         city: "Makati",
         state: "Metro Manila",
         country: "Philippines",
@@ -58,7 +48,7 @@ export async function seedPartners(prisma: PrismaClient) {
       },
     });
     console.log(
-      `✓ Partner user: ${partner.email} — roles: [venueFoxer, eventFoxer, providerFoxer, investor]`,
+      `✓ Partner user: ${partner.email} — roles: [venueFoxer, eventFoxer, providerFoxer]`,
     );
 
     // Also promote multirole user to include providerFoxer
