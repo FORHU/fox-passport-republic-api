@@ -5,7 +5,9 @@ import MatchRequestSvc, {
   MAYOR_WINDOW_MS,
 } from "../src/modules/match-request/match-request.service";
 import PaymentSvc from "../src/modules/payment/payment.service";
-import BookingSvc from "../src/modules/booking/booking.service";
+import request from "supertest";
+import app from "../src/app";
+import { signTestSession } from "./helpers/test-session";
 
 /** Match requests: agreed first, paid last (api#525). */
 describe("a match request", () => {
@@ -542,6 +544,26 @@ describe("a match request", () => {
         });
         expect(payments.map((p) => p.status)).toEqual(["pending"]);
 
+        // The Citizen's door ticket exists from the start (api#634), but an
+        // unpaid booking can't be scanned in with it.
+        const ticketCode = event!.bookings[0].ticketCode;
+        expect(ticketCode).toMatch(/^BKG-[0-9A-F]{10}$/);
+        const scan = (userId: string, roles: RoleType[] = []) =>
+          request(app)
+            .patch("/api/v1/bookings/check-in")
+            .set(
+              "Authorization",
+              `Bearer ${signTestSession({
+                userId,
+                email: `${userId}@test.com`,
+                systemRole: "user",
+                roleType: roles,
+              })}`,
+            )
+            .send({ ticketCode });
+        const unpaidScan = await scan(ids.foxer, [RoleType.eventFoxer]);
+        expect(unpaidScan.status).toBe(409);
+
         // Stripe reports the payment: the booking is confirmed.
         await PaymentSvc.handleStripeEvent({
           type: "payment_intent.succeeded",
@@ -586,8 +608,21 @@ describe("a match request", () => {
           MatchRequestSvc.cancel(r.id, ids.client),
         ).rejects.toMatchObject({ status: 409 });
 
-        // The Foxer checks the Citizen in at the door: a stamp at the venue.
-        await BookingSvc.checkInAndSettle(first.bookingId, ids.foxer);
+        // The same code after paying: someone who isn't the host can't scan
+        // it; the Foxer scans it at the door, through the real endpoint.
+        expect((await scan(ids.other)).status).toBe(403);
+        const doorScan = await scan(ids.foxer, [RoleType.eventFoxer]);
+        expect(doorScan.status).toBe(200);
+        expect(doorScan.body.payoutTriggered).toBe(true);
+        const attended = await prisma.booking.findUnique({
+          where: { id: first.bookingId },
+        });
+        expect(attended).toMatchObject({
+          status: "completed",
+          checkedIn: true,
+          ticketCode,
+        });
+        // A stamp at the venue.
         const stamp = await prisma.passportStamp.findUnique({
           where: { bookingId: first.bookingId },
         });
