@@ -29,23 +29,31 @@ export class DailyLoginRepo {
 
   /**
    * Whether this person has had a paid booking attended since [since]: an
-   * `attend_event` grant that paid Tokens, which only a booking with a platform
-   * fee can (the same test as RewardRepo.hasPaidAttendance, for one month).
+   * `attend_event` grant on a booking whose event has a platform fee (the same
+   * test as RewardRepo.hasPaidAttendance, for one month).
    */
   static async hasPaidAttendanceSince(
     userId: string,
     since: Date,
   ): Promise<boolean> {
-    const found = await prisma.rewardEvent.findFirst({
+    const attended = await prisma.rewardEvent.findMany({
       where: {
         userId,
         action: "attend_event",
-        coins: { gt: 0 },
+        refType: "booking",
         createdAt: { gte: since },
+      },
+      select: { refId: true },
+    });
+    if (attended.length === 0) return false;
+    const paid = await prisma.booking.findFirst({
+      where: {
+        id: { in: attended.map((e) => e.refId) },
+        event: { platformFeeAmount: { gt: 0 } },
       },
       select: { id: true },
     });
-    return !!found;
+    return !!paid;
   }
 
   /** Tokens daily login has paid this person since [since]. */

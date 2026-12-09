@@ -74,7 +74,10 @@ describe("PassportSvc.issueStamp", () => {
         location: "Manila, Philippines",
       }),
     );
-    expect(rewards.grant).toHaveBeenCalled();
+    // Attending earns XP but no Tokens (api#606).
+    expect(rewards.grant).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "attend_event", coinsOverride: 0 }),
+    );
   });
 
   it("stamps at the event's Place when there is no venue", async () => {
