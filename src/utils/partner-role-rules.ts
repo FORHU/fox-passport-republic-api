@@ -8,11 +8,11 @@ import { Prisma, RequestStatus, RoleType } from "@prisma/client";
  * 2. An Investor can't also be a Venue Foxer or an Event Foxer, either way
  *    round.
  *
- * The database holds rule 1 as a CHECK constraint (`users_investor_is_provider`).
- * Rule 2 lives here only: accounts that held both before the rule keep them
- * until the team settles them, and a CHECK constraint would block every update
- * of those rows. So rule 2 refuses only a change that would create the
- * conflict, never one that leaves an existing conflict as it was.
+ * The database holds both as CHECK constraints: rule 1 as
+ * `users_investor_is_provider`, rule 2 as `users_investor_not_owner`
+ * (api#628, which also settled the accounts that held both). The checks here
+ * still run first, so a refused change gets a clear message instead of a
+ * database error.
  */
 
 /** Roles an Investor can't hold at the same time. */

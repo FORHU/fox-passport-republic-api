@@ -316,7 +316,23 @@ describe("changing role types", () => {
       ).rejects.toMatchObject({ reason: "investor_exclusive" });
     });
 
-    it("leaves an account that already mixed them editable", async () => {
+    it("refuses keeping a mix the account already held (api#628)", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = [
+        "providerFoxer",
+        "investor",
+        "venueFoxer",
+      ];
+      await expect(
+        RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
+          "providerFoxer",
+          "investor",
+          "venueFoxer",
+          "eventFoxer",
+        ]),
+      ).rejects.toMatchObject({ reason: "investor_exclusive" });
+    });
+
+    it("lets a mixed account be settled by removing Investor", async () => {
       db.users.find((u) => u.id === "user-1")!.roleType = [
         "providerFoxer",
         "investor",
@@ -324,11 +340,9 @@ describe("changing role types", () => {
       ];
       const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
         "providerFoxer",
-        "investor",
         "venueFoxer",
-        "eventFoxer",
       ]);
-      expect(r.target.roleType).toContain("eventFoxer");
+      expect(r.target.roleType).not.toContain("investor");
     });
   });
 

@@ -31,12 +31,11 @@ leaderboards, specialties, profiles), so granting Provider permissions to
   `20261201110000_investor_is_provider`.
 - **An Investor can't also be a Venue Foxer or Event Foxer**, either way round.
   Applying, admin role edits and becoming a host refuse a change that creates
-  the mix. Accounts that already held both keep them until the team settles
-  them.
+  the mix. The only accounts that held both were seed accounts; migration
+  `20261209120000_investor_not_owner` (api#628) removed their `investor`.
 - **Enforcement:** `src/utils/partner-role-rules.ts` for all role writes; the
-  database holds rule 1 as `users_investor_is_provider`. Rule 2 gets a
-  database constraint only once no account mixes them, because a CHECK
-  constraint is applied to every update of a row.
+  database holds rule 1 as `users_investor_is_provider` and rule 2 as
+  `users_investor_not_owner`.
 
 ## Considered and rejected
 
