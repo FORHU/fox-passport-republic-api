@@ -329,15 +329,35 @@ describe("booking status rules (HTTP)", () => {
 
     it("pay out once when several people check in at once", async () => {
       await setEvent("confirmed");
-      const ticketCode = `BKG-S${run}`;
+      // The door is open: the event is on now.
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: {
+          startAt: new Date(Date.now() - 3_600_000),
+          endAt: new Date(Date.now() + 3 * 3_600_000),
+          bookerCheckedInAt: null,
+        },
+      });
+      const { personalCode } = await prisma.user.findUniqueOrThrow({
+        where: { id: client.id },
+        select: { personalCode: true },
+      });
       const all = await Promise.all(
         [host, door, host, door].map((u) =>
-          call("patch", u, "/bookings/check-in", { ticketCode }),
+          call("patch", u, "/bookings/check-in/person", {
+            personalCode,
+            eventId,
+          }),
         ),
       );
-      expect(all.map((r) => r.status)).toEqual([200, 200, 200, 200]);
-      expect(all.filter((r) => r.body.payoutTriggered)).toHaveLength(1);
+      // One scan lets the citizen in; the rest are told they already are.
+      expect(all.filter((r) => r.status === 200)).toHaveLength(1);
+      expect(all.filter((r) => r.status === 409)).toHaveLength(3);
       expect(payout.event).toHaveBeenCalledTimes(1);
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt, endAt, bookerCheckedInAt: null },
+      });
     });
   });
 

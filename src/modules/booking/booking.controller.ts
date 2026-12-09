@@ -1,8 +1,9 @@
 import { sendFailure, sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
+import BookingDoorSvc from "./booking-door.service";
 import BookingSvc from "./booking.service";
-import { bookingForDoor, bookingForViewer, guestForDoor } from "./booking.view";
+import { bookingForViewer } from "./booking.view";
 import BookingHostDeclineSvc from "./booking-host-decline.service";
 import { AppError } from "../../utils/errors";
 import RefundSvc from "../refund/refund.service";
@@ -469,63 +470,30 @@ export default class BookingCtrl {
     }
   }
 
-  // CHECK IN BOOKING — host scans citizen's booking QR code at the event door
-  static async checkInBooking(req: Request, res: Response) {
+  // CHECK IN PERSON — the door scans a citizen's personal QR (api#605)
+  static async checkInPerson(req: Request, res: Response) {
     try {
-      const schema = Joi.object({ ticketCode: Joi.string().required() });
+      const schema = Joi.object({
+        personalCode: Joi.string().required(),
+        eventId: Joi.string().uuid(),
+        // A declined guest says yes at the door (api#605).
+        changeAnswer: Joi.boolean(),
+      });
       const { error, value } = schema.validate(req.body);
       if (error) return res.status(400).json({ message: error.message });
 
-      const result = await BookingSvc.checkInByTicketCode(
-        value.ticketCode,
+      const data = await BookingDoorSvc.checkInByPersonalCode(
+        value.personalCode,
         req.user!.userId,
+        value.eventId,
+        value.changeAnswer === true,
       );
-
-      return res.status(200).json({
-        success: true,
-        data: result.booking && bookingForDoor(result.booking, req.user),
-        payoutTriggered: result.payoutTriggered,
-      });
+      return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       if (e instanceof AppError) {
         return res
           .status(e.status)
-          .json({ success: false, message: e.message });
-      }
-      // The settle path still signals with message text; these three are the
-      // states it distinguishes.
-      const msg = (e as Error).message;
-      if (msg.includes("not the host"))
-        return res.status(403).json({ success: false, message: msg });
-      if (msg.includes("not confirmed/paid"))
-        return res.status(400).json({ success: false, message: msg });
-      if (msg.includes("not found"))
-        return res.status(404).json({ success: false, message: msg });
-      return res.status(500).json({ success: false, message: msg });
-    }
-  }
-
-  // CHECK IN ATTENDEE — host scans QR code at the event
-  static async checkInAttendee(req: Request, res: Response) {
-    try {
-      const schema = Joi.object({ ticketCode: Joi.string().required() });
-      const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
-
-      const updated = await BookingSvc.checkInAttendeeByTicketCode(
-        value.ticketCode,
-        req.user!.userId,
-      );
-
-      return res.status(200).json({
-        success: true,
-        data: { bookingId: updated.bookingId, ...guestForDoor(updated) },
-      });
-    } catch (e: unknown) {
-      if (e instanceof AppError) {
-        return res
-          .status(e.status)
-          .json({ success: false, message: e.message });
+          .json({ success: false, code: e.code, message: e.message });
       }
       return sendServerError(res, e, { success: true });
     }

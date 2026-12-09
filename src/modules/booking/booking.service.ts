@@ -111,8 +111,8 @@ const BOOKING_TTL = 30;
  * starts (early arrivals, and a wide margin for time zones) to 12 hours after
  * it ends (late check-ins at a long night).
  */
-const GUEST_DOOR_OPENS_BEFORE_MS = 12 * 3_600_000;
-const GUEST_DOOR_CLOSES_AFTER_MS = 12 * 3_600_000;
+export const GUEST_DOOR_OPENS_BEFORE_MS = 12 * 3_600_000;
+export const GUEST_DOOR_CLOSES_AFTER_MS = 12 * 3_600_000;
 
 /**
  * A booking is on three screens at once: the guest's, the host's, and the admin
@@ -141,6 +141,34 @@ function announceBookingChanged(
 export class BookingError extends AppError {
   constructor(message: string, status: number, code?: string) {
     super(message, status, code);
+  }
+}
+
+/**
+ * Whether the door may let someone in on this booking now (api#583): only a
+ * paid booking, and only from 12 hours before it starts to 12 hours after it
+ * ends. A cancelled booking, an unpaid one, or another day is refused.
+ */
+export function assertDoorOpen(booking: {
+  status: string;
+  startAt: Date;
+  endAt: Date;
+}) {
+  if (booking.status === "cancelled") {
+    throw new BookingError("This booking was cancelled.", 409);
+  }
+  if (booking.status === "pending" || booking.status === "disputed") {
+    throw new BookingError("This booking isn't confirmed or paid.", 409);
+  }
+  const now = Date.now();
+  if (now < booking.startAt.getTime() - GUEST_DOOR_OPENS_BEFORE_MS) {
+    throw new BookingError(
+      "It's too early to check guests in for this event.",
+      409,
+    );
+  }
+  if (now > booking.endAt.getTime() + GUEST_DOOR_CLOSES_AFTER_MS) {
+    throw new BookingError("This event is over.", 409);
   }
 }
 
@@ -1106,14 +1134,6 @@ export default class BookingSvc {
    */
   static async getForCancellation(id: string) {
     return BookingRepo.findForCancellation(id);
-  }
-
-  static async getByTicketCode(ticketCode: string) {
-    return BookingRepo.findByTicketCode(ticketCode);
-  }
-
-  static async getAttendeeByTicketCodeForCheckIn(ticketCode: string) {
-    return BookingRepo.findAttendeeByTicketCodeForCheckIn(ticketCode);
   }
 
   static async addAttendee(
@@ -2652,91 +2672,5 @@ export default class BookingSvc {
         err,
       );
     }
-  }
-
-  /** The organiser id — or a delegated event organizer — authorises a scan. */
-  static async checkInByTicketCode(ticketCode: string, hostId: string) {
-    const booking = await BookingRepo.findByTicketCode(ticketCode);
-    if (!booking) throw new BookingError("Invalid ticket code", 404);
-
-    const isOrganizer = booking.event?.organizerId === hostId;
-    const authorized =
-      isOrganizer ||
-      (booking.event
-        ? await AppointmentAccess.canOnEvent(
-            booking.event.id,
-            hostId,
-            "booking:check-in",
-          )
-        : false);
-    if (!authorized) {
-      throw new BookingError(
-        "Unauthorized — you are not the host of this event",
-        403,
-      );
-    }
-
-    return this.checkInAndSettle(booking.id, hostId);
-  }
-
-  /** Host or a delegated event organizer scans a guest's QR at the door. */
-  static async checkInAttendeeByTicketCode(ticketCode: string, hostId: string) {
-    const attendee =
-      await BookingRepo.findAttendeeByTicketCodeForCheckIn(ticketCode);
-    if (!attendee) throw new BookingError("Invalid ticket code", 404);
-
-    const isOrganizer = attendee.booking.event?.organizerId === hostId;
-    const authorized =
-      isOrganizer ||
-      (attendee.booking.event
-        ? await AppointmentAccess.canOnEvent(
-            attendee.booking.event.id,
-            hostId,
-            "booking:check-in",
-          )
-        : false);
-    if (!authorized) {
-      throw new BookingError(
-        "Unauthorized — you are not the host of this event",
-        403,
-      );
-    }
-
-    // A guest gets in only on a paid booking, as the booking's own code does,
-    // and only around the event: a cancelled booking's code, or an old one on
-    // another day, is refused.
-    const { booking } = attendee;
-    if (booking.status === "cancelled") {
-      throw new BookingError("This booking was cancelled.", 409);
-    }
-    if (booking.status === "pending" || booking.status === "disputed") {
-      throw new BookingError("This booking isn't confirmed or paid.", 409);
-    }
-    const now = Date.now();
-    if (now < booking.startAt.getTime() - GUEST_DOOR_OPENS_BEFORE_MS) {
-      throw new BookingError(
-        "It's too early to check guests in for this event.",
-        409,
-      );
-    }
-    if (now > booking.endAt.getTime() + GUEST_DOOR_CLOSES_AFTER_MS) {
-      throw new BookingError("This event is over.", 409);
-    }
-
-    if (attendee.checkedIn) {
-      throw new BookingError("Attendee already checked in", 409);
-    }
-
-    const updated = await BookingRepo.markAttendeeCheckedIn(attendee.id);
-    if (!updated) {
-      throw new BookingError("Attendee already checked in", 409);
-    }
-
-    // The host's door list and the guest's own booking both show this. No admin
-    // emit: the admin Bookings tab lists bookings, not attendees.
-    announceToUser(hostId, "bookings");
-    announceToUser(attendee.booking.userId, "bookings");
-
-    return updated;
   }
 }

@@ -1,5 +1,10 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
-import { Prisma, BookingStatus, PaymentStatus } from "@prisma/client";
+import {
+  Prisma,
+  BookingStatus,
+  PaymentStatus,
+  InviteStatus,
+} from "@prisma/client";
 import { BookingWithRelations } from "../../types/prisma.d";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { notFound } from "../../utils/errors";
@@ -199,34 +204,6 @@ export default class BookingRepo {
                 },
               },
             },
-          },
-        },
-      },
-    });
-  }
-
-  /** The host scans this at the door; the organiser id is what authorises them. */
-  static async findByTicketCode(ticketCode: string) {
-    return prisma.booking.findUnique({
-      where: { ticketCode },
-      include: {
-        event: { select: { id: true, organizerId: true, name: true } },
-      },
-    });
-  }
-
-  /**
-   * Carries the booking and its event because the check-in path authorises
-   * against the organiser. A guest taken off the list (api#569) has no
-   * ticket code left, so this never finds them.
-   */
-  static async findAttendeeByTicketCodeForCheckIn(ticketCode: string) {
-    return prisma.bookingAttendee.findUnique({
-      where: { ticketCode },
-      include: {
-        booking: {
-          include: {
-            event: { select: { id: true, organizerId: true, name: true } },
           },
         },
       },
@@ -508,7 +485,10 @@ export default class BookingRepo {
    * Checks a guest in once: null when they were already in, so two scans of
    * the same code at the same moment can't both let someone through.
    */
-  static async markAttendeeCheckedIn(attendeeId: string) {
+  static async markAttendeeCheckedIn(
+    attendeeId: string,
+    options: { acceptDeclined?: boolean } = {},
+  ) {
     return this.retiring(
       prisma.$transaction(async (tx) => {
         const { count } = await tx.bookingAttendee.updateMany({
@@ -516,9 +496,77 @@ export default class BookingRepo {
           data: { checkedIn: true },
         });
         if (count === 0) return null;
+        // Turning up is an answer: a still-pending invitation is accepted
+        // (api#605). A declined one is accepted only when the guest changed
+        // their answer at the door (`acceptDeclined`); an accepted one stays.
+        await tx.bookingAttendee.updateMany({
+          where: {
+            id: attendeeId,
+            inviteStatus: {
+              in: options.acceptDeclined
+                ? [InviteStatus.pending, InviteStatus.declined]
+                : [InviteStatus.pending],
+            },
+          },
+          data: {
+            inviteStatus: InviteStatus.accepted,
+            respondedAt: new Date(),
+          },
+        });
         return tx.bookingAttendee.findUnique({ where: { id: attendeeId } });
       }),
     );
+  }
+
+  /** Checks the citizen who booked in once: false when already in (api#605). */
+  static async markBookerCheckedIn(bookingId: string) {
+    const { count } = await this.retiring(
+      prisma.booking.updateMany({
+        where: { id: bookingId, bookerCheckedInAt: null },
+        data: { bookerCheckedInAt: new Date() },
+      }),
+    );
+    return count === 1;
+  }
+
+  /**
+   * The places a person has at events (api#605): a booking they made, or a
+   * booking whose guest list they are on (invited, or joined a free event).
+   * Either of `eventId` (one event, any state, so the door can say why it
+   * refuses) or the door-open window around now.
+   */
+  static async findPersonPlaces(
+    personId: string,
+    where: { eventId: string } | { from: Date; to: Date },
+  ) {
+    const scope: Prisma.BookingWhereInput =
+      "eventId" in where
+        ? { eventId: where.eventId }
+        : {
+            status: {
+              in: [
+                BookingStatus.confirmed,
+                BookingStatus.active,
+                BookingStatus.completed,
+              ],
+            },
+            startAt: { lte: where.to },
+            endAt: { gte: where.from },
+          };
+    return prisma.booking.findMany({
+      where: {
+        ...scope,
+        OR: [
+          { userId: personId },
+          { attendees: { some: { userId: personId, ...ON_LIST } } },
+        ],
+      },
+      orderBy: { startAt: "asc" },
+      include: {
+        event: { select: { id: true, organizerId: true, name: true } },
+        attendees: { where: { userId: personId, ...ON_LIST } },
+      },
+    });
   }
 
   static async update(id: string, data: Prisma.BookingUncheckedUpdateInput) {

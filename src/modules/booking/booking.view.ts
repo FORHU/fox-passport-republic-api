@@ -1,6 +1,5 @@
 import type { InviteStatus } from "@prisma/client";
 import { can } from "../../types/permissions";
-import { isOnList } from "./attendee.where";
 
 interface Viewer {
   userId?: string;
@@ -50,22 +49,5 @@ export function guestForDoor(a: {
     lastName: a.lastName,
     inviteStatus: a.inviteStatus,
     checkedIn: a.checkedIn,
-  };
-}
-
-/** A booking as the person who just checked it in may have it. */
-export function bookingForDoor<
-  T extends Ticketed & {
-    isGuestListLocked: boolean;
-    attendees: Parameters<typeof guestForDoor>[0][];
-  },
->(booking: T, viewer: Viewer | undefined) {
-  if (seesWholeBooking(booking, viewer)) return booking;
-  return {
-    ...bookingForViewer(booking, viewer),
-    attendees: booking.isGuestListLocked
-      ? booking.attendees.filter(isOnList).map(guestForDoor)
-      : [],
-    attendeeCount: booking.attendees.filter(isOnList).length,
   };
 }

@@ -25,6 +25,9 @@ model Booking {
   hasReview             Boolean                   @default(false)
   ticketCode            String?                   @unique
   checkedIn             Boolean                   @default(false)
+  // When the citizen who booked was themself checked in at the door by their
+  // personal code (api#605), so a scan of theirs counts once, whoever came first.
+  bookerCheckedInAt     DateTime?
   reminderSentAt        DateTime?
   paymentReminderSentAt DateTime?
   event                 Event                     @relation(fields: [eventId], references: [id])

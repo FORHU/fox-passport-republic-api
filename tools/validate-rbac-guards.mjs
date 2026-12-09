@@ -68,6 +68,12 @@ const MAX_UNGUARDED_ROUTES = 173;
 const ALLOW_LIST = new Set([
   // "users.routes.ts GET /:id/profile — self-service, no separate permission needed",
 
+  // A citizen's own personal code (api#605): read it or replace it. Both act
+  // only on the signed-in caller's own code; every account is a Citizen, so no
+  // capability permission applies. No admin route changes a code.
+  "personal-code.routes.ts GET /me",
+  "personal-code.routes.ts POST /me/replace",
+
   // Facebook Page sharing (api#320). Each route acts only on the caller's own
   // connection; sharing also checks in FacebookService that the caller wrote
   // the post. Self-service, so no capability permission applies.
@@ -189,8 +195,7 @@ const ALLOW_LIST = new Set([
   // BookingSvc — Owner, Organizers, Check-in Helpers, and the staff of the
   // Venue it is held at on the day. A global `booking:check-in` shut all of
   // them but the Owner out.
-  "booking.routes.ts PATCH /check-in",
-  "booking.routes.ts PATCH /attendees/check-in",
+  "booking.routes.ts PATCH /check-in/person",
   // One booking: BookingSvc.getBookingForViewer lets in the guest, invited
   // attendees, admins, and the Event's or booked Venue's Owner and staff.
   // No single global permission describes that set.
