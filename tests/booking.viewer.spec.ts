@@ -9,6 +9,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const access = vi.hoisted(() => ({
   canOnEvent: vi.fn(async () => false),
+  doorTeam: vi.fn(async () => []),
   canOnVenue: vi.fn(async () => false),
 }));
 
@@ -30,6 +31,7 @@ const BOOKING = {
 beforeEach(() => {
   vi.restoreAllMocks();
   access.canOnEvent.mockResolvedValue(false);
+  access.doorTeam.mockResolvedValue([]);
   access.canOnVenue.mockResolvedValue(false);
   vi.spyOn(BookingSvc, "getBookingById").mockResolvedValue(
     structuredClone(BOOKING) as never,
