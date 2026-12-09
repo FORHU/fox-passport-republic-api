@@ -1,6 +1,8 @@
 import { AppError } from "../../utils/errors";
 import { announceToUser } from "../../infrastructure/socket/invalidate";
 import AppointmentAccess from "../appointment/appointment.access";
+import NotificationService from "../notifications/user-notification.service";
+import { bookingLink } from "../../utils/notification-links";
 import PersonalCodeRepo from "../personal-code/personal-code.repository";
 import BookingRepo from "./booking.repository";
 import BookingSvc, {
@@ -136,6 +138,7 @@ export default class BookingDoorSvc {
 
     announceToUser(staffId, "bookings");
     announceToUser(place.userId, "bookings");
+    this.tellPerson(person.id, staffId, place);
 
     return {
       status: "checked_in" as const,
@@ -148,6 +151,33 @@ export default class BookingDoorSvc {
       role: asBooker ? ("booker" as const) : ("guest" as const),
       payoutTriggered: settled.payoutTriggered,
     };
+  }
+
+  /**
+   * The person scanned is told who checked them in, on their own phone, so a
+   * guest can tell the door team from a stranger. Never fails the check-in.
+   */
+  private static tellPerson(personId: string, staffId: string, place: Place) {
+    if (personId === staffId) return;
+    BookingRepo.findUserName(staffId)
+      .then((staffName) =>
+        NotificationService.create({
+          userId: personId,
+          type: "BOOKING_CHECKED_IN",
+          title: "You're checked in",
+          message: `${staffName ?? "The door team"} checked you in at ${
+            place.event?.name ?? "the event"
+          }.`,
+          metadata: {
+            bookingId: place.id,
+            eventId: place.eventId,
+            link: bookingLink(place.id),
+          },
+        }),
+      )
+      .catch((e) =>
+        console.error(`${personId} was not told who checked them in`, e),
+      );
   }
 
   private static alreadyIn(place: Place, personId: string) {

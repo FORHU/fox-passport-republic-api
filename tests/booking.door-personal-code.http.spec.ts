@@ -1,8 +1,17 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  afterEach,
+  vi,
+} from "vitest";
 import request from "supertest";
 import app from "../src/app";
 import { prisma } from "../src/utils/prisma";
 import { createTestToken } from "./setup";
+import { hashToken } from "../src/modules/invitation/invitation.service";
 
 /** Door check-in by a citizen's personal code (api#605). */
 describe("door check-in by personal code (HTTP)", () => {
@@ -99,6 +108,13 @@ describe("door check-in by personal code (HTTP)", () => {
 
   // Each test starts with no events, so one test's open event is never another's.
   const clearEvents = async () => {
+    // Notices from a scan arrive a moment after it; let them land, then clear.
+    await new Promise((r) => setTimeout(r, 100));
+    await prisma.notification.deleteMany({
+      where: {
+        userId: { in: [guest, joiner, stranger, booker].map((u) => u.id) },
+      },
+    });
     await prisma.booking.deleteMany({ where: { eventId: { in: eventIds } } });
     await prisma.event.deleteMany({ where: { id: { in: eventIds } } });
     eventIds.length = 0;
@@ -341,5 +357,127 @@ describe("door check-in by personal code (HTTP)", () => {
       .set("Authorization", auth(host))
       .send({});
     expect(res.status).toBe(400);
+  });
+
+  describe("who runs the door", () => {
+    /** The event's organizer plus a check-in helper and a person with no access. */
+    const withHelper = async (startsInHours?: number) => {
+      const made = await makeEvent({ by: booker, startsInHours });
+      await prisma.appointment.create({
+        data: {
+          eventId: made.eventId,
+          userId: otherHost.id,
+          kind: "check_in_helper",
+          status: "active",
+          permissions: ["booking:check-in"],
+          appointedById: host.id,
+        },
+      });
+      return made;
+    };
+
+    it("shows a guest and the citizen who booked the door team: names, photos and parts, never ids", async () => {
+      const { bookingId } = await withHelper();
+      await addGuest(bookingId, guest);
+      for (const viewer of [guest, booker]) {
+        const res = await request(app)
+          .get(`/api/v1/bookings/${bookingId}`)
+          .set("Authorization", auth(viewer));
+        expect(res.status).toBe(200);
+        const team = res.body.data.doorTeam as {
+          name: string;
+          role: string;
+        }[];
+        expect(team.map((m) => [m.name, m.role])).toEqual([
+          ["host Person", "owner"],
+          ["otherhost Person", "check_in_helper"],
+        ]);
+        expect(Object.keys(team[0]).sort()).toEqual(["name", "photo", "role"]);
+        expect(JSON.stringify(team)).not.toContain(host.id);
+        expect(JSON.stringify(team)).not.toContain(host.email);
+      }
+    });
+
+    it("lists a person once even when they hold two parts, and leaves out an ended appointment", async () => {
+      const { eventId, bookingId } = await makeEvent({ by: booker });
+      await prisma.appointment.create({
+        data: {
+          eventId,
+          userId: host.id,
+          kind: "check_in_helper",
+          status: "active",
+          permissions: ["booking:check-in"],
+          appointedById: host.id,
+        },
+      });
+      await prisma.appointment.create({
+        data: {
+          eventId,
+          userId: otherHost.id,
+          kind: "check_in_helper",
+          status: "ended",
+          permissions: ["booking:check-in"],
+          appointedById: host.id,
+        },
+      });
+      await addGuest(bookingId, guest);
+      const res = await request(app)
+        .get(`/api/v1/bookings/${bookingId}`)
+        .set("Authorization", auth(guest));
+      expect(
+        res.body.data.doorTeam.map((m: { name: string }) => m.name),
+      ).toEqual(["host Person"]);
+    });
+
+    it("does not add the door team for someone with no place on the booking", async () => {
+      const { bookingId } = await makeEvent({ by: booker });
+      const res = await request(app)
+        .get(`/api/v1/bookings/${bookingId}`)
+        .set("Authorization", auth(stranger));
+      expect(res.body.data?.doorTeam).toBeUndefined();
+    });
+
+    it("shows an invited guest the door team on the invitation", async () => {
+      // An invitation link works until the event starts.
+      const { bookingId } = await withHelper(5);
+      const token = `door-${run}-${Math.random().toString(36).slice(2)}`;
+      await addGuest(bookingId, guest, {
+        invitationTokenHash: hashToken(token),
+        invitedAt: new Date(),
+      });
+      const res = await request(app).get(`/api/v1/invitations/${token}`);
+      expect(res.status).toBe(200);
+      expect(
+        res.body.data.doorTeam.map((m: { role: string }) => m.role),
+      ).toEqual(["owner", "check_in_helper"]);
+    });
+
+    it("tells the person scanned who checked them in", async () => {
+      const { bookingId } = await makeEvent({ by: booker });
+      await addGuest(bookingId, joiner);
+      const res = await scan(host, joiner.personalCode);
+      expect(res.status).toBe(200);
+      await vi.waitFor(async () => {
+        const notes = await prisma.notification.findMany({
+          where: { userId: joiner.id, type: "BOOKING_CHECKED_IN" },
+        });
+        expect(notes).toHaveLength(1);
+        expect(notes[0].message).toContain("host Person");
+        expect(notes[0].message).toContain("Door party");
+        expect(JSON.stringify(notes[0].metadata)).toContain(bookingId);
+      });
+    });
+
+    it("does not tell anyone when the scan stopped a declined guest", async () => {
+      const { bookingId } = await makeEvent({ by: booker });
+      await addGuest(bookingId, guest, { inviteStatus: "declined" });
+      await scan(host, guest.personalCode);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(
+        await prisma.notification.count({
+          where: { userId: guest.id, type: "BOOKING_CHECKED_IN" },
+        }),
+      ).toBe(0);
+    });
   });
 });

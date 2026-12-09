@@ -518,6 +518,15 @@ export default class BookingRepo {
     );
   }
 
+  /** A person's name, for telling a guest who checked them in (api#605). */
+  static async findUserName(userId: string) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { name: true },
+    });
+    return user?.name ?? null;
+  }
+
   /** Checks the citizen who booked in once: false when already in (api#605). */
   static async markBookerCheckedIn(bookingId: string) {
     const { count } = await this.retiring(

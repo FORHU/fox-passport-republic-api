@@ -1066,7 +1066,29 @@ export default class BookingSvc {
    * in; for everyone else only how many (`attendeeCount`). The booking's own
    * ticket and payment id are for the first two only (api#552).
    */
+  /**
+   * One booking as `viewer` may have it. The citizen who booked and a guest
+   * on it also get who runs the door (api#605), so they know who may scan
+   * them; staff and the venue already know.
+   */
   static async getBookingForViewer(id: string, viewer?: BookingViewerContext) {
+    const booking = await this.readBookingForViewer(id, viewer);
+    const userId = viewer?.userId;
+    const isParty =
+      !!userId &&
+      (booking.userId === userId ||
+        booking.attendees.some((a) => "userId" in a && a.userId === userId));
+    if (!isParty || !booking.eventId) return booking;
+    return {
+      ...booking,
+      doorTeam: await AppointmentAccess.doorTeam(booking.eventId),
+    };
+  }
+
+  private static async readBookingForViewer(
+    id: string,
+    viewer?: BookingViewerContext,
+  ) {
     const booking = await this.getBookingById(id);
     const userId = viewer?.userId;
     if (!userId) throw notFound("Booking");

@@ -20,6 +20,7 @@ const VENUE = {
  * and its package's photo.
  */
 const EVENT_PLACE = {
+  id: true,
   name: true,
   eventCategory: true,
   template: { select: { images: FIRST_PHOTO } },
