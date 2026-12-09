@@ -134,11 +134,26 @@ export default class UsersSvc {
         // Built from what others may see, not by removing what they may
         // not: `createdAt` dates the stamp as surely as `eventDate`, and a
         // field added to the query later stays private by default.
-        stamps: profile.passport.stamps.map(({ id, venueId, venue }) => ({
-          id,
-          venueId,
-          venue,
-        })),
+        // The location snapshot is where, not when: a Place stamp has no
+        // venue, and a Place's name and city are public (api#519, api#622).
+        // Its address, `placeId` and the event stay private.
+        stamps: profile.passport.stamps.map(
+          ({
+            id,
+            venueId,
+            venue,
+            locationType,
+            locationName,
+            locationCity,
+          }) => ({
+            id,
+            venueId,
+            venue,
+            locationType,
+            locationName,
+            locationCity,
+          }),
+        ),
       },
     };
   }

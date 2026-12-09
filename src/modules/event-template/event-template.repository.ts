@@ -58,6 +58,14 @@ type UpdateTemplateData = Omit<
  */
 type MatchData = Record<string, string | number | boolean | Date | null>;
 
+/**
+ * Who supplies a package's gear or service, for the Citizen's event page
+ * (app#466): name and username only, as public Foxer profiles show them.
+ */
+const ITEM_PROVIDER = {
+  owner: { select: { id: true, name: true, username: true } },
+} as const;
+
 export default class EventTemplateRepo {
   /**
    * Retires the cached template reads.
@@ -106,6 +114,7 @@ export default class EventTemplateRepo {
   static async findAllTemplates(filters?: {
     ownerId?: string;
     isPublic?: boolean;
+    status?: EventTemplateStatus;
     category?: string;
     city?: string;
     targetCity?: string;
@@ -121,6 +130,7 @@ export default class EventTemplateRepo {
     const where = {
       ...(filters?.ownerId && { ownerId: filters.ownerId }),
       ...(filters?.isPublic !== undefined && { isPublic: filters.isPublic }),
+      ...(filters?.status && { status: filters.status }),
       ...(category && { category }),
       ...((filters?.city || filters?.targetCity) && {
         targetCity: {
@@ -403,8 +413,10 @@ export default class EventTemplateRepo {
             identityVerifiedAt: true,
           },
         },
-        templateAssets: { include: { asset: true } },
-        templateServices: { include: { service: true } },
+        templateAssets: { include: { asset: { include: ITEM_PROVIDER } } },
+        templateServices: {
+          include: { service: { include: ITEM_PROVIDER } },
+        },
         templateVenues: { include: { venue: true } },
         place: { select: PUBLIC_PLACE_SELECT },
         images: true,
@@ -437,8 +449,10 @@ export default class EventTemplateRepo {
           // (EventTemplateSvc.withBreakdown) needs every item and the owner's
           // commissionPct, or the response after an update would be priced
           // without them.
-          templateAssets: { include: { asset: true } },
-          templateServices: { include: { service: true } },
+          templateAssets: { include: { asset: { include: ITEM_PROVIDER } } },
+          templateServices: {
+            include: { service: { include: ITEM_PROVIDER } },
+          },
           templateVenues: { include: { venue: true } },
           place: { select: PUBLIC_PLACE_SELECT },
           images: true,

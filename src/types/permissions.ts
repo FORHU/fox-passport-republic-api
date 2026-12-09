@@ -98,6 +98,12 @@ export const PERMISSIONS = [
   "booking:check-in",
   /** May start Stripe Connect onboarding to receive payouts. */
   "payouts:onboard",
+  /**
+   * May pause and release payouts, one payout or a whole account's, for a
+   * fraud or compliance concern (api#609). Admins only: not queue
+   * secretaries.
+   */
+  "payouts:hold",
   /** May view and accept/reject bids submitted against one's own event. */
   "bid:manage",
   /** May submit a service bid against an event's open slot. */
@@ -286,6 +292,7 @@ const GRANTS: Record<SystemRole, readonly Permission[]> = {
     "content:moderate",
     "feed:post-for-anyone",
     "investments:manage",
+    "payouts:hold",
     // The only supply-side permission an admin holds, because the guard it
     // replaces — `requireHost` — was `["eventFoxer", "admin"]`. Every other
     // `venue:` / `asset:` / `service:` / `template:` / `payouts:` capability

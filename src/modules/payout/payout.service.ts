@@ -10,6 +10,7 @@ import {
 import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict, notFound } from "../../utils/errors";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
+import PayoutHoldRepo from "./payout-hold.repository";
 import { toStripeCents } from "../../utils/pricing";
 import {
   eventBreakdownLines,
@@ -67,8 +68,21 @@ export default class PayoutSvc {
       }),
     ]);
 
+    // The payee sees that a payout is on hold, never why (api#609).
+    const holds = await PayoutHoldRepo.activeFor(
+      payouts.map((p) => p.id),
+      [providerId],
+    );
+    const accountHeld = holds.some((h) => h.userId === providerId);
+    const heldPayouts = new Set(holds.map((h) => h.payoutId));
+
     return {
-      payouts,
+      payouts: payouts.map((p) => ({
+        ...p,
+        onHold:
+          p.status !== PayoutStatus.paid &&
+          (accountHeld || heldPayouts.has(p.id)),
+      })),
       pagination: {
         page,
         limit,
@@ -159,6 +173,15 @@ export default class PayoutSvc {
       console.warn(
         `Payout ${payoutId}: amount ${payout.payoutAmount.toString()} is nothing to send`,
       );
+      return;
+    }
+
+    // An admin hold on this payout or its recipient (api#609): send nothing
+    // and write nothing, so the row stays exactly as it was. Checked before
+    // any write below; an attempt that got past here before the hold was
+    // placed has started and goes on. PayoutHoldSvc sends it on release.
+    if (await PayoutHoldRepo.isHeld(payoutId, payout.providerId)) {
+      console.warn(`Payout ${payoutId}: on hold, not sent`);
       return;
     }
 
@@ -453,6 +476,14 @@ export default class PayoutSvc {
         "PAYOUT_SOURCE_REFUNDED",
       );
     }
+    // A held payout isn't retried; releasing the hold sends it (api#609).
+    if (await PayoutHoldRepo.isHeld(payout.id, payout.providerId)) {
+      await audit("refused", "on_hold");
+      throw conflict(
+        "This payout is on hold; release the hold to send it",
+        "PAYOUT_ON_HOLD",
+      );
+    }
     if (!this.isPayable(payout.payoutAmount)) {
       await audit("refused", "zero_amount");
       throw conflict(
@@ -536,8 +567,29 @@ export default class PayoutSvc {
       }),
       prisma.payout.count({ where }),
     ]);
+    // Admins see any active hold on the payout or its account, with why.
+    const holds = await PayoutHoldRepo.activeFor(
+      payouts.map((p) => p.id),
+      payouts.map((p) => p.providerId),
+    );
     return {
-      payouts,
+      payouts: payouts.map((p) => {
+        const hold =
+          holds.find((h) => h.payoutId === p.id) ??
+          holds.find((h) => h.userId === p.providerId);
+        return {
+          ...p,
+          hold: hold
+            ? {
+                id: hold.id,
+                scope: hold.payoutId ? "payout" : "account",
+                reason: hold.reason,
+                placedAt: hold.placedAt,
+                placedBy: hold.placedBy,
+              }
+            : null,
+        };
+      }),
       pagination: {
         page: params.page,
         limit: params.limit,

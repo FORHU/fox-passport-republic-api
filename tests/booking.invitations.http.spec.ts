@@ -160,6 +160,11 @@ describe("guest invitations (HTTP)", () => {
     });
   });
 
+  const bookerEmails = (attendeeId: string) =>
+    prisma.emailOutbox.count({
+      where: { dedupeKey: { startsWith: `invitation_answer:${attendeeId}:` } },
+    });
+
   describe("sending", () => {
     it("invites each guest once when the list is locked, never twice", async () => {
       const citizen = await makeGuest({ userId: guest.id });
@@ -243,7 +248,7 @@ describe("guest invitations (HTTP)", () => {
   });
 
   describe("answering by link", () => {
-    it("accepts without signing in, shows the address, and tells the booker", async () => {
+    it("accepts without signing in and shows the address; the booker isn't told until they sign up", async () => {
       const { row, token } = await invited({ email: `friend_${run}@test.com` });
       const res = await respond(token, "accepted");
       expect(res.status).toBe(200);
@@ -252,7 +257,11 @@ describe("guest invitations (HTTP)", () => {
       expect(after.inviteStatus).toBe("accepted");
       expect(after.respondedAt).toBeInstanceOf(Date);
       expect(after.userId).toBeNull();
-      await expectNotes(booker, "BOOKING_INVITATION_ACCEPTED", 1);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(await notes(booker, "BOOKING_INVITATION_ACCEPTED")).toHaveLength(
+        0,
+      );
+      expect(await bookerEmails(row.id)).toBe(0);
     });
 
     it("shows which email to sign up with, masked, until an account holds it", async () => {
@@ -285,10 +294,12 @@ describe("guest invitations (HTTP)", () => {
     it("claims an invitation answered before the account existed, telling the booker once", async () => {
       const { row, token } = await invited({ email: `friend_${run}@test.com` });
       expect((await respond(token, "accepted")).status).toBe(200);
-      await expectNotes(booker, "BOOKING_INVITATION_ACCEPTED", 1);
+      expect(await bookerEmails(row.id)).toBe(0);
 
       expect((await respond(token, "accepted", guest)).status).toBe(200);
       expect((await reload(row.id)).userId).toBe(guest.id);
+      await expectNotes(booker, "BOOKING_INVITATION_ACCEPTED", 1);
+      expect(await bookerEmails(row.id)).toBe(1);
       // Give a second notification the chance to land before counting.
       await new Promise((r) => setTimeout(r, 300));
       expect(await notes(booker, "BOOKING_INVITATION_ACCEPTED")).toHaveLength(
@@ -304,6 +315,47 @@ describe("guest invitations (HTTP)", () => {
       await makeGuest({ userId: guest.id, firstName: "Already" });
       await respond(token, "accepted", guest);
       expect((await reload(row.id)).userId).toBeNull();
+    });
+
+    it("a guest who changes their mind leaves the booker one email and one notice, with the last answer", async () => {
+      const { row, token } = await invited({ userId: guest.id });
+      for (const status of ["declined", "accepted", "declined", "accepted"]) {
+        expect((await respond(token, status)).status).toBe(200);
+      }
+      // One notice, the last answer; the earlier unread ones were replaced.
+      await vi.waitFor(async () => {
+        expect(await notes(booker, "BOOKING_INVITATION_ACCEPTED")).toHaveLength(
+          1,
+        );
+        expect(await notes(booker, "BOOKING_INVITATION_DECLINED")).toHaveLength(
+          0,
+        );
+      });
+      // One email still waiting, saying yes, and not sent for a couple of minutes.
+      const waiting = await prisma.emailOutbox.findMany({
+        where: {
+          dedupeKey: { startsWith: `invitation_answer:${row.id}:` },
+          status: "pending",
+        },
+      });
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0].payload).toMatchObject({ accepted: true });
+      expect(waiting[0].nextAttemptAt.getTime()).toBeGreaterThan(
+        Date.now() + 60_000,
+      );
+    });
+
+    it("stops one link from being answered over and over", async () => {
+      const { token } = await invited({ userId: guest.id });
+      const statuses = Array.from({ length: 10 }, (_, i) =>
+        i % 2 ? "accepted" : "declined",
+      );
+      for (const status of statuses) {
+        expect((await respond(token, status)).status).toBe(200);
+      }
+      const res = await respond(token, "accepted");
+      expect(res.status).toBe(429);
+      expect(res.body.message).toMatch(/too many times/i);
     });
 
     it("a decline leaves the booking's total alone", async () => {
@@ -403,6 +455,72 @@ describe("guest invitations (HTTP)", () => {
     });
   });
 
+  describe("guests already on FoxPassport", () => {
+    const outboxTo = (email: string) =>
+      prisma.emailOutbox.findMany({
+        where: { to: { equals: email, mode: "insensitive" } },
+      });
+
+    it("an invited email with an account, even unverified, is connected, notified in the app and emailed", async () => {
+      const existing = await makeUser(`existing${Date.now()}`, false);
+      try {
+        const a = await makeGuest({ email: existing.email.toUpperCase() });
+        expect((await lock()).body.data.invited).toBe(1);
+        expect((await reload(a.id)).userId).toBe(existing.id);
+        await expectNotes(existing, "BOOKING_INVITATION", 1);
+        const [mail] = await outboxTo(existing.email);
+        expect(mail.kind).toBe("guest_invitation");
+        expect(mail.payload).toMatchObject({
+          hasAccount: true,
+          inviteEmail: null,
+        });
+      } finally {
+        await prisma.emailOutbox.deleteMany({
+          where: { to: { equals: existing.email, mode: "insensitive" } },
+        });
+        await prisma.notification.deleteMany({
+          where: { userId: existing.id },
+        });
+        await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
+        await prisma.user.delete({ where: { id: existing.id } });
+      }
+    });
+
+    it("a guest picked from the app is emailed at their account's address too", async () => {
+      await makeGuest({ userId: guest.id });
+      await lock();
+      await expectNotes(guest, "BOOKING_INVITATION", 1);
+      const [mail] = await outboxTo(guest.email);
+      expect(mail.kind).toBe("guest_invitation");
+      expect(mail.payload).toMatchObject({ hasAccount: true });
+      await prisma.emailOutbox.deleteMany({ where: { to: guest.email } });
+    });
+
+    it("answering marks their invitation notice read", async () => {
+      const { row, token } = await invited({ userId: guest.id });
+      const note = await prisma.notification.create({
+        data: {
+          userId: guest.id,
+          type: "BOOKING_INVITATION",
+          title: "You're invited",
+          message: "test",
+          metadata: { bookingId, attendeeId: row.id },
+        },
+      });
+      expect((await respond(token, "accepted")).status).toBe(200);
+      await vi.waitFor(async () =>
+        expect(
+          (
+            await prisma.notification.findUniqueOrThrow({
+              where: { id: note.id },
+            })
+          ).isRead,
+        ).toBe(true),
+      );
+      await prisma.emailOutbox.deleteMany({ where: { to: guest.email } });
+    });
+  });
+
   describe("registering with the invited email", () => {
     it("links the invitation once the email is verified, not before", async () => {
       const a = await invited({ email: newcomer.email });
@@ -415,6 +533,28 @@ describe("guest invitations (HTTP)", () => {
       });
       expect(await InvitationSvc.linkVerifiedEmail(newcomer.id)).toBe(1);
       expect((await reload(a.row.id)).userId).toBe(newcomer.id);
+    });
+
+    it("tells the booker of an earlier yes once the guest finishes signing up", async () => {
+      await prisma.user.update({
+        where: { id: newcomer.id },
+        data: { isEmailVerified: false },
+      });
+      const { row, token } = await invited({ email: newcomer.email });
+      expect((await respond(token, "accepted")).status).toBe(200);
+      expect(await bookerEmails(row.id)).toBe(0);
+
+      await prisma.user.update({
+        where: { id: newcomer.id },
+        data: { isEmailVerified: true },
+      });
+      await InvitationSvc.linkVerifiedEmail(newcomer.id);
+      await expectNotes(booker, "BOOKING_INVITATION_ACCEPTED", 1);
+      expect(await bookerEmails(row.id)).toBe(1);
+
+      // Verified again (any later profile change): nothing more.
+      await InvitationSvc.linkVerifiedEmail(newcomer.id);
+      expect(await bookerEmails(row.id)).toBe(1);
     });
   });
 });

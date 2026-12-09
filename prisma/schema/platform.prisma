@@ -100,3 +100,37 @@ model Notification {
   @@index([userId, isRead])
   @@map("notifications")
 }
+
+// An email waiting to go out, or the record that it did (api#570). Written
+// with the change that causes it; the email-outbox job sends it with retries
+// and backoff. `dedupeKey` keeps one row per email however often it is
+// written; the row id is Resend's idempotency key, so a retry after a send
+// that went through isn't delivered twice. Secrets in `payload` (an
+// invitation link) are encrypted, and the payload is cleared once the row is
+// sent or dead.
+model EmailOutbox {
+  id            String            @id @default(uuid())
+  kind          String
+  to            String
+  payload       Json?
+  dedupeKey     String            @unique
+  status        EmailOutboxStatus @default(pending)
+  attempts      Int               @default(0)
+  nextAttemptAt DateTime          @default(now())
+  lockedUntil   DateTime?
+  lastError     String?
+  providerId    String?
+  sentAt        DateTime?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  // The job's query: due pending rows, oldest first.
+  @@index([status, nextAttemptAt])
+  @@map("email_outbox")
+}
+
+enum EmailOutboxStatus {
+  pending
+  sent
+  dead
+}

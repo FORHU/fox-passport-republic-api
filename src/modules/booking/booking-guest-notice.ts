@@ -1,10 +1,9 @@
 import BookingRepo from "./booking.repository";
 import NotificationService from "../notifications/user-notification.service";
 import { bookingLink } from "../../utils/notification-links";
-import {
-  sendGuestEventCancelledEmail,
-  sendGuestEventMovedEmail,
-} from "../../utils/emails/cancellation";
+import EmailOutboxSvc, {
+  OutboxEmail,
+} from "../email-outbox/email-outbox.service";
 
 const day = (d: Date) =>
   d.toLocaleDateString("en-PH", {
@@ -16,19 +15,26 @@ type GuestNotice = {
   type: string;
   title: string;
   message: string;
-  email: (to: string, firstName: string) => Promise<boolean>;
+  /** The email for a guest listed only by email, sent through the outbox. */
+  email: (to: string, firstName: string) => OutboxEmail;
 };
 
 /**
  * Tells everyone on a booking's guest list, people who joined a public event
  * included: an in-app notice for a guest with an account, an email for one
- * listed only by email. Best effort: never fails the change that caused it.
+ * listed only by email, written to the outbox so it is retried until it goes
+ * out (api#570). Best effort: never fails the change that caused it.
  */
 async function tellGuests(bookingId: string, notice: GuestNotice) {
   try {
     const guests = await BookingRepo.findGuestsToTell(bookingId);
-    const results = await Promise.allSettled(
-      guests.map((guest) => {
+    const emails = guests.flatMap((g) =>
+      !g.userId && g.email ? [notice.email(g.email, g.firstName)] : [],
+    );
+    const results = await Promise.allSettled([
+      // The emails and the in-app notices don't wait on each other's failures.
+      emails.length > 0 ? EmailOutboxSvc.enqueue(emails) : Promise.resolve(0),
+      ...guests.map((guest) => {
         if (guest.userId) {
           return NotificationService.create({
             userId: guest.userId,
@@ -38,10 +44,9 @@ async function tellGuests(bookingId: string, notice: GuestNotice) {
             metadata: { link: bookingLink(bookingId), bookingId },
           });
         }
-        if (guest.email) return notice.email(guest.email, guest.firstName);
         return Promise.resolve();
       }),
-    );
+    ]);
     for (const r of results) {
       if (r.status === "rejected") {
         console.error(
@@ -69,13 +74,16 @@ export async function tellGuestsCancelled(
     type: "BOOKING_CANCELLED_GUEST",
     title: "An event you're going to was cancelled",
     message: `${eventName}${on} was cancelled, so your ticket no longer works.`,
-    email: (to, firstName) =>
-      sendGuestEventCancelledEmail({
-        to,
+    email: (to, firstName) => ({
+      kind: "guest_event_cancelled",
+      to,
+      dedupeKey: `guest_event_cancelled:${bookingId}:${to.toLowerCase()}`,
+      data: {
         firstName,
         eventName,
         startDate: startAt ? startAt.toISOString() : null,
-      }),
+      },
+    }),
   });
 }
 
@@ -92,12 +100,11 @@ export async function tellGuestsNewDate(
     type: "BOOKING_DATE_CHANGED_GUEST",
     title: "An event you're going to has a new date",
     message: `${eventName} moved to ${day(startAt)}. Your ticket still works.`,
-    email: (to, firstName) =>
-      sendGuestEventMovedEmail({
-        to,
-        firstName,
-        eventName,
-        startDate: startAt.toISOString(),
-      }),
+    email: (to, firstName) => ({
+      kind: "guest_event_moved",
+      to,
+      dedupeKey: `guest_event_moved:${bookingId}:${to.toLowerCase()}:${startAt.toISOString()}`,
+      data: { firstName, eventName, startDate: startAt.toISOString() },
+    }),
   });
 }
