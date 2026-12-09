@@ -94,6 +94,9 @@ model User {
   identityVerifications    IdentityVerification[]       @relation("IdentityApplicant")
   identityReviews          IdentityVerification[]       @relation("IdentityReviewer")
   payouts                  Payout[]
+  payoutHolds              PayoutHold[]                 @relation("PayoutHoldAccount")
+  payoutHoldsPlaced        PayoutHold[]                 @relation("PayoutHoldPlacedBy")
+  payoutHoldsReleased      PayoutHold[]                 @relation("PayoutHoldReleasedBy")
   ownPromotions            Promotion[]
   foxerSpecializations     FoxerSpecialization[]
   conversationsAsA         Conversation[]               @relation("ConversationUserA")

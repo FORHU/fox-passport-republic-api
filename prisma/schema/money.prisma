@@ -319,6 +319,9 @@ model Payout {
 
   providerUser User @relation(fields: [providerId], references: [id])
 
+  // Admin pauses (api#609). A hold never changes this row; see PayoutHold.
+  holds PayoutHold[]
+
   // Idempotency guard: a retried webhook or a defensively-repeated
   // updateStatus(completed) must not create a second Payout (and fire a
   // second Stripe transfer) for the same provider's cut of the same source
@@ -326,6 +329,37 @@ model Payout {
   @@unique([sourceType, sourceId, providerId])
   @@index([status])
   @@map("payouts")
+}
+
+// An admin's pause on sending money (api#609): one payout (`payoutId`) or
+// every payout to one account (`userId`), for a fraud or compliance concern.
+// It never changes a Payout, a balance or a ledger row; PayoutSvc only skips
+// sending while one is active, and a transfer already started goes on.
+//
+// Exactly one of `payoutId` / `userId` is set (CHECK in the migration), and a
+// partial unique index allows at most one active hold (`releasedAt` null) per
+// payout and per account. Neither can be expressed in Prisma's schema
+// language. Released holds stay as the record of what happened.
+model PayoutHold {
+  id           String    @id @default(uuid())
+  payoutId     String?
+  userId       String?
+  // Internal: shown to admins, never to the payee.
+  reason       String
+  placedById   String
+  placedAt     DateTime  @default(now())
+  releasedById String?
+  releasedAt   DateTime?
+  releaseNote  String?
+
+  payout     Payout? @relation(fields: [payoutId], references: [id], onDelete: Restrict)
+  account    User?   @relation("PayoutHoldAccount", fields: [userId], references: [id], onDelete: Restrict)
+  placedBy   User    @relation("PayoutHoldPlacedBy", fields: [placedById], references: [id], onDelete: Restrict)
+  releasedBy User?   @relation("PayoutHoldReleasedBy", fields: [releasedById], references: [id], onDelete: Restrict)
+
+  @@index([payoutId])
+  @@index([userId])
+  @@map("payout_holds")
 }
 
 enum PayoutFailureReason {
