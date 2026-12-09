@@ -34,6 +34,19 @@ export default class InvitationCtrl {
     }
   }
 
+  /** GET /v1/bookings/attendees/:id/invitation — the invited guest, signed in. */
+  static async viewAsAccount(req: Request, res: Response) {
+    try {
+      const data = await InvitationSvc.viewAsAccount(
+        req.params.id,
+        req.user?.userId,
+      );
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
   /** POST /v1/bookings/attendees/:id/invitation/resend — the booker only. */
   static async resend(req: Request, res: Response) {
     try {

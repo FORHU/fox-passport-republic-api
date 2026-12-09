@@ -103,6 +103,8 @@ describe("linkForNotification", () => {
       { eventId: "e1", bookingId: "b1" },
       "/foxer/marketplace-requests",
     ],
+    ["BOOKING_INVITATION_ACCEPTED", { bookingId: "b1" }, "/booking/b1"],
+    ["BOOKING_INVITATION_DECLINED", { bookingId: "b1" }, "/booking/b1"],
     ["PACKAGE_INVITE", { packageName: "Gala" }, "/user/passport"],
     ["PACKAGE_INVITE_REMINDER", { templateId: "t1" }, "/user/passport"],
     ["PACKAGE_INVITE_EXPIRED", { templateId: "t1" }, "/user/passport"],
@@ -179,6 +181,9 @@ describe("linkForNotification", () => {
     ["venue_affiliation_rejected", { venueId: "v1" }],
     ["venue_affiliation_cancelled", { venueId: "v1" }],
     ["PACKAGE_ANSWER", {}],
+    // The guest's own invitation notice: no web page by guest id.
+    ["BOOKING_INVITATION", { bookingId: "b1", attendeeId: "g1" }],
+    ["BOOKING_INVITATION_ACCEPTED", {}],
     ["submission_approved", { entity: "something else" }],
     ["unknown_type", { bookingId: "b1" }],
   ])("leads nowhere for %s %o", (type, metadata) => {
