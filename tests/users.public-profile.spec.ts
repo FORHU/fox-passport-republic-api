@@ -28,8 +28,27 @@ const STAMP = {
   location: "12 Mabini St",
   imageUrl: "https://example.com/wedding.jpg",
   createdAt: new Date("2027-06-12T22:00:00Z"),
+  eventId: "e1",
+  placeId: null,
   venueId: "v1",
+  locationType: "venue",
+  locationName: "Sky Hall",
+  locationCity: "Cebu",
   venue: { id: "v1", name: "Sky Hall", city: "Cebu" },
+};
+
+const PLACE_STAMP = {
+  ...STAMP,
+  id: "s2",
+  eventName: "Lola's 80th",
+  location: "7 Rizal Ave, Tagaytay",
+  eventId: "e2",
+  placeId: "pl1",
+  venueId: null,
+  venue: null,
+  locationType: "place",
+  locationName: "Lola's Garden",
+  locationCity: "Tagaytay",
 };
 
 beforeEach(() => {
@@ -47,11 +66,47 @@ describe("UsersSvc.getPublicProfile", () => {
     for (const viewer of [undefined, "someone-else"]) {
       const profile = await UsersSvc.getPublicProfile("ana", viewer);
       const [stamp] = profile.passport!.stamps;
-      expect(stamp).toEqual({
+      expect(stamp).toStrictEqual({
         id: "s1",
         venueId: "v1",
         venue: { id: "v1", name: "Sky Hall", city: "Cebu" },
+        locationType: "venue",
+        locationName: "Sky Hall",
+        locationCity: "Cebu",
       });
+    }
+  });
+
+  it("shows others a Place stamp's name and city, never its address (api#622)", async () => {
+    repo.findPublicCitizenProfile.mockResolvedValue({
+      id: "ana",
+      name: "Ana",
+      passport: { id: "p1", stamps: [structuredClone(PLACE_STAMP)] },
+      _count: {},
+    });
+    for (const viewer of [undefined, "someone-else"]) {
+      const profile = await UsersSvc.getPublicProfile("ana", viewer);
+      const [stamp] = profile.passport!.stamps;
+      expect(stamp).toStrictEqual({
+        id: "s2",
+        venueId: null,
+        venue: null,
+        locationType: "place",
+        locationName: "Lola's Garden",
+        locationCity: "Tagaytay",
+      });
+      // Nothing that dates the stamp or locates the Place.
+      for (const key of [
+        "createdAt",
+        "eventDate",
+        "eventName",
+        "location",
+        "imageUrl",
+        "eventId",
+        "placeId",
+      ]) {
+        expect(stamp).not.toHaveProperty(key);
+      }
     }
   });
 
