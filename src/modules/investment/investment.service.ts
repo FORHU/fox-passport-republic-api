@@ -39,6 +39,21 @@ export const ownerAcceptanceOf = (
       ? "accepted"
       : "pending";
 
+/** Notice an owner gives when withdrawing an accepted share (ADR 0014). */
+export const WITHDRAWAL_NOTICE_DAYS = 30;
+
+/** The day a share withdrawn at `at` stops: `at` plus the notice period. */
+export const shareEndDate = (at: Date) =>
+  new Date(at.getTime() + WITHDRAWAL_NOTICE_DAYS * 24 * 60 * 60 * 1000);
+
+const formatEndDate = (d: Date) =>
+  d.toLocaleDateString("en-PH", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: "Asia/Manila",
+  });
+
 export interface CreateInvestmentDTO {
   type: InvestmentType;
   title: string;
@@ -261,6 +276,91 @@ export default class InvestmentSvc {
       },
     });
     return this.getInvestmentById(id);
+  }
+
+  /**
+   * PATCH /v1/investments/:id/withdraw (api#630, ADR 0014): the target's owner
+   * ends an accepted revenue share with 30 days' notice. It can't be
+   * cancelled. Payouts read `shareEndsAt` (PayoutSvc.resolveInvestorSplit):
+   * a booking paid before it still pays the share, and nothing already paid
+   * changes.
+   */
+  static async withdrawInvestment(id: string, callerId: string) {
+    const investment = await InvestmentRepo.findById(id);
+    if (!investment || investment.status === "deleted") {
+      throw notFound("Investment");
+    }
+    const ownerId = await InvestmentRepo.findTargetOwnerId(investment);
+    if (!ownerId || ownerId !== callerId) {
+      throw forbidden(
+        "Only the target Venue's Mayor or Event's Owner can withdraw this revenue share.",
+      );
+    }
+    if (investment.partnerId === callerId) {
+      throw badRequest("You can't withdraw your own investment.");
+    }
+    if (investment.status !== "active") {
+      throw badRequest(`This investment is ${investment.status}.`);
+    }
+    if (!needsOwnerAcceptance(investment)) {
+      throw badRequest("This investment has no revenue share to withdraw.");
+    }
+    if (!investment.ownerAcceptedAt) {
+      throw badRequest(
+        "Only an accepted revenue share can be withdrawn. Decline it instead.",
+      );
+    }
+    if (investment.withdrawnAt) {
+      throw conflict("This revenue share is already withdrawn.");
+    }
+
+    const at = new Date();
+    const endsAt = shareEndDate(at);
+    const changed = await InvestmentRepo.withdrawIfAccepted(
+      id,
+      callerId,
+      at,
+      endsAt,
+    );
+    if (!changed) throw conflict("This investment changed. Reload it.");
+
+    const where =
+      investment.targetVenue?.name ?? investment.targetEvent?.name ?? "";
+    await NotificationService.create({
+      userId: investment.partnerId,
+      type: "investment_share_withdrawn",
+      title: "Revenue share withdrawn",
+      message: `${where} withdrew your ${investment.revenueSharePercent}% revenue share in "${investment.title}". It ends on ${formatEndDate(endsAt)}: bookings paid before then still pay your share.`,
+      metadata: {
+        investmentId: id,
+        shareEndsAt: endsAt.toISOString(),
+        link: "/republic/investments",
+      },
+    });
+    return this.getInvestmentById(id);
+  }
+
+  /**
+   * Hourly (jobs/investment-share-end.job.ts): tells each investor whose
+   * withdrawn share has reached its end date. Marked first, so a share is
+   * announced once even if two runs overlap. Returns how many were told.
+   */
+  static async notifyEndedShares(now = new Date()) {
+    const ended = await InvestmentRepo.findEndedShareUnnotified(now);
+    let told = 0;
+    for (const inv of ended) {
+      if (!(await InvestmentRepo.markShareEndNotified(inv.id, now))) continue;
+      const where = inv.targetVenue?.name ?? inv.targetEvent?.name ?? "";
+      await NotificationService.create({
+        userId: inv.partnerId,
+        type: "investment_share_ended",
+        title: "Revenue share ended",
+        message: `Your ${inv.revenueSharePercent}% revenue share in "${inv.title}" at ${where} has ended. Bookings paid from now on no longer pay it.`,
+        metadata: { investmentId: inv.id, link: "/republic/investments" },
+      });
+      told++;
+    }
+    return told;
   }
 
   // GET LIST (Paginated)

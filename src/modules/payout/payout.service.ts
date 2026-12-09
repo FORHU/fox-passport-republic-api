@@ -749,6 +749,10 @@ export default class PayoutSvc {
    *
    * Only investments the owner accepted count (api#537): without
    * `ownerAcceptedAt` an investor takes nothing, however its share was set.
+   * A share the owner withdrew (api#630, ADR 0014) still counts for a
+   * booking paid before its `shareEndsAt`, and not for one paid at or after
+   * it. `paidAt` is when the booking was paid; callers without one get "now",
+   * which is never earlier than the payment.
    *
    * Read-only: does not create or fire any Payout. Callers own that, since
    * one fires a Stripe transfer immediately (`createAndFire`) and the other
@@ -760,6 +764,7 @@ export default class PayoutSvc {
     },
     ownerAmount: number,
     target: { targetVenueId: string } | { targetEventId: string },
+    paidAt: Date = new Date(),
   ): Promise<{
     ownerAmount: number;
     investorCuts: { partnerId: string; amount: number }[];
@@ -770,6 +775,7 @@ export default class PayoutSvc {
         status: "active",
         revenueSharePercent: { not: null, gt: 0 },
         ownerAcceptedAt: { not: null },
+        OR: [{ shareEndsAt: null }, { shareEndsAt: { gt: paidAt } }],
       },
       select: { partnerId: true, revenueSharePercent: true },
     });
@@ -799,12 +805,14 @@ export default class PayoutSvc {
     target: { targetVenueId: string } | { targetEventId: string },
     sourceId: string,
     jobs: Promise<void>[],
-    paymentReference: string | null = null,
+    paymentReference: string | null,
+    paidAt: Date,
   ): Promise<number> {
     const { ownerAmount, investorCuts } = await this.resolveInvestorSplit(
       prisma,
       amount,
       target,
+      paidAt,
     );
     for (const cut of investorCuts) {
       jobs.push(
@@ -1000,6 +1008,36 @@ export default class PayoutSvc {
   }
 
   /**
+   * When an Event booking was paid, for the revenue-share end date (api#630):
+   * the first paid Central Payment on any of its lines. A booking with no such
+   * payment (an older Event or a direct venue booking paid through its own
+   * PaymentIntent) counts as paid now, at completion, which is never earlier
+   * than its real payment, so a withdrawn share is never paid beyond its end.
+   */
+  private static async eventBookingPaidAt(booking: {
+    assetTransactions: { id: string }[];
+    serviceTransactions: { id: string }[];
+    venueTransactions: { id: string }[];
+  }): Promise<Date> {
+    const ids = [
+      ...booking.assetTransactions,
+      ...booking.serviceTransactions,
+      ...booking.venueTransactions,
+    ].map((tx) => tx.id);
+    if (ids.length === 0) return new Date();
+    const first = await prisma.payment.findFirst({
+      where: {
+        status: { in: ["paid", "partially_refunded", "refunded"] },
+        paidAt: { not: null },
+        invoice: { items: { some: { sourceId: { in: ids } } } },
+      },
+      orderBy: { paidAt: "asc" },
+      select: { paidAt: true },
+    });
+    return first?.paidAt ?? new Date();
+  }
+
+  /**
    * The client's charge behind each line of an Event booking, so each
    * transfer can be funded from the charge that paid for it: the paid
    * Central Payment invoice that charged the line, else the booking's own
@@ -1088,6 +1126,7 @@ export default class PayoutSvc {
     const payments = await this.eventPaymentReferences(booking);
     const lineRef = (lineId: string) =>
       payments.byLine.get(lineId) ?? payments.latest;
+    const paidAt = await this.eventBookingPaidAt(booking);
 
     // sourceId is the transaction row's own id (not booking.id) — necessary because
     // a single provider can supply more than one item to the same event (e.g. two
@@ -1143,6 +1182,7 @@ export default class PayoutSvc {
         tx.id,
         jobs,
         lineRef(tx.id),
+        paidAt,
       );
       jobs.push(
         this.createAndFire({
@@ -1163,6 +1203,7 @@ export default class PayoutSvc {
       booking.id,
       jobs,
       payments.latest,
+      paidAt,
     );
     jobs.push(
       this.createAndFire({

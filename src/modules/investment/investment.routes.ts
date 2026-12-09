@@ -26,5 +26,7 @@ router.patch("/:id/cancel", authenticate, InvestmentCtrl.cancelInvestment);
 router.patch("/:id/archive", authenticate, InvestmentCtrl.archiveInvestment);
 router.patch("/:id/accept", authenticate, InvestmentCtrl.acceptInvestment);
 router.patch("/:id/decline", authenticate, InvestmentCtrl.declineInvestment);
+// The owner ends an accepted revenue share with 30 days' notice (api#630).
+router.patch("/:id/withdraw", authenticate, InvestmentCtrl.withdrawInvestment);
 
 export default router;

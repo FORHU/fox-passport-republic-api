@@ -28,6 +28,25 @@ describe("PayoutSvc.resolveInvestorSplit", () => {
     });
   });
 
+  it("counts a withdrawn share only for a booking paid before it ends (api#630)", async () => {
+    const { db, findMany } = dbReturning([]);
+    const paidAt = new Date("2026-12-01T00:00:00Z");
+    await PayoutSvc.resolveInvestorSplit(
+      db,
+      1000,
+      { targetVenueId: "v1" },
+      paidAt,
+    );
+
+    const calls = findMany.mock.calls as unknown as [
+      { where: Record<string, unknown> },
+    ][];
+    expect(calls[0][0].where.OR).toEqual([
+      { shareEndsAt: null },
+      { shareEndsAt: { gt: paidAt } },
+    ]);
+  });
+
   it("leaves the owner the whole amount when nothing is accepted", async () => {
     const { db } = dbReturning([]);
     const result = await PayoutSvc.resolveInvestorSplit(db, 1000, {

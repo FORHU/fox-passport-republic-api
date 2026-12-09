@@ -111,14 +111,11 @@ export async function seedUsers(prisma: PrismaClient) {
         name: "Admin User",
         username: "admin",
         systemRole: "admin",
-        // Every supply role too, so one login can reach every foxer screen.
-        roleType: [
-          "venueFoxer",
-          "eventFoxer",
-          "providerFoxer",
-          "investor",
-          "organizer",
-        ],
+        // Every supply role an account may hold together, so one login reaches
+        // the foxer screens. Not investor: an Investor can not also be a Venue
+        // or Event Foxer (users_investor_not_owner). investor@example.com is
+        // the Investor account.
+        roleType: ["venueFoxer", "eventFoxer", "providerFoxer", "organizer"],
       },
       {
         email: "secretary@example.com",

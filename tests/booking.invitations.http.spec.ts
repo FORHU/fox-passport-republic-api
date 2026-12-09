@@ -388,6 +388,81 @@ describe("guest invitations (HTTP)", () => {
     });
   });
 
+  describe("reading by guest id (the app's notification)", () => {
+    const readAs = (id: string, u?: Person) => {
+      const req = request(app).get(
+        `/api/v1/bookings/attendees/${id}/invitation`,
+      );
+      if (u) req.set("Authorization", auth(u));
+      return req;
+    };
+
+    it("shows the invited guest their invitation, always with the latest answer", async () => {
+      const { row, token } = await invited({ userId: guest.id });
+      const pending = await readAs(row.id, guest);
+      expect(pending.status).toBe(200);
+      expect(pending.body.data).toMatchObject({
+        status: "pending",
+        hostFirstName: "booker",
+        hasAccount: true,
+        inviteEmail: null,
+        address: null,
+      });
+
+      // Answered elsewhere (the email's link): the app sees it when opened.
+      expect((await respond(token, "accepted")).status).toBe(200);
+      const accepted = await readAs(row.id, guest);
+      expect(accepted.body.data).toMatchObject({
+        status: "accepted",
+        address: `12 Secret St ${run}`,
+      });
+
+      expect((await respond(token, "declined")).status).toBe(200);
+      expect((await readAs(row.id, guest)).body.data).toMatchObject({
+        status: "declined",
+        address: null,
+      });
+    });
+
+    it("needs a session, and hides it from everyone but the invited account", async () => {
+      const { row } = await invited({ userId: guest.id });
+      expect((await readAs(row.id)).status).toBe(401);
+      // An id is no secret: anyone else gets not found, like an unknown id.
+      expect((await readAs(row.id, other)).status).toBe(404);
+      expect((await readAs(row.id, booker)).status).toBe(404);
+      expect(
+        (await readAs("00000000-0000-4000-8000-000000000000", guest)).status,
+      ).toBe(404);
+    });
+
+    it("lets the account with the invited verified email read it, without claiming it", async () => {
+      const { row } = await invited({ email: guest.email });
+      const res = await readAs(row.id, guest);
+      expect(res.status).toBe(200);
+      expect(res.body.data.status).toBe("pending");
+      expect((await reload(row.id)).userId).toBeNull();
+    });
+
+    it("is closed once the event has started, and for a guest taken off the list", async () => {
+      const { row } = await invited({ userId: guest.id });
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt: new Date(Date.now() - 60_000) },
+      });
+      expect((await readAs(row.id, guest)).status).toBe(409);
+
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt },
+      });
+      await prisma.bookingAttendee.update({
+        where: { id: row.id },
+        data: { inviteStatus: "cancelled" },
+      });
+      expect((await readAs(row.id, guest)).status).toBe(404);
+    });
+  });
+
   describe("resending", () => {
     it("replaces the link for the booker only; the old one stops working", async () => {
       const { row, token } = await invited({ userId: guest.id });
