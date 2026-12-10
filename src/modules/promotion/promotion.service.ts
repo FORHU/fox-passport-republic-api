@@ -392,7 +392,7 @@ export default class PromotionSvc {
 
     if (assetId) {
       const asset = await AssetRepo.findAssetById(assetId);
-      if (!asset) throw notFound("Asset");
+      if (!asset || asset.deletedAt) throw notFound("Asset");
       if (asset.ownerId !== providerId) throw new AppError("Unauthorized", 403);
       return {
         assetId,
