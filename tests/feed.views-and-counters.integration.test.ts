@@ -17,7 +17,7 @@ describe("Republic post counters and views", () => {
     userId: ids[key],
     email: `${key}_${runId}@test.com`,
     systemRole: "user",
-    roleType: [],
+    roleType: ["venueFoxer"],
   });
 
   const counts = (id: string) =>

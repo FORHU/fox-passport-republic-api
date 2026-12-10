@@ -33,7 +33,7 @@ const user = {
   userId: "u1",
   email: "u1@test.com",
   systemRole: "user",
-  roleType: [],
+  roleType: ["venueFoxer"],
 } as unknown as Parameters<typeof FeedService.createPost>[0];
 
 beforeEach(() => {
