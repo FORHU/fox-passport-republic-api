@@ -73,12 +73,18 @@ router.get(
   ConversationController.searchMessages,
 );
 router.post("/:id/messages", authenticate, ConversationController.sendMessage);
-// A voice message into an event's group chat (api#645), one "file" field.
+// A voice message into a voice-only chat (api#645), one "file" field.
 router.post(
   "/:id/voice",
   authenticate,
   voiceUpload,
   ConversationController.sendVoice,
+);
+// Stop paying for a chat's voice messages, resume or take over (api#658).
+router.post(
+  "/:id/voice-payer",
+  authenticate,
+  ConversationController.setVoicePayer,
 );
 router.delete(
   "/:id/messages/:messageId",

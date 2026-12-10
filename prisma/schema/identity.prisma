@@ -104,6 +104,8 @@ model User {
   ownPromotions            Promotion[]
   foxerSpecializations     FoxerSpecialization[]
   conversationsAsA         Conversation[]               @relation("ConversationUserA")
+  voiceBalance             VoiceBalance?
+  voiceEntries             VoiceEntry[]
   conversationsAsB         Conversation[]               @relation("ConversationUserB")
   inboxConversations       Conversation[]               @relation("ConversationGuest")
   messagesSent             Message[]

@@ -266,8 +266,32 @@ export default class ConversationController {
         req.params.id,
         req.user!.userId,
         req.file.buffer,
+        req.header("Idempotency-Key")?.slice(0, 100),
       );
       res.json({ success: true, data: message });
+    } catch (e: unknown) {
+      const err = e as Error;
+      res.status(statusForError(err)).json({
+        success: false,
+        message: err.message,
+        code: (err as AppError).code,
+      });
+    }
+  }
+
+  static async setVoicePayer(req: Request, res: Response) {
+    const { error, value } = Joi.object({
+      action: Joi.string().valid("stop", "resume", "take").required(),
+    }).validate(req.body);
+    if (error) return res.status(400).json({ message: error.message });
+
+    try {
+      const data = await ConversationService.setVoicePayer(
+        req.params.id,
+        req.user!.userId,
+        value.action,
+      );
+      res.json({ success: true, data });
     } catch (e: unknown) {
       const err = e as Error;
       res.status(statusForError(err)).json({

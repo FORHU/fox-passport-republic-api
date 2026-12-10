@@ -100,6 +100,11 @@ const ALLOW_LIST = new Set([
   "referral.routes.ts GET /me",
   "referral.routes.ts POST /apply",
 
+  // Voice message balance (api#658). Reads only the caller's own balance and
+  // history, keyed by the session user (VoiceService.balance). Self-service, so
+  // no capability permission applies.
+  "voice.routes.ts GET /balance",
+
   // Guest list (api#550). Only the citizen who booked reopens their own list
   // (BookingSvc). Ownership, not a capability, so no permission applies.
   "booking.routes.ts POST /:id/reopen-guests",

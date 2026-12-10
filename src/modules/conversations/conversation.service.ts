@@ -1,4 +1,5 @@
 import S3Svc from "../s3/s3.service";
+import VoiceService from "../voice/voice.service";
 import { isFoxer } from "../../utils/foxers";
 import { convertVoice } from "../../utils/voice";
 import { AppError, notFound } from "../../utils/errors";
@@ -356,8 +357,8 @@ export default class ConversationService {
   // Declining deletes the request outright — same "just goes away" UX as a
   // declined follow request, rather than leaving a rejected thread around.
   static async declineRequest(conversationId: string, userId: string) {
-    const result = await ConversationRepository.decline(conversationId, userId);
-    if (result.count === 0) {
+    const declined = await VoiceService.declineRequest(conversationId, userId);
+    if (!declined) {
       throw new AppError("No pending message request from this citizen", 404);
     }
     return { status: "declined" as const };
@@ -501,9 +502,18 @@ export default class ConversationService {
 
   static async getConversationsForUser(userId: string) {
     const conversations = await ConversationRepository.findForUser(userId);
-    const formatted = conversations.map((c) =>
+    const rows = conversations.map((c) =>
       ConversationService.formatConversation(c, userId),
     );
+    // What each private chat between citizens costs, while charging is on.
+    const paid = conversations.filter(
+      (c, i) => !c.isGroup && rows[i].voiceOnly,
+    );
+    const states = paid.length ? await VoiceService.states(userId, paid) : null;
+    const formatted = rows.map((row) => {
+      const voice = states?.get(row.id);
+      return voice ? { ...row, voice } : row;
+    });
     // Pinned threads float to the top (most-recently-pinned first);
     // everything else keeps the query's lastMessageAt/createdAt order —
     // Array.sort is stable, so a plain "pinned before unpinned" comparator
@@ -969,12 +979,15 @@ export default class ConversationService {
     conversationId: string,
     senderId: string,
     recording: Buffer,
+    // The client's Idempotency-Key, so a retry isn't saved or charged twice.
+    clientKey?: string,
   ) {
     const conversation = await ConversationService.assertParticipant(
       conversationId,
       senderId,
     );
-    if (!(await voiceOnlyReason(conversation))) {
+    const reason = await voiceOnlyReason(conversation);
+    if (!reason) {
       throw new AppError("This chat doesn't take voice messages", 400);
     }
     // Refused before the clip is converted and stored.
@@ -990,12 +1003,84 @@ export default class ConversationService {
         throw new AppError("You can't message this citizen", 403);
       }
     }
+    // Group chats are free; only two citizens' private chat is paid.
+    const charged =
+      reason === CITIZEN_VOICE_ONLY && (await VoiceService.chargingOn());
+    const alreadySent = async () => {
+      if (!charged || !clientKey) return null;
+      const id = await VoiceService.sentWith(
+        senderId,
+        conversationId,
+        clientKey,
+      );
+      return id ? ConversationRepository.findSentMessage(id) : null;
+    };
+    const earlier = await alreadySent();
+    if (earlier) return earlier;
+    if (charged) {
+      await VoiceService.assertCanSend(senderId, {
+        ...conversation,
+        id: conversationId,
+      });
+    }
+
     const { audio } = await convertVoice(recording);
     const url = await S3Svc.uploadVoice(senderId, audio);
-    return ConversationService.sendMessage(
-      { conversationId, senderId, content: "", attachmentUrls: [url] },
-      { voice: true },
+    // Once the message is saved the recording is in use, whatever fails next.
+    let stored = false;
+    try {
+      return await ConversationService.sendMessage(
+        { conversationId, senderId, content: "", attachmentUrls: [url] },
+        {
+          voice: true,
+          save: async (data) => {
+            const message = charged
+              ? await VoiceService.sendCharged(
+                  conversationId,
+                  senderId,
+                  clientKey,
+                  (tx) => ConversationRepository.createMessage(data, tx),
+                )
+              : await ConversationRepository.createMessage(data);
+            stored = true;
+            return message;
+          },
+        },
+      );
+    } catch (e) {
+      if (stored) throw e;
+      await S3Svc.deleteVoice(senderId, url);
+      // The same request arriving twice at once: the other one saved it.
+      const saved = await alreadySent();
+      if (saved) return saved;
+      throw e;
+    }
+  }
+
+  /** Stop paying for a chat, resume, or take over (api#658). */
+  static async setVoicePayer(
+    conversationId: string,
+    userId: string,
+    action: "stop" | "resume" | "take",
+  ) {
+    const conversation = await ConversationService.assertParticipant(
+      conversationId,
+      userId,
     );
+    if (
+      (await voiceOnlyReason(conversation)) !== CITIZEN_VOICE_ONLY ||
+      !(await VoiceService.chargingOn())
+    ) {
+      throw new AppError("This chat isn't paid for.", 400);
+    }
+    await VoiceService.setPayer(userId, conversation, action);
+    for (const id of ConversationService.getMemberIds(conversation)) {
+      emitToUser(io, id, SOCKET_EVENTS.DATA_INVALIDATE, {
+        queryKey: ["conversations"],
+      });
+    }
+    const updated = await ConversationRepository.findById(conversationId);
+    return VoiceService.stateOf(userId, updated!);
   }
 
   static async sendMessage(
@@ -1008,7 +1093,14 @@ export default class ConversationService {
       replyToId,
       isForwarded,
     }: SendMessageInput,
-    { voice = false } = {},
+    {
+      voice = false,
+      save = ConversationRepository.createMessage,
+    }: {
+      voice?: boolean;
+      /** How the message is stored: a paid one is charged as it is saved. */
+      save?: typeof ConversationRepository.createMessage;
+    } = {},
   ) {
     const trimmed = content.trim();
     // A shared post or an attachment can stand on its own (no caption) —
@@ -1064,6 +1156,15 @@ export default class ConversationService {
       }
     }
 
+    const message = await save({
+      conversationId,
+      senderId,
+      content: trimmed,
+      sharedPostId,
+      attachmentUrls,
+      replyToId,
+      isForwarded,
+    });
     // The recipient replying to a pending request is an implicit accept —
     // same as Instagram/Messenger requests — so it doesn't also require a
     // separate explicit "Accept" tap for the conversation to unlock normally.
@@ -1088,15 +1189,6 @@ export default class ConversationService {
       }
     }
 
-    const message = await ConversationRepository.createMessage({
-      conversationId,
-      senderId,
-      content: trimmed,
-      sharedPostId,
-      attachmentUrls,
-      replyToId,
-      isForwarded,
-    });
     const now = new Date();
     await ConversationRepository.touchLastMessage(conversationId, now);
 
