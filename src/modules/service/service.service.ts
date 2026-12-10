@@ -1,5 +1,6 @@
 import ServiceRepo from "./service.repository";
 import { serviceCache } from "../../utils/cache-namespaces";
+import { currencyForCountry } from "../../utils/currency";
 import { fingerprint } from "../../utils/cache.util";
 import { BillingRate, ServiceStatus, ServiceCategory } from "@prisma/client";
 import { v4 as uuidv4 } from "uuid";
@@ -70,7 +71,9 @@ export default class ServiceSvc {
       price: data.price ?? 0,
       isWillingToTravel: data.isWillingToTravel ?? false,
       tags: data.tags ?? [],
-      currency: data.currency ?? "USD",
+      // Charged in the listing country's currency, so that is the default
+      // (api#668, audit INT-04): USD made a web-built listing unpayable.
+      currency: data.currency ?? currencyForCountry(data.country),
       // Never live straight away: anything but a draft goes for review.
       status: ownerCreateStatus(data.status),
       billingRate: data.billingRate ?? BillingRate.daily,

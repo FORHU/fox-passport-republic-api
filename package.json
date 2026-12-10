@@ -23,6 +23,7 @@
     "seed:reels:remote": "pnpm exec tsx prisma/seeder/reels-remote.seeder.ts",
     "seed:mark-users": "pnpm exec tsx prisma/seeder/mark-seed-users.ts",
     "bookings:backfill-tickets": "pnpm exec tsx prisma/backfill/booking-ticket-codes.ts",
+    "listings:backfill-currency": "pnpm exec tsx prisma/backfill/listing-currency.ts",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "vitest run",
     "test:watch": "vitest",
