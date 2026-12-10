@@ -4,6 +4,7 @@ import { bookingCache } from "../../utils/cache-namespaces";
 import { publicPayHours } from "../../utils/public-events";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import BookingRepo from "../booking/booking.repository";
+import PayableRepo from "./payable.repository";
 import {
   PaymentStatus,
   InvoiceSourceType,
@@ -130,16 +131,15 @@ export default class PaymentRepo {
     },
     take = PAYMENT_LIMIT,
   ) {
-    let invoiceId: string | undefined;
+    let invoiceIds: string[] | undefined;
     if (filters?.bookingId) {
-      const found = await this.findInvoiceIdForBooking(filters.bookingId);
-      if (!found) return [];
-      invoiceId = found;
+      invoiceIds = await PayableRepo.invoiceIdsForBooking(filters.bookingId);
+      if (invoiceIds.length === 0) return [];
     }
 
     return prisma.payment.findMany({
       where: {
-        ...(invoiceId && { invoiceId }),
+        ...(invoiceIds && { invoiceId: { in: invoiceIds } }),
         ...(filters?.paymentStatus && { status: filters.paymentStatus }),
       },
       include: bookingInvoiceInclude,
@@ -306,17 +306,22 @@ export default class PaymentRepo {
 
   // Get booking payments
   /**
-   * One booking's payments. Bounded too, though a booking realistically holds
-   * two or three - a deposit, a balance, and whatever Stripe retried. The cap
-   * is there so that a runaway retry loop cannot turn the booking page into a
-   * thousand-row response.
+   * One booking's payments, on every invoice that bills it: its own
+   * (`booking` item) and the event checkout's (its venue, gear and service
+   * lines). Looking at the `booking` invoice alone missed a Pay Now
+   * payment, so a cancel refunded nothing (api#663, audit INT-02).
+   *
+   * Bounded too, though a booking realistically holds two or three - a
+   * deposit, a balance, and whatever Stripe retried. The cap is there so that
+   * a runaway retry loop cannot turn the booking page into a thousand-row
+   * response.
    */
   static async getBookingPayments(bookingId: string, take = PAYMENT_LIMIT) {
-    const invoiceId = await this.findInvoiceIdForBooking(bookingId);
-    if (!invoiceId) return [];
+    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId);
+    if (invoiceIds.length === 0) return [];
 
     return prisma.payment.findMany({
-      where: { invoiceId },
+      where: { invoiceId: { in: invoiceIds } },
       orderBy: {
         createdAt: "desc",
       },

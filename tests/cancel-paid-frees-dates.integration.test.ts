@@ -309,6 +309,43 @@ describe("cancelling a paid booking frees its dates (database)", () => {
     });
   });
 
+  // api#670 (audit INT-05): the cancellation is claimed once, before money moves.
+  it("lets only one of two cancels at the same moment claim a paid booking", async () => {
+    const b = await paidBooking(100);
+    const [one, two] = await Promise.all([
+      BookingRepo.claimPaidCancellation(b.id),
+      BookingRepo.claimPaidCancellation(b.id),
+    ]);
+    expect([one, two].filter(Boolean)).toHaveLength(1);
+    expect((one ?? two)?.status).toBe("cancelled");
+    expect(await statuses(b.id)).toEqual({
+      venue: ["cancelled"],
+      asset: ["cancelled"],
+      service: ["cancelled"],
+    });
+  });
+
+  it("claims no cancellation of a completed booking", async () => {
+    const b = await paidBooking(100);
+    await prisma.booking.update({
+      where: { id: b.id },
+      data: { status: "completed" },
+    });
+    await expect(BookingRepo.claimPaidCancellation(b.id)).resolves.toBeNull();
+    expect((await statuses(b.id)).venue).toEqual(["approved"]);
+  });
+
+  it("claims a started booking but keeps its lines", async () => {
+    const b = await paidBooking(100);
+    await prisma.booking.update({
+      where: { id: b.id },
+      data: { status: "active" },
+    });
+    const claimed = await BookingRepo.claimPaidCancellation(b.id);
+    expect(claimed?.status).toBe("cancelled");
+    expect((await statuses(b.id)).venue).toEqual(["approved"]);
+  });
+
   it("leaves a completed booking as it is", async () => {
     const b = await paidBooking(100);
     await prisma.booking.update({

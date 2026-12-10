@@ -6,6 +6,7 @@ import {
 } from "@prisma/client";
 import AssetRepo from "./asset.repository";
 import { assetCache } from "../../utils/cache-namespaces";
+import { currencyForCountry } from "../../utils/currency";
 import { fingerprint } from "../../utils/cache.util";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -28,6 +29,8 @@ export default class AssetSvc {
     condition?: AssetCondition;
     price?: number;
     currency?: string;
+    /** Where it is; the controller passes it on. Sets the default currency. */
+    country?: string | null;
     billingRate?: BillingRate;
     status?: AssetStatus;
     imgIds?: string[];
@@ -41,7 +44,9 @@ export default class AssetSvc {
       price: data.price ?? 0,
       quantity: data.quantity ?? 1,
       condition: data.condition ?? AssetCondition.good,
-      currency: data.currency ?? "USD",
+      // Charged in the listing country's currency, so that is the default
+      // (api#668, audit INT-04): USD made a web-built listing unpayable.
+      currency: data.currency ?? currencyForCountry(data.country),
       status: data.status ?? AssetStatus.draft,
       billingRate: data.billingRate ?? BillingRate.daily,
     };
