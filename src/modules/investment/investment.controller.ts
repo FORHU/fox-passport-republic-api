@@ -342,6 +342,25 @@ export default class InvestmentCtrl {
     }
   }
 
+  // PATCH /v1/investments/:id/withdraw (api#630)
+  static async withdrawInvestment(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) {
+    try {
+      const callerId = req.user?.userId;
+      if (!callerId) throw unauthorized();
+      const investment = await InvestmentSvc.withdrawInvestment(
+        req.params.id,
+        callerId,
+      );
+      return res.status(200).json({ success: true, data: investment });
+    } catch (e) {
+      next(e);
+    }
+  }
+
   // PATCH /v1/investments/:id/archive
   static async archiveInvestment(
     req: Request,

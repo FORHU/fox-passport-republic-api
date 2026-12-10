@@ -177,11 +177,6 @@ describe("guest list views (HTTP)", () => {
   });
 
   afterAll(async () => {
-    // Checking a guest in settles the booking, which pays the host and venue.
-    await prisma.payout.deleteMany({
-      where: { providerId: { in: [host.id, mayor.id] } },
-    });
-    await prisma.passportStamp.deleteMany({ where: { bookingId } });
     await prisma.appointment.deleteMany({ where: { eventId } });
     await prisma.eventVenueTransaction.deleteMany({ where: { eventId } });
     await prisma.booking.deleteMany({ where: { eventId } });
@@ -346,22 +341,13 @@ describe("guest list views (HTTP)", () => {
     });
   });
 
-  describe("checking a guest in by personal code", () => {
+  describe("checking a guest in by ticket code", () => {
     const HOUR = 3_600_000;
-    // The guest who has an account (Gael) is checked in by their own code.
-    const scan = async (u: Person) =>
+    const scan = (u: Person) =>
       request(app)
-        .patch("/api/v1/bookings/check-in/person")
+        .patch("/api/v1/bookings/attendees/check-in")
         .set("Authorization", auth(u))
-        .send({
-          personalCode: (
-            await prisma.user.findUniqueOrThrow({
-              where: { id: guest.id },
-              select: { personalCode: true },
-            })
-          ).personalCode,
-          eventId,
-        });
+        .send({ ticketCode: secrets[2] });
     /** The booking on now, as `status`, starting `fromNow` ms away. */
     const onAt = (fromNow: number, status = "confirmed") =>
       set({
@@ -397,7 +383,7 @@ describe("guest list views (HTTP)", () => {
       expect((await scan(door)).status).toBe(200);
     });
 
-    it("refuses an early code on another day", async () => {
+    it("refuses an old or early code on another day", async () => {
       await onAt(13 * HOUR);
       const early = await scan(door);
       expect(early.status).toBe(409);

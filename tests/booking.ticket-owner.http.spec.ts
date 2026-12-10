@@ -237,50 +237,32 @@ describe("a booking's ticket (HTTP)", () => {
   });
 
   it("is not in what checking in answers, and checking in still works", async () => {
-    const body = {
-      personalCode: (
-        await prisma.user.findUniqueOrThrow({
-          where: { id: owner.id },
-          select: { personalCode: true },
-        })
-      ).personalCode,
-      eventId,
-    };
-    expect((await patch(guest, "/bookings/check-in/person", body)).status).toBe(
-      403,
-    );
-    const res = await patch(door, "/bookings/check-in/person", body);
+    const code = { ticketCode: TICKET };
+    expect((await patch(guest, "/bookings/check-in", code)).status).toBe(403);
+    const res = await patch(door, "/bookings/check-in", code);
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({
-      status: "checked_in",
-      role: "booker",
-      bookingId,
+      id: bookingId,
+      status: "completed",
+      checkedIn: true,
     });
-    const booking = await prisma.booking.findUniqueOrThrow({
-      where: { id: bookingId },
-    });
-    expect(booking).toMatchObject({ status: "completed", checkedIn: true });
+    expect(res.body.payoutTriggered).toBe(true);
     expectNoSecrets(res.body, "check-in");
-    const again = await patch(door, "/bookings/check-in/person", body);
-    expect(again.status).toBe(409);
+    const again = await patch(door, "/bookings/check-in", code);
+    expect(again.status).toBe(200);
+    expect(again.body.payoutTriggered).toBe(false);
     expectNoSecrets(again.body, "again");
   });
 
   it("checking in a guest answers with that guest, without contacts", async () => {
-    const res = await patch(host, "/bookings/check-in/person", {
-      personalCode: (
-        await prisma.user.findUniqueOrThrow({
-          where: { id: guest.id },
-          select: { personalCode: true },
-        })
-      ).personalCode,
-      eventId,
+    const res = await patch(host, "/bookings/attendees/check-in", {
+      ticketCode: GUEST_TICKET,
     });
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({
-      status: "checked_in",
-      role: "guest",
       bookingId,
+      firstName: "Mika",
+      checkedIn: true,
     });
     expectNoSecrets(res.body, "guest check-in");
   });

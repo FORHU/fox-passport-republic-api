@@ -260,9 +260,42 @@ export default class InvitationSvc {
   }
 
   /**
+   * The invited guest, found by id for a signed-in account: only the invited
+   * account, or the account whose verified email was invited. An id is not a
+   * secret, so anyone else gets "not found".
+   */
+  private static async findForAccount(attendeeId: string, userId?: string) {
+    if (!userId) {
+      throw new AppError("Sign in to see this invitation.", 401);
+    }
+    const guest = await InvitationRepo.findById(attendeeId);
+    if (!guest || guest.inviteStatus === InviteStatus.cancelled) {
+      throw notFound();
+    }
+    const byEmail =
+      !guest.userId && (await this.hasInvitedEmail(guest.email, userId));
+    if (guest.userId !== userId && !byEmail) throw notFound();
+    return { guest, byEmail };
+  }
+
+  /**
+   * What the invitation shows, to the signed-in guest, by guest id: the app
+   * opens it from the "You're invited" notice, which holds no link. Always
+   * the latest answer, wherever it was given. Reading doesn't claim it.
+   */
+  static async viewAsAccount(attendeeId: string, userId?: string) {
+    const { guest } = await this.findForAccount(attendeeId, userId);
+    if (guest.booking.startAt <= new Date()) throw closed();
+    // The reader has an account: no sign-up hint.
+    return this.toView(
+      { ...guest, userId: guest.userId ?? userId ?? null },
+      await this.doorTeamOf(guest),
+    );
+  }
+
+  /**
    * Answers as a signed-in Citizen, by guest id: only the invited account, or
-   * the account whose verified email was invited, which is then linked. An id
-   * is not a secret, so anyone else gets "not found".
+   * the account whose verified email was invited, which is then linked.
    */
   static async respondAsAccount(
     attendeeId: string,
@@ -272,15 +305,7 @@ export default class InvitationSvc {
     if (!userId) {
       throw new AppError("Sign in to answer this invitation.", 401);
     }
-    const guest = await InvitationRepo.findById(attendeeId);
-    if (!guest || guest.inviteStatus === InviteStatus.cancelled) {
-      throw notFound();
-    }
-    const isLinked = guest.userId === userId;
-    const byEmail =
-      !guest.userId && (await this.hasInvitedEmail(guest.email, userId));
-    if (!isLinked && !byEmail) throw notFound();
-
+    const { guest, byEmail } = await this.findForAccount(attendeeId, userId);
     await this.answer(guest, status, byEmail ? userId : undefined);
     return {
       id: guest.id,

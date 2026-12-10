@@ -45,12 +45,23 @@ router.post(
   authenticate,
   InvitationCtrl.resend,
 );
+// The invited guest reads their invitation by guest id, from the in-app
+// notice (mobile#569). InvitationSvc checks the session user is the guest.
+// On validate-rbac-guards' allow-list.
+router.get(
+  "/attendees/:id/invitation",
+  authenticate,
+  InvitationCtrl.viewAsAccount,
+);
 // static routes must come before /:id dynamic routes
 // Check-in is authorized per Event in BookingSvc via AppointmentAccess — the
 // Event Owner, their Organizers and Check-in Helpers, and the staff of the
 // Venue it is held at on the day. None of them need a global permission, so
 // a route-level `booking:check-in` here shut every helper out before the real
 // check could run. On validate-rbac-guards' allow-list.
+// The ticket-code routes stay until web and mobile both scan personal QRs.
+router.patch("/check-in", authenticate, BookingCtrl.checkInBooking);
+router.patch("/attendees/check-in", authenticate, BookingCtrl.checkInAttendee);
 // The door scans a citizen's personal QR (api#605); same per-Event check.
 router.patch("/check-in/person", authenticate, BookingCtrl.checkInPerson);
 router.patch(

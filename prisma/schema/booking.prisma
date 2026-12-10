@@ -23,7 +23,11 @@ model Booking {
   updatedAt             DateTime                  @updatedAt
   isGuestListLocked     Boolean                   @default(false)
   hasReview             Boolean                   @default(false)
-  ticketCode            String?                   @unique
+  // The Citizen's door ticket (QR). The database fills it on every insert
+  // (api#634), so no creation path can leave a booking impossible to check
+  // in; it never changes after. A code alone doesn't make a booking
+  // checkable: the scan still requires it paid and an authorized host.
+  ticketCode            String?                   @unique @default(dbgenerated("('BKG-'::text || upper(substr(replace((gen_random_uuid())::text, '-'::text, ''::text), 1, 10)))"))
   checkedIn             Boolean                   @default(false)
   // When the citizen who booked was themself checked in at the door by their
   // personal code (api#605), so a scan of theirs counts once, whoever came first.

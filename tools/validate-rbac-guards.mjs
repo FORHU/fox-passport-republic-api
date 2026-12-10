@@ -106,6 +106,10 @@ const ALLOW_LIST = new Set([
   // Guest invitations (api#569). Only the citizen who booked sends a guest a
   // new link (InvitationSvc). Ownership, not a capability.
   "booking.routes.ts POST /attendees/:id/invitation/resend",
+  // The invited guest reads their own invitation by guest id (mobile#569).
+  // InvitationSvc checks the session user is that guest. Ownership, not a
+  // capability.
+  "booking.routes.ts GET /attendees/:id/invitation",
 
   // Account setup (api#419). A Google account sets the username and password
   // it lacks. Both act only on the session user: the availability check
@@ -195,6 +199,8 @@ const ALLOW_LIST = new Set([
   // BookingSvc — Owner, Organizers, Check-in Helpers, and the staff of the
   // Venue it is held at on the day. A global `booking:check-in` shut all of
   // them but the Owner out.
+  "booking.routes.ts PATCH /check-in",
+  "booking.routes.ts PATCH /attendees/check-in",
   "booking.routes.ts PATCH /check-in/person",
   // One booking: BookingSvc.getBookingForViewer lets in the guest, invited
   // attendees, admins, and the Event's or booked Venue's Owner and staff.
@@ -233,11 +239,12 @@ const ALLOW_LIST = new Set([
   "investment.routes.ts DELETE /:id",
   "investment.routes.ts PATCH /:id/archive",
   // Owner consent (api#537): only the target Venue's Mayor or Event's Owner,
-  // checked in InvestmentSvc.findForOwnerDecision; the list is filtered to
-  // what the caller owns.
+  // checked in InvestmentSvc.findForOwnerDecision (and withdrawInvestment,
+  // api#630); the list is filtered to what the caller owns.
   "investment.routes.ts GET /incoming",
   "investment.routes.ts PATCH /:id/accept",
   "investment.routes.ts PATCH /:id/decline",
+  "investment.routes.ts PATCH /:id/withdraw",
   // Funding requests (api#537): "mine" is filtered to the caller; one request
   // is shown to its Event Foxer or an Investor, and closed by its Event Foxer
   // only, checked in FundingRequestSvc.

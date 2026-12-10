@@ -210,6 +210,34 @@ export default class BookingRepo {
     });
   }
 
+  /** The host scans this at the door; the organiser id is what authorises them. */
+  static async findByTicketCode(ticketCode: string) {
+    return prisma.booking.findUnique({
+      where: { ticketCode },
+      include: {
+        event: { select: { id: true, organizerId: true, name: true } },
+      },
+    });
+  }
+
+  /**
+   * Carries the booking and its event because the check-in path authorises
+   * against the organiser. A guest taken off the list (api#569) has no
+   * ticket code left, so this never finds them.
+   */
+  static async findAttendeeByTicketCodeForCheckIn(ticketCode: string) {
+    return prisma.bookingAttendee.findUnique({
+      where: { ticketCode },
+      include: {
+        booking: {
+          include: {
+            event: { select: { id: true, organizerId: true, name: true } },
+          },
+        },
+      },
+    });
+  }
+
   /**
    * Start dates of the live bookings against every event built from a template.
    *

@@ -234,6 +234,29 @@ describe("door check-in by personal code (HTTP)", () => {
     expect((await scan(host, stranger.personalCode)).status).toBe(409);
   });
 
+  it("lets only one of several scans at the same moment through", async () => {
+    const { bookingId } = await makeEvent({ by: booker2 });
+    await addGuest(bookingId, joiner);
+    const all = await Promise.all(
+      [1, 2, 3, 4].map(() => scan(host, joiner.personalCode)),
+    );
+    expect(all.map((r) => r.status).sort()).toEqual([200, 409, 409, 409]);
+  });
+
+  it("says the booker is already in after their booking code was scanned", async () => {
+    const { bookingId } = await makeEvent({ by: stranger });
+    const { ticketCode } = await prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+      select: { ticketCode: true },
+    });
+    const old = await request(app)
+      .patch("/api/v1/bookings/check-in")
+      .set("Authorization", auth(host))
+      .send({ ticketCode });
+    expect(old.status).toBe(200);
+    expect((await scan(host, stranger.personalCode)).status).toBe(409);
+  });
+
   it("finds someone who joined a free event by their code", async () => {
     const { bookingId } = await makeEvent({ by: booker });
     await addGuest(bookingId, joiner, { joinedAt: new Date() });
@@ -441,7 +464,7 @@ describe("door check-in by personal code (HTTP)", () => {
       // An invitation link works until the event starts.
       const { bookingId } = await withHelper(5);
       const token = `door-${run}-${Math.random().toString(36).slice(2)}`;
-      await addGuest(bookingId, guest, {
+      const row = await addGuest(bookingId, guest, {
         invitationTokenHash: hashToken(token),
         invitedAt: new Date(),
       });
@@ -450,6 +473,10 @@ describe("door check-in by personal code (HTTP)", () => {
       expect(
         res.body.data.doorTeam.map((m: { role: string }) => m.role),
       ).toEqual(["owner", "check_in_helper"]);
+      const byId = await request(app)
+        .get(`/api/v1/bookings/attendees/${row.id}/invitation`)
+        .set("Authorization", auth(guest));
+      expect(byId.body.data.doorTeam).toEqual(res.body.data.doorTeam);
     });
 
     it("tells the person scanned who checked them in", async () => {

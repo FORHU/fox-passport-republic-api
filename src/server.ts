@@ -8,6 +8,7 @@ import { scheduleConfirmationDeadlineSweep } from "./jobs/confirmation-deadline-
 import { scheduleUnattendedEventsSweep } from "./jobs/unattended-events.job";
 import { scheduleVoucherReturn } from "./jobs/voucher-return.job";
 import { schedulePerkReturn } from "./jobs/perk-return.job";
+import { scheduleInvestmentShareEnd } from "./jobs/investment-share-end.job";
 import { scheduleMilestoneSweep } from "./jobs/milestone-sweep.job";
 import { schedulePackageRequestSweep } from "./jobs/package-request-sweep.job";
 import { scheduleMatchRequestSweep } from "./jobs/match-request-sweep.job";
@@ -27,6 +28,7 @@ scheduleConfirmationDeadlineSweep();
 scheduleUnattendedEventsSweep();
 scheduleVoucherReturn();
 schedulePerkReturn();
+scheduleInvestmentShareEnd();
 scheduleMilestoneSweep();
 schedulePackageRequestSweep();
 scheduleMatchRequestSweep();

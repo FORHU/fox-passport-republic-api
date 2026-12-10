@@ -1158,6 +1158,14 @@ export default class BookingSvc {
     return BookingRepo.findForCancellation(id);
   }
 
+  static async getByTicketCode(ticketCode: string) {
+    return BookingRepo.findByTicketCode(ticketCode);
+  }
+
+  static async getAttendeeByTicketCodeForCheckIn(ticketCode: string) {
+    return BookingRepo.findAttendeeByTicketCodeForCheckIn(ticketCode);
+  }
+
   static async addAttendee(
     bookingId: string,
     data: AttendeeInput,
@@ -2694,5 +2702,78 @@ export default class BookingSvc {
         err,
       );
     }
+  }
+
+  /** The organiser id — or a delegated event organizer — authorises a scan. */
+  static async checkInByTicketCode(ticketCode: string, hostId: string) {
+    const booking = await BookingRepo.findByTicketCode(ticketCode);
+    if (!booking) throw new BookingError("Invalid ticket code", 404);
+
+    const isOrganizer = booking.event?.organizerId === hostId;
+    const authorized =
+      isOrganizer ||
+      (booking.event
+        ? await AppointmentAccess.canOnEvent(
+            booking.event.id,
+            hostId,
+            "booking:check-in",
+          )
+        : false);
+    if (!authorized) {
+      throw new BookingError(
+        "Unauthorized — you are not the host of this event",
+        403,
+      );
+    }
+
+    const result = await this.checkInAndSettle(booking.id, hostId);
+    // The booker is in, so a later scan of their personal QR says so (api#605).
+    await BookingRepo.markBookerCheckedIn(booking.id);
+    return result;
+  }
+
+  /** Host or a delegated event organizer scans a guest's QR at the door. */
+  static async checkInAttendeeByTicketCode(ticketCode: string, hostId: string) {
+    const attendee =
+      await BookingRepo.findAttendeeByTicketCodeForCheckIn(ticketCode);
+    if (!attendee) throw new BookingError("Invalid ticket code", 404);
+
+    const isOrganizer = attendee.booking.event?.organizerId === hostId;
+    const authorized =
+      isOrganizer ||
+      (attendee.booking.event
+        ? await AppointmentAccess.canOnEvent(
+            attendee.booking.event.id,
+            hostId,
+            "booking:check-in",
+          )
+        : false);
+    if (!authorized) {
+      throw new BookingError(
+        "Unauthorized — you are not the host of this event",
+        403,
+      );
+    }
+
+    // A guest gets in only on a paid booking, as the booking's own code does,
+    // and only around the event: a cancelled booking's code, or an old one on
+    // another day, is refused.
+    assertDoorOpen(attendee.booking);
+
+    if (attendee.checkedIn) {
+      throw new BookingError("Attendee already checked in", 409);
+    }
+
+    const updated = await BookingRepo.markAttendeeCheckedIn(attendee.id);
+    if (!updated) {
+      throw new BookingError("Attendee already checked in", 409);
+    }
+
+    // The host's door list and the guest's own booking both show this. No admin
+    // emit: the admin Bookings tab lists bookings, not attendees.
+    announceToUser(hostId, "bookings");
+    announceToUser(attendee.booking.userId, "bookings");
+
+    return updated;
   }
 }
