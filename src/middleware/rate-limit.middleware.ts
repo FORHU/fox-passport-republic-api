@@ -250,3 +250,33 @@ export const invitationAnswerRateLimit = rateLimit({
   legacyHeaders: false,
   handler: reject("You've changed this answer too many times."),
 });
+
+/**
+ * Looking up a personal code on the public page (api#605). Only misses count:
+ * a code is 128 random bits, so a miss is someone guessing. A shared exit IP is
+ * not locked out by people who scan real codes.
+ */
+export const personalCodeLookupRateLimit = [
+  perIp({
+    windowMs: FIFTEEN_MINUTES,
+    limit: 60,
+    message: TOO_MANY_ATTEMPTS,
+    prefix: "personal-code-lookup",
+    failuresOnly: true,
+  }),
+];
+
+/**
+ * Replacing a personal code (api#605), per signed-in citizen. Five an hour is
+ * far more than a lost phone or a shared screenshot needs, and stops the old
+ * code from being churned.
+ */
+export const personalCodeReplaceRateLimit = rateLimit({
+  windowMs: ONE_HOUR,
+  limit: 5,
+  store: createRateLimitStore("personal-code-replace:user"),
+  keyGenerator: (req) => String(req.user?.userId ?? ""),
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  handler: reject("You've replaced your code too many times."),
+});

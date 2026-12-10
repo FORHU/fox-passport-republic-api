@@ -362,3 +362,8 @@ export const FACEBOOK_LOGIN_CONFIG_ID =
 export const FACEBOOK_PAGES_REDIRECT_URI =
   process.env.FACEBOOK_PAGES_REDIRECT_URI?.trim() ||
   `${BETTER_AUTH_URL.replace(/\/+$/, "")}/api/v1/integrations/facebook/callback`;
+
+/** 1 charges for voice messages between citizens (api#658). */
+export const VOICE_CHARGING_ENABLED = Number(
+  process.env.VOICE_CHARGING_ENABLED ?? 0,
+);

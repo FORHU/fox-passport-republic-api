@@ -1,9 +1,13 @@
+import S3Svc from "../s3/s3.service";
+import VoiceService from "../voice/voice.service";
+import { isFoxer } from "../../utils/foxers";
+import { convertVoice } from "../../utils/voice";
 import { AppError, notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
 import BlockRepo from "../block/block.repository";
 import ConversationRepository from "./conversation.repository";
 import AppointmentAccess from "../appointment/appointment.access";
-import type { InboxCounterpart } from "@prisma/client";
+import type { InboxCounterpart, RoleType, SystemRole } from "@prisma/client";
 import type { AppointmentPermission } from "../../types/permissions";
 import {
   CreateGroupInput,
@@ -99,6 +103,60 @@ async function notifyGroupMentions(
       conversationId: conversation.id,
       groupName,
     });
+  }
+}
+
+const GROUP_VOICE_ONLY = "This group chat takes voice messages only.";
+const CITIZEN_VOICE_ONLY = "Chats between citizens take voice messages only.";
+
+/** One side of a private chat, as the list query reads it. */
+type ChatPerson = {
+  id: string;
+  name: string;
+  imgId: string | null;
+  roleType?: RoleType[];
+  systemRole?: SystemRole;
+};
+
+/** The other side without `systemRole`, which is nobody else's business. */
+function publicPerson(person: ChatPerson | null | undefined) {
+  if (!person) return person;
+  const { systemRole: _, ...rest } = person;
+  return rest;
+}
+
+/**
+ * Whether a conversation takes voice messages only: an event's group chat
+ * (api#645), or a private chat between two citizens (api#657). Checked each
+ * time, so a chat turns typed once either side becomes a Foxer.
+ */
+async function voiceOnlyReason(conversation: {
+  bookingId: string | null;
+  isGroup: boolean;
+  userAId: string | null;
+  userBId: string | null;
+}) {
+  if (conversation.bookingId) return GROUP_VOICE_ONLY;
+  const { isGroup, userAId, userBId } = conversation;
+  if (isGroup || !userAId || !userBId) return null;
+  const people = await prisma.user.findMany({
+    where: { id: { in: [userAId, userBId] } },
+    select: { roleType: true, systemRole: true },
+  });
+  return people.some(isFoxer) ? null : CITIZEN_VOICE_ONLY;
+}
+
+function voiceOnly(reason: string) {
+  return new AppError(reason, 403, "VOICE_ONLY");
+}
+
+function assertNotEventChat({ bookingId }: { bookingId: string | null }) {
+  if (bookingId) {
+    throw new AppError(
+      "This chat follows the event's guest list.",
+      403,
+      "EVENT_CHAT",
+    );
   }
 }
 
@@ -299,8 +357,8 @@ export default class ConversationService {
   // Declining deletes the request outright — same "just goes away" UX as a
   // declined follow request, rather than leaving a rejected thread around.
   static async declineRequest(conversationId: string, userId: string) {
-    const result = await ConversationRepository.decline(conversationId, userId);
-    if (result.count === 0) {
+    const declined = await VoiceService.declineRequest(conversationId, userId);
+    if (!declined) {
       throw new AppError("No pending message request from this citizen", 404);
     }
     return { status: "declined" as const };
@@ -326,8 +384,8 @@ export default class ConversationService {
       imgId?: string | null;
       userAId?: string | null;
       userBId?: string | null;
-      userA?: { id: string; name: string; imgId: string | null } | null;
-      userB?: { id: string; name: string; imgId: string | null } | null;
+      userA?: ChatPerson | null;
+      userB?: ChatPerson | null;
       participants?: {
         user: { id: string; name: string; imgId: string | null };
       }[];
@@ -342,6 +400,7 @@ export default class ConversationService {
       inboxVenueId?: string | null;
       inboxEventId?: string | null;
       guestId?: string | null;
+      bookingId?: string | null;
       inboxWith?: InboxCounterpart | null;
       inboxVenue?: { id: string; name: string } | null;
       inboxEvent?: { id: string; name: string } | null;
@@ -373,10 +432,16 @@ export default class ConversationService {
             // let the inbox say "Sent a post" instead of a blank line.
             hasSharedPost: !!lastMessage.sharedPostId,
             hasAttachments: (lastMessage.attachmentUrls?.length ?? 0) > 0,
+            // Only there for a voice message, for the inbox to say so.
+            ...(lastMessage.attachmentUrls?.some((u) => u.endsWith(".m4a")) && {
+              isVoice: true,
+            }),
           }
         : null,
       isMuted: settings?.muted ?? false,
       isPinned: !!settings?.pinnedAt,
+      // Whether people send recordings here instead of typing.
+      voiceOnly: !!c.bookingId,
       pinnedAt: settings?.pinnedAt ?? null,
     };
 
@@ -412,6 +477,8 @@ export default class ConversationService {
       return {
         ...base,
         isGroup: true as const,
+        // Set on an event's group chat, which takes voice messages only.
+        bookingId: c.bookingId ?? null,
         name: c.name ?? members.map((m) => m.name).join(", "),
         imgId: c.imgId ?? null,
         participants: members,
@@ -422,15 +489,31 @@ export default class ConversationService {
       };
     }
 
+    const citizens =
+      !!c.userA && !!c.userB && !isFoxer(c.userA) && !isFoxer(c.userB);
     const otherUser = c.userAId === userId ? c.userB : c.userA;
-    return { ...base, isGroup: false as const, otherUser };
+    return {
+      ...base,
+      voiceOnly: citizens,
+      isGroup: false as const,
+      otherUser: publicPerson(otherUser),
+    };
   }
 
   static async getConversationsForUser(userId: string) {
     const conversations = await ConversationRepository.findForUser(userId);
-    const formatted = conversations.map((c) =>
+    const rows = conversations.map((c) =>
       ConversationService.formatConversation(c, userId),
     );
+    // What each private chat between citizens costs, while charging is on.
+    const paid = conversations.filter(
+      (c, i) => !c.isGroup && rows[i].voiceOnly,
+    );
+    const states = paid.length ? await VoiceService.states(userId, paid) : null;
+    const formatted = rows.map((row) => {
+      const voice = states?.get(row.id);
+      return voice ? { ...row, voice } : row;
+    });
     // Pinned threads float to the top (most-recently-pinned first);
     // everything else keeps the query's lastMessageAt/createdAt order —
     // Array.sort is stable, so a plain "pinned before unpinned" comparator
@@ -695,6 +778,7 @@ export default class ConversationService {
       conversationId,
       userId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -738,6 +822,7 @@ export default class ConversationService {
       conversationId,
       requesterId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -804,6 +889,7 @@ export default class ConversationService {
       conversationId,
       userId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -829,6 +915,7 @@ export default class ConversationService {
       conversationId,
       requesterId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -884,15 +971,137 @@ export default class ConversationService {
     });
   }
 
-  static async sendMessage({
-    conversationId,
-    senderId,
-    content,
-    sharedPostId,
-    attachmentUrls,
-    replyToId,
-    isForwarded,
-  }: SendMessageInput) {
+  /**
+   * A recorded clip, the only thing a voice-only chat takes from its members:
+   * an event's group chat (api#645) or two citizens' private chat (api#657).
+   */
+  static async sendVoice(
+    conversationId: string,
+    senderId: string,
+    recording: Buffer,
+    // The client's Idempotency-Key, so a retry isn't saved or charged twice.
+    clientKey?: string,
+  ) {
+    const conversation = await ConversationService.assertParticipant(
+      conversationId,
+      senderId,
+    );
+    const reason = await voiceOnlyReason(conversation);
+    if (!reason) {
+      throw new AppError("This chat doesn't take voice messages", 400);
+    }
+    // Refused before the clip is converted and stored.
+    if (!conversation.isGroup) {
+      const otherId =
+        conversation.userAId === senderId
+          ? conversation.userBId
+          : conversation.userAId;
+      if (
+        otherId &&
+        !(await ConversationService.canMessage(senderId, otherId))
+      ) {
+        throw new AppError("You can't message this citizen", 403);
+      }
+    }
+    // Group chats are free; only two citizens' private chat is paid.
+    const charged =
+      reason === CITIZEN_VOICE_ONLY && (await VoiceService.chargingOn());
+    const alreadySent = async () => {
+      if (!charged || !clientKey) return null;
+      const id = await VoiceService.sentWith(
+        senderId,
+        conversationId,
+        clientKey,
+      );
+      return id ? ConversationRepository.findSentMessage(id) : null;
+    };
+    const earlier = await alreadySent();
+    if (earlier) return earlier;
+    if (charged) {
+      await VoiceService.assertCanSend(senderId, {
+        ...conversation,
+        id: conversationId,
+      });
+    }
+
+    const { audio } = await convertVoice(recording);
+    const url = await S3Svc.uploadVoice(senderId, audio);
+    // Once the message is saved the recording is in use, whatever fails next.
+    let stored = false;
+    try {
+      return await ConversationService.sendMessage(
+        { conversationId, senderId, content: "", attachmentUrls: [url] },
+        {
+          voice: true,
+          save: async (data) => {
+            const message = charged
+              ? await VoiceService.sendCharged(
+                  conversationId,
+                  senderId,
+                  clientKey,
+                  (tx) => ConversationRepository.createMessage(data, tx),
+                )
+              : await ConversationRepository.createMessage(data);
+            stored = true;
+            return message;
+          },
+        },
+      );
+    } catch (e) {
+      if (stored) throw e;
+      await S3Svc.deleteVoice(senderId, url);
+      // The same request arriving twice at once: the other one saved it.
+      const saved = await alreadySent();
+      if (saved) return saved;
+      throw e;
+    }
+  }
+
+  /** Stop paying for a chat, resume, or take over (api#658). */
+  static async setVoicePayer(
+    conversationId: string,
+    userId: string,
+    action: "stop" | "resume" | "take",
+  ) {
+    const conversation = await ConversationService.assertParticipant(
+      conversationId,
+      userId,
+    );
+    if (
+      (await voiceOnlyReason(conversation)) !== CITIZEN_VOICE_ONLY ||
+      !(await VoiceService.chargingOn())
+    ) {
+      throw new AppError("This chat isn't paid for.", 400);
+    }
+    await VoiceService.setPayer(userId, conversation, action);
+    for (const id of ConversationService.getMemberIds(conversation)) {
+      emitToUser(io, id, SOCKET_EVENTS.DATA_INVALIDATE, {
+        queryKey: ["conversations"],
+      });
+    }
+    const updated = await ConversationRepository.findById(conversationId);
+    return VoiceService.stateOf(userId, updated!);
+  }
+
+  static async sendMessage(
+    {
+      conversationId,
+      senderId,
+      content,
+      sharedPostId,
+      attachmentUrls,
+      replyToId,
+      isForwarded,
+    }: SendMessageInput,
+    {
+      voice = false,
+      save = ConversationRepository.createMessage,
+    }: {
+      voice?: boolean;
+      /** How the message is stored: a paid one is charged as it is saved. */
+      save?: typeof ConversationRepository.createMessage;
+    } = {},
+  ) {
     const trimmed = content.trim();
     // A shared post or an attachment can stand on its own (no caption) —
     // only a plain text message needs non-empty content.
@@ -904,6 +1113,15 @@ export default class ConversationService {
       conversationId,
       senderId,
     );
+    const reason = voice ? null : await voiceOnlyReason(conversation);
+    // A Republic post sent on its own is not typing, so citizens can still
+    // share one with each other.
+    const postAlone =
+      reason === CITIZEN_VOICE_ONLY &&
+      !!sharedPostId &&
+      !trimmed &&
+      !attachmentUrls?.length;
+    if (reason && !postAlone) throw voiceOnly(reason);
 
     // A block that happens *after* a 1:1 thread already exists must still
     // shut down new sends into it — canMessage above only stops a fresh
@@ -938,6 +1156,15 @@ export default class ConversationService {
       }
     }
 
+    const message = await save({
+      conversationId,
+      senderId,
+      content: trimmed,
+      sharedPostId,
+      attachmentUrls,
+      replyToId,
+      isForwarded,
+    });
     // The recipient replying to a pending request is an implicit accept —
     // same as Instagram/Messenger requests — so it doesn't also require a
     // separate explicit "Accept" tap for the conversation to unlock normally.
@@ -962,15 +1189,6 @@ export default class ConversationService {
       }
     }
 
-    const message = await ConversationRepository.createMessage({
-      conversationId,
-      senderId,
-      content: trimmed,
-      sharedPostId,
-      attachmentUrls,
-      replyToId,
-      isForwarded,
-    });
     const now = new Date();
     await ConversationRepository.touchLastMessage(conversationId, now);
 
@@ -1062,6 +1280,10 @@ export default class ConversationService {
       userId,
     );
 
+    // Rewording an old message is typing too.
+    const reason = await voiceOnlyReason(conversation);
+    if (reason) throw voiceOnly(reason);
+
     const existing = await ConversationRepository.findMessageById(messageId);
     if (!existing || existing.conversationId !== conversationId) {
       throw notFound("Message");
@@ -1140,6 +1362,7 @@ export default class ConversationService {
       conversationId,
       userId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }

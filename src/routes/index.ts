@@ -24,6 +24,7 @@ import bookingRoutes from "../modules/booking/booking.routes";
 import publicEventRoutes from "../modules/public-event/public-event.routes";
 import publicAgreementRoutes from "../modules/public-agreement/public-agreement.routes";
 import invitationRoutes from "../modules/invitation/invitation.routes";
+import personalCodeRoutes from "../modules/personal-code/personal-code.routes";
 import notificationRoutes from "../modules/notifications/user-notification.routes";
 import stripeConnectRoutes from "../modules/stripe-connect/stripe-connect.routes";
 import payoutRoutes from "../modules/payout/payout.routes";
@@ -41,6 +42,7 @@ import leaderboardRoutes from "../modules/leaderboard/leaderboard.routes";
 import analyticsRoutes from "../modules/analytics/analytics.routes";
 import searchRoutes from "../modules/search/search.routes";
 import conversationRoutes from "../modules/conversations/conversation.routes";
+import voiceRoutes from "../modules/voice/voice.routes";
 import feedRoutes from "../modules/feed/feed.routes";
 import facebookRoutes from "../modules/facebook/facebook.routes";
 import investmentRoutes from "../modules/investment/investment.routes";
@@ -101,6 +103,7 @@ router.use("/v1/venues", venueRoutes);
 router.use("/v1/payments", paymentRoutes);
 router.use("/v1/notifications", notificationRoutes);
 router.use("/v1/conversations", conversationRoutes);
+router.use("/v1/voice", voiceRoutes);
 // Booking sub-routes must be registered BEFORE the generic /:id routes
 router.use("/v1/service/bookings", serviceBookingRoutes);
 router.use("/v1/asset/bookings", assetBookingRoutes);
@@ -123,6 +126,8 @@ router.use("/v1/bookings/public", publicEventRoutes);
 router.use("/v1/public-agreements", publicAgreementRoutes);
 // Guest invitations by link (api#569); public, the token is the invitation.
 router.use("/v1/invitations", invitationRoutes);
+// A citizen's personal QR (api#605): own code and replace need sign-in; the lookup is public.
+router.use("/v1/personal-code", personalCodeRoutes);
 router.use("/v1/bookings", bookingRoutes);
 router.use("/v1/cancellation-policies", cancellationPolicyRoutes);
 router.use("/v1/admin/platform-fee-configs", platformFeeConfigRoutes);

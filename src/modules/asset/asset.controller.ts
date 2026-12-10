@@ -26,7 +26,7 @@ interface CreateAssetPayload {
   description: string;
   quantity?: number;
   condition?: AssetCondition;
-  price: number;
+  price?: number;
   currency?: string;
   billingRate?: BillingRate;
   city?: string;
@@ -56,7 +56,8 @@ export default class AssetCtrl {
       condition: Joi.string()
         .valid(...Object.values(AssetCondition))
         .optional(),
-      price: priceJoi().required(),
+      // 0 or omitted is fine for a draft; AssetSvc requires > 0 past draft.
+      price: priceJoi().optional(),
       currency: Joi.string().trim().uppercase().length(3).optional(),
       billingRate: Joi.string()
         .valid(...Object.values(BillingRate))

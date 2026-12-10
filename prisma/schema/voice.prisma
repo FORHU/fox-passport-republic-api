@@ -1,0 +1,52 @@
+// Paid voice messages (api#658): a private chat between two citizens costs the
+// person paying for it one message per recording, whoever sends it.
+
+enum VoiceEntryType {
+  purchase
+  spend
+  returned // given back: a message request declined or blocked
+}
+
+// What can be bought (api#659). Set by an admin; 5 Tokens = ₱1.
+model VoicePackage {
+  id          String   @id @default(uuid())
+  messages    Int      @unique
+  pricePhp    Decimal  @db.Decimal(10, 2)
+  priceTokens Int
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  @@map("voice_packages")
+}
+
+// Messages left. The database keeps it at 0 or more, and it only changes
+// together with a VoiceEntry.
+model VoiceBalance {
+  userId    String   @id
+  remaining Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("voice_balances")
+}
+
+// Append-only history. No link to the chat in the database, so it outlives a
+// declined request.
+model VoiceEntry {
+  id             String         @id @default(uuid())
+  userId         String
+  delta          Int
+  type           VoiceEntryType
+  conversationId String?
+  messageId      String?
+  // Makes each change happen once.
+  key            String         @unique
+  createdAt      DateTime       @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([conversationId])
+  @@map("voice_entries")
+}

@@ -1,4 +1,5 @@
 import BlockRepo from "./block.repository";
+import VoiceService from "../voice/voice.service";
 import { hasActiveBookingBetween } from "../booking/booking-relationship.util";
 
 export default class BlockService {
@@ -25,6 +26,10 @@ export default class BlockService {
     }
 
     await BlockRepo.create(blockerId, blockedId);
+    // Blocking their message request returns what it cost them (api#658).
+    await VoiceService.returnBlockedRequest(blockerId, blockedId).catch((e) =>
+      console.error("Voice messages of a blocked request not returned:", e),
+    );
     return { blocked: true };
   }
 

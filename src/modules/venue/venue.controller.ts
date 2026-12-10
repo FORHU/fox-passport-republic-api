@@ -72,6 +72,58 @@ interface CreateVenuePayload {
   recommendedServices?: string[];
 }
 
+type StudioItem = { id?: unknown; name?: unknown; value?: unknown };
+
+const itemName = (item: StudioItem) =>
+  typeof item.name === "string" ? item.name.trim() : "";
+
+const sameItem = (a: StudioItem, b: StudioItem) =>
+  (a.id != null && a.id === b.id) ||
+  (itemName(a) !== "" &&
+    itemName(a).toLowerCase() === itemName(b).toLowerCase());
+
+/**
+ * api#496: `operatingHours` stays free-form JSON, but its venue builder items
+ * (`studioResources`) follow two rules on create and update: an Included item
+ * has no price, and an item is either Included or an add-on, never both.
+ */
+const operatingHoursJoi = () =>
+  Joi.any().custom((value, helpers) => {
+    const resources = value?.studioResources;
+    if (!resources || typeof resources !== "object") return value;
+    const included: StudioItem[] = Array.isArray(resources.includedItems)
+      ? resources.includedItems
+      : [];
+    const addons: StudioItem[] = Array.isArray(resources.addonItems)
+      ? resources.addonItems
+      : [];
+    const priced = included.find(
+      (i) => i && i.value != null && Number(i.value) !== 0,
+    );
+    if (priced) {
+      return helpers.message(
+        {
+          custom:
+            "Included item {#name} can't have a price. Set it to 0, or move it to the add-ons to charge for it.",
+        },
+        { name: itemName(priced) || "(unnamed)" },
+      );
+    }
+    const both = included.find(
+      (i) => i && addons.some((a) => a && sameItem(i, a)),
+    );
+    if (both) {
+      return helpers.message(
+        {
+          custom:
+            "{#name} is both Included and an add-on. Keep it in one of them.",
+        },
+        { name: itemName(both) || "(unnamed)" },
+      );
+    }
+    return value;
+  });
+
 export default class VenueCtrl {
   // Create Venue Controller
   static async createVenue(req: Request, res: Response) {
@@ -149,7 +201,7 @@ export default class VenueCtrl {
       seatingArrangements: Joi.array().items(Joi.string()).optional(),
       stageConfig: Joi.string().optional(),
       setupOptions: Joi.array().items(Joi.string()).optional(),
-      operatingHours: Joi.any().optional(),
+      operatingHours: operatingHoursJoi().optional(),
       // mobile#498: one of six areas; null clears it on an update.
       coverageArea: Joi.string()
         .valid(...Object.values(VenueCoverage))
@@ -351,7 +403,7 @@ export default class VenueCtrl {
       seatingArrangements: Joi.array().items(Joi.string()).optional(),
       stageConfig: Joi.string().optional(),
       setupOptions: Joi.array().items(Joi.string()).optional(),
-      operatingHours: Joi.any().optional(),
+      operatingHours: operatingHoursJoi().optional(),
       // mobile#498: one of six areas; null clears it on an update.
       coverageArea: Joi.string()
         .valid(...Object.values(VenueCoverage))

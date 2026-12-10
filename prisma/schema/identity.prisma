@@ -15,6 +15,10 @@ model User {
   // first booking, so a later change never reprices a booked Event. 0 for
   // everyone who isn't an EventFoxer.
   commissionPct            Decimal                      @default(0) @db.Decimal(5, 2)
+  // The citizen's personal code (api#605): random, never the account id. The
+  // personal QR is the link <site>/u/<code>. Only the citizen replaces it, and
+  // the old one stops working at once. The database fills it for every new User.
+  personalCode             String                       @unique @default(dbgenerated("replace((gen_random_uuid())::text, '-'::text, ''::text)"))
   createdAt                DateTime                     @default(now())
   updatedAt                DateTime                     @updatedAt
 
@@ -100,6 +104,8 @@ model User {
   ownPromotions            Promotion[]
   foxerSpecializations     FoxerSpecialization[]
   conversationsAsA         Conversation[]               @relation("ConversationUserA")
+  voiceBalance             VoiceBalance?
+  voiceEntries             VoiceEntry[]
   conversationsAsB         Conversation[]               @relation("ConversationUserB")
   inboxConversations       Conversation[]               @relation("ConversationGuest")
   messagesSent             Message[]

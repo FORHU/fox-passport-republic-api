@@ -184,11 +184,24 @@ export default class PlaceSvc {
     return fullPlace(await PlaceRepo.update(id, next));
   }
 
-  /** Archived, never deleted: events that used it keep it. */
+  /**
+   * Deletes a Place nothing uses, so its address and coordinates are gone;
+   * archives one that a package, event, match request, stamp or location
+   * change points at, so those keep it (api#641). An archived Place that
+   * nothing uses is removed on a second delete.
+   */
   static async archive(creatorId: string, id: string) {
     const place = await PlaceRepo.findById(id);
     if (!place || place.creatorId !== creatorId) throw notFound("Place");
-    if (place.archivedAt) return fullPlace(place);
-    return fullPlace(await PlaceRepo.update(id, { archivedAt: new Date() }));
+    if (
+      (await PlaceRepo.countUses(id)) === 0 &&
+      (await PlaceRepo.deleteIfUnused(id))
+    ) {
+      return { id: place.id, removed: true as const };
+    }
+    const archived = place.archivedAt
+      ? place
+      : await PlaceRepo.update(id, { archivedAt: new Date() });
+    return { ...fullPlace(archived), removed: false as const };
   }
 }

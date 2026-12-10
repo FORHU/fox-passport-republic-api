@@ -1,5 +1,6 @@
 import { AppError, notFound } from "../../utils/errors";
 import PaymentRepo, { PENDING_PAYMENT_TTL_MS } from "./payment.repository";
+import { tellGuestsCancelled } from "../booking/booking-guest-notice";
 import BookingRepo from "../booking/booking.repository";
 import EventRequestSvc from "../event-request/event-request.service";
 import { recordChangeBy } from "../audit/audit.service";
@@ -52,6 +53,8 @@ import {
   toStripeAmount,
 } from "../../utils/currency";
 import PayableRepo from "./payable.repository";
+import AssetBookingSvc from "../asset-booking/asset-booking.service";
+import ServiceBookingSvc from "../service-booking/service-booking.service";
 import PaymentAttemptSvc from "./payment-attempt.service";
 import RefundSvc from "../refund/refund.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
@@ -83,10 +86,15 @@ export default class PaymentSvc {
    * being here.
    */
   static async sweepExpiredPayments(): Promise<number> {
-    const { cancelled, eventIds } = await PaymentRepo.cancelExpiredPayments();
+    const { cancelled, eventIds, bookings } =
+      await PaymentRepo.cancelExpiredPayments();
     if (cancelled > 0) await bookingCache.invalidateAll();
     for (const eventId of eventIds) {
       await EventRequestSvc.syncStatusFromBookings(eventId);
+    }
+    // Their guests' tickets no longer work (api#596).
+    for (const b of bookings) {
+      await tellGuestsCancelled(b.id, b.event?.name ?? "an event", b.startAt);
     }
     return cancelled;
   }
@@ -947,6 +955,30 @@ export default class PaymentSvc {
     );
 
     try {
+      // A gear or service booking is paid on its own: settled the way its
+      // success page confirms it (checked with Stripe, recorded, confirmed).
+      // Looked up as an event booking it was "not found", so a payment
+      // whose page never loaded stayed unapplied (api#666, audit INT-03).
+      const kind = (await PayableRepo.find(bookingId))?.kind;
+      if (kind === "asset") {
+        await AssetBookingSvc.confirmPayment(
+          bookingId,
+          paymentIntent.id,
+          "stripe",
+          null,
+        );
+        return;
+      }
+      if (kind === "service") {
+        await ServiceBookingSvc.confirmPayment(
+          bookingId,
+          paymentIntent.id,
+          "stripe",
+          null,
+        );
+        return;
+      }
+
       // Short or in another currency: kept, the booking left as it is, and a
       // person told below (api#559).
       const shortfall = await this.intentShortfall(bookingId, paymentIntent);

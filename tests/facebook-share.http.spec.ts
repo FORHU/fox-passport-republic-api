@@ -134,13 +134,17 @@ describe("Facebook Page sharing API", () => {
         email: `fb_${tag}_${runId}@test.com`,
         username: `fb_${tag}_${runId}`,
         password: "pw",
-        roleType: [],
+        roleType: ["venueFoxer"],
         name: `FB ${tag}`,
       },
     });
     return {
       id: user.id,
-      token: signTestSession({ userId: user.id, email: user.email }),
+      token: signTestSession({
+        userId: user.id,
+        email: user.email,
+        roleType: ["venueFoxer"],
+      }),
     };
   }
 

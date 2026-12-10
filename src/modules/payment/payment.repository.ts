@@ -4,6 +4,7 @@ import { bookingCache } from "../../utils/cache-namespaces";
 import { publicPayHours } from "../../utils/public-events";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import BookingRepo from "../booking/booking.repository";
+import PayableRepo from "./payable.repository";
 import {
   PaymentStatus,
   InvoiceSourceType,
@@ -130,16 +131,15 @@ export default class PaymentRepo {
     },
     take = PAYMENT_LIMIT,
   ) {
-    let invoiceId: string | undefined;
+    let invoiceIds: string[] | undefined;
     if (filters?.bookingId) {
-      const found = await this.findInvoiceIdForBooking(filters.bookingId);
-      if (!found) return [];
-      invoiceId = found;
+      invoiceIds = await PayableRepo.invoiceIdsForBooking(filters.bookingId);
+      if (invoiceIds.length === 0) return [];
     }
 
     return prisma.payment.findMany({
       where: {
-        ...(invoiceId && { invoiceId }),
+        ...(invoiceIds && { invoiceId: { in: invoiceIds } }),
         ...(filters?.paymentStatus && { status: filters.paymentStatus }),
       },
       include: bookingInvoiceInclude,
@@ -306,17 +306,22 @@ export default class PaymentRepo {
 
   // Get booking payments
   /**
-   * One booking's payments. Bounded too, though a booking realistically holds
-   * two or three - a deposit, a balance, and whatever Stripe retried. The cap
-   * is there so that a runaway retry loop cannot turn the booking page into a
-   * thousand-row response.
+   * One booking's payments, on every invoice that bills it: its own
+   * (`booking` item) and the event checkout's (its venue, gear and service
+   * lines). Looking at the `booking` invoice alone missed a Pay Now
+   * payment, so a cancel refunded nothing (api#663, audit INT-02).
+   *
+   * Bounded too, though a booking realistically holds two or three - a
+   * deposit, a balance, and whatever Stripe retried. The cap is there so that
+   * a runaway retry loop cannot turn the booking page into a thousand-row
+   * response.
    */
   static async getBookingPayments(bookingId: string, take = PAYMENT_LIMIT) {
-    const invoiceId = await this.findInvoiceIdForBooking(bookingId);
-    if (!invoiceId) return [];
+    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId);
+    if (invoiceIds.length === 0) return [];
 
     return prisma.payment.findMany({
-      where: { invoiceId },
+      where: { invoiceId: { in: invoiceIds } },
       orderBy: {
         createdAt: "desc",
       },
@@ -351,7 +356,8 @@ export default class PaymentRepo {
       },
     });
 
-    if (expiredPayments.length === 0) return { cancelled: 0, eventIds: [] };
+    if (expiredPayments.length === 0)
+      return { cancelled: 0, eventIds: [], bookings: [] };
 
     const bookingsOf = (p: (typeof expiredPayments)[number]) =>
       p.invoice?.items.map((i) => i.sourceId) ?? [];
@@ -359,7 +365,8 @@ export default class PaymentRepo {
     const lapsed = expiredPayments.filter(
       (p) => !bookingsOf(p).some((id) => held.has(id)),
     );
-    if (lapsed.length === 0) return { cancelled: 0, eventIds: [] };
+    if (lapsed.length === 0)
+      return { cancelled: 0, eventIds: [], bookings: [] };
 
     const paymentIds = lapsed.map((p) => p.id);
     const bookingIds = [...new Set(lapsed.flatMap(bookingsOf))];
@@ -368,14 +375,21 @@ export default class PaymentRepo {
     // re-derive their status; a bulk write never passes through BookingSvc.
     const bookings = await prisma.booking.findMany({
       where: { id: { in: bookingIds }, status: "pending" },
-      select: { id: true, eventId: true },
+      select: {
+        id: true,
+        eventId: true,
+        startAt: true,
+        event: { select: { name: true } },
+      },
     });
 
     // 2. Cancel each booking that is still unpaid, with the dates it holds,
     // then the payments: if this stops halfway, the payments are still found
     // by the next sweep.
+    // The ones this sweep closed, not paid or cancelled in the meantime.
+    const closed: typeof bookings = [];
     for (const booking of bookings) {
-      await BookingRepo.cancelUnpaid(booking.id);
+      if (await BookingRepo.cancelUnpaid(booking.id)) closed.push(booking);
     }
     await this.retiring(
       prisma.payment.updateMany({
@@ -391,6 +405,7 @@ export default class PaymentRepo {
     return {
       cancelled: lapsed.length,
       eventIds: [...new Set(bookings.map((b) => b.eventId))],
+      bookings: closed,
     };
   }
 

@@ -1,11 +1,13 @@
 import ServiceRepo from "./service.repository";
 import { serviceCache } from "../../utils/cache-namespaces";
+import { currencyForCountry } from "../../utils/currency";
 import { fingerprint } from "../../utils/cache.util";
 import { BillingRate, ServiceStatus, ServiceCategory } from "@prisma/client";
 import { v4 as uuidv4 } from "uuid";
 import {
   assertListingDescription,
   assertListingImages,
+  assertListingPrice,
 } from "../../utils/listing-images";
 import {
   assertOwnerServiceMove,
@@ -47,12 +49,12 @@ export default class ServiceSvc {
     category: ServiceCategory;
     name: string;
     description?: string;
-    city: string;
+    city?: string;
     state?: string;
-    country: string;
+    country?: string;
     isWillingToTravel?: boolean;
     tags?: string[];
-    price: number;
+    price?: number;
     currency?: string;
     billingRate?: BillingRate;
     imgIds?: string[];
@@ -61,11 +63,17 @@ export default class ServiceSvc {
     const normalized = {
       ...data,
       id: data.id ?? uuidv4(),
-      // The column is required; a draft may leave the description empty.
+      // The columns are required; a draft may leave description/location empty
+      // and the price at 0 until it is published (app#324).
       description: data.description ?? "",
+      city: data.city ?? "",
+      country: data.country ?? "",
+      price: data.price ?? 0,
       isWillingToTravel: data.isWillingToTravel ?? false,
       tags: data.tags ?? [],
-      currency: data.currency ?? "USD",
+      // Charged in the listing country's currency, so that is the default
+      // (api#668, audit INT-04): USD made a web-built listing unpayable.
+      currency: data.currency ?? currencyForCountry(data.country),
       // Never live straight away: anything but a draft goes for review.
       status: ownerCreateStatus(data.status),
       billingRate: data.billingRate ?? BillingRate.daily,
@@ -74,6 +82,7 @@ export default class ServiceSvc {
     const imgIds = data.imgIds ?? [];
     assertListingImages(normalized.status, imgIds.length);
     assertListingDescription(normalized.status, normalized.description);
+    assertListingPrice(normalized.status, normalized.price);
     if (data.category === EVENT_COORDINATOR_SPECIALTY) {
       await assertMayOfferCoordination(data.ownerId);
     }
@@ -212,6 +221,12 @@ export default class ServiceSvc {
         data.status,
         data.description ?? existing.description,
       );
+      assertListingPrice(
+        data.status,
+        data.price !== undefined ? data.price : Number(existing.price),
+      );
+    } else if (data.price !== undefined) {
+      assertListingPrice(data.status ?? existing.status, data.price);
     }
 
     const updated = await ServiceRepo.updateService(id, data);

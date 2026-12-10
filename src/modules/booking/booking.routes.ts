@@ -1,3 +1,5 @@
+import EventChatSvc from "../event-chat/event-chat.service";
+import { sendServerError } from "../../utils/errors";
 import express from "express";
 import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
@@ -35,6 +37,15 @@ router.post("/:id/decline", authenticate, BookingCtrl.hostDecline);
 // ========== GUEST MANAGEMENT ROUTES ==========
 router.post("/:id/finalize", authenticate, BookingCtrl.finalizeGuests);
 router.post("/:id/reopen-guests", authenticate, BookingCtrl.reopenGuests);
+// "Open group chat" (api#645): the chat's id, for someone who is in it.
+router.get("/:id/chat", authenticate, async (req, res) => {
+  try {
+    const data = await EventChatSvc.forBooking(req.params.id, req.user!.userId);
+    res.json({ success: true, data });
+  } catch (e) {
+    sendServerError(res, e, { success: true });
+  }
+});
 router.post("/:bookingId/attendees", authenticate, AttendeeCtrl.addGuest);
 router.put("/:id/attendees", authenticate, BookingCtrl.appendAttendees);
 router.delete("/attendees/:id", authenticate, AttendeeCtrl.removeGuest);
@@ -59,8 +70,11 @@ router.get(
 // Venue it is held at on the day. None of them need a global permission, so
 // a route-level `booking:check-in` here shut every helper out before the real
 // check could run. On validate-rbac-guards' allow-list.
+// The ticket-code routes stay until web and mobile both scan personal QRs.
 router.patch("/check-in", authenticate, BookingCtrl.checkInBooking);
 router.patch("/attendees/check-in", authenticate, BookingCtrl.checkInAttendee);
+// The door scans a citizen's personal QR (api#605); same per-Event check.
+router.patch("/check-in/person", authenticate, BookingCtrl.checkInPerson);
 router.patch(
   "/attendees/:id/respond",
   optionalAuth,
