@@ -58,15 +58,15 @@ function fail(
 interface CreateServicePayload {
   category: ServiceCategory;
   name: string;
-  description: string;
-  city: string;
+  description?: string;
+  city?: string;
   state?: string;
-  country: string;
+  country?: string;
   lat?: number;
   lng?: number;
   isWillingToTravel?: boolean;
   tags?: string[];
-  price: number;
+  price?: number;
   currency?: string;
   billingRate?: BillingRate;
   imgIds?: string[];
@@ -85,14 +85,15 @@ export default class ServiceCtrl {
       name: nameJoi().required(),
       // Empty is fine for a draft; the service requires one past draft.
       description: descriptionJoi().allow("").optional(),
-      city: Joi.string().required(),
-      state: Joi.string().optional(),
-      country: Joi.string().required(),
+      city: Joi.string().allow("").optional(),
+      state: Joi.string().allow("").optional(),
+      country: Joi.string().allow("").optional(),
       lat: Joi.number().optional(),
       lng: Joi.number().optional(),
       isWillingToTravel: Joi.boolean().optional(),
       tags: Joi.array().items(Joi.string().trim().min(1)).optional(),
-      price: priceJoi().required(),
+      // 0 or omitted is fine for a draft; ServiceSvc requires > 0 past draft.
+      price: priceJoi().optional(),
       currency: Joi.string().trim().uppercase().length(3).optional(),
       billingRate: Joi.string()
         .valid(...Object.values(BillingRate))
@@ -226,10 +227,10 @@ export default class ServiceCtrl {
         .valid(...Object.values(ServiceCategory))
         .optional(),
       name: nameJoi().optional(),
-      description: descriptionJoi().optional(),
-      city: Joi.string().optional(),
+      description: descriptionJoi().allow("").optional(),
+      city: Joi.string().allow("").optional(),
       state: Joi.string().allow("").optional(),
-      country: Joi.string().optional(),
+      country: Joi.string().allow("").optional(),
       lat: Joi.number().optional(),
       lng: Joi.number().optional(),
       isWillingToTravel: Joi.boolean().optional(),

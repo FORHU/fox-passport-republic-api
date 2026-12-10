@@ -31,3 +31,20 @@ export function assertListingDescription(
     throw new Error(PUBLISH_NEEDS_DESCRIPTION);
   }
 }
+
+export const PUBLISH_NEEDS_PRICE =
+  "Add a price greater than 0 before publishing";
+
+/**
+ * A draft may be saved unpriced (0 or omitted); anything past draft needs a
+ * positive price (app#324).
+ */
+export function assertListingPrice(
+  status: string,
+  price: number | null | undefined,
+) {
+  const amount = Number(price ?? 0);
+  if (status !== "draft" && (!Number.isFinite(amount) || amount <= 0)) {
+    throw new Error(PUBLISH_NEEDS_PRICE);
+  }
+}
