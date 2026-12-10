@@ -1,6 +1,7 @@
 import { sendFailure, sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
+import BookingDoorSvc from "./booking-door.service";
 import BookingSvc from "./booking.service";
 import { bookingForDoor, bookingForViewer, guestForDoor } from "./booking.view";
 import BookingHostDeclineSvc from "./booking-host-decline.service";
@@ -526,6 +527,35 @@ export default class BookingCtrl {
         return res
           .status(e.status)
           .json({ success: false, message: e.message });
+      }
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  // CHECK IN PERSON — the door scans a citizen's personal QR (api#605)
+  static async checkInPerson(req: Request, res: Response) {
+    try {
+      const schema = Joi.object({
+        personalCode: Joi.string().required(),
+        eventId: Joi.string().uuid(),
+        // A declined guest says yes at the door (api#605).
+        changeAnswer: Joi.boolean(),
+      });
+      const { error, value } = schema.validate(req.body);
+      if (error) return res.status(400).json({ message: error.message });
+
+      const data = await BookingDoorSvc.checkInByPersonalCode(
+        value.personalCode,
+        req.user!.userId,
+        value.eventId,
+        value.changeAnswer === true,
+      );
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      if (e instanceof AppError) {
+        return res
+          .status(e.status)
+          .json({ success: false, code: e.code, message: e.message });
       }
       return sendServerError(res, e, { success: true });
     }

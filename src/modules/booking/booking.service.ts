@@ -112,8 +112,8 @@ const BOOKING_TTL = 30;
  * starts (early arrivals, and a wide margin for time zones) to 12 hours after
  * it ends (late check-ins at a long night).
  */
-const GUEST_DOOR_OPENS_BEFORE_MS = 12 * 3_600_000;
-const GUEST_DOOR_CLOSES_AFTER_MS = 12 * 3_600_000;
+export const GUEST_DOOR_OPENS_BEFORE_MS = 12 * 3_600_000;
+export const GUEST_DOOR_CLOSES_AFTER_MS = 12 * 3_600_000;
 
 /**
  * A booking is on three screens at once: the guest's, the host's, and the admin
@@ -142,6 +142,34 @@ function announceBookingChanged(
 export class BookingError extends AppError {
   constructor(message: string, status: number, code?: string) {
     super(message, status, code);
+  }
+}
+
+/**
+ * Whether the door may let someone in on this booking now (api#583): only a
+ * paid booking, and only from 12 hours before it starts to 12 hours after it
+ * ends. A cancelled booking, an unpaid one, or another day is refused.
+ */
+export function assertDoorOpen(booking: {
+  status: string;
+  startAt: Date;
+  endAt: Date;
+}) {
+  if (booking.status === "cancelled") {
+    throw new BookingError("This booking was cancelled.", 409);
+  }
+  if (booking.status === "pending" || booking.status === "disputed") {
+    throw new BookingError("This booking isn't confirmed or paid.", 409);
+  }
+  const now = Date.now();
+  if (now < booking.startAt.getTime() - GUEST_DOOR_OPENS_BEFORE_MS) {
+    throw new BookingError(
+      "It's too early to check guests in for this event.",
+      409,
+    );
+  }
+  if (now > booking.endAt.getTime() + GUEST_DOOR_CLOSES_AFTER_MS) {
+    throw new BookingError("This event is over.", 409);
   }
 }
 
@@ -1039,7 +1067,29 @@ export default class BookingSvc {
    * in; for everyone else only how many (`attendeeCount`). The booking's own
    * ticket and payment id are for the first two only (api#552).
    */
+  /**
+   * One booking as `viewer` may have it. The citizen who booked and a guest
+   * on it also get who runs the door (api#605), so they know who may scan
+   * them; staff and the venue already know.
+   */
   static async getBookingForViewer(id: string, viewer?: BookingViewerContext) {
+    const booking = await this.readBookingForViewer(id, viewer);
+    const userId = viewer?.userId;
+    const isParty =
+      !!userId &&
+      (booking.userId === userId ||
+        booking.attendees.some((a) => "userId" in a && a.userId === userId));
+    if (!isParty || !booking.eventId) return booking;
+    return {
+      ...booking,
+      doorTeam: await AppointmentAccess.doorTeam(booking.eventId),
+    };
+  }
+
+  private static async readBookingForViewer(
+    id: string,
+    viewer?: BookingViewerContext,
+  ) {
     const booking = await this.getBookingById(id);
     const userId = viewer?.userId;
     if (!userId) throw notFound("Booking");
@@ -2678,7 +2728,10 @@ export default class BookingSvc {
       );
     }
 
-    return this.checkInAndSettle(booking.id, hostId);
+    const result = await this.checkInAndSettle(booking.id, hostId);
+    // The booker is in, so a later scan of their personal QR says so (api#605).
+    await BookingRepo.markBookerCheckedIn(booking.id);
+    return result;
   }
 
   /** Host or a delegated event organizer scans a guest's QR at the door. */
@@ -2707,23 +2760,7 @@ export default class BookingSvc {
     // A guest gets in only on a paid booking, as the booking's own code does,
     // and only around the event: a cancelled booking's code, or an old one on
     // another day, is refused.
-    const { booking } = attendee;
-    if (booking.status === "cancelled") {
-      throw new BookingError("This booking was cancelled.", 409);
-    }
-    if (booking.status === "pending" || booking.status === "disputed") {
-      throw new BookingError("This booking isn't confirmed or paid.", 409);
-    }
-    const now = Date.now();
-    if (now < booking.startAt.getTime() - GUEST_DOOR_OPENS_BEFORE_MS) {
-      throw new BookingError(
-        "It's too early to check guests in for this event.",
-        409,
-      );
-    }
-    if (now > booking.endAt.getTime() + GUEST_DOOR_CLOSES_AFTER_MS) {
-      throw new BookingError("This event is over.", 409);
-    }
+    assertDoorOpen(attendee.booking);
 
     if (attendee.checkedIn) {
       throw new BookingError("Attendee already checked in", 409);

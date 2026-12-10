@@ -45,6 +45,23 @@ export const EVENT_ORGANIZER_GRACE_MS = 7 * DAY_MS;
  */
 export const VENUE_CHECK_IN_MARGIN_MS = 6 * HOUR_MS;
 
+export type DoorTeamRole =
+  "owner" | "organizer" | "check_in_helper" | "venue_staff";
+
+/** One person at the door, as a guest sees them. */
+export interface DoorTeamMember {
+  name: string;
+  photo: string | null;
+  role: DoorTeamRole;
+}
+
+type DoorTeamSource = {
+  id: string;
+  name: string;
+  imgId: string | null;
+  profile: { imgId: string | null } | null;
+};
+
 interface AppointmentLike {
   kind: AppointmentKind;
   status: AppointmentStatus;
@@ -350,6 +367,88 @@ export default class AppointmentAccess {
         },
       ],
     };
+  }
+  /**
+   * Who may check guests in at this Event, for the guests to see (api#605): the
+   * Owner, anyone whose live Appointment on the Event includes
+   * `booking:check-in`, and the Mayor or staff of the Venue it is held at. A
+   * name and a photo and the part they play, never an id or contact, so a guest
+   * can tell the door team from a stranger holding a phone. Each person once.
+   */
+  static async doorTeam(
+    eventId: string,
+    now: Date = new Date(),
+  ): Promise<DoorTeamMember[]> {
+    const who = {
+      select: {
+        id: true,
+        name: true,
+        imgId: true,
+        profile: { select: { imgId: true } },
+      },
+    } as const;
+    const event = await prisma.event.findUnique({
+      where: { id: eventId },
+      select: {
+        startAt: true,
+        endAt: true,
+        eventStatus: true,
+        host: who,
+        appointments: {
+          where: {
+            status: AppointmentStatus.active,
+            permissions: { has: "booking:check-in" },
+          },
+          select: { kind: true, status: true, user: who },
+        },
+        venueTransactions: {
+          where: { status: TransactionStatus.approved },
+          select: {
+            venue: {
+              select: {
+                mayor: who,
+                appointments: {
+                  where: {
+                    status: AppointmentStatus.active,
+                    permissions: { has: "booking:check-in" },
+                  },
+                  select: { user: who },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!event) return [];
+
+    const seen = new Set<string>();
+    const team: DoorTeamMember[] = [];
+    const add = (u: DoorTeamSource, role: DoorTeamRole) => {
+      if (seen.has(u.id)) return;
+      seen.add(u.id);
+      team.push({
+        name: u.name,
+        photo: u.profile?.imgId ?? u.imgId ?? null,
+        role,
+      });
+    };
+    add(event.host, "owner");
+    for (const a of event.appointments) {
+      if (isAppointmentLive(a, event, now)) {
+        add(
+          a.user,
+          a.kind === AppointmentKind.organizer
+            ? "organizer"
+            : "check_in_helper",
+        );
+      }
+    }
+    for (const tx of event.venueTransactions) {
+      add(tx.venue.mayor, "venue_staff");
+      for (const a of tx.venue.appointments) add(a.user, "venue_staff");
+    }
+    return team;
   }
 
   /**

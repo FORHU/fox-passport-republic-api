@@ -58,6 +58,7 @@ describe("Event status after an expiry sweep", () => {
     paymentRepo.cancelExpiredPayments.mockResolvedValue({
       cancelled: 2,
       eventIds: ["e1", "e2"],
+      bookings: [],
     });
 
     await PaymentSvc.sweepExpiredPayments();
@@ -72,6 +73,7 @@ describe("Event status after an expiry sweep", () => {
     paymentRepo.cancelExpiredPayments.mockResolvedValue({
       cancelled: 0,
       eventIds: [],
+      bookings: [],
     });
 
     await PaymentSvc.sweepExpiredPayments();
