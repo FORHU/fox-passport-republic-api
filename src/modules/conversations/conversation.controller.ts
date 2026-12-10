@@ -249,9 +249,11 @@ export default class ConversationController {
       res.json({ success: true, data: message });
     } catch (e: unknown) {
       const err = e as Error;
-      res
-        .status(statusForError(err))
-        .json({ success: false, message: err.message });
+      res.status(statusForError(err)).json({
+        success: false,
+        message: err.message,
+        code: (err as AppError).code,
+      });
     }
   }
 
@@ -324,9 +326,11 @@ export default class ConversationController {
       res.json({ success: true, data: message });
     } catch (e: unknown) {
       const err = e as Error;
-      res
-        .status(statusForError(err))
-        .json({ success: false, message: err.message });
+      res.status(statusForError(err)).json({
+        success: false,
+        message: err.message,
+        code: (err as AppError).code,
+      });
     }
   }
 

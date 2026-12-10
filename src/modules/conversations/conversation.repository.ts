@@ -12,6 +12,10 @@ const PARTICIPANT_SELECT = {
   identityVerifiedAt: true,
 };
 
+// The two sides of a private chat, read with what tells a citizen from a Foxer
+// (api#657). `systemRole` is taken off again before it leaves the server.
+const PAIR_SELECT = { ...PARTICIPANT_SELECT, systemRole: true };
+
 // A Shared Inbox thread (see Conversation in messaging.prisma) names its Venue
 // or Event and its guest instead of a pair of users.
 const INBOX_INCLUDE = {
@@ -124,8 +128,8 @@ export default class ConversationRepository {
         ],
       },
       include: {
-        userA: { select: PARTICIPANT_SELECT },
-        userB: { select: PARTICIPANT_SELECT },
+        userA: { select: PAIR_SELECT },
+        userB: { select: PAIR_SELECT },
         ...INBOX_INCLUDE,
         participants: { include: { user: { select: PARTICIPANT_SELECT } } },
         // Most recent message (any sender) for the list preview — a
@@ -189,8 +193,8 @@ export default class ConversationRepository {
     return prisma.conversation.findUnique({
       where: { id },
       include: {
-        userA: { select: PARTICIPANT_SELECT },
-        userB: { select: PARTICIPANT_SELECT },
+        userA: { select: PAIR_SELECT },
+        userB: { select: PAIR_SELECT },
         ...INBOX_INCLUDE,
         participants: { include: { user: { select: PARTICIPANT_SELECT } } },
         messages: {

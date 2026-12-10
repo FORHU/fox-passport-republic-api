@@ -1,11 +1,12 @@
 import S3Svc from "../s3/s3.service";
+import { isFoxer } from "../../utils/foxers";
 import { convertVoice } from "../../utils/voice";
 import { AppError, notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
 import BlockRepo from "../block/block.repository";
 import ConversationRepository from "./conversation.repository";
 import AppointmentAccess from "../appointment/appointment.access";
-import type { InboxCounterpart } from "@prisma/client";
+import type { InboxCounterpart, RoleType, SystemRole } from "@prisma/client";
 import type { AppointmentPermission } from "../../types/permissions";
 import {
   CreateGroupInput,
@@ -104,7 +105,49 @@ async function notifyGroupMentions(
   }
 }
 
-const VOICE_ONLY = "This group chat takes voice messages only.";
+const GROUP_VOICE_ONLY = "This group chat takes voice messages only.";
+const CITIZEN_VOICE_ONLY = "Chats between citizens take voice messages only.";
+
+/** One side of a private chat, as the list query reads it. */
+type ChatPerson = {
+  id: string;
+  name: string;
+  imgId: string | null;
+  roleType?: RoleType[];
+  systemRole?: SystemRole;
+};
+
+/** The other side without `systemRole`, which is nobody else's business. */
+function publicPerson(person: ChatPerson | null | undefined) {
+  if (!person) return person;
+  const { systemRole: _, ...rest } = person;
+  return rest;
+}
+
+/**
+ * Whether a conversation takes voice messages only: an event's group chat
+ * (api#645), or a private chat between two citizens (api#657). Checked each
+ * time, so a chat turns typed once either side becomes a Foxer.
+ */
+async function voiceOnlyReason(conversation: {
+  bookingId: string | null;
+  isGroup: boolean;
+  userAId: string | null;
+  userBId: string | null;
+}) {
+  if (conversation.bookingId) return GROUP_VOICE_ONLY;
+  const { isGroup, userAId, userBId } = conversation;
+  if (isGroup || !userAId || !userBId) return null;
+  const people = await prisma.user.findMany({
+    where: { id: { in: [userAId, userBId] } },
+    select: { roleType: true, systemRole: true },
+  });
+  return people.some(isFoxer) ? null : CITIZEN_VOICE_ONLY;
+}
+
+function voiceOnly(reason: string) {
+  return new AppError(reason, 403, "VOICE_ONLY");
+}
 
 function assertNotEventChat({ bookingId }: { bookingId: string | null }) {
   if (bookingId) {
@@ -340,8 +383,8 @@ export default class ConversationService {
       imgId?: string | null;
       userAId?: string | null;
       userBId?: string | null;
-      userA?: { id: string; name: string; imgId: string | null } | null;
-      userB?: { id: string; name: string; imgId: string | null } | null;
+      userA?: ChatPerson | null;
+      userB?: ChatPerson | null;
       participants?: {
         user: { id: string; name: string; imgId: string | null };
       }[];
@@ -388,10 +431,16 @@ export default class ConversationService {
             // let the inbox say "Sent a post" instead of a blank line.
             hasSharedPost: !!lastMessage.sharedPostId,
             hasAttachments: (lastMessage.attachmentUrls?.length ?? 0) > 0,
+            // Only there for a voice message, for the inbox to say so.
+            ...(lastMessage.attachmentUrls?.some((u) => u.endsWith(".m4a")) && {
+              isVoice: true,
+            }),
           }
         : null,
       isMuted: settings?.muted ?? false,
       isPinned: !!settings?.pinnedAt,
+      // Whether people send recordings here instead of typing.
+      voiceOnly: !!c.bookingId,
       pinnedAt: settings?.pinnedAt ?? null,
     };
 
@@ -439,8 +488,15 @@ export default class ConversationService {
       };
     }
 
+    const citizens =
+      !!c.userA && !!c.userB && !isFoxer(c.userA) && !isFoxer(c.userB);
     const otherUser = c.userAId === userId ? c.userB : c.userA;
-    return { ...base, isGroup: false as const, otherUser };
+    return {
+      ...base,
+      voiceOnly: citizens,
+      isGroup: false as const,
+      otherUser: publicPerson(otherUser),
+    };
   }
 
   static async getConversationsForUser(userId: string) {
@@ -906,8 +962,8 @@ export default class ConversationService {
   }
 
   /**
-   * A recorded clip into an event's group chat (api#645), the only thing such
-   * a chat takes from its members.
+   * A recorded clip, the only thing a voice-only chat takes from its members:
+   * an event's group chat (api#645) or two citizens' private chat (api#657).
    */
   static async sendVoice(
     conversationId: string,
@@ -918,8 +974,21 @@ export default class ConversationService {
       conversationId,
       senderId,
     );
-    if (!conversation.bookingId) {
+    if (!(await voiceOnlyReason(conversation))) {
       throw new AppError("This chat doesn't take voice messages", 400);
+    }
+    // Refused before the clip is converted and stored.
+    if (!conversation.isGroup) {
+      const otherId =
+        conversation.userAId === senderId
+          ? conversation.userBId
+          : conversation.userAId;
+      if (
+        otherId &&
+        !(await ConversationService.canMessage(senderId, otherId))
+      ) {
+        throw new AppError("You can't message this citizen", 403);
+      }
     }
     const { audio } = await convertVoice(recording);
     const url = await S3Svc.uploadVoice(senderId, audio);
@@ -952,9 +1021,15 @@ export default class ConversationService {
       conversationId,
       senderId,
     );
-    if (conversation.bookingId && !voice) {
-      throw new AppError(VOICE_ONLY, 403, "VOICE_ONLY");
-    }
+    const reason = voice ? null : await voiceOnlyReason(conversation);
+    // A Republic post sent on its own is not typing, so citizens can still
+    // share one with each other.
+    const postAlone =
+      reason === CITIZEN_VOICE_ONLY &&
+      !!sharedPostId &&
+      !trimmed &&
+      !attachmentUrls?.length;
+    if (reason && !postAlone) throw voiceOnly(reason);
 
     // A block that happens *after* a 1:1 thread already exists must still
     // shut down new sends into it — canMessage above only stops a fresh
@@ -1113,9 +1188,9 @@ export default class ConversationService {
       userId,
     );
 
-    if (conversation.bookingId) {
-      throw new AppError(VOICE_ONLY, 403, "VOICE_ONLY");
-    }
+    // Rewording an old message is typing too.
+    const reason = await voiceOnlyReason(conversation);
+    if (reason) throw voiceOnly(reason);
 
     const existing = await ConversationRepository.findMessageById(messageId);
     if (!existing || existing.conversationId !== conversationId) {
