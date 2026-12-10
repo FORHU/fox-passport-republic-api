@@ -745,6 +745,12 @@ export default class BookingSvc {
     if (!data.eventId) throw new AppError("eventId is required", 400);
     const event = await EventRequestRepo.findById(data.eventId);
     if (!event) throw notFound("Event");
+    // Only your own event: booking another person's by its id made you a
+    // guest of it, which reveals a private Place's address (api#672, audit
+    // SEC-01). Every app flow books an event the person just created.
+    if (event.clientId !== userId) {
+      throw new AppError("You can only book your own event.", 403);
+    }
     if (!venueChecked && !(await EventRequestRepo.hasVenue(data.eventId))) {
       throw venueRequired(
         "This event has no venue or place yet, so it can't be booked.",
@@ -778,12 +784,6 @@ export default class BookingSvc {
       );
     }
 
-    // priority_access: auto-confirm booking instead of leaving it pending
-    const hasPriorityAccess = await PassportSvc.hasPerk(
-      userId,
-      "priority_access",
-    );
-
     const attendeesWithTickets = (attendees ?? []).map((a) => ({
       ...a,
       invitedById: userId,
@@ -816,7 +816,9 @@ export default class BookingSvc {
       endAt: event.endAt,
       expiresAt,
       ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
-      ...(hasPriorityAccess ? { status: BookingStatus.confirmed } : {}),
+      // Always `pending`: only its payment confirms a booking. The
+      // `priority_access` perk used to confirm it unpaid, which let a door
+      // check-in pay its Suppliers out of platform funds (api#672, SEC-01).
       event: { connect: { id: data.eventId } },
       user: { connect: { id: userId } },
       attendees: { create: attendeesWithTickets },
