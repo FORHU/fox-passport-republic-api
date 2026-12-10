@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import BookingEditRequestSvc from "./booking-edit-request.service";
+import { can } from "../../types/permissions";
 
 export default class BookingEditRequestCtrl {
   // POST /booking-edit-requests
@@ -55,6 +56,7 @@ export default class BookingEditRequestCtrl {
         bookingKind,
         bookingId,
         req.user!.userId,
+        can(req.user!, "bookings:read:all"),
       );
       return res.status(200).json({ success: true, data: request });
     } catch (e: unknown) {

@@ -861,12 +861,21 @@ export default class BookingEditRequestSvc {
     bookingKind: BookingKind,
     bookingId: string,
     viewerId: string,
+    canReadAll = false,
   ) {
     const request = await BookingEditRequestRepo.findLatestForBooking(
       bookingKind,
       bookingId,
     );
     if (!request) return null;
+
+    // Only the booking's two sides (and admins who can read every booking)
+    // see its edit request. Anyone else gets the same answer as "none", so a
+    // booking id reveals nothing, and their lookup can't expire it (api#681).
+    const { ownerId, citizenId } = await this.loadBookingAndOwner(request);
+    if (viewerId !== ownerId && viewerId !== citizenId && !canReadAll) {
+      return null;
+    }
 
     const isExpired = this.expireIfPast(request);
     const status = isExpired
@@ -879,7 +888,6 @@ export default class BookingEditRequestSvc {
       );
     }
 
-    const { ownerId, citizenId } = await this.loadBookingAndOwner(request);
     const isPending = status === BookingEditRequestStatus.pending;
 
     // The provider's `approve` response carries the delta PaymentIntent's
