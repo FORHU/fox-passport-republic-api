@@ -1,4 +1,4 @@
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import type { BidStatus, InboxCounterpart } from "@prisma/client";
 import AppointmentAccess from "../appointment/appointment.access";
 
@@ -79,17 +79,6 @@ export default class ConversationRepository {
         OR: [{ userAId: userId }, { userBId: userId }],
       },
       data: { status: "accepted" },
-    });
-  }
-
-  static async decline(conversationId: string, userId: string) {
-    return prisma.conversation.deleteMany({
-      where: {
-        id: conversationId,
-        status: "pending",
-        initiatorId: { not: userId },
-        OR: [{ userAId: userId }, { userBId: userId }],
-      },
     });
   }
 
@@ -362,22 +351,38 @@ export default class ConversationRepository {
     });
   }
 
-  static async createMessage(data: {
-    conversationId: string;
-    senderId: string;
-    content: string;
-    sharedPostId?: string;
-    attachmentUrls?: string[];
-    replyToId?: string;
-    isForwarded?: boolean;
-  }) {
-    return prisma.message.create({
+  static async createMessage(
+    data: {
+      conversationId: string;
+      senderId: string;
+      content: string;
+      sharedPostId?: string;
+      attachmentUrls?: string[];
+      replyToId?: string;
+      isForwarded?: boolean;
+    },
+    db: AppTransactionClient = prisma,
+  ) {
+    return db.message.create({
       data,
       include: {
         sharedPost: { select: SHARED_POST_SELECT },
         replyTo: { select: REPLY_TO_SELECT },
         reactions: REACTIONS_SELECT,
         // A Shared Inbox reply shows who on the team wrote it.
+        sender: { select: PARTICIPANT_SELECT },
+      },
+    });
+  }
+
+  /** A sent message as `createMessage` returns it, for a retried send. */
+  static async findSentMessage(id: string) {
+    return prisma.message.findUnique({
+      where: { id },
+      include: {
+        sharedPost: { select: SHARED_POST_SELECT },
+        replyTo: { select: REPLY_TO_SELECT },
+        reactions: REACTIONS_SELECT,
         sender: { select: PARTICIPANT_SELECT },
       },
     });

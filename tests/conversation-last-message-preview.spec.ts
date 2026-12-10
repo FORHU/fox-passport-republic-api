@@ -10,6 +10,9 @@ const repo = vi.hoisted(() => ({ findForUser: vi.fn() }));
 vi.mock("../src/modules/conversations/conversation.repository", () => ({
   default: repo,
 }));
+vi.mock("../src/modules/voice/voice.service", () => ({
+  default: { states: vi.fn(async () => new Map()) },
+}));
 vi.mock("../src/utils/prisma", () => ({ prisma: {} }));
 vi.mock("../src/infrastructure/socket/socket.utils", () => ({
   emitToUser: vi.fn(),

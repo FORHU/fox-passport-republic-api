@@ -4,6 +4,7 @@ import {
   DAILY_LOGIN_STEP_TOKENS,
   LEADERBOARD_PAWS_PRIOR,
   LEADERBOARD_TOP_RATED_MIN_BOOKINGS,
+  VOICE_CHARGING_ENABLED,
 } from "../../config";
 
 /**
@@ -38,6 +39,13 @@ export const REWARD_SETTINGS = {
       "How many more Tokens each day of the 7-day cycle pays than the day before. 0 pays the same every day.",
     defaultValue: DAILY_LOGIN_STEP_TOKENS,
     schema: wholeNumber(1_000),
+  },
+  "voice.chargingEnabled": {
+    label: "Voice messages: charging",
+    description:
+      "1 makes voice messages between citizens take one from the payer's package. Leave at 0 until packages can be bought.",
+    defaultValue: VOICE_CHARGING_ENABLED,
+    schema: wholeNumber(1),
   },
   "leaderboard.pawsPrior": {
     label: "Leaderboard: Paws prior",

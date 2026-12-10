@@ -134,6 +134,15 @@ export default class S3Svc {
     return (await S3Svc.generateDownloadUrl(key)).url;
   }
 
+  /** Removes a recording whose message was not saved. Never fails. */
+  static async deleteVoice(userId: string, url: string) {
+    const file = url.split("?")[0].split("/").pop();
+    if (!file) return;
+    await deleteObject(`${S3Svc.uploadPrefix(userId)}${file}`).catch((e) =>
+      console.warn("[S3] Unused voice message not removed:", e),
+    );
+  }
+
   /**
    * Checks a presigned upload's actual bytes before it is registered as a
    * File. The browser PUT it straight to S3, so this is the first time the
