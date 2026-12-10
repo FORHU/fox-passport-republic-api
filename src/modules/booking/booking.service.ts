@@ -2272,6 +2272,18 @@ export default class BookingSvc {
       return { booking: updated, refunds: [] as Refund[] };
     }
 
+    // The cancellation wins before any money moves, as for gear and services:
+    // a second cancel at the same moment, or a check-in that completed the
+    // booking, loses here and refunds nothing (api#670, audit INT-05).
+    const updated = await BookingRepo.claimPaidCancellation(id);
+    if (!updated) {
+      throw new AppError(
+        "This booking was already cancelled or completed.",
+        409,
+        "CANCEL_LOST",
+      );
+    }
+
     const refunds: Refund[] = [];
     // What already went back (a change's difference) is not refunded twice.
     const alreadyRefunded = await RefundSvc.refundedByPayment(
@@ -2305,10 +2317,15 @@ export default class BookingSvc {
 
       if (payment.providerReference?.startsWith("pi_")) {
         try {
-          const refund = await stripe.refunds.create({
-            payment_intent: payment.providerReference,
-            amount: toStripeCents(estimatedRefund.toNumber()),
-          });
+          // One cancellation refunds a payment once, even if the request
+          // is retried (api#670).
+          const refund = await stripe.refunds.create(
+            {
+              payment_intent: payment.providerReference,
+              amount: toStripeCents(estimatedRefund.toNumber()),
+            },
+            { idempotencyKey: `booking-cancel-${id}-${payment.id}` },
+          );
           stripeRefundId = refund.id;
           refundStatus =
             refund.status === "succeeded"
@@ -2353,8 +2370,8 @@ export default class BookingSvc {
       refunds.push(refund);
     }
 
-    // Its venue, gear and service dates open again (api#545).
-    const updated = await BookingRepo.cancelAndFreeDates(id);
+    // Its venue, gear and service dates opened again with the claim above
+    // (api#545).
     await EventRequestSvc.syncStatusFromBookings(booking.eventId);
     await this.recordForPackage(
       requesterId,

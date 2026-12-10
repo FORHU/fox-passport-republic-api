@@ -50,6 +50,7 @@ vi.mock("../src/modules/booking/booking.repository", () => ({
     markPaymentCancelled: vi.fn(),
     cancel: m.cancel,
     cancelAndFreeDates: m.cancel,
+    claimPaidCancellation: m.cancel,
   },
 }));
 vi.mock("../src/modules/event-request/event-request.service", () => ({
@@ -165,10 +166,13 @@ describe("cancelling", () => {
 
     await BookingSvc.cancelWithRefunds("b1", "citizen1");
 
-    expect(m.stripeRefund).toHaveBeenCalledWith({
-      payment_intent: "pi_1",
-      amount: 100000,
-    });
+    expect(m.stripeRefund).toHaveBeenCalledWith(
+      {
+        payment_intent: "pi_1",
+        amount: 100000,
+      },
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+    );
     const row = m.createRefund.mock.calls[0][0];
     expect(row.amount.toNumber()).toBe(1000);
     expect(row.reason).toBe(
@@ -181,10 +185,13 @@ describe("cancelling", () => {
 
     await BookingSvc.cancelWithRefunds("b1", "citizen1");
 
-    expect(m.stripeRefund).toHaveBeenCalledWith({
-      payment_intent: "pi_1",
-      amount: 50000,
-    });
+    expect(m.stripeRefund).toHaveBeenCalledWith(
+      {
+        payment_intent: "pi_1",
+        amount: 50000,
+      },
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+    );
     expect(m.createRefund.mock.calls[0][0].reason).toContain("Moderate");
   });
 });
@@ -214,10 +221,13 @@ describe("what already went back is not refunded twice", () => {
 
     await BookingSvc.cancelWithRefunds("b1", "citizen1");
 
-    expect(m.stripeRefund).toHaveBeenCalledWith({
-      payment_intent: "pi_1",
-      amount: 70000,
-    });
+    expect(m.stripeRefund).toHaveBeenCalledWith(
+      {
+        payment_intent: "pi_1",
+        amount: 70000,
+      },
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+    );
   });
 
   it("takes a policy refund from the original, up to what is left", async () => {
