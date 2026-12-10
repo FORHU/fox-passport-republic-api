@@ -8,6 +8,7 @@ import EmailOutboxSvc, {
   OutboxEmail,
 } from "../email-outbox/email-outbox.service";
 import InvitationRepo, { InvitationRow } from "./invitation.repository";
+import AppointmentAccess from "../appointment/appointment.access";
 
 /**
  * Guest invitations (api#569). The guest record is the invitation: one per
@@ -204,7 +205,8 @@ export default class InvitationSvc {
 
   /** What the invitation page shows, to whoever holds the link. */
   static async view(token: string) {
-    return this.toView(await this.findLive(token));
+    const guest = await this.findLive(token);
+    return this.toView(guest, await this.doorTeamOf(guest));
   }
 
   /**
@@ -224,12 +226,15 @@ export default class InvitationSvc {
         ? userId
         : undefined;
     await this.answer(guest, status, link);
-    return this.toView({
-      ...guest,
-      userId: link ?? guest.userId,
-      inviteStatus: status,
-      respondedAt: new Date(),
-    });
+    return this.toView(
+      {
+        ...guest,
+        userId: link ?? guest.userId,
+        inviteStatus: status,
+        respondedAt: new Date(),
+      },
+      await this.doorTeamOf(guest),
+    );
   }
 
   /** Not the citizen who booked, and not on the booking already. */
@@ -282,7 +287,10 @@ export default class InvitationSvc {
     const { guest } = await this.findForAccount(attendeeId, userId);
     if (guest.booking.startAt <= new Date()) throw closed();
     // The reader has an account: no sign-up hint.
-    return this.toView({ ...guest, userId: guest.userId ?? userId ?? null });
+    return this.toView(
+      { ...guest, userId: guest.userId ?? userId ?? null },
+      await this.doorTeamOf(guest),
+    );
   }
 
   /**
@@ -618,7 +626,18 @@ export default class InvitationSvc {
    * Never other guests, contact details or the payment. The address only
    * once the guest has accepted.
    */
-  private static toView(guest: InvitationRow) {
+  /** Who runs the door, so the guest knows who may scan them (api#605). */
+  private static async doorTeamOf(guest: InvitationRow) {
+    const eventId = guest.booking.event?.id;
+    if (!eventId) return [];
+    const team = await AppointmentAccess.doorTeam(eventId);
+    return team.map((m) => ({ ...m, photo: publicImage(m.photo) }));
+  }
+
+  private static toView(
+    guest: InvitationRow,
+    doorTeam: { name: string; photo: string | null; role: string }[],
+  ) {
     const { booking } = guest;
     const where = whereOf(booking);
     return {
@@ -639,6 +658,7 @@ export default class InvitationSvc {
       invitedAt: guest.invitedAt,
       respondedAt: guest.respondedAt,
       eventCancelled: booking.status === BookingStatus.cancelled,
+      doorTeam,
       // Whether an account holds this invitation (its pass), and, while
       // none does, which email to sign up with, masked: "a***@company.com".
       hasAccount: guest.userId !== null,

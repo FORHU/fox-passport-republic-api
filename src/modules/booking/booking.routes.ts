@@ -59,8 +59,11 @@ router.get(
 // Venue it is held at on the day. None of them need a global permission, so
 // a route-level `booking:check-in` here shut every helper out before the real
 // check could run. On validate-rbac-guards' allow-list.
+// The ticket-code routes stay until web and mobile both scan personal QRs.
 router.patch("/check-in", authenticate, BookingCtrl.checkInBooking);
 router.patch("/attendees/check-in", authenticate, BookingCtrl.checkInAttendee);
+// The door scans a citizen's personal QR (api#605); same per-Event check.
+router.patch("/check-in/person", authenticate, BookingCtrl.checkInPerson);
 router.patch(
   "/attendees/:id/respond",
   optionalAuth,

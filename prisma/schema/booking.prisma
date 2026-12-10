@@ -29,6 +29,9 @@ model Booking {
   // checkable: the scan still requires it paid and an authorized host.
   ticketCode            String?                   @unique @default(dbgenerated("('BKG-'::text || upper(substr(replace((gen_random_uuid())::text, '-'::text, ''::text), 1, 10)))"))
   checkedIn             Boolean                   @default(false)
+  // When the citizen who booked was themself checked in at the door by their
+  // personal code (api#605), so a scan of theirs counts once, whoever came first.
+  bookerCheckedInAt     DateTime?
   reminderSentAt        DateTime?
   paymentReminderSentAt DateTime?
   event                 Event                     @relation(fields: [eventId], references: [id])
