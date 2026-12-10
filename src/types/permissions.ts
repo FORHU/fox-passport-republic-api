@@ -75,6 +75,8 @@ export const PERMISSIONS = [
    * role that would otherwise be required.
    */
   "feed:post-for-anyone",
+  /** Types in a private chat with anyone: it is not voice only (api#657). */
+  "chat:typed",
   /** May create or cancel any partner investment, not only their own. */
   "investments:manage",
 
@@ -291,6 +293,7 @@ const GRANTS: Record<SystemRole, readonly Permission[]> = {
     "rewards:manage",
     "content:moderate",
     "feed:post-for-anyone",
+    "chat:typed",
     "investments:manage",
     "payouts:hold",
     // The only supply-side permission an admin holds, because the guard it
