@@ -9,6 +9,7 @@ import {
 } from "../../utils/public-events";
 import NotificationSvc from "../notifications/user-notification.service";
 import BookingRepo from "../booking/booking.repository";
+import { tellGuestsCancelled } from "../booking/booking-guest-notice";
 import PublicAgreementRepo, {
   ENDED_STATUSES,
   OPEN_STATUSES,
@@ -395,6 +396,11 @@ export default class PublicAgreementSvc {
           message: `The time to pay for ${booking.event.name} ran out, so the booking was cancelled. Nothing was charged.`,
           metadata: { link: bookingLink(booking.id), bookingId: booking.id },
         });
+        await tellGuestsCancelled(
+          booking.id,
+          booking.event.name,
+          booking.startAt,
+        );
       } catch (e) {
         console.error("Public event pay lapse failed", booking.id, e);
       }
@@ -413,6 +419,11 @@ export default class PublicAgreementSvc {
           message: `You didn't book ${booking.event.name} as a private event or ask again in time, so the booking was cancelled. Nothing was charged.`,
           metadata: { link: bookingLink(booking.id), bookingId: booking.id },
         });
+        await tellGuestsCancelled(
+          booking.id,
+          booking.event.name,
+          booking.startAt,
+        );
       } catch (e) {
         console.error("Public event decide lapse failed", booking.id, e);
       }
