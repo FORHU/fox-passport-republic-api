@@ -5,6 +5,7 @@ import {
   UserPath,
   PostVisibility,
   ReactionType,
+  RoleType,
 } from "@prisma/client";
 import FeedRepo, { FeedFilters, QueryFeedOptions } from "./feed.repository";
 import {
@@ -201,6 +202,25 @@ function broadcastCommentsCount(postId: string): void {
     .catch(() => {});
 }
 
+/** The marketplace roles that may post on Republic (api#644). */
+const POSTING_ROLES: RoleType[] = [
+  RoleType.venueFoxer,
+  RoleType.providerFoxer,
+  RoleType.eventFoxer,
+  RoleType.investor,
+];
+
+/**
+ * Only Foxers, and admins, write posts and reposts (api#644). Reading,
+ * reacting, commenting, saving and sharing stay open to everyone, and posts
+ * made before this stay with their authors.
+ */
+function assertCanPost(user: AuthenticatedUser) {
+  if (can(user, "feed:post-for-anyone")) return;
+  if (user.roleType.some((r) => POSTING_ROLES.includes(r))) return;
+  throw new AppError("Only Foxers can post on Republic.", 403, "FOXERS_ONLY");
+}
+
 export default class FeedService {
   static async getFeed({ mode, ...options }: GetFeedInput) {
     if (mode === "foryou") return FeedService.getForYouFeed(options);
@@ -332,6 +352,7 @@ export default class FeedService {
   }
 
   static async createPost(user: AuthenticatedUser, input: CreatePostInput) {
+    assertCanPost(user);
     const {
       type,
       content,
@@ -697,6 +718,7 @@ export default class FeedService {
     user: AuthenticatedUser,
     caption: string,
   ) {
+    assertCanPost(user);
     const original = await FeedRepo.findPostById(postId, user.userId);
     if (!original) {
       throw notFound("Post");

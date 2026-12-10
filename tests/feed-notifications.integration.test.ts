@@ -27,7 +27,7 @@ describe("Republic notifications", () => {
     userId: ids[key],
     email: `${key}_${runId}@test.com`,
     systemRole: "user",
-    roleType: [],
+    roleType: ["venueFoxer"],
   });
 
   beforeAll(async () => {
