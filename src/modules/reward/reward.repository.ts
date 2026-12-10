@@ -221,14 +221,23 @@ export default class RewardRepo {
 
   /**
    * Whether a user has already had a paid booking attended: an attendance
-   * grant that paid Coins, which only a booking with a platform fee can.
+   * grant whose booking is for an event with a platform fee. Attending pays no
+   * Tokens (api#606), so the fee is read from the booking, not from the grant.
    */
   static async hasPaidAttendance(userId: string): Promise<boolean> {
-    const found = await prisma.rewardEvent.findFirst({
-      where: { userId, action: "attend_event", coins: { gt: 0 } },
+    const attended = await prisma.rewardEvent.findMany({
+      where: { userId, action: "attend_event", refType: "booking" },
+      select: { refId: true },
+    });
+    if (attended.length === 0) return false;
+    const paid = await prisma.booking.findFirst({
+      where: {
+        id: { in: attended.map((e) => e.refId) },
+        event: { platformFeeAmount: { gt: 0 } },
+      },
       select: { id: true },
     });
-    return !!found;
+    return !!paid;
   }
 
   /** A user's held grants of one action, oldest first. */

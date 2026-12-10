@@ -352,7 +352,8 @@ export default class PassportSvc {
       await PassportSvc.createStampFor(booking, passport.id);
     }
 
-    // Award attend_event XP and Coins via RewardService (enforces booking fee budget)
+    // Attending earns XP but no Tokens (api#606); it still frees held Tokens
+    // after a paid booking, which RewardService does on this grant.
     try {
       const { default: RewardService } =
         await import("../reward/reward.service");
@@ -363,6 +364,7 @@ export default class PassportSvc {
         refType: "booking",
         refId: bookingId,
         bookingFeeAmount: Number(booking.event?.platformFeeAmount || 0),
+        coinsOverride: 0,
       });
     } catch (grantErr) {
       console.warn("[PassportSvc] attend_event reward grant failed:", grantErr);

@@ -11,6 +11,8 @@ const db = vi.hoisted(() => ({
   events: new Map<string, any>(),
   lifecycles: [] as any[],
   passports: new Map<string, any>(),
+  /** Booking ids whose event charges a platform fee. */
+  paidBookings: new Set<string>(),
   seq: 0,
 }));
 
@@ -138,6 +140,15 @@ vi.mock("../src/utils/prisma", () => ({
         return n;
       }),
     },
+    booking: {
+      // "Is any of these bookings for an event with a platform fee?"
+      findFirst: vi.fn(async ({ where }: any) => {
+        const id = (where.id.in as string[]).find((b) =>
+          db.paidBookings.has(b),
+        );
+        return id ? { id } : null;
+      }),
+    },
     rewardLifecycle: {
       findFirst: vi.fn(async ({ where }: any) => lifecycleFind(where)),
       // Like Prisma's `include: { grantEvent }`, attach each row's grant.
@@ -228,6 +239,7 @@ async function intro() {
 }
 
 async function attend(bookingId: string, fee: number) {
+  if (fee > 0) db.paidBookings.add(bookingId);
   return RewardService.grant({
     userId: u,
     action: "attend_event",
@@ -243,6 +255,7 @@ describe("holding the one-time Coins until a paid booking is attended", () => {
     db.events.clear();
     db.lifecycles.length = 0;
     db.passports.clear();
+    db.paidBookings.clear();
     db.seq = 0;
     for (const r of [
       rule("finish_intro", 50, 20, { onceOnly: true }),
@@ -479,6 +492,7 @@ describe("milestone tier grants are held and freed one at a time", () => {
     db.events.clear();
     db.lifecycles.length = 0;
     db.passports.clear();
+    db.paidBookings.clear();
     db.seq = 0;
     for (const r of [
       rule("finish_intro", 50, 20, { onceOnly: true }),
@@ -552,5 +566,76 @@ describe("milestone tier grants are held and freed one at a time", () => {
     await tier("booked_events:1", 10);
     const rows = await RewardRepo.listHeldByAction(u, "milestone_tier");
     expect(rows.map((r) => r.refId)).toEqual(["booked_events:1"]);
+  });
+});
+
+describe("attending pays no Tokens (api#606)", () => {
+  beforeEach(() => {
+    db.rules.clear();
+    db.events.clear();
+    db.lifecycles.length = 0;
+    db.passports.clear();
+    db.paidBookings.clear();
+    db.seq = 0;
+    for (const r of [
+      rule("finish_intro", 50, 20, { onceOnly: true }),
+      rule("attend_event", 100, 0),
+    ]) {
+      db.rules.set(r.action, r);
+    }
+  });
+
+  /** What PassportSvc.issueStamp sends: the attendance, with no Tokens. */
+  const attendNoTokens = (bookingId: string, fee: number) => {
+    if (fee > 0) db.paidBookings.add(bookingId);
+    return RewardService.grant({
+      userId: u,
+      action: "attend_event",
+      refType: "booking",
+      refId: bookingId,
+      bookingFeeAmount: fee,
+      coinsOverride: 0,
+    });
+  };
+
+  it("pays nothing for a paid booking, even if the rule still said 40", async () => {
+    db.rules.set("attend_event", rule("attend_event", 100, 40));
+    const out = await attendNoTokens("b1", 100);
+    expect(out.coinsAwarded).toBe(0);
+    expect(coinsOf()).toBe(0);
+  });
+
+  it("pays nothing for a free booking", async () => {
+    const out = await attendNoTokens("b1", 0);
+    expect(out.coinsAwarded).toBe(0);
+    expect(coinsOf()).toBe(0);
+  });
+
+  it("frees the held Tokens on the first attended paid booking", async () => {
+    await intro();
+    expect(await RewardRepo.getPendingCoins(u)).toBe(20);
+
+    await attendNoTokens("b1", 100);
+
+    expect(coinsOf()).toBe(20);
+    expect(await RewardRepo.getPendingCoins(u)).toBe(0);
+  });
+
+  it("does not free them for a free booking", async () => {
+    await intro();
+    await attendNoTokens("b-free", 0);
+    expect(coinsOf()).toBe(0);
+    expect(await RewardRepo.getPendingCoins(u)).toBe(20);
+  });
+
+  it("counts the paid attendance without any Tokens paid for it", async () => {
+    expect(await RewardRepo.hasPaidAttendance(u)).toBe(false);
+    await attendNoTokens("b-free", 0);
+    expect(await RewardRepo.hasPaidAttendance(u)).toBe(false);
+    await attendNoTokens("b1", 100);
+    expect(await RewardRepo.hasPaidAttendance(u)).toBe(true);
+    // So a later one-time grant is paid at once, not held.
+    await intro();
+    expect(coinsOf()).toBe(20);
   });
 });
