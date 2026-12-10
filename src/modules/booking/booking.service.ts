@@ -1,3 +1,4 @@
+import EventChatSvc from "../event-chat/event-chat.service";
 import { bookingDays } from "../../utils/booking-days";
 import { venueItemsTotal } from "../pricing/venue-price";
 import { AppError, notFound } from "../../utils/errors";
@@ -1254,6 +1255,7 @@ export default class BookingSvc {
     }
 
     const removed = await BookingRepo.removeAttendee(attendeeId);
+    await EventChatSvc.sync(attendee.bookingId);
 
     // Someone who joined a public event is a stranger to the citizen: they
     // hear they were taken off, rather than finding out at the door.

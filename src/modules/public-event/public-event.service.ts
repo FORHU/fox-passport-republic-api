@@ -3,6 +3,7 @@ import { AppError, notFound } from "../../utils/errors";
 import { publicEventsOn } from "../../utils/public-events";
 import { bookingLink } from "../../utils/notification-links";
 import BlockRepo from "../block/block.repository";
+import EventChatSvc from "../event-chat/event-chat.service";
 import NotificationSvc from "../notifications/user-notification.service";
 import PublicEventRepo, {
   type ListFilters,
@@ -129,6 +130,7 @@ export default class PublicEventSvc {
         }
       },
     );
+    await EventChatSvc.sync(bookingId);
     return this.toDetail(await this.findBooking(bookingId), {
       ticketCode,
       askedToStayAt: null,
@@ -141,6 +143,7 @@ export default class PublicEventSvc {
     await PublicEventRepo.leave(bookingId, userId, (booking, place) => {
       this.assertCanAnswer(booking, place);
     });
+    await EventChatSvc.sync(bookingId);
   }
 
   /**
@@ -162,6 +165,7 @@ export default class PublicEventSvc {
     };
     if (stay) await PublicEventRepo.stay(bookingId, userId, check);
     else await PublicEventRepo.leave(bookingId, userId, check);
+    await EventChatSvc.sync(bookingId);
     return { stays: stay };
   }
 

@@ -1,3 +1,4 @@
+import EventChatSvc from "../event-chat/event-chat.service";
 import crypto from "crypto";
 import { BookingStatus, InviteStatus } from "@prisma/client";
 import { AppError } from "../../utils/errors";
@@ -344,7 +345,10 @@ export default class InvitationSvc {
         return { count: linked.length, coming };
       });
       if (count > 0) await InvitationRepo.invalidate();
-      for (const guest of coming) this.tellBooker(guest, "accepted");
+      for (const guest of coming) {
+        this.tellBooker(guest, "accepted");
+        await EventChatSvc.sync(guest.booking.id);
+      }
       return count;
     } catch (e) {
       console.error(`Invitations for ${userId} were not linked`, e);
@@ -410,6 +414,7 @@ export default class InvitationSvc {
       );
     }
     if (bookerHears) this.tellBooker(guest, status);
+    await EventChatSvc.sync(booking.id);
   }
 
   /** The in-app notice of an answer. Never fails the caller. */

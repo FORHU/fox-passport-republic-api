@@ -195,6 +195,12 @@ const ALLOW_LIST = new Set([
   // ConversationService.listEventSuppliers (`event:message-suppliers` via
   // AppointmentAccess — the Owner and their Organizers).
   "conversation.routes.ts GET /inbox/suppliers",
+  // An event's group chat (api#645): who may use it is its member list, which
+  // follows the guest list. ConversationService.sendVoice asserts the sender
+  // is in it; EventChatSvc.forBooking answers 404 to anyone who isn't. No
+  // global permission describes that set.
+  "conversation.routes.ts POST /:id/voice",
+  "booking.routes.ts GET /:id/chat",
   // Check-in: authorized per Event by AppointmentAccess.canOnEvent inside
   // BookingSvc — Owner, Organizers, Check-in Helpers, and the staff of the
   // Venue it is held at on the day. A global `booking:check-in` shut all of
