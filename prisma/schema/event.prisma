@@ -255,6 +255,7 @@ model EventAssetTransaction {
   event                Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
   booking              Booking?          @relation(fields: [bookingId], references: [id])
   provider             User              @relation("AssetProvider", fields: [providerId], references: [id])
+  refunds              Refund[]
 
   @@map("event_asset_transactions")
 }
@@ -295,6 +296,7 @@ model EventServiceTransaction {
   booking              Booking?          @relation(fields: [bookingId], references: [id])
   provider             User              @relation("ServiceProvider", fields: [providerId], references: [id])
   service              Service           @relation(fields: [serviceId], references: [id])
+  refunds              Refund[]
 
   @@map("event_service_transactions")
 }
