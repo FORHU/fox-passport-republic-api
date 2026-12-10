@@ -107,11 +107,23 @@ export default class AssetSvc {
     );
   }
 
-  static async getAssetById(id: string) {
+  static async getAssetById(
+    id: string,
+    viewer: { viewerId?: string; canSeeAny?: boolean } = {},
+  ) {
     const asset = await assetCache.cached(`byId:${id}`, ASSET_TTL, () =>
       AssetRepo.findAssetById(id),
     );
     if (!asset) throw new Error("Asset not found");
+    // Deleted or not live (`reserved` is still live): only its owner and
+    // admins see it (api#683).
+    const live =
+      asset.status === AssetStatus.available ||
+      asset.status === AssetStatus.reserved;
+    const hidden = Boolean(asset.deletedAt) || !live;
+    if (hidden && asset.ownerId !== viewer.viewerId && !viewer.canSeeAny) {
+      throw new Error("Asset not found");
+    }
     const { default: PassportSvc } =
       await import("../passport/passport.service");
     const [enriched] = await PassportSvc.enrichWithOwnerBadge(
@@ -139,7 +151,7 @@ export default class AssetSvc {
     }>,
   ) {
     const existing = await AssetRepo.findAssetById(id);
-    if (!existing) {
+    if (!existing || existing.deletedAt) {
       throw new Error("Asset not found");
     }
     if (existing.ownerId !== ownerId) {

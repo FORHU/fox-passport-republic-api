@@ -268,7 +268,7 @@ export default class BiddingSvc {
     const asset = await prisma.asset.findUnique({
       where: { id: data.proposedAssetId },
     });
-    if (!asset) throw new Error("Asset not found");
+    if (!asset || asset.deletedAt) throw new Error("Asset not found");
     if (asset.ownerId !== data.providerId)
       throw new Error("Unauthorized: you do not own this gear/asset");
 
