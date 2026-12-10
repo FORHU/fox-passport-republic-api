@@ -42,7 +42,11 @@ const paymentRepo = vi.hoisted(() => ({
   getPaymentById: vi.fn(async () => ({ id: "p1" })),
   getPaymentByTransactionId: vi.fn(async () => ({ id: "p1" })),
   getBookingPayments: vi.fn(),
-  cancelExpiredPayments: vi.fn(async () => ({ cancelled: 0, eventIds: [] })),
+  cancelExpiredPayments: vi.fn(async () => ({
+    cancelled: 0,
+    eventIds: [],
+    bookings: [],
+  })),
 }));
 
 vi.mock("../src/modules/payment/payment.repository", () => ({

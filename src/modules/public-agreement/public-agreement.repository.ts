@@ -207,7 +207,12 @@ export default class PublicAgreementRepo {
           },
         },
       },
-      select: { id: true, userId: true, event: { select: { name: true } } },
+      select: {
+        id: true,
+        userId: true,
+        startAt: true,
+        event: { select: { name: true } },
+      },
     });
   }
 
@@ -309,7 +314,12 @@ export default class PublicAgreementRepo {
         status: BookingStatus.pending,
         publicListing: { is: { agreedAt: { not: null }, payBy: { lt: now } } },
       },
-      select: { id: true, userId: true, event: { select: { name: true } } },
+      select: {
+        id: true,
+        userId: true,
+        startAt: true,
+        event: { select: { name: true } },
+      },
     });
   }
 }

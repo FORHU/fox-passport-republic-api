@@ -2,6 +2,7 @@ import BookingRepo from "./booking.repository";
 import NotificationService from "../notifications/user-notification.service";
 import EventRequestSvc from "../event-request/event-request.service";
 import { BookingStatus } from "@prisma/client";
+import { tellGuestsCancelled } from "./booking-guest-notice";
 
 const REMINDER_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -111,6 +112,7 @@ export default class BookingReminderService {
           e,
         ),
       );
+      await tellGuestsCancelled(booking.id, eventName, booking.startAt);
     }
 
     return overdue.length;
