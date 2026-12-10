@@ -451,6 +451,58 @@ export default class BookingRepo {
    * follow its lines' status, not the booking's. False when it was paid or
    * cancelled in the meantime, and then nothing changes.
    */
+  /**
+   * Claims a paid booking's cancellation before any money moves (api#670,
+   * audit INT-05): cancels it and frees its dates, once. Only a booking still
+   * `pending`, `confirmed` or `active` is claimed, so a second cancel at
+   * the same moment, or a check-in that already completed it, loses (null)
+   * and refunds nothing. A check-in after the claim can't complete it either
+   * (`checkIn` needs a live status), so no payout follows a refund.
+   */
+  static async claimPaidCancellation(id: string) {
+    const live = [
+      BookingStatus.pending,
+      BookingStatus.confirmed,
+      BookingStatus.active,
+    ];
+    const lost = new Error("Cancellation already claimed");
+    const claimed = await this.retiring(
+      prisma
+        .$transaction(async (tx) => {
+          const booking = await tx.booking.findUnique({
+            where: { id },
+            select: { status: true },
+          });
+          if (!booking || !live.some((s) => s === booking.status)) throw lost;
+          // As `cancelAndFreeDates`: a booking that has started keeps its
+          // lines; lines before the booking, so a Supplier's answer can't
+          // deadlock with this.
+          if (booking.status !== BookingStatus.active) {
+            const where = {
+              bookingId: id,
+              status: { in: [...RESERVING_TRANSACTION_STATUSES] },
+            };
+            const data = { status: "cancelled" as const };
+            await tx.eventAssetTransaction.updateMany({ where, data });
+            await tx.eventServiceTransaction.updateMany({ where, data });
+            await tx.eventVenueTransaction.updateMany({ where, data });
+          }
+          const { count } = await tx.booking.updateMany({
+            where: { id, status: { in: live } },
+            data: { status: BookingStatus.cancelled },
+          });
+          // Undoes the lines too.
+          if (count === 0) throw lost;
+          return true;
+        })
+        .catch((err) => {
+          if (err === lost) return false;
+          throw err;
+        }),
+    );
+    return claimed ? prisma.booking.findUniqueOrThrow({ where: { id } }) : null;
+  }
+
   static async cancelUnpaid(id: string): Promise<boolean> {
     const notUnpaid = new Error("Booking is not unpaid");
     return this.retiring(

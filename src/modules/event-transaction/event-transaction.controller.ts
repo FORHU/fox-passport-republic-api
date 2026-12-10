@@ -61,30 +61,6 @@ export default class EventTransactionCtrl {
     }
   }
 
-  static async createTransactions(req: Request, res: Response) {
-    const schema = Joi.object({
-      eventId: Joi.string().required(),
-      bookingId: Joi.string().required(),
-    });
-
-    const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
-
-    try {
-      const transactions =
-        await EventTransactionSvc.createTransactionsFromTemplate(
-          value.eventId,
-          value.bookingId,
-        );
-      return res
-        .status(201)
-        .json({ message: "Transactions created successfully", transactions });
-    } catch (e: unknown) {
-      const error = e as Error;
-      return res.status(400).json({ message: error.message });
-    }
-  }
-
   static async reviewItem(req: Request, res: Response) {
     // `action`, never a raw status — see TransactionStatusSvc.transition and
     // the allow-list it enforces. This is the fix for the previously-live
