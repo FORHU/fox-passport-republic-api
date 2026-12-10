@@ -76,9 +76,9 @@ class Limiter {
   }
 }
 
-const limiter = new Limiter(Math.max(1, VIDEO_TRANSCODE_CONCURRENCY));
+export const limiter = new Limiter(Math.max(1, VIDEO_TRANSCODE_CONCURRENCY));
 
-function exec(
+export function exec(
   bin: string,
   args: string[],
   timeoutMs: number,

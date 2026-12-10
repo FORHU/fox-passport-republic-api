@@ -1,3 +1,5 @@
+import S3Svc from "../s3/s3.service";
+import { convertVoice } from "../../utils/voice";
 import { AppError, notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
 import BlockRepo from "../block/block.repository";
@@ -99,6 +101,18 @@ async function notifyGroupMentions(
       conversationId: conversation.id,
       groupName,
     });
+  }
+}
+
+const VOICE_ONLY = "This group chat takes voice messages only.";
+
+function assertNotEventChat({ bookingId }: { bookingId: string | null }) {
+  if (bookingId) {
+    throw new AppError(
+      "This chat follows the event's guest list.",
+      403,
+      "EVENT_CHAT",
+    );
   }
 }
 
@@ -342,6 +356,7 @@ export default class ConversationService {
       inboxVenueId?: string | null;
       inboxEventId?: string | null;
       guestId?: string | null;
+      bookingId?: string | null;
       inboxWith?: InboxCounterpart | null;
       inboxVenue?: { id: string; name: string } | null;
       inboxEvent?: { id: string; name: string } | null;
@@ -412,6 +427,8 @@ export default class ConversationService {
       return {
         ...base,
         isGroup: true as const,
+        // Set on an event's group chat, which takes voice messages only.
+        bookingId: c.bookingId ?? null,
         name: c.name ?? members.map((m) => m.name).join(", "),
         imgId: c.imgId ?? null,
         participants: members,
@@ -695,6 +712,7 @@ export default class ConversationService {
       conversationId,
       userId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -738,6 +756,7 @@ export default class ConversationService {
       conversationId,
       requesterId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -804,6 +823,7 @@ export default class ConversationService {
       conversationId,
       userId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -829,6 +849,7 @@ export default class ConversationService {
       conversationId,
       requesterId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -884,15 +905,42 @@ export default class ConversationService {
     });
   }
 
-  static async sendMessage({
-    conversationId,
-    senderId,
-    content,
-    sharedPostId,
-    attachmentUrls,
-    replyToId,
-    isForwarded,
-  }: SendMessageInput) {
+  /**
+   * A recorded clip into an event's group chat (api#645), the only thing such
+   * a chat takes from its members.
+   */
+  static async sendVoice(
+    conversationId: string,
+    senderId: string,
+    recording: Buffer,
+  ) {
+    const conversation = await ConversationService.assertParticipant(
+      conversationId,
+      senderId,
+    );
+    if (!conversation.bookingId) {
+      throw new AppError("This chat doesn't take voice messages", 400);
+    }
+    const { audio } = await convertVoice(recording);
+    const url = await S3Svc.uploadVoice(senderId, audio);
+    return ConversationService.sendMessage(
+      { conversationId, senderId, content: "", attachmentUrls: [url] },
+      { voice: true },
+    );
+  }
+
+  static async sendMessage(
+    {
+      conversationId,
+      senderId,
+      content,
+      sharedPostId,
+      attachmentUrls,
+      replyToId,
+      isForwarded,
+    }: SendMessageInput,
+    { voice = false } = {},
+  ) {
     const trimmed = content.trim();
     // A shared post or an attachment can stand on its own (no caption) —
     // only a plain text message needs non-empty content.
@@ -904,6 +952,9 @@ export default class ConversationService {
       conversationId,
       senderId,
     );
+    if (conversation.bookingId && !voice) {
+      throw new AppError(VOICE_ONLY, 403, "VOICE_ONLY");
+    }
 
     // A block that happens *after* a 1:1 thread already exists must still
     // shut down new sends into it — canMessage above only stops a fresh
@@ -1062,6 +1113,10 @@ export default class ConversationService {
       userId,
     );
 
+    if (conversation.bookingId) {
+      throw new AppError(VOICE_ONLY, 403, "VOICE_ONLY");
+    }
+
     const existing = await ConversationRepository.findMessageById(messageId);
     if (!existing || existing.conversationId !== conversationId) {
       throw notFound("Message");
@@ -1140,6 +1195,7 @@ export default class ConversationService {
       conversationId,
       userId,
     );
+    assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }

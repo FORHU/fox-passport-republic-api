@@ -255,6 +255,27 @@ export default class ConversationController {
     }
   }
 
+  static async sendVoice(req: Request, res: Response) {
+    if (!req.file) {
+      return res.status(400).json({ message: "No recording uploaded" });
+    }
+    try {
+      const message = await ConversationService.sendVoice(
+        req.params.id,
+        req.user!.userId,
+        req.file.buffer,
+      );
+      res.json({ success: true, data: message });
+    } catch (e: unknown) {
+      const err = e as Error;
+      res.status(statusForError(err)).json({
+        success: false,
+        message: err.message,
+        code: (err as AppError).code,
+      });
+    }
+  }
+
   static async deleteChat(req: Request, res: Response) {
     try {
       const result = await ConversationService.deleteChatForUser(

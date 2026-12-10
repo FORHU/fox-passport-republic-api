@@ -34,6 +34,7 @@ model Booking {
   event                 Event                     @relation(fields: [eventId], references: [id])
   user                  User                      @relation(fields: [userId], references: [id])
   attendees             BookingAttendee[]
+  groupChat             Conversation?
   publicListing         BookingPublicListing?
   assetTransactions     EventAssetTransaction[]
   serviceTransactions   EventServiceTransaction[]

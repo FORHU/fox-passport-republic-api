@@ -69,6 +69,10 @@ model Conversation {
   inboxEventId  String?
   guestId       String?
   inboxWith     InboxCounterpart?
+  // The group chat of a booked event (api#645): its members follow the guest
+  // list, it takes voice messages only, and it goes when the event is over.
+  bookingId     String?                   @unique
+  booking       Booking?                  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
   userA         User?                     @relation("ConversationUserA", fields: [userAId], references: [id], onDelete: Cascade)
   userB         User?                     @relation("ConversationUserB", fields: [userBId], references: [id], onDelete: Cascade)
   inboxVenue    Venue?                    @relation(fields: [inboxVenueId], references: [id], onDelete: Cascade)

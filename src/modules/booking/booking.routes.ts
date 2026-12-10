@@ -1,3 +1,5 @@
+import EventChatSvc from "../event-chat/event-chat.service";
+import { sendServerError } from "../../utils/errors";
 import express from "express";
 import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
@@ -35,6 +37,15 @@ router.post("/:id/decline", authenticate, BookingCtrl.hostDecline);
 // ========== GUEST MANAGEMENT ROUTES ==========
 router.post("/:id/finalize", authenticate, BookingCtrl.finalizeGuests);
 router.post("/:id/reopen-guests", authenticate, BookingCtrl.reopenGuests);
+// "Open group chat" (api#645): the chat's id, for someone who is in it.
+router.get("/:id/chat", authenticate, async (req, res) => {
+  try {
+    const data = await EventChatSvc.forBooking(req.params.id, req.user!.userId);
+    res.json({ success: true, data });
+  } catch (e) {
+    sendServerError(res, e, { success: true });
+  }
+});
 router.post("/:bookingId/attendees", authenticate, AttendeeCtrl.addGuest);
 router.put("/:id/attendees", authenticate, BookingCtrl.appendAttendees);
 router.delete("/attendees/:id", authenticate, AttendeeCtrl.removeGuest);

@@ -15,6 +15,7 @@ import { scheduleMatchRequestSweep } from "./jobs/match-request-sweep.job";
 import { scheduleFeedResurfacingPrune } from "./jobs/feed-resurfacing-prune.job";
 import { schedulePublicAgreementSweep } from "./jobs/public-agreement-sweep.job";
 import { scheduleEmailOutbox } from "./jobs/email-outbox.job";
+import { scheduleEventChatSweep } from "./jobs/event-chat.job";
 
 const httpServer = createServer(app);
 
@@ -35,6 +36,7 @@ scheduleMatchRequestSweep();
 scheduleFeedResurfacingPrune();
 schedulePublicAgreementSweep();
 scheduleEmailOutbox();
+scheduleEventChatSweep();
 
 httpServer.listen(PORT, () => {
   console.log(`🚀 Server is running on http://localhost:${PORT}`);
