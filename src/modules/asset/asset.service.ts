@@ -11,6 +11,7 @@ import { v4 as uuidv4 } from "uuid";
 import {
   assertListingDescription,
   assertListingImages,
+  assertListingPrice,
 } from "../../utils/listing-images";
 
 /** Five minutes, matching venues: listings are browsed far more than edited. */
@@ -25,7 +26,7 @@ export default class AssetSvc {
     description?: string;
     quantity?: number;
     condition?: AssetCondition;
-    price: number;
+    price?: number;
     currency?: string;
     billingRate?: BillingRate;
     status?: AssetStatus;
@@ -34,8 +35,10 @@ export default class AssetSvc {
     const normalized = {
       ...data,
       id: data.id ?? uuidv4(),
-      // The column is required; a draft may leave the description empty.
+      // The column is required; a draft may leave the description empty and
+      // the price at 0 until it is published (app#324).
       description: data.description ?? "",
+      price: data.price ?? 0,
       quantity: data.quantity ?? 1,
       condition: data.condition ?? AssetCondition.good,
       currency: data.currency ?? "USD",
@@ -46,6 +49,7 @@ export default class AssetSvc {
     const imgIds = data.imgIds ?? [];
     assertListingImages(normalized.status, imgIds.length);
     assertListingDescription(normalized.status, normalized.description);
+    assertListingPrice(normalized.status, normalized.price);
 
     const assetData = {
       ...normalized,
@@ -147,6 +151,12 @@ export default class AssetSvc {
         data.status,
         data.description ?? existing.description,
       );
+      assertListingPrice(
+        data.status,
+        data.price !== undefined ? data.price : Number(existing.price),
+      );
+    } else if (data.price !== undefined) {
+      assertListingPrice(data.status ?? existing.status, data.price);
     }
 
     const updated = await AssetRepo.updateAsset(id, data);

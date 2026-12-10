@@ -34,8 +34,10 @@ import ServiceSvc from "../src/modules/service/service.service";
 import {
   assertListingDescription,
   assertListingImages,
+  assertListingPrice,
   PUBLISH_NEEDS_DESCRIPTION,
   PUBLISH_NEEDS_IMAGE,
+  PUBLISH_NEEDS_PRICE,
 } from "../src/utils/listing-images";
 
 const asset = {
@@ -94,6 +96,22 @@ describe("assertListingDescription", () => {
   });
 });
 
+describe("assertListingPrice", () => {
+  it("lets a draft have no price or 0", () => {
+    expect(() => assertListingPrice("draft", 0)).not.toThrow();
+    expect(() => assertListingPrice("draft", undefined)).not.toThrow();
+    expect(() => assertListingPrice("draft", null)).not.toThrow();
+  });
+
+  it("needs a price greater than 0 for anything past draft", () => {
+    expect(() => assertListingPrice("pending", 0)).toThrow(PUBLISH_NEEDS_PRICE);
+    expect(() => assertListingPrice("available", undefined)).toThrow(
+      PUBLISH_NEEDS_PRICE,
+    );
+    expect(() => assertListingPrice("available", 500)).not.toThrow();
+  });
+});
+
 describe.each([
   ["asset", () => AssetSvc.createAsset(asset), assetRepo.createAsset],
   [
@@ -114,6 +132,61 @@ describe.each([
     expect(repoCreate).toHaveBeenCalledWith(
       expect.objectContaining({ name: expect.any(String), description: "" }),
     );
+  });
+});
+
+describe("creating a draft without a price or location (app#324)", () => {
+  it("stores asset draft with price 0 when omitted", async () => {
+    await AssetSvc.createAsset({
+      ownerId: "u1",
+      category: "sound_system" as never,
+      name: "Speaker",
+    });
+    expect(assetRepo.createAsset).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "draft", price: 0 }),
+    );
+  });
+
+  it("stores service draft with price 0 and empty city/country when omitted", async () => {
+    await ServiceSvc.createService({
+      ownerId: "u1",
+      category: "other" as never,
+      name: "Photography",
+    });
+    expect(serviceRepo.createService).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "draft",
+        price: 0,
+        city: "",
+        country: "",
+      }),
+    );
+  });
+
+  it("refuses creating a non-draft asset with price 0", async () => {
+    await expect(
+      AssetSvc.createAsset({
+        ...asset,
+        description: "A loud speaker",
+        price: 0,
+        status: "pending" as never,
+        imgIds: ["f1"],
+      }),
+    ).rejects.toThrow(PUBLISH_NEEDS_PRICE);
+    expect(assetRepo.createAsset).not.toHaveBeenCalled();
+  });
+
+  it("refuses creating a non-draft service with price 0", async () => {
+    await expect(
+      ServiceSvc.createService({
+        ...service,
+        description: "Event photos",
+        price: 0,
+        status: "pending" as never,
+        imgIds: ["f1"],
+      }),
+    ).rejects.toThrow(PUBLISH_NEEDS_PRICE);
+    expect(serviceRepo.createService).not.toHaveBeenCalled();
   });
 });
 
@@ -188,9 +261,11 @@ describe.each([
     ownerId: "u1",
     status: "draft",
     description: "A loud speaker",
+    price: 500,
     images: [],
   };
   const titleOnly = { ...draft, description: "", images: [{ id: "f1" }] };
+  const unpriced = { ...draft, price: 0, images: [{ id: "f1" }] };
 
   it("refuses to publish a draft that has no image", async () => {
     find.mockResolvedValue(draft);
@@ -250,6 +325,26 @@ describe.each([
   it("still edits an older live listing that has no image", async () => {
     find.mockResolvedValue({ ...draft, status: "available" });
     await update({ name: "Renamed", status: "available" });
+    expect(repoUpdate).toHaveBeenCalled();
+  });
+
+  it("refuses to publish an unpriced draft", async () => {
+    find.mockResolvedValue(unpriced);
+    await expect(update({ status: "pending" })).rejects.toThrow(
+      PUBLISH_NEEDS_PRICE,
+    );
+    expect(repoUpdate).not.toHaveBeenCalled();
+  });
+
+  it("publishes an unpriced draft when a positive price comes with it", async () => {
+    find.mockResolvedValue(unpriced);
+    await update({ status: "pending", price: 1500 });
+    expect(repoUpdate).toHaveBeenCalled();
+  });
+
+  it("keeps editing an unpriced draft at price 0", async () => {
+    find.mockResolvedValue(unpriced);
+    await update({ name: "Renamed", price: 0, status: "draft" });
     expect(repoUpdate).toHaveBeenCalled();
   });
 });

@@ -89,6 +89,28 @@ describe.each(routes)("POST /%s/create draft", (_name, create, draft) => {
     expect(received).toBeDefined();
   });
 
+  it("accepts a draft with price 0 or omitted price/location (app#324)", async () => {
+    capture();
+    const minimal = {
+      category: draft.category,
+      name: draft.name,
+      price: 0,
+      status: "draft",
+    };
+    const resZero = await create(minimal);
+    expect(resZero.statusCode).toBe(201);
+    expect(received?.price).toBe(0);
+
+    capture();
+    const resOmitted = await create({
+      category: draft.category,
+      name: draft.name,
+      status: "draft",
+    });
+    expect(resOmitted.statusCode).toBe(201);
+    expect(received?.price).toBeUndefined();
+  });
+
   it.each([[""], ["   "]])(
     "accepts a draft whose description is %j",
     async (description) => {
