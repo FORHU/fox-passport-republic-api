@@ -59,7 +59,8 @@ router.post(
   authenticate,
   EventTransactionCtrl.proposeReplacement,
 );
-router.post("/", authenticate, EventTransactionCtrl.createTransactions);
+// No POST "/": it created lines on any event for any caller (api#676, audit
+// SEC-02). Lines are created by the server flows (MatchSvc, MatchRequestSvc).
 router.patch("/:id/review", authenticate, EventTransactionCtrl.reviewItem);
 
 export default router;
