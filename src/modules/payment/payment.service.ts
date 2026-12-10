@@ -53,6 +53,8 @@ import {
   toStripeAmount,
 } from "../../utils/currency";
 import PayableRepo from "./payable.repository";
+import AssetBookingSvc from "../asset-booking/asset-booking.service";
+import ServiceBookingSvc from "../service-booking/service-booking.service";
 import PaymentAttemptSvc from "./payment-attempt.service";
 import RefundSvc from "../refund/refund.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
@@ -953,6 +955,30 @@ export default class PaymentSvc {
     );
 
     try {
+      // A gear or service booking is paid on its own: settled the way its
+      // success page confirms it (checked with Stripe, recorded, confirmed).
+      // Looked up as an event booking it was "not found", so a payment
+      // whose page never loaded stayed unapplied (api#666, audit INT-03).
+      const kind = (await PayableRepo.find(bookingId))?.kind;
+      if (kind === "asset") {
+        await AssetBookingSvc.confirmPayment(
+          bookingId,
+          paymentIntent.id,
+          "stripe",
+          null,
+        );
+        return;
+      }
+      if (kind === "service") {
+        await ServiceBookingSvc.confirmPayment(
+          bookingId,
+          paymentIntent.id,
+          "stripe",
+          null,
+        );
+        return;
+      }
+
       // Short or in another currency: kept, the booking left as it is, and a
       // person told below (api#559).
       const shortfall = await this.intentShortfall(bookingId, paymentIntent);

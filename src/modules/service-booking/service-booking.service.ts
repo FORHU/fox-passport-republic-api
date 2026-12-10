@@ -320,17 +320,26 @@ export default class ServiceBookingSvc {
     return booking;
   }
 
+  /**
+   * `requesterId` is the person confirming from the success page, or `null`
+   * when Stripe's signed `payment_intent.succeeded` settles it, so a
+   * payment whose page never loaded is still applied (api#666, audit
+   * INT-03).
+   */
   static async confirmPayment(
     id: string,
     transactionId: string,
     method: string,
-    requesterId: string,
+    requesterId: string | null,
   ) {
     const booking = await ServiceBookingRepo.findById(id);
     if (!booking) throw new Error("Service booking not found");
-    if (booking.userId !== requesterId) throw new Error("Unauthorized");
+    if (requesterId !== null && booking.userId !== requesterId)
+      throw new Error("Unauthorized");
+    // Charged for a cancelled booking: a person decides (refund or
+    // reinstate), as for an event booking's.
     if (booking.status === ItemBookingStatus.cancelled)
-      throw new Error("Booking is cancelled");
+      throw new AppError("Booking is cancelled", 409);
     // The success page confirms again each time it opens.
     const sameConfirmed = (b: typeof booking) =>
       b.paymentStatus === "paid" && b.paymentTransactionId === transactionId;
