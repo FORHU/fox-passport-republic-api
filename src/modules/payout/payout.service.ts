@@ -1127,13 +1127,19 @@ export default class PayoutSvc {
     const lineRef = (lineId: string) =>
       payments.byLine.get(lineId) ?? payments.latest;
     const paidAt = await this.eventBookingPaidAt(booking);
+    // A Supplier who declined (`rejected`) or was replaced (`cancelled`) did
+    // not do the work and the client isn't paying for that line: no payout,
+    // and no investor share on it, as for the Event Foxer's commission
+    // (api#660, audit INT-01). The replacement has its own line.
+    const earning = <T extends { status: TransactionStatus }>(lines: T[]) =>
+      lines.filter((tx) => !UNPAID_LINE_STATUSES.has(tx.status));
 
     // sourceId is the transaction row's own id (not booking.id) — necessary because
     // a single provider can supply more than one item to the same event (e.g. two
     // separate Assets owned by the same Foxer). Using booking.id alone would collide
     // on the (sourceType, sourceId, providerId) unique constraint and silently
     // drop the second item's payout.
-    for (const tx of booking.assetTransactions) {
+    for (const tx of earning(booking.assetTransactions)) {
       jobs.push(
         this.createAndFire({
           providerId: tx.providerId,
@@ -1144,7 +1150,7 @@ export default class PayoutSvc {
         }),
       );
     }
-    for (const tx of booking.serviceTransactions) {
+    for (const tx of earning(booking.serviceTransactions)) {
       jobs.push(
         this.createAndFire({
           providerId: tx.providerId,
@@ -1172,7 +1178,7 @@ export default class PayoutSvc {
         ? new Prisma.Decimal(0)
         : booking.event.discountAmount;
 
-    for (const tx of booking.venueTransactions) {
+    for (const tx of earning(booking.venueTransactions)) {
       const agreedPriceForPayout = isDirectVenueBooking
         ? tx.agreedPrice.add(venueDiscountAddBack)
         : tx.agreedPrice;
