@@ -1,6 +1,7 @@
 import { sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import EventSvc from "./event.service";
+import { can } from "../../types/permissions";
 
 export default class EventCtrl {
   // List events. Currently only serves "events I organize" — used by the
@@ -11,6 +12,15 @@ export default class EventCtrl {
       const { organizerId, page, limit } = req.query;
       if (!organizerId) {
         return res.status(400).json({ message: "organizerId is required" });
+      }
+      // Only your own events, unless you can read every booking (api#681).
+      if (
+        String(organizerId) !== req.user!.userId &&
+        !can(req.user!, "bookings:read:all")
+      ) {
+        return res
+          .status(403)
+          .json({ message: "You can only list your own events" });
       }
 
       const pageNum = page ? Math.max(1, Number(page)) : 1;

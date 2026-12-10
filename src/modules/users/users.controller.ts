@@ -3,6 +3,7 @@ import { maxPriceFilter } from "../../utils/price-filter";
 import Joi from "joi";
 import { RoleType } from "@prisma/client";
 import UsersSvc from "./users.service";
+import { can } from "../../types/permissions";
 import { totalPages } from "../../utils/pagination";
 import { usernameJoi } from "../../utils/username";
 import { passwordJoi } from "../../utils/password-policy";
@@ -152,7 +153,11 @@ export default class UsersCtrl {
   // READ ONE
   static async getUserById(req: Request, res: Response) {
     try {
-      const user = await UsersSvc.getUserById(req.params.id);
+      // Email, system role and verification status are private (api#681):
+      // only the person themselves or an admin who can read users sees them.
+      const full =
+        req.user!.userId === req.params.id || can(req.user!, "users:read");
+      const user = await UsersSvc.getUserById(req.params.id, { full });
       return res.json(user);
     } catch (e: unknown) {
       const err = e as Error;
