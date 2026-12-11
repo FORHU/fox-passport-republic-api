@@ -623,8 +623,8 @@ describe("a match request", () => {
           ticketCode,
         });
         // A stamp at the venue.
-        const stamp = await prisma.passportStamp.findUnique({
-          where: { bookingId: first.bookingId },
+        const stamp = await prisma.passportStamp.findFirst({
+          where: { bookingId: first.bookingId, forGuest: false },
         });
         expect(stamp).toMatchObject({
           eventId: first.eventId,

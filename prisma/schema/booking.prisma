@@ -48,7 +48,7 @@ model Booking {
   publicAgreements      PublicEventAgreement[]
   publicDepartures      PublicEventDeparture[]
   eventEditProposals    EventEditProposal[]
-  stamp                 PassportStamp?
+  stamps                PassportStamp[]
   locationAcknowledgements EventLocationAcknowledgement[]
   // Seeded demo/test booking (api#524), set by the seeders. A real Citizen's
   // booking on a seeded event is real: only this flag or a seeded user makes
@@ -97,6 +97,8 @@ model BookingAttendee {
   checkedIn          Boolean      @default(false)
   // Set when the citizen joined from the public list (api#566).
   joinedAt           DateTime?
+  // Their own stamp for turning up (api#571).
+  stamp              PassportStamp?
   // Asked whether they still go after the event turned private (api#577),
   // and their answer: true = still going, null = no answer (keeps the place).
   askedToStayAt      DateTime?

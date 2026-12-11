@@ -1,4 +1,9 @@
-import { Prisma, TransactionStatus, UserPath } from "@prisma/client";
+import {
+  Prisma,
+  TransactionStatus,
+  UserPath,
+  InviteStatus,
+} from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { passportCache } from "../../utils/cache-namespaces";
 import { REAL_STAMP } from "../../utils/seed-activity";
@@ -132,8 +137,28 @@ export default class PassportRepo {
     });
   }
 
+  /** The booker's own stamp for this booking; guests' are theirs (api#571). */
   static async findStampByBooking(bookingId: string) {
-    return prisma.passportStamp.findUnique({ where: { bookingId } });
+    return prisma.passportStamp.findFirst({
+      where: { bookingId, forGuest: false },
+    });
+  }
+
+  /**
+   * Guests who were checked in and have an account, still on the list, other
+   * than the booker themselves.
+   */
+  static async findCheckedInGuests(bookingId: string, bookerId: string) {
+    return prisma.bookingAttendee.findMany({
+      where: {
+        bookingId,
+        checkedIn: true,
+        inviteStatus: { not: InviteStatus.cancelled },
+        AND: [{ userId: { not: null } }, { userId: { not: bookerId } }],
+        stamp: null,
+      },
+      select: { id: true, userId: true },
+    });
   }
 
   /** The stamp this passport already holds for this experience, if any. */
@@ -189,7 +214,12 @@ export default class PassportRepo {
     return prisma.passportStamp.groupBy({
       by: ["venueId"],
       // Real stamps only (api#524).
-      where: { passportId, venueId: { not: null }, ...REAL_STAMP },
+      where: {
+        passportId,
+        venueId: { not: null },
+        forGuest: false,
+        ...REAL_STAMP,
+      },
     });
   }
 

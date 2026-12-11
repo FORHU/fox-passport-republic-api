@@ -257,13 +257,17 @@ export default class InvitationRepo {
         userId: null,
         email: { equals: email, mode: "insensitive" },
         booking: {
-          startAt: { gt: now },
           userId: { not: userId },
           attendees: { none: { userId } },
         },
+        // Before the event, or after for a guest who turned up, whose stamp
+        // waits for their account (api#571).
+        AND: [
+          { OR: [{ checkedIn: true }, { booking: { startAt: { gt: now } } }] },
+        ],
       },
       data: { userId },
-      select: { id: true },
+      select: { id: true, bookingId: true, checkedIn: true },
     });
   }
 

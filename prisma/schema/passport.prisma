@@ -64,7 +64,12 @@ model UserBadge {
 model PassportStamp {
   id           String            @id @default(uuid())
   passportId   String
-  bookingId    String            @unique
+  bookingId    String
+  /// The guest place that earned it (api#571); null on the booker's stamp.
+  attendeeId   String?           @unique
+  /// A guest's stamp counts toward no milestone, which pays Tokens. Kept
+  /// apart from `attendeeId`, which empties if the guest row is deleted.
+  forGuest     Boolean           @default(false)
   eventId      String
   eventName    String
   eventDate    DateTime
@@ -84,12 +89,14 @@ model PassportStamp {
   createdAt    DateTime          @default(now())
   passport     Passport          @relation(fields: [passportId], references: [id], onDelete: Cascade)
   booking      Booking           @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  attendee     BookingAttendee?  @relation(fields: [attendeeId], references: [id], onDelete: SetNull)
   event        Event             @relation(fields: [eventId], references: [id], onDelete: Restrict)
   venue        Venue?            @relation(fields: [venueId], references: [id], onDelete: Restrict)
   place        Place?            @relation(fields: [placeId], references: [id], onDelete: Restrict)
   posts        Post[]
 
   @@unique([passportId, eventId])
+  @@index([bookingId])
   @@index([eventId])
   @@index([placeId])
   @@map("passport_stamps")

@@ -19,14 +19,14 @@ export const PAID_BOOKING_STATUSES: BookingStatus[] = [
 const attendanceSelect = {
   id: true,
   checkedIn: true,
-  stamp: { select: { id: true } },
+  stamps: { where: { forGuest: false }, select: { id: true }, take: 1 },
 } as const;
 
 const attendedOf = (r: {
   id: string;
   checkedIn: boolean;
-  stamp: { id: string } | null;
-}) => ({ id: r.id, attended: r.checkedIn || r.stamp !== null });
+  stamps: { id: string }[];
+}) => ({ id: r.id, attended: r.checkedIn || r.stamps.length > 0 });
 
 export interface MilestoneCounters {
   bookedEvents: number;
@@ -102,7 +102,12 @@ export class MilestoneRepo {
         },
       }),
       prisma.passportStamp.findMany({
-        where: { passport: { userId }, ...REAL_STAMP, ...earlier },
+        where: {
+          passport: { userId },
+          forGuest: false,
+          ...REAL_STAMP,
+          ...earlier,
+        },
         select: {
           bookingId: true,
           venueId: true,

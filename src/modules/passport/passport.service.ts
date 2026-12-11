@@ -326,6 +326,10 @@ export default class PassportSvc {
     const booking = await PassportRepo.findBookingForStamp(bookingId);
     if (!booking) return;
 
+    // Guests first: the booker may already have theirs (api#571). An admin's
+    // review verified nobody's attendance.
+    if (!byReview) await PassportSvc.stampGuests(bookingId);
+
     const passport = await PassportSvc.getOrCreate(booking.userId);
 
     if (await PassportRepo.findStampByBooking(bookingId)) return;
@@ -398,6 +402,42 @@ export default class PassportSvc {
   }
 
   /**
+   * A stamp for each checked-in guest of a completed booking, under the
+   * booker's rules (api#571). Only the stamp: no Tokens, and no milestone
+   * counts it. Idempotent, and never fails the check-in that called it.
+   */
+  static async stampGuests(bookingId: string) {
+    try {
+      const booking = await PassportRepo.findBookingForStamp(bookingId);
+      if (
+        booking?.status !== BookingStatus.completed ||
+        booking._count.refunds > 0
+      ) {
+        return;
+      }
+      const guests = await PassportRepo.findCheckedInGuests(
+        bookingId,
+        booking.userId,
+      );
+
+      for (const guest of guests) {
+        // Neither a seeded booking nor a seeded guest earns one (api#524).
+        const userId = guest.userId!;
+        if (!(await SeedRepo.isRealActivity({ userId, bookingId }))) continue;
+        const passport = await PassportSvc.getOrCreate(userId);
+        if (
+          await PassportRepo.findStampForEvent(passport.id, booking.eventId)
+        ) {
+          continue;
+        }
+        await PassportSvc.createStampFor(booking, passport.id, guest.id);
+      }
+    } catch (err) {
+      console.error(`[PassportSvc] Guest stamps failed: ${bookingId}`, err);
+    }
+  }
+
+  /**
    * Writes the stamp for a verified check-in, at the event's Venue or Place.
    *
    * The Venue must be the one actually confirmed for THIS booking; the
@@ -410,6 +450,7 @@ export default class PassportSvc {
       Awaited<ReturnType<typeof PassportRepo.findBookingForStamp>>
     >,
     passportId: string,
+    attendeeId?: string,
   ) {
     const venueTx =
       (await PassportRepo.findApprovedVenueForBooking(booking.id)) ??
@@ -452,7 +493,8 @@ export default class PassportSvc {
         // Every stamp is the one fox stamp, drawn by the apps from its
         // location name and date (api#579): no picture is stored.
         imageUrl: null,
-        xpEarned: XP_REWARDS.attendEvent,
+        xpEarned: attendeeId ? 0 : XP_REWARDS.attendEvent,
+        ...(attendeeId ? { attendeeId, forGuest: true } : {}),
       });
     } catch (err) {
       // Two check-ins at once: the unique (passport, event) or booking key
