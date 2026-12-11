@@ -4,6 +4,7 @@ import Joi from "joi";
 import { PaymentStatus, Prisma } from "@prisma/client";
 import PaymentSvc from "./payment.service";
 import WebhookSvc from "./webhook.service";
+import VoiceShopService from "../voice/voice-shop.service";
 import Stripe from "stripe";
 import { constructStripeEvent } from "../../utils/stripe-webhook";
 
@@ -14,6 +15,19 @@ import { constructStripeEvent } from "../../utils/stripe-webhook";
  * failed with a 500.
  */
 const PAYMENT_STATUSES = Object.values(PaymentStatus);
+
+/** The Checkout Session of a Token or voice package purchase, if it is one. */
+function walletCheckout(event: Stripe.Event) {
+  if (
+    event.type !== "checkout.session.completed" &&
+    event.type !== "checkout.session.async_payment_succeeded" &&
+    event.type !== "checkout.session.expired"
+  ) {
+    return null;
+  }
+  const session = event.data.object as Stripe.Checkout.Session;
+  return session.metadata?.walletPurchaseId ? session : null;
+}
 
 export default class PaymentController {
   // GET ALL PAYMENTS
@@ -280,7 +294,21 @@ export default class PaymentController {
     // is silent data loss: a citizen could pay and the payment would never
     // be confirmed). `payment_intent.succeeded` and everything else keeps
     // going through the legacy handler, untouched.
-    if (event.type === "checkout.session.completed") {
+    // Tokens and voice packages pay no invoice, so they are settled apart
+    // (api#659). Delayed methods report success in a second event.
+    const wallet = walletCheckout(event);
+    if (wallet) {
+      await WebhookSvc.processEventWithIdempotency(
+        "stripe",
+        event.id,
+        event.type,
+        event.data.object as unknown as Prisma.InputJsonValue,
+        () =>
+          event.type === "checkout.session.expired"
+            ? VoiceShopService.expire(wallet)
+            : VoiceShopService.complete(wallet),
+      );
+    } else if (event.type === "checkout.session.completed") {
       const session = event.data.object as Stripe.Checkout.Session;
       await WebhookSvc.processEventWithIdempotency(
         "stripe",

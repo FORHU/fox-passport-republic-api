@@ -106,6 +106,7 @@ model User {
   conversationsAsA         Conversation[]               @relation("ConversationUserA")
   voiceBalance             VoiceBalance?
   voiceEntries             VoiceEntry[]
+  walletPurchases          WalletPurchase[]
   conversationsAsB         Conversation[]               @relation("ConversationUserB")
   inboxConversations       Conversation[]               @relation("ConversationGuest")
   messagesSent             Message[]

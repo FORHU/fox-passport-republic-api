@@ -50,3 +50,59 @@ model VoiceEntry {
   @@index([conversationId])
   @@map("voice_entries")
 }
+
+enum PurchaseKind {
+  voice_package
+  token_pack
+}
+
+enum PurchaseMethod {
+  tokens
+  card
+}
+
+enum PurchaseStatus {
+  pending
+  completed
+  expired
+}
+
+// A Token top-up (api#659): money for bought Tokens. 5 Tokens = ₱1.
+model TokenPack {
+  id        String   @id @default(uuid())
+  tokens    Int      @unique
+  pricePhp  Decimal  @db.Decimal(10, 2)
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@map("token_packs")
+}
+
+// What a citizen bought, with Tokens or money. A card purchase is pending
+// until Stripe says it was paid.
+model WalletPurchase {
+  id                String         @id @default(uuid())
+  userId            String
+  kind              PurchaseKind
+  method            PurchaseMethod
+  status            PurchaseStatus @default(pending)
+  // The VoicePackage or TokenPack, and what it gave at the time.
+  itemId            String
+  messages          Int            @default(0)
+  tokens            Int            @default(0)
+  pricePhp          Decimal?       @db.Decimal(10, 2)
+  boughtTokensSpent Int            @default(0)
+  earnedTokensSpent Int            @default(0)
+  // The buyer's Idempotency-Key, so a retry buys once.
+  key               String         @unique
+  stripeSessionId   String?        @unique
+  checkoutUrl       String?
+  paymentIntentId   String?
+  createdAt         DateTime       @default(now())
+  completedAt       DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("wallet_purchases")
+}

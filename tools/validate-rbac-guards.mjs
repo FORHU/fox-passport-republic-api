@@ -104,6 +104,13 @@ const ALLOW_LIST = new Set([
   // history, keyed by the session user (VoiceService.balance). Self-service, so
   // no capability permission applies.
   "voice.routes.ts GET /balance",
+  // The voice shop (api#659): the catalogue is the same for everyone signed
+  // in; buying and history act only on the caller's own wallet. The admin
+  // routes require `rewards:manage`.
+  "voice.routes.ts GET /shop",
+  "voice.routes.ts POST /packages/:id/buy",
+  "voice.routes.ts POST /token-packs/:id/buy",
+  "voice.routes.ts GET /purchases",
 
   // Guest list (api#550). Only the citizen who booked reopens their own list
   // (BookingSvc). Ownership, not a capability, so no permission applies.
