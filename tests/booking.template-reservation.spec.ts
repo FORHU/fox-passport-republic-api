@@ -8,14 +8,17 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  * open booking behind.
  */
 
-const repo = vi.hoisted(() => ({ cancel: vi.fn(async () => ({})) }));
+const repo = vi.hoisted(() => ({
+  cancel: vi.fn(async () => ({})),
+  create: vi.fn(async () => ({ id: "b1" })),
+}));
 vi.mock("../src/modules/booking/booking.repository", () => ({ default: repo }));
 
 const eventRepo = vi.hoisted(() => ({
   createFromTemplate: vi.fn(async () => ({ id: "e1" })),
-  deleteUnbooked: vi.fn(async () => ({})),
   createEscrowTransactions: vi.fn(async () => ({})),
 }));
+const payment = vi.hoisted(() => ({ createPayment: vi.fn(async () => ({})) }));
 vi.mock("../src/modules/event/event.repository", () => ({
   default: eventRepo,
 }));
@@ -70,7 +73,7 @@ vi.mock("../src/infrastructure/socket/invalidate", () => ({
 }));
 vi.mock("../src/modules/payout/payout.service", () => ({ default: class {} }));
 vi.mock("../src/modules/payment/payment.service", () => ({
-  default: class {},
+  default: payment,
 }));
 
 import BookingSvc from "../src/modules/booking/booking.service";
@@ -120,8 +123,6 @@ const venueTaken = () =>
     "v1",
   );
 
-let createBooking: ReturnType<typeof vi.spyOn>;
-
 beforeEach(() => {
   vi.clearAllMocks();
   templates.getPublicTemplateWithItemOwners.mockResolvedValue(
@@ -138,9 +139,8 @@ beforeEach(() => {
     currency: "PHP",
   });
   availability.reserve.mockResolvedValue(undefined);
-  createBooking = vi
-    .spyOn(BookingSvc, "createBooking")
-    .mockResolvedValue({ id: "b1" } as never);
+  repo.create.mockClear();
+  payment.createPayment.mockClear();
   vi.spyOn(BookingSvc, "invalidateCaches").mockResolvedValue(undefined);
 });
 
@@ -164,17 +164,30 @@ describe("BookingSvc.bookFromTemplate reservations", () => {
       expect.objectContaining({ kind: "venue", itemId: "v2" }),
     );
     expect(eventRepo.createEscrowTransactions).toHaveBeenCalled();
+    expect(repo.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: { connect: { id: "e1" } },
+        user: { connect: { id: "guest" } },
+        totalAmount: 21240,
+      }),
+      expect.anything(),
+    );
+    expect(payment.createPayment).toHaveBeenCalledWith(
+      expect.objectContaining({ bookingId: "b1", amount: 21240 }),
+      expect.anything(),
+    );
   });
 
-  it("refuses a taken venue before any booking exists, and removes the Event", async () => {
+  it("rolls the Event back with a rejected availability reservation", async () => {
     availability.reserve.mockRejectedValueOnce(venueTaken());
     await expect(book()).rejects.toMatchObject({
       status: 409,
       code: "AVAILABILITY_CONFLICT",
       message: expect.stringMatching(/venue is already booked on those dates/),
     });
-    expect(createBooking).not.toHaveBeenCalled();
-    expect(eventRepo.deleteUnbooked).toHaveBeenCalledWith("e1");
+    expect(repo.create).not.toHaveBeenCalled();
+    expect(eventRepo.createEscrowTransactions).not.toHaveBeenCalled();
+    expect(payment.createPayment).not.toHaveBeenCalled();
   });
 
   it("prices the Event with the breakdown and snapshots each included line (#264 T7/T8)", async () => {
@@ -195,10 +208,11 @@ describe("BookingSvc.bookFromTemplate reservations", () => {
         totalAmount: 21240,
         commissionPct: 10,
       }),
+      expect.anything(),
     );
-    expect(createBooking).toHaveBeenCalledWith(
+    expect(repo.create).toHaveBeenCalledWith(
       expect.objectContaining({ totalAmount: 21240 }),
-      { venueChecked: true },
+      expect.anything(),
     );
 
     const rows = eventRepo.createEscrowTransactions.mock.calls[0][1];
@@ -219,12 +233,11 @@ describe("BookingSvc.bookFromTemplate reservations", () => {
     expect(tv2).not.toHaveProperty("commissionAmount");
   });
 
-  it("cancels the booking when it loses a race for the dates", async () => {
-    availability.reserve
-      .mockResolvedValueOnce(undefined) // the check before booking passes
-      .mockRejectedValueOnce(venueTaken()); // someone else wins under the lock
+  it("does not create any booking rows when it loses the locked availability check", async () => {
+    availability.reserve.mockRejectedValueOnce(venueTaken());
     await expect(book()).rejects.toMatchObject({ status: 409 });
-    expect(repo.cancel).toHaveBeenCalledWith("b1");
+    expect(repo.create).not.toHaveBeenCalled();
     expect(eventRepo.createEscrowTransactions).not.toHaveBeenCalled();
+    expect(payment.createPayment).not.toHaveBeenCalled();
   });
 });
