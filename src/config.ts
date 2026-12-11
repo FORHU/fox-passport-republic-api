@@ -367,3 +367,8 @@ export const FACEBOOK_PAGES_REDIRECT_URI =
 export const VOICE_CHARGING_ENABLED = Number(
   process.env.VOICE_CHARGING_ENABLED ?? 0,
 );
+
+/** 1 sells Tokens and voice packages for money (api#659). */
+export const VOICE_MONEY_SALES_ENABLED = Number(
+  process.env.VOICE_MONEY_SALES_ENABLED ?? 0,
+);
