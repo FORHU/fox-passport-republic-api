@@ -324,7 +324,12 @@ export async function seedPassports(prisma: PrismaClient, users: any[]) {
           locationCity: held.venue.city,
         };
         await prisma.passportStamp.upsert({
-          where: { bookingId: s.bookingId },
+          where: {
+            passportId_eventId: {
+              passportId: passport.id,
+              eventId: held.eventId,
+            },
+          },
           create: {
             passportId: passport.id,
             bookingId: s.bookingId,

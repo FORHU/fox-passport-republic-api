@@ -2819,6 +2819,9 @@ export default class BookingSvc {
     if (!updated) {
       throw new BookingError("Attendee already checked in", 409);
     }
+    const { default: PassportSvc } =
+      await import("../passport/passport.service");
+    await PassportSvc.stampGuests(attendee.booking.id);
 
     // The host's door list and the guest's own booking both show this. No admin
     // emit: the admin Bookings tab lists bookings, not attendees.

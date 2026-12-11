@@ -355,7 +355,7 @@ describe("a package and an event need a venue", () => {
 
   describe("a stamp", () => {
     const stampOf = (bookingId: string) =>
-      prisma.passportStamp.findUnique({ where: { bookingId } });
+      prisma.passportStamp.findFirst({ where: { bookingId, forGuest: false } });
 
     it("names the booking's venue", async () => {
       const id = await makeEvent();
