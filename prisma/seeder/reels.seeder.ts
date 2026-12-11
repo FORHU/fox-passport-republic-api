@@ -37,6 +37,8 @@ const KEY_PREFIX = "seed/reels";
 
 type Reel = {
   id: string;
+  /** In the Philippines, for ordering reels by place (api#646). */
+  city: string;
   title: string;
   content: string;
   tab: FeedTab;
@@ -48,6 +50,7 @@ type Reel = {
 const REELS: Reel[] = [
   {
     id: "seed-reel-1",
+    city: "Cebu City",
     title: "SUNSET SET",
     content:
       "Golden hour on the rooftop, the whole crowd singing along. 🌅 #sunset #rooftop",
@@ -58,6 +61,7 @@ const REELS: Reel[] = [
   },
   {
     id: "seed-reel-2",
+    city: "Cebu City",
     title: "STUDIO TOUR",
     content:
       "A quick walk through our new recording room. Booking is open! 🎙️ #studio",
@@ -68,6 +72,7 @@ const REELS: Reel[] = [
   },
   {
     id: "seed-reel-3",
+    city: "Mandaue City",
     title: "OPEN MIC NIGHT",
     content:
       "Thursday open mic never disappoints. Come play with us. 🎸 #openmic",
@@ -78,6 +83,7 @@ const REELS: Reel[] = [
   },
   {
     id: "seed-reel-4",
+    city: "Toledo City",
     title: "GEAR CHECK",
     content:
       "Fresh speakers just landed, ready to rent for your next event. 🔊 #gear",
@@ -88,6 +94,7 @@ const REELS: Reel[] = [
   },
   {
     id: "seed-reel-5",
+    city: "Makati City",
     title: "PARTNER SPOTLIGHT",
     content: "Meet the venue behind last weekend's sold-out show. 🦊 #partners",
     tab: FeedTab.partners,
@@ -97,6 +104,7 @@ const REELS: Reel[] = [
   },
   {
     id: "seed-reel-6",
+    city: "Baguio City",
     title: "BACKSTAGE",
     content:
       "Five minutes before doors. The nerves, the laughs, the setlist. 🎤 #backstage",
@@ -107,6 +115,7 @@ const REELS: Reel[] = [
   },
   {
     id: "seed-reel-7",
+    city: "Malay",
     title: "BEACH BASH",
     content: "Boracay beach party, sunset to sunrise. 🏝️ #boracay #beach",
     tab: FeedTab.community,
@@ -116,6 +125,7 @@ const REELS: Reel[] = [
   },
   {
     id: "seed-reel-8",
+    city: "Davao City",
     title: "LIGHTS AND SOUND",
     content: "Our crew rigging a full stage in under an hour. ⚡ #crew #stage",
     tab: FeedTab.partners,
@@ -285,6 +295,8 @@ async function main() {
           tab: reel.tab,
           content: reel.content,
           mediaUrls: [url],
+          locationCity: reel.city,
+          locationCountry: "PH",
           likesCount: 0,
           commentsCount: 0,
           // Newest first in the order listed, a few minutes apart, so they sit
