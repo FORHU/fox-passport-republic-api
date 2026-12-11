@@ -48,6 +48,13 @@ import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { tellGuestsCancelled } from "./booking-guest-notice";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import { prisma } from "../../utils/prisma";
+import {
+  BOOKING_NOT_OPEN,
+  bookingNotOpenMessage,
+  bookingWindowDecision,
+  windowNeedsIdentity,
+  type BookingWindow,
+} from "./booking-window";
 import AvailabilitySvc from "../availability/availability.service";
 import {
   AvailabilityConflictError,
@@ -263,6 +270,33 @@ export interface BookingViewerContext {
 }
 
 export default class BookingSvc {
+  /**
+   * A package's booking windows (api#675): before `publicOpenAt`, only a
+   * Citizen whose identity an admin verified (`User.identityVerifiedAt`) can
+   * book, and only from `priorityOpenAt`. Opens nothing else: the booking is
+   * priced, reserved and paid exactly like any other. Reads the user only
+   * while the priority window is the one that decides.
+   */
+  static async assertBookingWindow(userId: string, window: BookingWindow) {
+    const now = new Date();
+    let identityVerified = false;
+    if (windowNeedsIdentity(window, now)) {
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { identityVerifiedAt: true },
+      });
+      identityVerified = Boolean(user?.identityVerifiedAt);
+    }
+    const decision = bookingWindowDecision(window, identityVerified, now);
+    if (!decision.open) {
+      throw new AppError(
+        bookingNotOpenMessage(decision),
+        403,
+        BOOKING_NOT_OPEN,
+      );
+    }
+  }
+
   private static async requireVerifiedIdentity(userId: string) {
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -758,22 +792,11 @@ export default class BookingSvc {
       );
     }
 
-    // early_bird: if template has publicOpenAt in the future, only early_bird holders can book
-    const { default: PassportSvc } =
-      await import("../passport/passport.service");
-    const template = event.template;
-    if (
-      template?.publicOpenAt &&
-      new Date() < new Date(template.publicOpenAt)
-    ) {
-      const hasEarlyBird = await PassportSvc.hasPerk(userId, "early_bird");
-      if (!hasEarlyBird) {
-        const opensAt = new Date(template.publicOpenAt);
-        throw new AppError(
-          `Bookings open on ${opensAt.toLocaleDateString()} — Early Bird members can book now`,
-          403,
-        );
-      }
+    // The package's booking windows (api#675), the same check
+    // `bookFromTemplate` runs before it creates anything. No perk opens
+    // them: the `early_bird` check this replaces is retired.
+    if (event.template) {
+      await this.assertBookingWindow(userId, event.template);
     }
 
     const guestCount = data.guestCount ?? 1;
@@ -1635,6 +1658,9 @@ export default class BookingSvc {
     if (!template) {
       throw new BookingError("Template not found or not approved", 404);
     }
+    // Before anything is created or reserved (api#675): a booking refused
+    // for its window leaves no Event, reservation or payment behind.
+    await this.assertBookingWindow(input.userId, template);
     if (
       !hasLocation(template.templateVenues, template.place, excludedVenueIds)
     ) {

@@ -88,9 +88,9 @@ model User {
   publicDepartures         PublicEventDeparture[]
   notifications            Notification[]
   waitlistEntries          Waitlist[]
-  // Set when an admin approves an IdentityVerification. Display-only — a
-  // "Verified" badge, never a booking requirement (booking needs only a
-  // verified email).
+  // Set when an admin approves an IdentityVerification. A "Verified" badge,
+  // and it opens a package's priority booking window (api#675). Booking
+  // itself needs only a verified email.
   identityVerifiedAt       DateTime?
   // Shared with friends to refer them (RR-7). Made the first time it is asked
   // for, so most accounts never have one.
@@ -571,7 +571,7 @@ model OrganizerApplication {
 
 // A citizen proving who they are with a government ID, reviewed by an admin.
 // Optional and separate from role applications: it earns a "Verified" badge
-// (User.identityVerifiedAt) and unlocks nothing else.
+// (User.identityVerifiedAt) and opens priority booking windows (api#675).
 model IdentityVerification {
   id              String        @id @default(uuid())
   userId          String

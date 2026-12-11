@@ -41,6 +41,10 @@ export default class EventTemplateCtrl {
       // 400, but dropped here and never saved.
       hostMarkupPct: Joi.number().min(0).max(100).optional().strip(),
       maxAttendees: quantityJoi().optional(),
+      // Booking windows (api#675), ISO dates in UTC; the service checks them
+      // as a pair.
+      priorityOpenAt: Joi.date().iso().allow(null).optional(),
+      publicOpenAt: Joi.date().iso().allow(null).optional(),
       cancellationPolicyId: Joi.string().uuid().optional(),
     });
 
@@ -85,6 +89,10 @@ export default class EventTemplateCtrl {
       // 400, but dropped here and never saved.
       hostMarkupPct: Joi.number().min(0).max(100).optional().strip(),
       maxAttendees: quantityJoi().allow(null).optional(),
+      // Booking windows (api#675); null clears one. The service checks the
+      // pair the package will hold after the save.
+      priorityOpenAt: Joi.date().iso().allow(null).optional(),
+      publicOpenAt: Joi.date().iso().allow(null).optional(),
       cancellationPolicyId: Joi.string().uuid().optional(),
     });
 

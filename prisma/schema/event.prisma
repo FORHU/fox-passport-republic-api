@@ -22,6 +22,11 @@ model EventTemplate {
   // every reader has moved over; dropped in a later migration.
   platformFeePct       Float                  @default(0.05)
   maxAttendees         Int?
+  /// Booking windows (api#675), in UTC: Citizens with a verified identity
+  /// book from priorityOpenAt, everyone from publicOpenAt. Neither set: open
+  /// to all. priorityOpenAt needs a later publicOpenAt (check constraint
+  /// event_templates_booking_window_check).
+  priorityOpenAt       DateTime?
   publicOpenAt         DateTime?
   createdAt            DateTime               @default(now())
   updatedAt            DateTime               @updatedAt
