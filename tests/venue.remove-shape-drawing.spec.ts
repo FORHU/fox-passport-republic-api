@@ -79,6 +79,7 @@ describe("Venue - Remove Shape-Drawing Functionality (api#438)", () => {
     description: "A spacious outdoor garden venue for intimate events and acoustic gigs.",
     category: "outdoor",
     capacity: 150,
+    price: 5000,
     address: "12 Session Road",
     country: "Philippines",
     state: "Benguet",
