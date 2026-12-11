@@ -25,10 +25,39 @@ import IdempotencySvc from "../idempotency/idempotency.service";
 import { AppError } from "../../utils/errors";
 import VenueSvc from "../venue/venue.service";
 import PlaceSvc from "../place/place.service";
-import { recordAudit } from "../audit/audit.service";
+import { recordAudit, type AuditActor } from "../audit/audit.service";
 import { revokeAllSessions } from "../auth/sessions.service";
 import AppointmentService from "../appointment/appointment.service";
 import { userCache } from "../../utils/cache-namespaces";
+
+type ModerationTarget =
+  "venue" | "asset" | "service" | "eventTemplate" | "event";
+
+async function recordModerationDecision(
+  actor: AuditActor | undefined,
+  actorRole: string | undefined,
+  targetType: ModerationTarget,
+  targetId: string,
+  decision: "approve" | "reject",
+  previousStatus: string | null,
+  newStatus: string,
+) {
+  if (!actor) return;
+  await recordAudit({
+    actorId: actor.userId,
+    actorEmail: actor.email,
+    action: `moderation.${targetType}.${decision}`,
+    targetId,
+    outcome: "allowed",
+    metadata: {
+      targetType,
+      decision,
+      previousStatus,
+      newStatus,
+      actorRole: actorRole ?? null,
+    },
+  });
+}
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
@@ -747,8 +776,24 @@ export default class AdminSvc {
     return booking;
   }
 
-  static async approveVenue(id: string) {
+  static async approveVenue(
+    id: string,
+    actor?: AuditActor,
+    actorRole?: string,
+  ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("venue", id)
+      : null;
     const venue = await AdminRepo.approveVenue(id);
+    await recordModerationDecision(
+      actor,
+      actorRole,
+      "venue",
+      id,
+      "approve",
+      previousStatus,
+      VenueStatus.available,
+    );
 
     // City Builder badge (fire-and-forget)
     import("../passport/passport.service")
@@ -772,8 +817,25 @@ export default class AdminSvc {
     return venue;
   }
 
-  static async rejectVenue(id: string, reason?: string) {
+  static async rejectVenue(
+    id: string,
+    reason?: string,
+    actor?: AuditActor,
+    actorRole?: string,
+  ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("venue", id)
+      : null;
     const venue = await AdminRepo.setVenueStatus(id, VenueStatus.archived);
+    await recordModerationDecision(
+      actor,
+      actorRole,
+      "venue",
+      id,
+      "reject",
+      previousStatus,
+      VenueStatus.archived,
+    );
 
     await this.settled({
       ownerId: venue.mayorId,
@@ -787,8 +849,24 @@ export default class AdminSvc {
     return venue;
   }
 
-  static async approveAsset(id: string) {
+  static async approveAsset(
+    id: string,
+    actor?: AuditActor,
+    actorRole?: string,
+  ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("asset", id)
+      : null;
     const asset = await AdminRepo.approveAsset(id);
+    await recordModerationDecision(
+      actor,
+      actorRole,
+      "asset",
+      id,
+      "approve",
+      previousStatus,
+      AssetStatus.available,
+    );
 
     // "venues" is the channel an owner's listings screen listens on - assets,
     // services and venues all share it. Carried over rather than corrected.
@@ -803,8 +881,25 @@ export default class AdminSvc {
     return asset;
   }
 
-  static async rejectAsset(id: string, reason?: string) {
+  static async rejectAsset(
+    id: string,
+    reason?: string,
+    actor?: AuditActor,
+    actorRole?: string,
+  ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("asset", id)
+      : null;
     const asset = await AdminRepo.setAssetStatus(id, AssetStatus.rejected);
+    await recordModerationDecision(
+      actor,
+      actorRole,
+      "asset",
+      id,
+      "reject",
+      previousStatus,
+      AssetStatus.rejected,
+    );
 
     await this.settled({
       ownerId: asset.ownerId,
@@ -818,8 +913,24 @@ export default class AdminSvc {
     return asset;
   }
 
-  static async approveService(id: string) {
+  static async approveService(
+    id: string,
+    actor?: AuditActor,
+    actorRole?: string,
+  ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("service", id)
+      : null;
     const service = await AdminRepo.approveService(id);
+    await recordModerationDecision(
+      actor,
+      actorRole,
+      "service",
+      id,
+      "approve",
+      previousStatus,
+      ServiceStatus.available,
+    );
 
     await this.settled({
       ownerId: service.ownerId,
@@ -832,9 +943,26 @@ export default class AdminSvc {
     return service;
   }
 
-  static async rejectService(id: string, reason?: string) {
+  static async rejectService(
+    id: string,
+    reason?: string,
+    actor?: AuditActor,
+    actorRole?: string,
+  ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("service", id)
+      : null;
     const service = await AdminRepo.setServiceStatus(
       id,
+      ServiceStatus.rejected,
+    );
+    await recordModerationDecision(
+      actor,
+      actorRole,
+      "service",
+      id,
+      "reject",
+      previousStatus,
       ServiceStatus.rejected,
     );
 
@@ -850,14 +978,30 @@ export default class AdminSvc {
     return service;
   }
 
-  static async approveEventTemplate(id: string) {
+  static async approveEventTemplate(
+    id: string,
+    actor?: AuditActor,
+    actorRole?: string,
+  ) {
     const location = await EventTemplateRepo.findLocation(id);
     if (!hasLocation(location.lines, location.place)) {
       throw venueRequired(
         "This package has no venue taking bookings and no place, so it can't be published.",
       );
     }
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("eventTemplate", id)
+      : null;
     const template = await AdminRepo.publishEventTemplate(id);
+    await recordModerationDecision(
+      actor,
+      actorRole,
+      "eventTemplate",
+      id,
+      "approve",
+      previousStatus,
+      EventTemplateStatus.published,
+    );
 
     await this.settled({
       ownerId: template.ownerId,
@@ -870,8 +1014,25 @@ export default class AdminSvc {
     return template;
   }
 
-  static async rejectEventTemplate(id: string, reason: string) {
+  static async rejectEventTemplate(
+    id: string,
+    reason: string,
+    actor?: AuditActor,
+    actorRole?: string,
+  ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("eventTemplate", id)
+      : null;
     const template = await AdminRepo.rejectEventTemplate(id, reason);
+    await recordModerationDecision(
+      actor,
+      actorRole,
+      "eventTemplate",
+      id,
+      "reject",
+      previousStatus,
+      EventTemplateStatus.rejected,
+    );
 
     await this.settled({
       ownerId: template.ownerId,
@@ -890,8 +1051,25 @@ export default class AdminSvc {
    * gated on `queue:decide`, and the service re-checks. Defence in depth, and
    * it keeps the dependency direction the architecture scan enforces.
    */
-  static async approveEvent(id: string, adminId: string, systemRole: string) {
+  static async approveEvent(
+    id: string,
+    adminId: string,
+    systemRole: string,
+    actor?: AuditActor,
+  ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("event", id)
+      : null;
     const event = await EventRequestSvc.approveRequest(id, adminId, systemRole);
+    await recordModerationDecision(
+      actor,
+      systemRole,
+      "event",
+      id,
+      "approve",
+      previousStatus,
+      "approved",
+    );
 
     // Make the parent template publicly discoverable (skip for template-less
     // events)
@@ -920,12 +1098,25 @@ export default class AdminSvc {
     reason: string | undefined,
     adminId: string,
     systemRole: string,
+    actor?: AuditActor,
   ) {
+    const previousStatus = actor
+      ? await AdminRepo.findModerationStatus("event", id)
+      : null;
     const event = await EventRequestSvc.rejectRequest(
       id,
       reason,
       adminId,
       systemRole,
+    );
+    await recordModerationDecision(
+      actor,
+      systemRole,
+      "event",
+      id,
+      "reject",
+      previousStatus,
+      "rejected",
     );
 
     // Hide the template if no other approved events remain for it (skip for
