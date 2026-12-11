@@ -30,6 +30,11 @@ import {
 import { prisma } from "../../utils/prisma";
 import EventTemplateRepo from "./event-template.repository";
 import { listAuditForTarget, recordChangeBy } from "../audit/audit.service";
+import {
+  BOOKING_WINDOW_INVALID,
+  bookingWindowProblem,
+  type BookingWindow,
+} from "../booking/booking-window";
 
 /** The package details its History tracks, as the template stores them. */
 const HISTORY_FIELDS = [
@@ -41,7 +46,22 @@ const HISTORY_FIELDS = [
   "targetState",
   "targetCountry",
   "maxAttendees",
+  "priorityOpenAt",
+  "publicOpenAt",
 ] as const;
+
+/** A History value compared by what it says: two Dates for one instant are equal. */
+const historyValue = (v: unknown) =>
+  v instanceof Date ? v.toISOString() : (v ?? null);
+
+/**
+ * Refuses booking windows that can't be saved (api#675): a priority date
+ * without a later public one. `window` is what the package will hold.
+ */
+function assertBookingWindowSavable(window: BookingWindow) {
+  const problem = bookingWindowProblem(window);
+  if (problem) throw new AppError(problem, 400, BOOKING_WINDOW_INVALID);
+}
 import PricingSvc from "../pricing/pricing.service";
 import {
   breakdownTotals,
@@ -108,7 +128,10 @@ export default class EventTemplateSvc {
     lat?: number;
     lng?: number;
     maxAttendees?: number;
+    priorityOpenAt?: Date | null;
+    publicOpenAt?: Date | null;
   }) {
+    assertBookingWindowSavable(data);
     // A draft may be saved before it has a description (the Studio only
     // recommends one), but the column is required: store it empty.
     const template = await EventTemplateRepo.createTemplate({
@@ -135,6 +158,8 @@ export default class EventTemplateSvc {
       lat?: number;
       lng?: number;
       maxAttendees: number | null;
+      priorityOpenAt: Date | null;
+      publicOpenAt: Date | null;
     }>;
   }) {
     const { id, ownerId } = params;
@@ -144,6 +169,18 @@ export default class EventTemplateSvc {
     if (data.isPublic && existing.status !== EventTemplateStatus.published) {
       delete data.isPublic;
     }
+    // The window the package will hold: the request's dates over the stored
+    // ones, so clearing one can't leave an invalid pair (api#675).
+    if ("priorityOpenAt" in data || "publicOpenAt" in data) {
+      assertBookingWindowSavable({
+        priorityOpenAt:
+          "priorityOpenAt" in data
+            ? data.priorityOpenAt
+            : existing.priorityOpenAt,
+        publicOpenAt:
+          "publicOpenAt" in data ? data.publicOpenAt : existing.publicOpenAt,
+      });
+    }
     const template = await EventTemplateRepo.updateTemplate(id, data);
 
     // The package's History: each detail that actually changed, before and
@@ -151,8 +188,8 @@ export default class EventTemplateSvc {
     const changes: Record<string, { from: unknown; to: unknown }> = {};
     for (const field of HISTORY_FIELDS) {
       if (!(field in data)) continue;
-      const from = existing[field] ?? null;
-      const to = data[field] ?? null;
+      const from = historyValue(existing[field]);
+      const to = historyValue(data[field]);
       if (from !== to) changes[field] = { from, to };
     }
     if (data.imgIds) {
