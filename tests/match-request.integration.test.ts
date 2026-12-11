@@ -611,6 +611,14 @@ describe("a match request", () => {
         // The same code after paying: someone who isn't the host can't scan
         // it; the Foxer scans it at the door, through the real endpoint.
         expect((await scan(ids.other)).status).toBe(403);
+        // The door only opens around the event (api#597): move it to now.
+        await prisma.booking.update({
+          where: { id: first.bookingId },
+          data: {
+            startAt: new Date(Date.now() - HOUR),
+            endAt: new Date(Date.now() + HOUR),
+          },
+        });
         const doorScan = await scan(ids.foxer, [RoleType.eventFoxer]);
         expect(doorScan.status).toBe(200);
         expect(doorScan.body.payoutTriggered).toBe(true);

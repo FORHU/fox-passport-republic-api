@@ -115,12 +115,13 @@ const AVAILABILITY_TTL = 300;
 const BOOKING_TTL = 30;
 
 /**
- * When the door may check a booking's guests in: from 12 hours before it
- * starts (early arrivals, and a wide margin for time zones) to 12 hours after
- * it ends (late check-ins at a long night).
+ * When the door may check a booking's people in: from 3 hours before it
+ * starts (early arrivals) to 3 hours after it ends (late check-ins at a long
+ * night). The booking's own code, guest codes and personal QRs all use these
+ * (api#597).
  */
-export const GUEST_DOOR_OPENS_BEFORE_MS = 12 * 3_600_000;
-export const GUEST_DOOR_CLOSES_AFTER_MS = 12 * 3_600_000;
+export const GUEST_DOOR_OPENS_BEFORE_MS = 3 * 3_600_000;
+export const GUEST_DOOR_CLOSES_AFTER_MS = 3 * 3_600_000;
 
 /**
  * A booking is on three screens at once: the guest's, the host's, and the admin
@@ -154,7 +155,7 @@ export class BookingError extends AppError {
 
 /**
  * Whether the door may let someone in on this booking now (api#583): only a
- * paid booking, and only from 12 hours before it starts to 12 hours after it
+ * paid booking, and only from 3 hours before it starts to 3 hours after it
  * ends. A cancelled booking, an unpaid one, or another day is refused.
  */
 export function assertDoorOpen(booking: {
@@ -2772,6 +2773,9 @@ export default class BookingSvc {
         403,
       );
     }
+
+    // Checking in releases the payout, so only around the event (api#597).
+    assertDoorOpen(booking);
 
     const result = await this.checkInAndSettle(booking.id, hostId);
     // The booker is in, so a later scan of their personal QR says so (api#605).
