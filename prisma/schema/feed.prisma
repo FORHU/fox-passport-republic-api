@@ -93,6 +93,11 @@ model Post {
   // deleting the original doesn't take the repost down with it).
   originalPostId String?
 
+  // Picked by the poster for a reel with no linked venue or event (api#646).
+  locationCity     String?
+  locationProvince String?
+  locationCountry  String?
+
   // Relations
   author       User           @relation(fields: [authorId], references: [id], onDelete: Cascade)
   venue        Venue?         @relation(fields: [venueId], references: [id], onDelete: SetNull)
