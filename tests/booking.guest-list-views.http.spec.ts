@@ -120,7 +120,7 @@ describe("guest list views (HTTP)", () => {
           startAt,
           endAt,
           guestCount: 5,
-          totalAmount: 100,
+          totalAmount: 0,
         },
       })
     ).id;
@@ -130,7 +130,7 @@ describe("guest list views (HTTP)", () => {
           eventId,
           userId: owner.id,
           guestCount: 5,
-          totalAmount: 100,
+          totalAmount: 0,
           status: "confirmed",
           startAt,
           endAt,
@@ -143,7 +143,7 @@ describe("guest list views (HTTP)", () => {
         bookingId,
         venueId,
         providerId: mayor.id,
-        agreedPrice: 100,
+        agreedPrice: 0,
         status: "approved",
       },
     });
@@ -173,7 +173,7 @@ describe("guest list views (HTTP)", () => {
         },
       ],
     });
-    await set({ isGuestListLocked: false, status: "confirmed", startAt });
+    await set({ isGuestListLocked: false, status: "pending", startAt });
   });
 
   afterAll(async () => {
@@ -193,7 +193,7 @@ describe("guest list views (HTTP)", () => {
     });
   });
 
-  it("the citizen who booked and an admin see the whole list", async () => {
+  it("the citizen who booked and an admin see the full unpaid list without ticket codes", async () => {
     for (const locked of [false, true]) {
       await set({ isGuestListLocked: locked });
       for (const u of [owner, admin]) {
@@ -201,7 +201,8 @@ describe("guest list views (HTTP)", () => {
         expect(data.attendees).toHaveLength(2);
         expect(data.attendeeCount).toBe(2);
         const text = JSON.stringify(data.attendees);
-        for (const s of secrets) expect(text).toContain(s);
+        for (const s of secrets.slice(0, 2)) expect(text).toContain(s);
+        for (const s of secrets.slice(2)) expect(text).not.toContain(s);
       }
     }
   });
@@ -214,10 +215,10 @@ describe("guest list views (HTTP)", () => {
       expect(data.attendees).toHaveLength(1);
       expect(data.attendees[0]).toMatchObject({
         firstName: "Gael",
-        ticketCode: secrets[3],
+        ticketCode: null,
       });
       const text = JSON.stringify(data);
-      for (const s of secrets.slice(0, 3)) expect(text).not.toContain(s);
+      for (const s of secrets.slice(0, 4)) expect(text).not.toContain(s);
     }
   });
 
@@ -273,7 +274,7 @@ describe("guest list views (HTTP)", () => {
     expect(data.attendees).toHaveLength(3);
     const own = data.attendees.filter((a: any) => a.firstName === "Host");
     expect(own).toHaveLength(1);
-    expect(own[0].ticketCode).toBe(`TKT-H${run}`);
+    expect(own[0].ticketCode).toBeNull();
   });
 
   it("one person's view never becomes another's", async () => {

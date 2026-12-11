@@ -142,7 +142,12 @@ describe("a booking's ticket (HTTP)", () => {
   beforeEach(async () => {
     await prisma.booking.update({
       where: { id: bookingId },
-      data: { status: "confirmed", checkedIn: false },
+      data: {
+        status: "confirmed",
+        checkedIn: false,
+        totalAmount: 100,
+        stripePaymentId: PAYMENT,
+      },
     });
     await prisma.bookingAttendee.updateMany({
       where: { bookingId },
@@ -187,6 +192,45 @@ describe("a booking's ticket (HTTP)", () => {
     }
     const listed = await get(admin, `/bookings?eventId=${eventId}`);
     expect(JSON.stringify(listed.body)).toContain(TICKET);
+  });
+
+  it("does not expose guest ticket codes before payment or after cancellation", async () => {
+    for (const status of ["pending", "cancelled"] as const) {
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { status },
+      });
+      await bookingCache.invalidateAll();
+      for (const u of [owner, admin]) {
+        const detail = await get(u, `/bookings/${bookingId}`);
+        expect(detail.status).toBe(200);
+        expect(detail.body.data.ticketCode).toBeNull();
+        expect(JSON.stringify(detail.body)).not.toContain(GUEST_TICKET);
+        const list = await get(u, `/bookings?eventId=${eventId}`);
+        expect(JSON.stringify(list.body)).not.toContain(GUEST_TICKET);
+      }
+      const persisted = await prisma.bookingAttendee.findFirstOrThrow({
+        where: { bookingId, ticketCode: GUEST_TICKET },
+      });
+      expect(persisted.ticketCode).toBe(GUEST_TICKET);
+    }
+    await prisma.booking.update({
+      where: { id: bookingId },
+      data: { status: "confirmed" },
+    });
+    await bookingCache.invalidateAll();
+  });
+
+  it("activates tickets for a confirmed zero-cost booking without a payment", async () => {
+    await prisma.booking.update({
+      where: { id: bookingId },
+      data: { status: "confirmed", totalAmount: 0, stripePaymentId: null },
+    });
+    await bookingCache.invalidateAll();
+    const res = await get(owner, `/bookings/${bookingId}`);
+    expect(res.status).toBe(200);
+    expect(res.body.data.ticketCode).toBe(TICKET);
+    expect(JSON.stringify(res.body)).toContain(GUEST_TICKET);
   });
 
   it("reaches no one else who can open the booking", async () => {

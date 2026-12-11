@@ -22,18 +22,48 @@ type Ticketed = {
   userId: string;
   ticketCode?: string | null;
   stripePaymentId?: string | null;
+  status?: string;
+  totalAmount?: number | string | { toNumber(): number };
 };
+
+type AttendeeTicket = { ticketCode?: string | null };
+
+function hasActiveTickets(booking: Ticketed): boolean {
+  return (
+    ["confirmed", "active", "completed"].includes(booking.status ?? "") &&
+    (!!booking.stripePaymentId || Number(booking.totalAmount) === 0)
+  );
+}
+
+/** An attendee ticket as exposed within the context of its booking. */
+export function guestTicketForBooking<T extends AttendeeTicket>(
+  booking: Ticketed,
+  attendee: T,
+): T {
+  return hasActiveTickets(booking)
+    ? attendee
+    : { ...attendee, ticketCode: null };
+}
 
 /**
  * A booking as `viewer` may have it (api#552): its ticket and payment id are
  * for the citizen who booked and admins; for anyone else they are null.
  */
-export function bookingForViewer<T extends Ticketed>(
-  booking: T,
-  viewer: Viewer | undefined,
-): T {
-  if (seesWholeBooking(booking, viewer)) return booking;
-  return { ...booking, ticketCode: null, stripePaymentId: null };
+export function bookingForViewer<
+  T extends Ticketed & { attendees?: AttendeeTicket[] },
+>(booking: T, viewer: Viewer | undefined): T {
+  const ticketActive = hasActiveTickets(booking);
+  const activated = ticketActive
+    ? booking
+    : ({
+        ...booking,
+        ticketCode: null,
+        attendees: booking.attendees?.map((attendee) =>
+          guestTicketForBooking(booking, attendee),
+        ) as T["attendees"],
+      } as T);
+  if (seesWholeBooking(booking, viewer)) return activated;
+  return { ...activated, ticketCode: null, stripePaymentId: null };
 }
 
 /** What whoever checks guests in needs of one; never contacts or codes. */
@@ -60,9 +90,10 @@ export function bookingForDoor<
     attendees: Parameters<typeof guestForDoor>[0][];
   },
 >(booking: T, viewer: Viewer | undefined) {
-  if (seesWholeBooking(booking, viewer)) return booking;
+  const visible = bookingForViewer(booking, viewer);
+  if (seesWholeBooking(booking, viewer)) return visible;
   return {
-    ...bookingForViewer(booking, viewer),
+    ...visible,
     attendees: booking.isGuestListLocked
       ? booking.attendees.filter(isOnList).map(guestForDoor)
       : [],
