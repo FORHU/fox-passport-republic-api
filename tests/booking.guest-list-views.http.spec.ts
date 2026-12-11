@@ -384,20 +384,20 @@ describe("guest list views (HTTP)", () => {
     });
 
     it("refuses an old or early code on another day", async () => {
-      await onAt(13 * HOUR);
+      await onAt(4 * HOUR);
       const early = await scan(door);
       expect(early.status).toBe(409);
       expect(early.body.message).toBe(
         "It's too early to check guests in for this event.",
       );
-      // 11 hours before it starts: the door is open.
-      await onAt(11 * HOUR);
+      // 2 hours before it starts: the door is open.
+      await onAt(2 * HOUR);
       expect((await scan(door)).status).toBe(200);
     });
 
     it("refuses a code after the event is over", async () => {
-      // Ended 13 hours ago.
-      await onAt(-19 * HOUR);
+      // Ended 4 hours ago.
+      await onAt(-10 * HOUR);
       const late = await scan(door);
       expect(late.status).toBe(409);
       expect(late.body.message).toBe("This event is over.");
