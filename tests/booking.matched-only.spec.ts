@@ -21,12 +21,14 @@ vi.mock("../src/modules/notifications/user-notification.service", () => ({
   default: { create: notify },
 }));
 
-const repo = vi.hoisted(() => ({ cancel: vi.fn(async () => ({})) }));
+const repo = vi.hoisted(() => ({
+  cancel: vi.fn(async () => ({})),
+  create: vi.fn(async () => ({ id: "b1" })),
+}));
 vi.mock("../src/modules/booking/booking.repository", () => ({ default: repo }));
 
 const eventRepo = vi.hoisted(() => ({
   createFromTemplate: vi.fn(async () => ({ id: "e1" })),
-  deleteUnbooked: vi.fn(async () => ({})),
   createEscrowTransactions: vi.fn(async () => ({})),
 }));
 vi.mock("../src/modules/event/event.repository", () => ({
@@ -82,9 +84,8 @@ vi.mock("../src/infrastructure/socket/invalidate", () => ({
   announceBookingChanged: vi.fn(),
 }));
 vi.mock("../src/modules/payout/payout.service", () => ({ default: class {} }));
-vi.mock("../src/modules/payment/payment.service", () => ({
-  default: class {},
-}));
+const payment = vi.hoisted(() => ({ createPayment: vi.fn(async () => ({})) }));
+vi.mock("../src/modules/payment/payment.service", () => ({ default: payment }));
 
 import BookingSvc from "../src/modules/booking/booking.service";
 
@@ -155,9 +156,7 @@ beforeEach(() => {
     currency: "PHP",
   });
   availability.reserve.mockResolvedValue(undefined);
-  vi.spyOn(BookingSvc, "createBooking").mockResolvedValue({
-    id: "b1",
-  } as never);
+  repo.create.mockResolvedValue({ id: "b1" } as never);
   vi.spyOn(BookingSvc, "invalidateCaches").mockResolvedValue(undefined);
 });
 

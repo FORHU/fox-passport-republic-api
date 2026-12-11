@@ -37,23 +37,20 @@ export default class EventRepo {
     return { events, total };
   }
 
-  /**
-   * The event a template booking creates.
-   *
-   * Unchecked rather than connected, because that is how it was written in
-   * `booking.controller.ts` and the ids are already in hand. Moved verbatim.
-   */
-  static async createFromTemplate(data: Prisma.EventUncheckedCreateInput) {
-    return prisma.event.create({ data });
+  /** Creates an Event as part of the caller's booking transaction when given `tx`. */
+  static async create(
+    data: Prisma.EventUncheckedCreateInput,
+    tx: AppTransactionClient = prisma,
+  ) {
+    return tx.event.create({ data });
   }
 
-  /**
-   * Removes an Event a template booking created and then could not book (its
-   * dates were taken). Nothing refers to it yet: the booking is created only
-   * after the availability check passes.
-   */
-  static async deleteUnbooked(id: string) {
-    return prisma.event.delete({ where: { id } });
+  /** The event a template booking creates. */
+  static async createFromTemplate(
+    data: Prisma.EventUncheckedCreateInput,
+    tx: AppTransactionClient = prisma,
+  ) {
+    return this.create(data, tx);
   }
 
   /**

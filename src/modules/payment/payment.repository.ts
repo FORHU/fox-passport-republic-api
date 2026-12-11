@@ -1,5 +1,5 @@
 import { notFound } from "../../utils/errors";
-import { prisma } from "../../utils/prisma";
+import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { publicPayHours } from "../../utils/public-events";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
@@ -60,8 +60,9 @@ export default class PaymentRepo {
    */
   private static async findInvoiceIdForBooking(
     bookingId: string,
+    tx: AppTransactionClient = prisma,
   ): Promise<string | null> {
-    const item = await prisma.invoiceItem.findFirst({
+    const item = await tx.invoiceItem.findFirst({
       where: { sourceType: InvoiceSourceType.booking, sourceId: bookingId },
       select: { invoiceId: true },
     });
@@ -81,14 +82,15 @@ export default class PaymentRepo {
     bookingId: string,
     amount: number,
     currency: string,
+    tx: AppTransactionClient = prisma,
   ): Promise<string> {
-    const booking = await prisma.booking.findUnique({
+    const booking = await tx.booking.findUnique({
       where: { id: bookingId },
       select: { userId: true },
     });
     if (!booking) throw notFound("Booking");
 
-    const invoice = await prisma.invoice.create({
+    const invoice = await tx.invoice.create({
       data: {
         payerId: booking.userId,
         subtotalAmount: amount,
@@ -117,10 +119,11 @@ export default class PaymentRepo {
     bookingId: string,
     amount: number,
     currency: string,
+    tx: AppTransactionClient = prisma,
   ): Promise<string> {
-    const existing = await this.findInvoiceIdForBooking(bookingId);
+    const existing = await this.findInvoiceIdForBooking(bookingId, tx);
     if (existing) return existing;
-    return this.createInvoiceForBooking(bookingId, amount, currency);
+    return this.createInvoiceForBooking(bookingId, amount, currency, tx);
   }
 
   // READ ALL with filters
@@ -167,42 +170,45 @@ export default class PaymentRepo {
   }
 
   // CREATE
-  static async createPayment(data: {
-    bookingId: string;
-    amount: number;
-    currency: string;
-    method: string;
-    /**
-     * No longer stored — the central `Payment` model has no slot for
-     * deposit/full distinction. Kept in the accepted shape so callers don't
-     * all need editing too; ignored here.
-     */
-    paymentType: "deposit" | "full";
-    paymentStatus: PaymentStatus;
-    transactionId: string;
-    /** No longer stored — see `PENDING_PAYMENT_TTL_MS`. Ignored here. */
-    expiresAt?: Date;
-    paidAt?: Date;
-  }) {
+  static async createPayment(
+    data: {
+      bookingId: string;
+      amount: number;
+      currency: string;
+      method: string;
+      /**
+       * No longer stored — the central `Payment` model has no slot for
+       * deposit/full distinction. Kept in the accepted shape so callers don't
+       * all need editing too; ignored here.
+       */
+      paymentType: "deposit" | "full";
+      paymentStatus: PaymentStatus;
+      transactionId: string;
+      /** No longer stored — see `PENDING_PAYMENT_TTL_MS`. Ignored here. */
+      expiresAt?: Date;
+      paidAt?: Date;
+    },
+    tx?: AppTransactionClient,
+  ) {
     const invoiceId = await this.resolveInvoiceId(
       data.bookingId,
       data.amount,
       data.currency,
+      tx,
     );
 
-    return this.retiring(
-      prisma.payment.create({
-        data: {
-          invoiceId,
-          amount: data.amount,
-          method: data.method,
-          status: data.paymentStatus,
-          providerReference: data.transactionId,
-          paidAt: data.paidAt,
-        },
-        include: bookingInvoiceInclude,
-      }),
-    );
+    const write = (tx ?? prisma).payment.create({
+      data: {
+        invoiceId,
+        amount: data.amount,
+        method: data.method,
+        status: data.paymentStatus,
+        providerReference: data.transactionId,
+        paidAt: data.paidAt,
+      },
+      include: bookingInvoiceInclude,
+    });
+    return tx ? write : this.retiring(write);
   }
 
   // UPDATE
@@ -296,8 +302,11 @@ export default class PaymentRepo {
   }
 
   // Check if a provider reference is already in use
-  static async transactionIdExists(providerReference: string) {
-    const payment = await prisma.payment.findUnique({
+  static async transactionIdExists(
+    providerReference: string,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const payment = await tx.payment.findUnique({
       where: { providerReference },
       select: { id: true },
     });

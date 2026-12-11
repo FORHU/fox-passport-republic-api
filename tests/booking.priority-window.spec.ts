@@ -8,12 +8,14 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
  * nothing, and the window never changes how a booking is paid.
  */
 
-const repo = vi.hoisted(() => ({ cancel: vi.fn(async () => ({})) }));
+const repo = vi.hoisted(() => ({
+  cancel: vi.fn(async () => ({})),
+  create: vi.fn(async () => ({ id: "b1" })),
+}));
 vi.mock("../src/modules/booking/booking.repository", () => ({ default: repo }));
 
 const eventRepo = vi.hoisted(() => ({
   createFromTemplate: vi.fn(async () => ({ id: "e1" })),
-  deleteUnbooked: vi.fn(async () => ({})),
   createEscrowTransactions: vi.fn(async () => ({})),
 }));
 vi.mock("../src/modules/event/event.repository", () => ({
@@ -178,6 +180,7 @@ beforeEach(() => {
     currency: "PHP",
   });
   availability.reserve.mockResolvedValue(undefined);
+  repo.create.mockResolvedValue({ id: "b1" } as never);
   createBooking = vi
     .spyOn(BookingSvc, "createBooking")
     .mockResolvedValue({ id: "b1" } as never);
@@ -192,18 +195,20 @@ const nothingCreated = () => {
   expect(eventRepo.createFromTemplate).not.toHaveBeenCalled();
   expect(availability.reserve).not.toHaveBeenCalled();
   expect(eventRepo.createEscrowTransactions).not.toHaveBeenCalled();
-  expect(createBooking).not.toHaveBeenCalled();
+  expect(repo.create).not.toHaveBeenCalled();
   expect(payment.createPayment).not.toHaveBeenCalled();
 };
 
 describe("bookFromTemplate with booking windows", () => {
   it("lets a verified Citizen book in the priority window, priced and paid as usual", async () => {
-    await expect(book("verified")).resolves.toMatchObject({ booking: { id: "b1" } });
+    await expect(book("verified")).resolves.toMatchObject({
+      booking: { id: "b1" },
+    });
     expect(eventRepo.createFromTemplate).toHaveBeenCalled();
     // Same amount the breakdown gives: priority never changes payment.
-    expect(createBooking).toHaveBeenCalledWith(
+    expect(repo.create).toHaveBeenCalledWith(
       expect.objectContaining({ totalAmount: 1180 }),
-      { venueChecked: true },
+      expect.anything(),
     );
   });
 
@@ -225,15 +230,21 @@ describe("bookFromTemplate with booking windows", () => {
 
   it("lets everyone book from the public date", async () => {
     vi.setSystemTime(AFTER_PUBLIC);
-    await expect(book("unverified")).resolves.toMatchObject({ booking: { id: "b1" } });
-    await expect(book("verified")).resolves.toMatchObject({ booking: { id: "b1" } });
+    await expect(book("unverified")).resolves.toMatchObject({
+      booking: { id: "b1" },
+    });
+    await expect(book("verified")).resolves.toMatchObject({
+      booking: { id: "b1" },
+    });
     // Nothing to decide, so no one's identity is read.
     expect(identityLookups()).toHaveLength(0);
   });
 
   it("books a package with no window as before, without reading the user", async () => {
     withWindow({ priorityOpenAt: null, publicOpenAt: null });
-    await expect(book("unverified")).resolves.toMatchObject({ booking: { id: "b1" } });
+    await expect(book("unverified")).resolves.toMatchObject({
+      booking: { id: "b1" },
+    });
     expect(identityLookups()).toHaveLength(0);
   });
 
@@ -245,21 +256,22 @@ describe("bookFromTemplate with booking windows", () => {
 
   it("still lets only one of two priority bookings take the last slot", async () => {
     availability.reserve
-      .mockResolvedValueOnce(undefined) // first: check
-      .mockResolvedValueOnce(undefined) // first: under the lock
-      .mockResolvedValueOnce(undefined) // second: check
+      .mockResolvedValueOnce(undefined) // first booking reserves the venue
       .mockRejectedValueOnce(
         new AvailabilityConflictError(
           "Venue v1 is not available for the requested date range",
           "venue",
           "v1",
         ),
-      ); // second: loses under the lock
+      ); // second booking loses under the lock
     users.set("verified2", { identityVerifiedAt: new Date("2026-11-01") });
 
-    await expect(book("verified")).resolves.toMatchObject({ booking: { id: "b1" } });
+    await expect(book("verified")).resolves.toMatchObject({
+      booking: { id: "b1" },
+    });
     await expect(book("verified2")).rejects.toMatchObject({ status: 409 });
-    expect(repo.cancel).toHaveBeenCalledTimes(1);
+    expect(repo.create).toHaveBeenCalledTimes(1);
+    expect(payment.createPayment).toHaveBeenCalledTimes(1);
   });
 });
 
