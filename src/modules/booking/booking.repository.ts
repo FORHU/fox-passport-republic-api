@@ -685,6 +685,9 @@ export default class BookingRepo {
     rows: Prisma.BookingAttendeeUncheckedCreateWithoutBookingInput[],
     check: (booking: {
       userId: string;
+      status: BookingStatus;
+      stripePaymentId: string | null;
+      totalAmount: Prisma.Decimal;
       guestCount: number;
       isGuestListLocked: boolean;
       attendees: { email: string | null }[];
@@ -698,6 +701,9 @@ export default class BookingRepo {
           where: { id: bookingId },
           select: {
             userId: true,
+            status: true,
+            stripePaymentId: true,
+            totalAmount: true,
             guestCount: true,
             isGuestListLocked: true,
             attendees: { where: ON_LIST, select: { email: true } },

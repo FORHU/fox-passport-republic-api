@@ -6,6 +6,7 @@ import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
 import {
   bookingForViewer,
+  guestTicketForBooking,
   guestForDoor,
   seesWholeBooking,
 } from "./booking.view";
@@ -1104,9 +1105,13 @@ export default class BookingSvc {
     if (!userId) throw notFound("Booking");
     const attendeeCount = booking.attendees.length;
 
-    if (seesWholeBooking(booking, viewer)) return { ...booking, attendeeCount };
+    if (seesWholeBooking(booking, viewer)) {
+      return { ...bookingForViewer(booking, viewer), attendeeCount };
+    }
 
-    const own = booking.attendees.filter((a) => a.userId === userId);
+    const own = booking.attendees
+      .filter((a) => a.userId === userId)
+      .map((attendee) => guestTicketForBooking(booking, attendee));
     const withGuests = (others: ReturnType<typeof guestForDoor>[]) => ({
       ...bookingForViewer(booking, viewer),
       attendees: [...own, ...others],
@@ -1194,7 +1199,8 @@ export default class BookingSvc {
     attendees: AttendeeInput[],
     inviterId: string,
   ) {
-    return BookingRepo.addAttendees(
+    let ticketActive = false;
+    const added = await BookingRepo.addAttendees(
       bookingId,
       attendees.map((a) => ({
         firstName: a.firstName,
@@ -1207,6 +1213,11 @@ export default class BookingSvc {
         ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
       })),
       (booking) => {
+        ticketActive =
+          (booking.status === BookingStatus.confirmed ||
+            booking.status === BookingStatus.active ||
+            booking.status === BookingStatus.completed) &&
+          (!!booking.stripePaymentId || booking.totalAmount.toNumber() === 0);
         if (booking.userId !== inviterId) {
           throw new AppError("Unauthorized", 403);
         }
@@ -1241,6 +1252,13 @@ export default class BookingSvc {
         }
       },
     );
+    // Guest ticket codes are door credentials. Assignment and invitation
+    // responses are allowed before payment, but those credentials activate
+    // only once the booking reaches a paid lifecycle state.
+    if (!ticketActive) {
+      return added.map((attendee) => ({ ...attendee, ticketCode: null }));
+    }
+    return added;
   }
 
   static async removeAttendee(attendeeId: string, userId: string) {
