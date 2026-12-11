@@ -167,12 +167,21 @@ export default class UsersSvc {
    * it would put a stale row in front of the checks that guard writes, to save
    * an indexed lookup.
    */
-  static async getUserById(id: string) {
+  static async getUserById(id: string, opts: { full?: boolean } = {}) {
     const user = await UsersRepo.findUserById(id);
     if (!user) {
       throw new Error("User not found");
     }
-    return user;
+    if (opts.full) return user;
+    // Someone else's record: no email, system role or verification status
+    // (api#681, audit SEC-05).
+    const {
+      email: _email,
+      systemRole: _systemRole,
+      isEmailVerified: _isEmailVerified,
+      ...publicFields
+    } = user;
+    return publicFields;
   }
 
   // CREATE USER

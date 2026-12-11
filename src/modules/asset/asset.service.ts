@@ -6,6 +6,7 @@ import {
 } from "@prisma/client";
 import AssetRepo from "./asset.repository";
 import { assetCache } from "../../utils/cache-namespaces";
+import { currencyForCountry } from "../../utils/currency";
 import { fingerprint } from "../../utils/cache.util";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -28,6 +29,8 @@ export default class AssetSvc {
     condition?: AssetCondition;
     price?: number;
     currency?: string;
+    /** Where it is; the controller passes it on. Sets the default currency. */
+    country?: string | null;
     billingRate?: BillingRate;
     status?: AssetStatus;
     imgIds?: string[];
@@ -41,7 +44,9 @@ export default class AssetSvc {
       price: data.price ?? 0,
       quantity: data.quantity ?? 1,
       condition: data.condition ?? AssetCondition.good,
-      currency: data.currency ?? "USD",
+      // Charged in the listing country's currency, so that is the default
+      // (api#668, audit INT-04): USD made a web-built listing unpayable.
+      currency: data.currency ?? currencyForCountry(data.country),
       status: data.status ?? AssetStatus.draft,
       billingRate: data.billingRate ?? BillingRate.daily,
     };
@@ -102,11 +107,23 @@ export default class AssetSvc {
     );
   }
 
-  static async getAssetById(id: string) {
+  static async getAssetById(
+    id: string,
+    viewer: { viewerId?: string; canSeeAny?: boolean } = {},
+  ) {
     const asset = await assetCache.cached(`byId:${id}`, ASSET_TTL, () =>
       AssetRepo.findAssetById(id),
     );
     if (!asset) throw new Error("Asset not found");
+    // Deleted or not live (`reserved` is still live): only its owner and
+    // admins see it (api#683).
+    const live =
+      asset.status === AssetStatus.available ||
+      asset.status === AssetStatus.reserved;
+    const hidden = Boolean(asset.deletedAt) || !live;
+    if (hidden && asset.ownerId !== viewer.viewerId && !viewer.canSeeAny) {
+      throw new Error("Asset not found");
+    }
     const { default: PassportSvc } =
       await import("../passport/passport.service");
     const [enriched] = await PassportSvc.enrichWithOwnerBadge(
@@ -134,7 +151,7 @@ export default class AssetSvc {
     }>,
   ) {
     const existing = await AssetRepo.findAssetById(id);
-    if (!existing) {
+    if (!existing || existing.deletedAt) {
       throw new Error("Asset not found");
     }
     if (existing.ownerId !== ownerId) {

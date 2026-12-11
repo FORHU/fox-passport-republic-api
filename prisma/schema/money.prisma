@@ -431,12 +431,15 @@ model Refund {
   // Manual/admin-reviewed itemized refunds only (Phase B marketplace scope).
   // A refund with either of these set is scoped to one line item, not the
   // whole booking; whole-booking refunds via the existing automated path
-  // leave both null. Deliberately plain scalars (no Prisma relation object)
-  // to avoid widening the Asset/Service-transaction models' back-relations
-  // for what is an admin-tooling concern — FK constraints are still enforced
-  // at the database level in the migration.
+  // leave both null. These were plain scalars with the foreign keys added by
+  // hand, so every later `prisma migrate dev` diff dropped them as drift
+  // (the last time in 20260922085243, never restored). Declared as relations
+  // since 20261210150000_refund_itemized_relations so the schema owns them (api#682).
+  assetTransaction     EventAssetTransaction?   @relation(fields: [assetTransactionId], references: [id], onDelete: SetNull)
   assetTransactionId   String?
+  serviceTransaction   EventServiceTransaction? @relation(fields: [serviceTransactionId], references: [id], onDelete: SetNull)
   serviceTransactionId String?
+  initiatedByAdmin     User?                    @relation("RefundInitiatedByAdmin", fields: [initiatedByAdminId], references: [id], onDelete: SetNull)
   initiatedByAdminId   String?
 
   @@map("refunds")

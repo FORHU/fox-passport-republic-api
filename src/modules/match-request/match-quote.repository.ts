@@ -42,7 +42,7 @@ export default class MatchQuoteRepo {
         : [],
       assetIds.length
         ? prisma.asset.findMany({
-            where: { id: { in: assetIds }, ownerId },
+            where: { id: { in: assetIds }, ownerId, deletedAt: null },
             select: {
               id: true,
               status: true,

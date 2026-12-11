@@ -580,7 +580,7 @@ export default class EventTemplateSvc {
     if (!template) throw notFound("Template");
 
     const asset = await prisma.asset.findUnique({ where: { id: assetId } });
-    if (!asset) throw notFound("Asset");
+    if (!asset || asset.deletedAt) throw notFound("Asset");
 
     // Only enforce location mismatch when both sides have explicit state/country data.
     // If either the template or the resource has no location set, allow the attachment.
@@ -1050,7 +1050,7 @@ export default class EventTemplateSvc {
       });
     else if (params.type === "asset")
       provider = await prisma.asset.findUnique({
-        where: { id: params.providerId },
+        where: { id: params.providerId, deletedAt: null },
       });
 
     if (!provider) throw notFound("Provider");

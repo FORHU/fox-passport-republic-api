@@ -4,6 +4,7 @@ import Joi from "joi";
 import { totalPages } from "../../utils/pagination";
 import { searchQuery } from "../../utils/search-terms";
 import AssetSvc from "./asset.service";
+import { can } from "../../types/permissions";
 import {
   AssetCondition,
   AssetStatus,
@@ -175,7 +176,10 @@ export default class AssetCtrl {
         return res.status(400).json({ message: "Invalid asset id" });
       }
 
-      const asset = await AssetSvc.getAssetById(idNum);
+      const asset = await AssetSvc.getAssetById(idNum, {
+        viewerId: req.user?.userId,
+        canSeeAny: req.user ? can(req.user, "queue:read") : false,
+      });
       return res.status(200).json({ asset });
     } catch (e: unknown) {
       const error = e as Error;

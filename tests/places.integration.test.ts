@@ -159,25 +159,226 @@ describe("places", () => {
     expect(bad.status).toBe(400);
   });
 
-  it("archives instead of deleting; an archived Place can't be edited or reused", async () => {
-    const created = (await create({ ...home, name: `Archive ${run}` })).body
-      .data;
-    const path = `/api/v1/places/${created.id}`;
-    expect((await request(app).delete(path).set(as("other"))).status).toBe(404);
-    const archived = await request(app).delete(path).set(as("owner"));
-    expect(archived.status).toBe(200);
-    expect(archived.body.data.archived).toBe(true);
-    expect(
-      await prisma.place.findUnique({ where: { id: created.id } }),
-    ).not.toBeNull();
-    const mine = await request(app).get("/api/v1/places/mine").set(as("owner"));
-    expect(mine.body.data.map((p: { id: string }) => p.id)).not.toContain(
-      created.id,
+  describe("delete (api#641)", () => {
+    const made = {
+      templates: [] as string[],
+      events: [] as string[],
+      requests: [] as string[],
+      stamps: [] as string[],
+      changes: [] as string[],
+      bookings: [] as string[],
+    };
+
+    afterAll(async () => {
+      await prisma.passportStamp.deleteMany({
+        where: { id: { in: made.stamps } },
+      });
+      await prisma.passport.deleteMany({ where: { userId: ids.owner } });
+      await prisma.booking.deleteMany({ where: { id: { in: made.bookings } } });
+      await prisma.eventLocationChange.deleteMany({
+        where: { id: { in: made.changes } },
+      });
+      await prisma.matchRequest.deleteMany({
+        where: { id: { in: made.requests } },
+      });
+      await prisma.event.deleteMany({ where: { id: { in: made.events } } });
+      await prisma.eventTemplate.deleteMany({
+        where: { id: { in: made.templates } },
+      });
+    });
+
+    const newPlace = async (name: string) =>
+      (await create({ ...home, name: `${name} ${run}` })).body.data as {
+        id: string;
+      };
+    const del = (id: string, who: keyof typeof tokens = "owner") =>
+      request(app).delete(`/api/v1/places/${id}`).set(as(who));
+    const newEvent = async (placeId?: string) => {
+      const start = new Date(Date.now() + 30 * 86_400_000);
+      const event = await prisma.event.create({
+        data: {
+          clientId: ids.owner,
+          organizerId: ids.owner,
+          name: `Place delete ${run}`,
+          description: "Place delete test",
+          eventCategory: "social",
+          startAt: start,
+          endAt: new Date(start.getTime() + 3_600_000),
+          guestCount: 5,
+          totalAmount: 0,
+          placeId,
+        },
+      });
+      made.events.push(event.id);
+      return event;
+    };
+
+    it("removes an unused Place: the row, address and coordinates are gone", async () => {
+      const place = await newPlace("Unused");
+      expect((await del(place.id, "other")).status).toBe(404);
+      const res = await del(place.id);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({ id: place.id, removed: true });
+      expect(
+        await prisma.place.findUnique({ where: { id: place.id } }),
+      ).toBeNull();
+      expect((await del(place.id)).status).toBe(404);
+    });
+
+    it("removes an archived Place nothing uses on a second delete", async () => {
+      const place = await newPlace("Archived earlier");
+      await prisma.place.update({
+        where: { id: place.id },
+        data: { archivedAt: new Date() },
+      });
+      const res = await del(place.id);
+      expect(res.body.data).toEqual({ id: place.id, removed: true });
+      expect(
+        await prisma.place.findUnique({ where: { id: place.id } }),
+      ).toBeNull();
+    });
+
+    const links: [string, (placeId: string) => Promise<void>][] = [
+      [
+        "a package",
+        async (placeId) => {
+          const t = await prisma.eventTemplate.create({
+            data: {
+              ownerId: ids.owner,
+              name: `Package ${run}`,
+              description: "Place delete test",
+              category: "social",
+              placeId,
+            },
+          });
+          made.templates.push(t.id);
+        },
+      ],
+      [
+        "an event",
+        async (placeId) => {
+          await newEvent(placeId);
+        },
+      ],
+      [
+        "a match request",
+        async (placeId) => {
+          const start = new Date(Date.now() + 30 * 86_400_000);
+          const r = await prisma.matchRequest.create({
+            data: {
+              clientId: ids.owner,
+              foxerId: ids.other,
+              kind: "package",
+              startAt: start,
+              endAt: new Date(start.getTime() + 3_600_000),
+              guestCount: 5,
+              state: "awaiting_foxer",
+              placeId,
+            },
+          });
+          made.requests.push(r.id);
+        },
+      ],
+      [
+        "a passport stamp",
+        async (placeId) => {
+          const event = await newEvent();
+          const booking = await prisma.booking.create({
+            data: {
+              eventId: event.id,
+              userId: ids.owner,
+              guestCount: 1,
+              totalAmount: 0,
+              startAt: event.startAt,
+              endAt: event.endAt,
+            },
+          });
+          made.bookings.push(booking.id);
+          const passport = await prisma.passport.upsert({
+            where: { userId: ids.owner },
+            create: { userId: ids.owner },
+            update: {},
+          });
+          const stamp = await prisma.passportStamp.create({
+            data: {
+              passportId: passport.id,
+              bookingId: booking.id,
+              eventId: event.id,
+              eventName: event.name,
+              eventDate: event.startAt,
+              locationType: "place",
+              locationName: "Garcia home",
+              locationCity: home.city,
+              xpEarned: 0,
+              placeId,
+            },
+          });
+          made.stamps.push(stamp.id);
+        },
+      ],
+      ...(["from", "to"] as const).map(
+        (side): [string, (placeId: string) => Promise<void>] => [
+          `a location change ${side} it`,
+          async (placeId) => {
+            const event = await newEvent();
+            const elsewhere = await newPlace(`Elsewhere ${side}`);
+            const change = await prisma.eventLocationChange.create({
+              data: {
+                eventId: event.id,
+                fromPlaceId: side === "from" ? placeId : elsewhere.id,
+                toPlaceId: side === "to" ? placeId : elsewhere.id,
+                fromSnapshot: {},
+                toSnapshot: {},
+                reason: "Place delete test",
+                material: false,
+                requestedById: ids.owner,
+              },
+            });
+            made.changes.push(change.id);
+          },
+        ],
+      ),
+    ];
+
+    it.each(links)(
+      "archives a Place used by %s, keeping the row",
+      async (_link, link) => {
+        const place = await newPlace(`Used ${_link}`);
+        await link(place.id);
+        const res = await del(place.id);
+        expect(res.status).toBe(200);
+        expect(res.body.data).toMatchObject({
+          id: place.id,
+          archived: true,
+          removed: false,
+          addressLine: home.addressLine,
+        });
+        const row = await prisma.place.findUnique({ where: { id: place.id } });
+        expect(row?.archivedAt).not.toBeNull();
+        // A second delete still archives, and nothing breaks.
+        expect((await del(place.id)).body.data.removed).toBe(false);
+      },
     );
-    expect(
-      (await request(app).patch(path).set(as("owner")).send({ name: "Back" }))
-        .status,
-    ).toBe(409);
+
+    it("an archived Place leaves the list and can't be edited", async () => {
+      const place = await newPlace("Archived used");
+      await newEvent(place.id);
+      await del(place.id);
+      const mine = await request(app)
+        .get("/api/v1/places/mine")
+        .set(as("owner"));
+      expect(mine.body.data.map((p: { id: string }) => p.id)).not.toContain(
+        place.id,
+      );
+      expect(
+        (
+          await request(app)
+            .patch(`/api/v1/places/${place.id}`)
+            .set(as("owner"))
+            .send({ name: "Back" })
+        ).status,
+      ).toBe(409);
+    });
   });
 
   describe("who sees the street address", () => {

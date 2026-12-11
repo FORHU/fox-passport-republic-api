@@ -167,6 +167,8 @@ model User {
   matchRequestsReceived    MatchRequest[]        @relation("MatchRequestFoxer")
   matchRequestsAsMayor     MatchRequest[]        @relation("MatchRequestMayor")
   matchRequestSteps        MatchRequestHistory[] @relation("MatchRequestHistoryActor")
+  // Itemized refunds an admin started (api#682).
+  refundsInitiated         Refund[]              @relation("RefundInitiatedByAdmin")
 
   @@map("users")
   matchQuotesSent          MatchQuote[]          @relation("MatchQuoteFoxer")

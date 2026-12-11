@@ -746,6 +746,12 @@ export default class BookingSvc {
     if (!data.eventId) throw new AppError("eventId is required", 400);
     const event = await EventRequestRepo.findById(data.eventId);
     if (!event) throw notFound("Event");
+    // Only your own event: booking another person's by its id made you a
+    // guest of it, which reveals a private Place's address (api#672, audit
+    // SEC-01). Every app flow books an event the person just created.
+    if (event.clientId !== userId) {
+      throw new AppError("You can only book your own event.", 403);
+    }
     if (!venueChecked && !(await EventRequestRepo.hasVenue(data.eventId))) {
       throw venueRequired(
         "This event has no venue or place yet, so it can't be booked.",
@@ -779,12 +785,6 @@ export default class BookingSvc {
       );
     }
 
-    // priority_access: auto-confirm booking instead of leaving it pending
-    const hasPriorityAccess = await PassportSvc.hasPerk(
-      userId,
-      "priority_access",
-    );
-
     const attendeesWithTickets = (attendees ?? []).map((a) => ({
       ...a,
       invitedById: userId,
@@ -817,7 +817,9 @@ export default class BookingSvc {
       endAt: event.endAt,
       expiresAt,
       ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
-      ...(hasPriorityAccess ? { status: BookingStatus.confirmed } : {}),
+      // Always `pending`: only its payment confirms a booking. The
+      // `priority_access` perk used to confirm it unpaid, which let a door
+      // check-in pay its Suppliers out of platform funds (api#672, SEC-01).
       event: { connect: { id: data.eventId } },
       user: { connect: { id: userId } },
       attendees: { create: attendeesWithTickets },
@@ -2274,6 +2276,18 @@ export default class BookingSvc {
       return { booking: updated, refunds: [] as Refund[] };
     }
 
+    // The cancellation wins before any money moves, as for gear and services:
+    // a second cancel at the same moment, or a check-in that completed the
+    // booking, loses here and refunds nothing (api#670, audit INT-05).
+    const updated = await BookingRepo.claimPaidCancellation(id);
+    if (!updated) {
+      throw new AppError(
+        "This booking was already cancelled or completed.",
+        409,
+        "CANCEL_LOST",
+      );
+    }
+
     const refunds: Refund[] = [];
     // What already went back (a change's difference) is not refunded twice.
     const alreadyRefunded = await RefundSvc.refundedByPayment(
@@ -2307,10 +2321,15 @@ export default class BookingSvc {
 
       if (payment.providerReference?.startsWith("pi_")) {
         try {
-          const refund = await stripe.refunds.create({
-            payment_intent: payment.providerReference,
-            amount: toStripeCents(estimatedRefund.toNumber()),
-          });
+          // One cancellation refunds a payment once, even if the request
+          // is retried (api#670).
+          const refund = await stripe.refunds.create(
+            {
+              payment_intent: payment.providerReference,
+              amount: toStripeCents(estimatedRefund.toNumber()),
+            },
+            { idempotencyKey: `booking-cancel-${id}-${payment.id}` },
+          );
           stripeRefundId = refund.id;
           refundStatus =
             refund.status === "succeeded"
@@ -2355,8 +2374,8 @@ export default class BookingSvc {
       refunds.push(refund);
     }
 
-    // Its venue, gear and service dates open again (api#545).
-    const updated = await BookingRepo.cancelAndFreeDates(id);
+    // Its venue, gear and service dates opened again with the claim above
+    // (api#545).
     await EventRequestSvc.syncStatusFromBookings(booking.eventId);
     await this.recordForPackage(
       requesterId,

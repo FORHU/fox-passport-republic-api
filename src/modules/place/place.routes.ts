@@ -30,7 +30,8 @@ router.post(
 );
 router.get("/:id", authenticate, PlaceCtrl.get);
 router.patch("/:id", authenticate, PlaceCtrl.update);
-// Archives: a Place is never deleted, so events that used it keep it.
+// Deletes an unused Place; archives one that something uses (api#641).
+// The response says which: `removed: true`, or the archived Place.
 router.delete("/:id", authenticate, PlaceCtrl.archive);
 
 export default router;
