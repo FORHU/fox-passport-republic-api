@@ -82,6 +82,60 @@ export function queuePage(page?: number, limit?: number) {
 }
 
 export default class AdminRepo {
+  /** Current state captured immediately before an admin moderation decision. */
+  static async findModerationStatus(
+    targetType: "venue" | "asset" | "service" | "eventTemplate" | "event",
+    id: string,
+  ): Promise<string | null> {
+    switch (targetType) {
+      case "venue":
+        return (
+          (
+            await prisma.venue.findUnique({
+              where: { id },
+              select: { status: true },
+            })
+          )?.status ?? null
+        );
+      case "asset":
+        return (
+          (
+            await prisma.asset.findUnique({
+              where: { id },
+              select: { status: true },
+            })
+          )?.status ?? null
+        );
+      case "service":
+        return (
+          (
+            await prisma.service.findUnique({
+              where: { id },
+              select: { status: true },
+            })
+          )?.status ?? null
+        );
+      case "eventTemplate":
+        return (
+          (
+            await prisma.eventTemplate.findUnique({
+              where: { id },
+              select: { status: true },
+            })
+          )?.status ?? null
+        );
+      case "event":
+        return (
+          (
+            await prisma.event.findUnique({
+              where: { id },
+              select: { requestStatus: true },
+            })
+          )?.requestStatus ?? null
+        );
+    }
+  }
+
   /** Refunds that failed or are still pending - the disputes queue. */
   static async findDisputedRefunds(skip = 0, take = QUEUE_PAGE_SIZE) {
     const where: Prisma.RefundWhereInput = {

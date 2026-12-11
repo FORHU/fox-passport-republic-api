@@ -457,7 +457,11 @@ export default class AdminCtrl {
 
   static async approveVenue(req: Request, res: Response) {
     try {
-      const venue = await AdminSvc.approveVenue(req.params.id);
+      const venue = await AdminSvc.approveVenue(
+        req.params.id,
+        { userId: req.user!.userId, email: req.user!.email },
+        req.user!.systemRole,
+      );
       return res.status(200).json({ success: true, data: venue });
     } catch (e: unknown) {
       const error = e as Error;
@@ -467,7 +471,12 @@ export default class AdminCtrl {
 
   static async rejectVenue(req: Request, res: Response) {
     try {
-      const venue = await AdminSvc.rejectVenue(req.params.id, req.body?.reason);
+      const venue = await AdminSvc.rejectVenue(
+        req.params.id,
+        req.body?.reason,
+        { userId: req.user!.userId, email: req.user!.email },
+        req.user!.systemRole,
+      );
       return res.status(200).json({ success: true, data: venue });
     } catch (e: unknown) {
       const error = e as Error;
@@ -491,7 +500,11 @@ export default class AdminCtrl {
 
   static async approveAsset(req: Request, res: Response) {
     try {
-      const asset = await AdminSvc.approveAsset(req.params.id);
+      const asset = await AdminSvc.approveAsset(
+        req.params.id,
+        { userId: req.user!.userId, email: req.user!.email },
+        req.user!.systemRole,
+      );
       return res.status(200).json({ success: true, data: asset });
     } catch (e: unknown) {
       const error = e as Error;
@@ -501,7 +514,12 @@ export default class AdminCtrl {
 
   static async rejectAsset(req: Request, res: Response) {
     try {
-      const asset = await AdminSvc.rejectAsset(req.params.id, req.body?.reason);
+      const asset = await AdminSvc.rejectAsset(
+        req.params.id,
+        req.body?.reason,
+        { userId: req.user!.userId, email: req.user!.email },
+        req.user!.systemRole,
+      );
       return res.status(200).json({ success: true, data: asset });
     } catch (e: unknown) {
       const error = e as Error;
@@ -535,7 +553,11 @@ export default class AdminCtrl {
 
   static async approveService(req: Request, res: Response) {
     try {
-      const service = await AdminSvc.approveService(req.params.id);
+      const service = await AdminSvc.approveService(
+        req.params.id,
+        { userId: req.user!.userId, email: req.user!.email },
+        req.user!.systemRole,
+      );
       return res.status(200).json({ success: true, data: service });
     } catch (e: unknown) {
       const error = e as Error;
@@ -548,6 +570,8 @@ export default class AdminCtrl {
       const service = await AdminSvc.rejectService(
         req.params.id,
         req.body?.reason,
+        { userId: req.user!.userId, email: req.user!.email },
+        req.user!.systemRole,
       );
       return res.status(200).json({ success: true, data: service });
     } catch (e: unknown) {
@@ -620,7 +644,11 @@ export default class AdminCtrl {
 
   static async approveEventTemplate(req: Request, res: Response) {
     try {
-      const template = await AdminSvc.approveEventTemplate(req.params.id);
+      const template = await AdminSvc.approveEventTemplate(
+        req.params.id,
+        { userId: req.user!.userId, email: req.user!.email },
+        req.user!.systemRole,
+      );
       return res.status(200).json({ success: true, data: template });
     } catch (e: unknown) {
       const error = e as Error;
@@ -647,6 +675,8 @@ export default class AdminCtrl {
       const template = await AdminSvc.rejectEventTemplate(
         req.params.id,
         reason,
+        { userId: req.user!.userId, email: req.user!.email },
+        req.user!.systemRole,
       );
       return res.status(200).json({ success: true, data: template });
     } catch (e: unknown) {
@@ -733,6 +763,7 @@ export default class AdminCtrl {
         req.params.id,
         req.user!.userId,
         req.user!.systemRole,
+        { userId: req.user!.userId, email: req.user!.email },
       );
       return res.status(200).json({ success: true, data: event });
     } catch (e: unknown) {
@@ -748,6 +779,7 @@ export default class AdminCtrl {
         req.body?.reason,
         req.user!.userId,
         req.user!.systemRole,
+        { userId: req.user!.userId, email: req.user!.email },
       );
       return res.status(200).json({ success: true, data: event });
     } catch (e: unknown) {
