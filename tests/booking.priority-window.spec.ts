@@ -56,6 +56,12 @@ const userLookup = vi.hoisted(() =>
     return u ? { id: where.id, isEmailVerified: true, ...u } : null;
   }),
 );
+/** Reads of a user's identity status; other user reads (the confirmation email's) don't count. */
+const identityLookups = () =>
+  userLookup.mock.calls.filter(
+    ([args]) =>
+      (args as { select?: Record<string, unknown> }).select?.identityVerifiedAt,
+  );
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
     $transaction: (fn: (tx: unknown) => unknown) => fn({}),
@@ -222,13 +228,13 @@ describe("bookFromTemplate with booking windows", () => {
     await expect(book("unverified")).resolves.toMatchObject({ booking: { id: "b1" } });
     await expect(book("verified")).resolves.toMatchObject({ booking: { id: "b1" } });
     // Nothing to decide, so no one's identity is read.
-    expect(userLookup).not.toHaveBeenCalled();
+    expect(identityLookups()).toHaveLength(0);
   });
 
   it("books a package with no window as before, without reading the user", async () => {
     withWindow({ priorityOpenAt: null, publicOpenAt: null });
     await expect(book("unverified")).resolves.toMatchObject({ booking: { id: "b1" } });
-    expect(userLookup).not.toHaveBeenCalled();
+    expect(identityLookups()).toHaveLength(0);
   });
 
   it("refuses a legacy early_bird / priority_access holder without a verified identity", async () => {

@@ -33,6 +33,14 @@ const audit = vi.hoisted(() => ({
   listAuditForTarget: vi.fn(),
 }));
 vi.mock("../src/modules/audit/audit.service", () => audit);
+const templateCache = vi.hoisted(() => ({
+  cached: vi.fn(async (_k: string, _t: number, produce: () => unknown) => produce()),
+  invalidateAll: vi.fn(async () => undefined),
+}));
+vi.mock("../src/utils/cache-namespaces", async (orig) => ({
+  ...(await orig<object>()),
+  eventTemplateCache: templateCache,
+}));
 
 import EventTemplateSvc from "../src/modules/event-template/event-template.service";
 
@@ -133,6 +141,11 @@ describe("updateTemplate booking windows", () => {
       priorityOpenAt: null,
       publicOpenAt: null,
     });
+  });
+
+  it("retires cached packages when a window changes, so booking sees the new dates", async () => {
+    await update({ priorityOpenAt: PRIORITY, publicOpenAt: PUBLIC });
+    expect(templateCache.invalidateAll).toHaveBeenCalledTimes(1);
   });
 
   it("leaves the window alone, unchecked, when an edit doesn't touch it", async () => {

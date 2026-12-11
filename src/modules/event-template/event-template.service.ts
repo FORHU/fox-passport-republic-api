@@ -182,6 +182,11 @@ export default class EventTemplateSvc {
       });
     }
     const template = await EventTemplateRepo.updateTemplate(id, data);
+    // Booking reads the package through the cache (`getPublicTemplateWithItemOwners`):
+    // retire it so a changed window applies now, not after the TTL (api#675).
+    if ("priorityOpenAt" in data || "publicOpenAt" in data) {
+      await eventTemplateCache.invalidateAll();
+    }
 
     // The package's History: each detail that actually changed, before and
     // after. Only the owner can edit, so they are the actor.
