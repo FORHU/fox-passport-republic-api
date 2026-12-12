@@ -362,17 +362,25 @@ export default class AdminCtrl {
     try {
       const schema = Joi.object({
         bookingId: Joi.string().required(),
-        amount: Joi.number().min(0).required(),
-        reason: Joi.string().required(),
+        // Positive and in centavos: a refund is capped at what is left on
+        // the payment (DEC-004), checked in the service under a lock.
+        amount: Joi.number().positive().precision(2).strict().required(),
+        reason: Joi.string().trim().min(1).required(),
+        paymentId: Joi.string().optional(),
       });
       const { error, value } = schema.validate(req.body);
       if (error) return res.status(400).json({ message: error.message });
 
+      // Optional: a client that sends one gets a double-submit recorded once.
+      const idempotencyKey = req.header("Idempotency-Key") || undefined;
       const refund = await AdminSvc.createManualRefund({
         bookingId: value.bookingId,
         amount: value.amount,
         reason: value.reason,
+        paymentId: value.paymentId,
         adminId: req.user!.userId,
+        adminEmail: req.user!.email,
+        idempotencyKey,
       });
       return res.status(201).json({ success: true, data: refund });
     } catch (e: unknown) {
