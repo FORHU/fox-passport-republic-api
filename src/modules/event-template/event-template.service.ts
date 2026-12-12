@@ -273,15 +273,16 @@ export default class EventTemplateSvc {
   }
 
   /**
-   * Sends a package for review, once every required Supplier has accepted
-   * (api#461): the admin's approval then puts it live. Optional lines don't
-   * hold it up.
+   * A package with the required Supplier lines that haven't accepted yet.
+   * Submit and the admin's approval both refuse while any are waiting
+   * (api#461, api#718). Null when the package doesn't exist.
    */
-  static async submitTemplate(id: string, ownerId: string) {
+  static async withSuppliersWaitingOn(id: string) {
     const template = await prisma.eventTemplate.findUnique({
       where: { id },
       select: {
         ownerId: true,
+        status: true,
         place: { select: { archivedAt: true } },
         templateVenues: {
           select: {
@@ -309,26 +310,38 @@ export default class EventTemplateSvc {
         },
       },
     });
+    if (!template) return null;
+    const waitingOn = [
+      // A venue is never optional (api#481).
+      ...template.templateVenues
+        .filter((l) => l.venueId)
+        .map((l) => ({ ...l, isOptional: false, name: l.venue?.name })),
+      ...template.templateAssets
+        .filter((l) => l.assetId)
+        .map((l) => ({ ...l, name: l.asset?.name })),
+      ...template.templateServices
+        .filter((l) => l.serviceId)
+        .map((l) => ({ ...l, name: l.service?.name })),
+    ].filter(
+      (l) => !l.isOptional && !ACCEPTED_MATCH.includes(l.matchRequestStatus),
+    );
+    return { ...template, waitingOn };
+  }
+
+  /**
+   * Sends a package for review, once every required Supplier has accepted
+   * (api#461): the admin's approval then puts it live. Optional lines don't
+   * hold it up.
+   */
+  static async submitTemplate(id: string, ownerId: string) {
+    const template = await this.withSuppliersWaitingOn(id);
     if (template && template.ownerId === ownerId) {
       if (!hasLocation(template.templateVenues, template.place)) {
         throw venueRequired(
           "Add a venue that is taking bookings, or a place, before sending this package for review.",
         );
       }
-      const waitingOn = [
-        // A venue is never optional (api#481).
-        ...template.templateVenues
-          .filter((l) => l.venueId)
-          .map((l) => ({ ...l, isOptional: false, name: l.venue?.name })),
-        ...template.templateAssets
-          .filter((l) => l.assetId)
-          .map((l) => ({ ...l, name: l.asset?.name })),
-        ...template.templateServices
-          .filter((l) => l.serviceId)
-          .map((l) => ({ ...l, name: l.service?.name })),
-      ].filter(
-        (l) => !l.isOptional && !ACCEPTED_MATCH.includes(l.matchRequestStatus),
-      );
+      const { waitingOn } = template;
       if (waitingOn.length > 0) {
         throw conflict(
           `Waiting on ${waitingOn.map((l) => l.name ?? "a Supplier").join(", ")}. Every required Supplier must accept before review.`,

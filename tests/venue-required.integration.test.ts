@@ -183,23 +183,71 @@ describe("a package and an event need a venue", () => {
   });
 
   describe("publishing", () => {
-    it("is refused with no venue", async () => {
+    // Approval needs a package sent for review (api#718).
+    const markSubmitted = () =>
+      prisma.eventTemplate.update({
+        where: { id: template },
+        data: { status: "pending" },
+      });
+
+    it("is refused for a draft that was never sent for review", async () => {
+      await addLine(venue);
       await expect(
         AdminSvc.approveEventTemplate(template),
-      ).rejects.toMatchObject(required);
+      ).rejects.toMatchObject({ status: 409, code: "PACKAGE_NOT_SUBMITTED" });
       expect(await packageNow()).toMatchObject({
         status: "draft",
         isPublic: false,
       });
     });
 
+    it("is refused while a required Supplier hasn't accepted", async () => {
+      const line = await addLine(venue);
+      await prisma.eventTemplateVenue.update({
+        where: { id: line.id },
+        data: { matchRequestStatus: "pending" },
+      });
+      await markSubmitted();
+      await expect(
+        AdminSvc.approveEventTemplate(template),
+      ).rejects.toMatchObject({ status: 409, code: "SUPPLIERS_NOT_READY" });
+      expect(await packageNow()).toMatchObject({
+        status: "pending",
+        isPublic: false,
+      });
+    });
+
+    it("is refused with no venue", async () => {
+      await prisma.eventTemplateVenue.deleteMany({
+        where: { templateId: template },
+      });
+      await markSubmitted();
+      await expect(
+        AdminSvc.approveEventTemplate(template),
+      ).rejects.toMatchObject(required);
+      expect(await packageNow()).toMatchObject({
+        status: "pending",
+        isPublic: false,
+      });
+    });
+
     it("works with one", async () => {
       await addLine(venue);
+      await markSubmitted();
       await AdminSvc.approveEventTemplate(template);
       expect(await packageNow()).toMatchObject({
         status: "published",
         isPublic: true,
       });
+    });
+
+    it("isn't approved twice", async () => {
+      await addLine(venue);
+      await markSubmitted();
+      await AdminSvc.approveEventTemplate(template);
+      await expect(
+        AdminSvc.approveEventTemplate(template),
+      ).rejects.toMatchObject({ status: 409, code: "PACKAGE_NOT_SUBMITTED" });
     });
 
     it("isn't the owner's to do: a draft stays private", async () => {
