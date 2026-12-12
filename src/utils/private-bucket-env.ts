@@ -1,6 +1,12 @@
 export interface PrivateBucketEnvOptions {
   /** Production fails at startup when the dedicated bucket is missing. */
   isDev: boolean;
+  /**
+   * Lets a server in production mode start without the bucket. Set only by
+   * the dev deploy while no private bucket exists (api#737); confidential
+   * operations still fail closed through requirePrivateBucket.
+   */
+  allowMissing?: boolean;
 }
 
 /**
@@ -12,12 +18,12 @@ export interface PrivateBucketEnvOptions {
 export function readPrivateBucketEnv(
   value: string | undefined,
   mediaBucket: string | undefined,
-  { isDev }: PrivateBucketEnvOptions,
+  { isDev, allowMissing = false }: PrivateBucketEnvOptions,
 ): string {
   const privateBucket = value?.trim() ?? "";
   const publicBucket = mediaBucket?.trim() ?? "";
 
-  if (!isDev && !privateBucket) {
+  if (!isDev && !allowMissing && !privateBucket) {
     throw new Error(
       "AWS_S3_PRIVATE_BUCKET is not set. Refusing to start in production.",
     );

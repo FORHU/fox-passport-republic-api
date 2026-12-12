@@ -42,6 +42,27 @@ describe("readPrivateBucketEnv", () => {
     ).toBe("");
   });
 
+  it("starts in production mode without the bucket only when explicitly allowed (api#737)", () => {
+    expect(
+      readPrivateBucketEnv(undefined, "public-media", {
+        isDev: false,
+        allowMissing: true,
+      }),
+    ).toBe("");
+    expect(() =>
+      readPrivateBucketEnv(undefined, "public-media", {
+        isDev: false,
+        allowMissing: false,
+      }),
+    ).toThrow(/Refusing to start/);
+    expect(() =>
+      readPrivateBucketEnv("public-media", "public-media", {
+        isDev: false,
+        allowMissing: true,
+      }),
+    ).toThrow(/must be separate from AWS_S3_BUCKET/);
+  });
+
   it("fails private document operations closed without a dedicated bucket", () => {
     expect(() => requirePrivateBucket(undefined)).toThrow(
       /AWS_S3_PRIVATE_BUCKET is not set.*Refusing to handle confidential documents/,
