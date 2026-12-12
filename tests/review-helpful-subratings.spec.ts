@@ -83,6 +83,9 @@ describe("Review Sub-Ratings, Helpful Votes & Reviewer XP (§9.3)", () => {
       userId: "author-1",
       status: "completed",
       checkedIn: true,
+      // #719: a sent target has to be one the booking bought, so the mock
+      // booking owns the venue the test reviews.
+      venueTransactions: [{ venueId: "venue-1" }],
       event: { venueTransactions: [] },
     });
     mockFindFirstReview.mockResolvedValue(null);

@@ -54,6 +54,26 @@ function validateSubRating(
   return num;
 }
 
+/**
+ * The rating the review is about, checked like the sub-ratings above.
+ *
+ * This used to be whatever the client sent: `rating: 6` was stored as a six,
+ * and the average, the distribution and the five-star reward all read that
+ * column. A review's rating is a 1-5 scale or it is not a rating.
+ */
+function validateRating(val: unknown): number {
+  if (val === undefined || val === null || val === "") {
+    throw new Error(
+      "rating is required and must be an integer between 1 and 5",
+    );
+  }
+  const num = Number(val);
+  if (!Number.isInteger(num) || num < 1 || num > 5) {
+    throw new Error("rating must be an integer between 1 and 5");
+  }
+  return num;
+}
+
 export default class ReviewSvc {
   /**
    * A review requires the booking it is about.
@@ -96,6 +116,8 @@ export default class ReviewSvc {
       );
     }
 
+    const rating = validateRating(data.rating);
+
     const validatedSubRatings: Partial<
       Record<(typeof SUB_RATING_FIELDS)[number], number | null>
     > = {};
@@ -110,6 +132,9 @@ export default class ReviewSvc {
       const booking = await prisma.booking.findUnique({
         where: { id: String(bookingId) },
         include: {
+          venueTransactions: true,
+          assetTransactions: true,
+          serviceTransactions: true,
           event: {
             include: { venueTransactions: { take: 1 } },
           },
@@ -135,7 +160,61 @@ export default class ReviewSvc {
       });
       if (existing) throw new Error("A review for this booking already exists");
 
-      if (!data.entityId) {
+      /**
+       * What this booking entitles the reviewer to rate, and nothing else.
+       *
+       * A sent `targetId`/`targetType` used to be taken as given, so a review of
+       * a finished booking could be planted on any venue, listing or Foxer in
+       * the system and showed up on that page. The booking decides the target:
+       * its venue, the listings and Foxers it bought, its own event and that
+       * event's organizer.
+       */
+      const allowed = new Map<string, Set<string>>();
+      const allowTarget = (type: string, id?: string | null) => {
+        if (!id) return;
+        const set = allowed.get(type) ?? new Set<string>();
+        set.add(String(id));
+        allowed.set(type, set);
+      };
+      for (const tx of (booking.venueTransactions ?? []) as Array<{
+        venueId?: string | null;
+        providerId?: string | null;
+      }>) {
+        allowTarget("venue", tx.venueId);
+        allowTarget("foxer", tx.providerId);
+      }
+      for (const tx of (booking.assetTransactions ?? []) as Array<{
+        assetId?: string | null;
+        providerId?: string | null;
+      }>) {
+        allowTarget("asset", tx.assetId);
+        allowTarget("foxer", tx.providerId);
+      }
+      for (const tx of (booking.serviceTransactions ?? []) as Array<{
+        serviceId?: string | null;
+        providerId?: string | null;
+      }>) {
+        allowTarget("service", tx.serviceId);
+        allowTarget("foxer", tx.providerId);
+      }
+      allowTarget("event", booking.eventId);
+      allowTarget("foxer", booking.event?.organizerId);
+
+      const sentTargetId = data.entityId ? String(data.entityId) : "";
+      const sentTargetType = data.entityType ? String(data.entityType) : "";
+      if (sentTargetId || sentTargetType) {
+        if (
+          !sentTargetId ||
+          !sentTargetType ||
+          !allowed.get(sentTargetType)?.has(sentTargetId)
+        ) {
+          throw new Error(
+            "You can only review the venue, listing or Foxer from this booking",
+          );
+        }
+        data.entityId = sentTargetId;
+        data.entityType = sentTargetType;
+      } else {
         const venueTx = booking.event?.venueTransactions?.[0];
         if (venueTx?.venueId) {
           data.entityId = venueTx.venueId;
@@ -153,6 +232,7 @@ export default class ReviewSvc {
     const review = await ReviewRepo.createReview({
       ...data,
       ...validatedSubRatings,
+      rating,
       bookingId,
     });
     // Before the XP and notification side effects below, which are
