@@ -21,9 +21,14 @@ export default class PassportCtrl {
         return res
           .status(404)
           .json({ success: false, message: "Passport not found" });
-      return res
-        .status(200)
-        .json({ success: true, data: PassportSvc.withoutXp(passport) });
+      const shown = PassportSvc.withoutXp(passport);
+      // A Token balance is private (DEC-002, owner 2026-12-12): anyone may see
+      // a passport's stamps, paths and badges, only its owner its balance.
+      const data =
+        req.user?.userId === passport.userId
+          ? shown
+          : PassportSvc.withoutBalance(shown);
+      return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
     }

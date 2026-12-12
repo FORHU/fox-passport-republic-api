@@ -159,6 +159,21 @@ export default class PassportSvc {
    * no xpEarned. The data stays in
    * the database; it is just never sent.
    */
+  /**
+   * A passport as someone other than its owner sees it: no Token balance,
+   * bought or earned (DEC-002). Everything meant to be shown stays.
+   */
+  static withoutBalance<T extends object>(
+    passport: T,
+  ): Omit<T, "coins" | "purchasedCoins"> {
+    const {
+      coins: _coins,
+      purchasedCoins: _purchased,
+      ...rest
+    } = passport as T & { coins?: unknown; purchasedCoins?: unknown };
+    return rest;
+  }
+
   static withoutXp<T extends { paths: object[]; stamps?: object[] }>(
     passport: T,
   ) {
