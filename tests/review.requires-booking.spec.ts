@@ -25,7 +25,12 @@ const db = vi.hoisted(() => ({
       id: "b1",
       userId: "u1",
       status: "confirmed",
-      event: { venueTransactions: [] },
+      event: {
+        organizerId: "host1",
+        venueTransactions: [{ venueId: "v1", providerId: "mayor1" }],
+        assetTransactions: [],
+        serviceTransactions: [],
+      },
     })),
   },
   review: {
@@ -71,7 +76,12 @@ beforeEach(() => {
     id: "b1",
     userId: "u1",
     status: "completed",
-    event: { venueTransactions: [] },
+    event: {
+      organizerId: "host1",
+      venueTransactions: [{ venueId: "v1", providerId: "mayor1" }],
+      assetTransactions: [],
+      serviceTransactions: [],
+    },
   });
   db.review.findFirst.mockResolvedValue(null);
 });
@@ -121,7 +131,12 @@ describe("the checks that were already there still hold", () => {
       id: "b1",
       userId: "someone-else",
       status: "confirmed",
-      event: { venueTransactions: [] },
+      event: {
+        organizerId: "host1",
+        venueTransactions: [{ venueId: "v1", providerId: "mayor1" }],
+        assetTransactions: [],
+        serviceTransactions: [],
+      },
     });
 
     await expect(ReviewSvc.createReview(VALID)).rejects.toThrow(
@@ -134,7 +149,12 @@ describe("the checks that were already there still hold", () => {
       id: "b1",
       userId: "u1",
       status: "pending",
-      event: { venueTransactions: [] },
+      event: {
+        organizerId: "host1",
+        venueTransactions: [{ venueId: "v1", providerId: "mayor1" }],
+        assetTransactions: [],
+        serviceTransactions: [],
+      },
     });
 
     await expect(ReviewSvc.createReview(VALID)).rejects.toThrow(
@@ -149,7 +169,12 @@ describe("the checks that were already there still hold", () => {
       status: "confirmed",
       checkedIn: false,
       endAt: new Date(Date.now() + 86400000), // future date
-      event: { venueTransactions: [] },
+      event: {
+        organizerId: "host1",
+        venueTransactions: [{ venueId: "v1", providerId: "mayor1" }],
+        assetTransactions: [],
+        serviceTransactions: [],
+      },
     });
 
     await expect(ReviewSvc.createReview(VALID)).rejects.toThrow(
@@ -171,5 +196,54 @@ describe("the checks that were already there still hold", () => {
     await expect(ReviewSvc.createReview(VALID)).rejects.toThrow(
       /Booking not found/i,
     );
+  });
+});
+
+describe("api#719: a review is about this booking, with a valid rating", () => {
+  beforeEach(() => {
+    db.booking.findUnique.mockResolvedValue({
+      id: "b1",
+      userId: "u1",
+      eventId: "e1",
+      status: "completed",
+      event: {
+        organizerId: "host1",
+        venueTransactions: [{ venueId: "v1", providerId: "mayor1" }],
+        assetTransactions: [{ assetId: "a1", providerId: "gear1" }],
+        serviceTransactions: [{ serviceId: "s1", providerId: "svc1" }],
+      },
+    } as never);
+  });
+
+  it.each([
+    ["venue", "v-other"],
+    ["foxer", "stranger"],
+    ["asset", "a-other"],
+    ["event", "e-other"],
+    ["nonsense", "v1"],
+  ])("refuses a %s target %s the booking wasn't for", async (type, id) => {
+    await expect(
+      ReviewSvc.createReview({ ...VALID, entityType: type, entityId: id }),
+    ).rejects.toThrow(/only review/);
+    expect(repo.createReview).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["venue", "v1"],
+    ["event", "e1"],
+    ["asset", "a1"],
+    ["service", "s1"],
+    ["foxer", "host1"],
+    ["foxer", "svc1"],
+  ])("accepts the booking's own %s %s", async (type, id) => {
+    await ReviewSvc.createReview({ ...VALID, entityType: type, entityId: id });
+    expect(repo.createReview).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([0, 6, 4.5, Number.NaN])("refuses rating %s", async (rating) => {
+    await expect(ReviewSvc.createReview({ ...VALID, rating })).rejects.toThrow(
+      /rating must be a whole number from 1 to 5/,
+    );
+    expect(repo.createReview).not.toHaveBeenCalled();
   });
 });
