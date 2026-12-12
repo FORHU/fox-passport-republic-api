@@ -1,6 +1,7 @@
 import { sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import PassportSvc from "./passport.service";
+import { can } from "../../types/permissions";
 
 export default class PassportCtrl {
   static async getMyPassport(req: Request, res: Response) {
@@ -21,9 +22,21 @@ export default class PassportCtrl {
         return res
           .status(404)
           .json({ success: false, message: "Passport not found" });
-      return res
-        .status(200)
-        .json({ success: true, data: PassportSvc.withoutXp(passport) });
+      const data = PassportSvc.withoutXp(passport);
+      const canViewBalances =
+        req.user?.userId === passport.userId ||
+        (req.user !== undefined && can(req.user, "users:read"));
+
+      if (!canViewBalances) {
+        // Public passport details can include paths, stamps and badges, but a
+        // citizen's earned and purchased Token balances are private.
+        const publicData = { ...data } as Partial<typeof data>;
+        delete publicData.coins;
+        delete publicData.purchasedCoins;
+        return res.status(200).json({ success: true, data: publicData });
+      }
+
+      return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
     }

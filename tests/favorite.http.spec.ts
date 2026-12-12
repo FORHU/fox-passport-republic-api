@@ -18,6 +18,7 @@ const svc = vi.hoisted(() => ({
   removeFavoriteByListing: vi.fn(async () => ({ count: 1 })),
 }));
 vi.mock("../src/modules/favorite/favorite.service", () => ({ default: svc }));
+vi.mock("../src/setup", () => ({ default: vi.fn() }));
 
 const { default: app } = await import("../src/app");
 
@@ -30,6 +31,26 @@ const bearer = `Bearer ${signTestSession({
 })}`;
 
 beforeEach(() => vi.clearAllMocks());
+
+describe("GET /api/v1/favorites/user/:userId", () => {
+  it("returns only the signed-in user's list, ignoring a different path userId", async () => {
+    const res = await request(app)
+      .get("/api/v1/favorites/user/another-citizen")
+      .set("Authorization", bearer);
+
+    expect(res.status).toBe(200);
+    expect(svc.getUserFavorites).toHaveBeenCalledWith(USER);
+  });
+
+  it("answers 401 without a session", async () => {
+    const res = await request(app).get(
+      "/api/v1/favorites/user/another-citizen",
+    );
+
+    expect(res.status).toBe(401);
+    expect(svc.getUserFavorites).not.toHaveBeenCalled();
+  });
+});
 
 describe("POST /api/v1/favorites/add", () => {
   it.each(["venue", "event", "foxer"])("adds a %s", async (type) => {
