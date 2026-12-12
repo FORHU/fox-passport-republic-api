@@ -3,12 +3,20 @@ import multer from "multer";
 import { VOICE_MAX_BYTES } from "../../utils/voice";
 import ConversationController from "./conversation.controller";
 import { authenticate } from "../../middleware/auth.middleware";
+import {
+  MULTER_FIELD_ARRAY_INDEX_LIMIT,
+  safeMulter,
+} from "../../middleware/safeMulter";
 
 const router = Router();
 
-const recording = multer({
+const recording = safeMulter({
   storage: multer.memoryStorage(),
-  limits: { fileSize: VOICE_MAX_BYTES, files: 1 },
+  limits: {
+    fileSize: VOICE_MAX_BYTES,
+    files: 1,
+    fieldArrayIndexLimit: MULTER_FIELD_ARRAY_INDEX_LIMIT,
+  },
 }).single("file");
 
 /** Over the size limit answers 400 here, rather than as a server error. */
