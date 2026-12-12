@@ -23,19 +23,19 @@ model RewardRule {
 }
 
 model RewardEvent {
-  id             String            @id @default(uuid())
+  id             String   @id @default(uuid())
   userId         String
   path           UserPath
   action         String
   refType        String
   refId          String
-  xp             Int               @default(0)
-  coins          Int               @default(0)
-  idempotencyKey String            @unique
-  createdAt      DateTime          @default(now())
+  xp             Int      @default(0)
+  coins          Int      @default(0)
+  idempotencyKey String   @unique
+  createdAt      DateTime @default(now())
 
-  user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  lifecycles     RewardLifecycle[]
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lifecycles RewardLifecycle[]
 
   @@index([userId, createdAt])
   @@index([refType, refId])
@@ -54,8 +54,8 @@ model RewardLifecycle {
   reason       String?
   createdAt    DateTime            @default(now())
 
-  grantEvent   RewardEvent         @relation(fields: [grantEventId], references: [id], onDelete: Cascade)
-  user         User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  grantEvent RewardEvent @relation(fields: [grantEventId], references: [id], onDelete: Cascade)
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([grantEventId])
   @@index([userId, type])
@@ -69,7 +69,7 @@ model UserOnboarding {
   step        String
   completedAt DateTime @default(now())
 
-  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, step])
   @@map("user_onboardings")
@@ -81,7 +81,7 @@ model CoinReward {
   description        String?
   targetAudience     String           @default("citizen") // "citizen", "foxer", "all"
   coinCost           Int
-  rewardType         String           // "booking_voucher", "fee_discount", "listing_boost"
+  rewardType         String // "booking_voucher", "fee_discount", "listing_boost"
   discountPhp        Decimal?         @db.Decimal(12, 2)
   discountPercentage Decimal?         @db.Decimal(5, 2)
   minLevel           Int              @default(1)
@@ -95,23 +95,22 @@ model CoinReward {
 }
 
 model CoinRedemption {
-  id         String     @id @default(uuid())
+  id         String    @id @default(uuid())
   userId     String
   rewardId   String
   coinsSpent Int
-  voucherId  String?    @unique
-  status     String     @default("completed") // "completed", "cancelled", "returned" (expired unused, Tokens returned)
+  voucherId  String?   @unique
+  status     String    @default("completed") // "completed", "cancelled", "returned" (expired unused, Tokens returned)
   expiresAt  DateTime?
-  createdAt  DateTime   @default(now())
+  createdAt  DateTime  @default(now())
 
-  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  reward     CoinReward @relation(fields: [rewardId], references: [id], onDelete: Cascade)
-  voucher    Voucher?   @relation(fields: [voucherId], references: [id], onDelete: SetNull)
+  user    User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  reward  CoinReward @relation(fields: [rewardId], references: [id], onDelete: Cascade)
+  voucher Voucher?   @relation(fields: [voucherId], references: [id], onDelete: SetNull)
 
   @@index([userId, createdAt])
   @@map("coin_redemptions")
 }
-
 
 // Where a referral stands. Only `pending` exists until the payout is built:
 // a code attached at sign-up pays nothing by itself.
@@ -136,8 +135,8 @@ model Referral {
   createdAt  DateTime       @default(now())
   updatedAt  DateTime       @updatedAt
 
-  referrer   User           @relation("ReferralReferrer", fields: [referrerId], references: [id], onDelete: Cascade)
-  referred   User           @relation("ReferralReferred", fields: [referredId], references: [id], onDelete: Cascade)
+  referrer User @relation("ReferralReferrer", fields: [referrerId], references: [id], onDelete: Cascade)
+  referred User @relation("ReferralReferred", fields: [referredId], references: [id], onDelete: Cascade)
 
   @@index([referrerId, status])
   @@map("referrals")
@@ -179,22 +178,22 @@ model Milestone {
   createdAt   DateTime           @default(now())
   updatedAt   DateTime           @updatedAt
 
-  tiers       MilestoneTier[]
+  tiers MilestoneTier[]
 
   @@map("milestones")
 }
 
 model MilestoneTier {
-  id          String    @id @default(uuid())
+  id          String   @id @default(uuid())
   milestoneId String
   tier        Int
   target      Int // a count, or whole pesos for the spend counter
-  tokens      Int       @default(0)
+  tokens      Int      @default(0)
   badgeName   String?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
-  milestone   Milestone @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
+  milestone Milestone @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
 
   @@unique([milestoneId, tier])
   @@map("milestone_tiers")

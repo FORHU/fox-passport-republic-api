@@ -41,204 +41,204 @@ model EventTemplate {
   /// Held at a Place instead of a Venue (epic #517, api#520): a package has
   /// a venue line or a Place, never both and never neither.
   placeId              String?
-  place                Place?               @relation(fields: [placeId], references: [id], onDelete: Restrict)
+  place                Place?                 @relation(fields: [placeId], references: [id], onDelete: Restrict)
   applications         PackageApplication[]
   waitlist             Waitlist[]
   // Seeded demo/test package (api#524), set by the seeders.
-  isSeed               Boolean              @default(false)
-  matchRequests MatchRequest[]
+  isSeed               Boolean                @default(false)
+  matchRequests        MatchRequest[]
 
   @@index([placeId])
   @@map("event_templates")
 }
 
 model EventTemplateAsset {
-  id                 String             @id @default(uuid())
+  id                 String              @id @default(uuid())
   templateId         String
   assetId            String?
   description        String?
-  quantity           Int                @default(1)
-  currency           String             @default("PHP")
-  agreedPrice        Decimal            @default(0) @db.Decimal(12, 2)
-  isOptional         Boolean            @default(false)
+  quantity           Int                 @default(1)
+  currency           String              @default("PHP")
+  agreedPrice        Decimal             @default(0) @db.Decimal(12, 2)
+  isOptional         Boolean             @default(false)
   date               DateTime?
-  createdAt          DateTime           @default(now())
-  updatedAt          DateTime           @updatedAt
-  matched            Boolean            @default(false)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  matched            Boolean             @default(false)
   matchedAt          DateTime?
-  matchConstraint    MatchConstraint    @default(NONE)
-  matchRequestStatus MatchRequestStatus @default(pending)
+  matchConstraint    MatchConstraint     @default(NONE)
+  matchRequestStatus MatchRequestStatus  @default(pending)
   // Why the Provider declined the invite (api#447); null until declined.
   declineReason      MatchDeclineReason?
   declineNote        String?
   respondedAt        DateTime?
   // When the Supplier was last asked, and reminded (api#462): a request
   // not answered in 3 days expires.
-  requestedAt        DateTime           @default(now())
+  requestedAt        DateTime            @default(now())
   remindedAt         DateTime?
-  asset              Asset?             @relation(fields: [assetId], references: [id])
-  template           EventTemplate      @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  asset              Asset?              @relation(fields: [assetId], references: [id])
+  template           EventTemplate       @relation(fields: [templateId], references: [id], onDelete: Cascade)
   eventAssetBids     EventAssetBid[]
 
   @@map("event_template_assets")
 }
 
 model EventTemplateService {
-  id                 String             @id @default(uuid())
+  id                 String              @id @default(uuid())
   templateId         String
   serviceId          String?
   description        String?
-  currency           String             @default("PHP")
-  agreedPrice        Decimal            @default(0) @db.Decimal(12, 2)
-  isOptional         Boolean            @default(false)
+  currency           String              @default("PHP")
+  agreedPrice        Decimal             @default(0) @db.Decimal(12, 2)
+  isOptional         Boolean             @default(false)
   date               DateTime?
-  createdAt          DateTime           @default(now())
-  updatedAt          DateTime           @updatedAt
-  matched            Boolean            @default(false)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  matched            Boolean             @default(false)
   matchedAt          DateTime?
-  matchConstraint    MatchConstraint    @default(NONE)
-  matchRequestStatus MatchRequestStatus @default(pending)
+  matchConstraint    MatchConstraint     @default(NONE)
+  matchRequestStatus MatchRequestStatus  @default(pending)
   // Why the Provider declined the invite (api#447); null until declined.
   declineReason      MatchDeclineReason?
   declineNote        String?
   respondedAt        DateTime?
   // When the Supplier was last asked, and reminded (api#462): a request
   // not answered in 3 days expires.
-  requestedAt        DateTime           @default(now())
+  requestedAt        DateTime            @default(now())
   remindedAt         DateTime?
-  service            Service?           @relation(fields: [serviceId], references: [id])
-  template           EventTemplate      @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  service            Service?            @relation(fields: [serviceId], references: [id])
+  template           EventTemplate       @relation(fields: [templateId], references: [id], onDelete: Cascade)
   eventServiceBids   EventServiceBid[]
 
   @@map("event_template_services")
 }
 
 model EventTemplateVenue {
-  id                 String             @id @default(uuid())
+  id                 String              @id @default(uuid())
   templateId         String
   venueId            String?
   description        String?
-  currency           String             @default("PHP")
-  agreedPrice        Decimal            @default(0) @db.Decimal(12, 2)
-  isOptional         Boolean            @default(false)
+  currency           String              @default("PHP")
+  agreedPrice        Decimal             @default(0) @db.Decimal(12, 2)
+  isOptional         Boolean             @default(false)
   date               DateTime?
-  createdAt          DateTime           @default(now())
-  updatedAt          DateTime           @updatedAt
-  matched            Boolean            @default(false)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  matched            Boolean             @default(false)
   matchedAt          DateTime?
-  matchConstraint    MatchConstraint    @default(NONE)
-  matchRequestStatus MatchRequestStatus @default(pending)
+  matchConstraint    MatchConstraint     @default(NONE)
+  matchRequestStatus MatchRequestStatus  @default(pending)
   // Why the Provider declined the invite (api#447); null until declined.
   declineReason      MatchDeclineReason?
   declineNote        String?
   respondedAt        DateTime?
   // When the Supplier was last asked, and reminded (api#462): a request
   // not answered in 3 days expires.
-  requestedAt        DateTime           @default(now())
+  requestedAt        DateTime            @default(now())
   remindedAt         DateTime?
-  template           EventTemplate      @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  template           EventTemplate       @relation(fields: [templateId], references: [id], onDelete: Cascade)
   // Null only on a match request line not filled yet. A venue in a package
   // can't be deleted from under it (api#482).
-  venue              Venue?             @relation(fields: [venueId], references: [id], onDelete: Restrict)
+  venue              Venue?              @relation(fields: [venueId], references: [id], onDelete: Restrict)
 
   @@map("event_template_venues")
 }
 
 model Event {
-  id                   String                     @id @default(uuid())
-  clientId             String
-  organizerId          String
-  templateId           String?
-  name                 String
-  description          String
-  eventCategory        EventCategory
-  startAt              DateTime
-  endAt                DateTime
-  guestCount           Int
-  totalAmount          Decimal                    @db.Decimal(12, 2)
-  itemsTotal           Decimal                    @default(0) @db.Decimal(12, 2)
-  hostMarkupAmount     Decimal                    @default(0) @db.Decimal(12, 2)
-  platformFeeAmount    Decimal                    @default(0) @db.Decimal(12, 2)
+  id                       String                    @id @default(uuid())
+  clientId                 String
+  organizerId              String
+  templateId               String?
+  name                     String
+  description              String
+  eventCategory            EventCategory
+  startAt                  DateTime
+  endAt                    DateTime
+  guestCount               Int
+  totalAmount              Decimal                   @db.Decimal(12, 2)
+  itemsTotal               Decimal                   @default(0) @db.Decimal(12, 2)
+  hostMarkupAmount         Decimal                   @default(0) @db.Decimal(12, 2)
+  platformFeeAmount        Decimal                   @default(0) @db.Decimal(12, 2)
   // Sum of the lines' 3% processing fee, which pays Stripe.
-  processingFeeAmount  Decimal                    @default(0) @db.Decimal(12, 2)
+  processingFeeAmount      Decimal                   @default(0) @db.Decimal(12, 2)
   // The EventFoxer's commission rate (percent) as it was at this Event's first
   // booking; every later booking on the Event uses it. Null until then, and
   // for Events priced before per-EventFoxer commission existed.
-  commissionPct        Decimal?                   @db.Decimal(5, 2)
+  commissionPct            Decimal?                  @db.Decimal(5, 2)
   // Only ever set by the direct-venue-booking path (BookingSvc.createBooking's
   // `venueId && !eventId` branch). A template-based Event's discount lives
   // per line item instead — InvoiceItem.discountAmount, via
   // PricingSvc.resolveEventLineItemDiscounts — plus optionally one blanket
   // platform-wide discount at the aggregate Invoice level; neither is
   // mirrored onto this field.
-  discountAmount       Decimal                    @default(0) @db.Decimal(12, 2)
-  voucherId            String?
-  voucherRedemption    VoucherRedemption?
-  eventStatus          EventStatus                @default(pending)
-  requestStatus        RequestStatus              @default(pending)
-  rejectionReason      String?
-  targetCity           String?
-  targetState          String?
-  targetCountry        String?                    @default("Philippines")
-  createdAt            DateTime                   @default(now())
-  updatedAt            DateTime                   @updatedAt
-  bookings             Booking[]
-  stamps               PassportStamp[]
-  editProposals        EventEditProposal[]
-  assetTransactions    EventAssetTransaction[]
-  client               User                       @relation("EventClient", fields: [clientId], references: [id])
-  host                 User                       @relation("EventOrganizer", fields: [organizerId], references: [id])
-  template             EventTemplate?             @relation(fields: [templateId], references: [id])
-  serviceTransactions  EventServiceTransaction[]
-  venueTransactions    EventVenueTransaction[]
+  discountAmount           Decimal                   @default(0) @db.Decimal(12, 2)
+  voucherId                String?
+  voucherRedemption        VoucherRedemption?
+  eventStatus              EventStatus               @default(pending)
+  requestStatus            RequestStatus             @default(pending)
+  rejectionReason          String?
+  targetCity               String?
+  targetState              String?
+  targetCountry            String?                   @default("Philippines")
+  createdAt                DateTime                  @default(now())
+  updatedAt                DateTime                  @updatedAt
+  bookings                 Booking[]
+  stamps                   PassportStamp[]
+  editProposals            EventEditProposal[]
+  assetTransactions        EventAssetTransaction[]
+  client                   User                      @relation("EventClient", fields: [clientId], references: [id])
+  host                     User                      @relation("EventOrganizer", fields: [organizerId], references: [id])
+  template                 EventTemplate?            @relation(fields: [templateId], references: [id])
+  serviceTransactions      EventServiceTransaction[]
+  venueTransactions        EventVenueTransaction[]
   /// Held at a Place instead of a Venue (epic #517, api#520): exactly one of
   /// a venue line or a Place. Public responses carry only its name and city.
-  placeId              String?
-  place                Place?                     @relation(fields: [placeId], references: [id], onDelete: Restrict)
-  locationChanges      EventLocationChange[]
-  posts                Post[]
-  partnerInvestments   PartnerInvestment[]
-  partnershipProposals PartnershipProposal[]
-  fundingRequests      FundingRequest[]
-  appointments         Appointment[]
+  placeId                  String?
+  place                    Place?                    @relation(fields: [placeId], references: [id], onDelete: Restrict)
+  locationChanges          EventLocationChange[]
+  posts                    Post[]
+  partnerInvestments       PartnerInvestment[]
+  partnershipProposals     PartnershipProposal[]
+  fundingRequests          FundingRequest[]
+  appointments             Appointment[]
   // Whether approved Organizers may ask to join this Event's team. Off until
   // the Event Owner turns it on.
-  acceptsOrganizerRequests Boolean @default(false)
+  acceptsOrganizerRequests Boolean                   @default(false)
   // When the daily sweep flagged this Event for review: it ended with bookings
   // and nobody checked in (EventRequestSvc.flagUnattendedPast). The flag never
   // changes its status; a person settles it. Null = never flagged.
-  reviewFlaggedAt      DateTime?
-  organizerXp          OrganizerEventXp[]
-  inboxConversations   Conversation[]
-  eventServiceBids     EventServiceBid[]
-  eventAssetBids       EventAssetBid[]
+  reviewFlaggedAt          DateTime?
+  organizerXp              OrganizerEventXp[]
+  inboxConversations       Conversation[]
+  eventServiceBids         EventServiceBid[]
+  eventAssetBids           EventAssetBid[]
   // Seeded demo/test event (api#524), set by the seeders.
-  isSeed               Boolean              @default(false)
-  matchRequest MatchRequest?
+  isSeed                   Boolean                   @default(false)
+  matchRequest             MatchRequest?
 
   @@index([placeId])
   @@map("events")
 }
 
 model EventAssetTransaction {
-  id                   String            @id @default(uuid())
+  id                   String                 @id @default(uuid())
   eventId              String
   bookingId            String?
   assetId              String
   providerId           String
-  quantity             Int               @default(1)
-  status               TransactionStatus @default(pending)
-  agreedPrice          Decimal           @db.Decimal(12, 2)
+  quantity             Int                    @default(1)
+  status               TransactionStatus      @default(pending)
+  agreedPrice          Decimal                @db.Decimal(12, 2)
   // How this line was priced when it was booked (see EventVenueTransaction).
   category             String?
-  commissionPct        Decimal?          @db.Decimal(5, 2)
-  commissionAmount     Decimal?          @db.Decimal(12, 2)
-  platformFeePct       Decimal?          @db.Decimal(5, 2)
-  platformFeeAmount    Decimal?          @db.Decimal(12, 2)
-  processingFeeAmount  Decimal?          @db.Decimal(12, 2)
-  included             Boolean           @default(true)
-  currency             String            @default("PHP")
-  stripeTransferId     String?           @unique
+  commissionPct        Decimal?               @db.Decimal(5, 2)
+  commissionAmount     Decimal?               @db.Decimal(12, 2)
+  platformFeePct       Decimal?               @db.Decimal(5, 2)
+  platformFeeAmount    Decimal?               @db.Decimal(12, 2)
+  processingFeeAmount  Decimal?               @db.Decimal(12, 2)
+  included             Boolean                @default(true)
+  currency             String                 @default("PHP")
+  stripeTransferId     String?                @unique
   disputeReason        String?
   disputeAt            DateTime?
   lockedAt             DateTime?
@@ -253,36 +253,36 @@ model EventAssetTransaction {
   /// Why the Supplier turned this down or left it (api#476); null when not given.
   declineReason        SupplierDeclineReason?
   /// The Supplier's own words, shown to the Event Foxer (api#476).
-  declineNote          String?           @db.VarChar(300)
-  createdAt            DateTime          @default(now())
-  updatedAt            DateTime          @updatedAt
-  asset                Asset             @relation(fields: [assetId], references: [id])
-  event                Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  booking              Booking?          @relation(fields: [bookingId], references: [id])
-  provider             User              @relation("AssetProvider", fields: [providerId], references: [id])
+  declineNote          String?                @db.VarChar(300)
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
+  asset                Asset                  @relation(fields: [assetId], references: [id])
+  event                Event                  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  booking              Booking?               @relation(fields: [bookingId], references: [id])
+  provider             User                   @relation("AssetProvider", fields: [providerId], references: [id])
   refunds              Refund[]
 
   @@map("event_asset_transactions")
 }
 
 model EventServiceTransaction {
-  id                   String            @id @default(uuid())
+  id                   String                 @id @default(uuid())
   eventId              String
   bookingId            String?
   serviceId            String
   providerId           String
-  status               TransactionStatus @default(pending)
-  agreedPrice          Decimal           @db.Decimal(12, 2)
+  status               TransactionStatus      @default(pending)
+  agreedPrice          Decimal                @db.Decimal(12, 2)
   // How this line was priced when it was booked (see EventVenueTransaction).
   category             String?
-  commissionPct        Decimal?          @db.Decimal(5, 2)
-  commissionAmount     Decimal?          @db.Decimal(12, 2)
-  platformFeePct       Decimal?          @db.Decimal(5, 2)
-  platformFeeAmount    Decimal?          @db.Decimal(12, 2)
-  processingFeeAmount  Decimal?          @db.Decimal(12, 2)
-  included             Boolean           @default(true)
-  currency             String            @default("PHP")
-  stripeTransferId     String?           @unique
+  commissionPct        Decimal?               @db.Decimal(5, 2)
+  commissionAmount     Decimal?               @db.Decimal(12, 2)
+  platformFeePct       Decimal?               @db.Decimal(5, 2)
+  platformFeeAmount    Decimal?               @db.Decimal(12, 2)
+  processingFeeAmount  Decimal?               @db.Decimal(12, 2)
+  included             Boolean                @default(true)
+  currency             String                 @default("PHP")
+  stripeTransferId     String?                @unique
   disputeReason        String?
   disputeAt            DateTime?
   lockedAt             DateTime?
@@ -294,39 +294,39 @@ model EventServiceTransaction {
   /// Why the Supplier turned this down or left it (api#476); null when not given.
   declineReason        SupplierDeclineReason?
   /// The Supplier's own words, shown to the Event Foxer (api#476).
-  declineNote          String?           @db.VarChar(300)
-  createdAt            DateTime          @default(now())
-  updatedAt            DateTime          @updatedAt
-  event                Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  booking              Booking?          @relation(fields: [bookingId], references: [id])
-  provider             User              @relation("ServiceProvider", fields: [providerId], references: [id])
-  service              Service           @relation(fields: [serviceId], references: [id])
+  declineNote          String?                @db.VarChar(300)
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
+  event                Event                  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  booking              Booking?               @relation(fields: [bookingId], references: [id])
+  provider             User                   @relation("ServiceProvider", fields: [providerId], references: [id])
+  service              Service                @relation(fields: [serviceId], references: [id])
   refunds              Refund[]
 
   @@map("event_service_transactions")
 }
 
 model EventVenueTransaction {
-  id                   String            @id @default(uuid())
+  id                   String                 @id @default(uuid())
   eventId              String
   bookingId            String?
   venueId              String
   providerId           String
-  status               TransactionStatus @default(pending)
-  agreedPrice          Decimal           @db.Decimal(12, 2)
+  status               TransactionStatus      @default(pending)
+  agreedPrice          Decimal                @db.Decimal(12, 2)
   // How this line was priced when it was booked: the Foxer's price is
   // agreedPrice, and these are the rates and amounts added on top of it.
   // Payouts, refunds and the client's breakdown read these, never today's
   // rates. Null on lines booked before the per-category breakdown existed.
   category             String?
-  commissionPct        Decimal?          @db.Decimal(5, 2)
-  commissionAmount     Decimal?          @db.Decimal(12, 2)
-  platformFeePct       Decimal?          @db.Decimal(5, 2)
-  platformFeeAmount    Decimal?          @db.Decimal(12, 2)
-  processingFeeAmount  Decimal?          @db.Decimal(12, 2)
-  included             Boolean           @default(true)
-  currency             String            @default("PHP")
-  stripeTransferId     String?           @unique
+  commissionPct        Decimal?               @db.Decimal(5, 2)
+  commissionAmount     Decimal?               @db.Decimal(12, 2)
+  platformFeePct       Decimal?               @db.Decimal(5, 2)
+  platformFeeAmount    Decimal?               @db.Decimal(12, 2)
+  processingFeeAmount  Decimal?               @db.Decimal(12, 2)
+  included             Boolean                @default(true)
+  currency             String                 @default("PHP")
+  stripeTransferId     String?                @unique
   disputeReason        String?
   disputeAt            DateTime?
   lockedAt             DateTime?
@@ -342,13 +342,13 @@ model EventVenueTransaction {
   /// Why the Supplier turned this down or left it (api#476); null when not given.
   declineReason        SupplierDeclineReason?
   /// The Supplier's own words, shown to the Event Foxer (api#476).
-  declineNote          String?           @db.VarChar(300)
-  createdAt            DateTime          @default(now())
-  updatedAt            DateTime          @updatedAt
-  event                Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  booking              Booking?          @relation(fields: [bookingId], references: [id])
-  provider             User              @relation("VenueProvider", fields: [providerId], references: [id])
-  venue                Venue             @relation(fields: [venueId], references: [id])
+  declineNote          String?                @db.VarChar(300)
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
+  event                Event                  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  booking              Booking?               @relation(fields: [bookingId], references: [id])
+  provider             User                   @relation("VenueProvider", fields: [providerId], references: [id])
+  venue                Venue                  @relation(fields: [venueId], references: [id])
 
   @@map("event_venue_transactions")
 }
@@ -542,7 +542,7 @@ model EventEditProposal {
   appliedTransactionId  String?
   /// A paid booking whose total goes up (slice 3): the PaymentIntent for the
   /// difference. The swap applies once it has succeeded.
-  deltaPaymentIntentId  String?   @unique
+  deltaPaymentIntentId  String?                 @unique
   /// A paid booking whose total goes down: the refund of the difference.
   deltaRefundId         String?
   createdAt             DateTime                @default(now())

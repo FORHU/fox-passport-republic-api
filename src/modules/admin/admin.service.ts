@@ -23,11 +23,9 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents } from "../../utils/pricing";
 import IdempotencySvc from "../idempotency/idempotency.service";
 import { AppError } from "../../utils/errors";
-import VenueSvc from "../venue/venue.service";
-import PlaceSvc from "../place/place.service";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
-import { revokeAllSessions } from "../auth/sessions.service";
 import AppointmentService from "../appointment/appointment.service";
+import AccountDeletionSvc from "../account-deletion/account-deletion.service";
 import { userCache } from "../../utils/cache-namespaces";
 
 type ModerationTarget =
@@ -1204,11 +1202,6 @@ export default class AdminSvc {
       }
     }
 
-    // Their venues go with them, unless something still uses one (api#482).
-    // Checked before anything is ended or revoked.
-    await VenueSvc.assertOwnerDeletable(target.id);
-    await PlaceSvc.assertCreatorDeletable(target.id);
-
     // End active appointments and teams if applicable
     // A Coordinator is a Provider now (api#527); legacy holders too.
     if (
@@ -1226,11 +1219,11 @@ export default class AdminSvc {
       actor.userId,
     );
 
-    // Delete user and dependent references
-    await AdminRepo.deleteUser(target.id);
-
-    // End every session
-    const sessionsRevoked = await revokeAllSessions(target.id);
+    // Anonymised, not removed (api#684): sessions, sign-ins, personal data
+    // and private documents go; bookings, payments and other people's
+    // records stay. Their listings are archived.
+    const deletion = await AccountDeletionSvc.anonymize(target.id);
+    const sessionsRevoked = deletion.sessionsRevoked;
 
     // Record audit log
     await recordAudit({
@@ -1244,6 +1237,9 @@ export default class AdminSvc {
         systemRole: target.systemRole,
         roleType: target.roleType,
         sessionsRevoked,
+        documentsRemoved: deletion.documentsRemoved,
+        documentsLeftInStorage: deletion.documentsLeftInStorage,
+        listingsArchived: deletion.listingsArchived,
         ...(reason ? { reason } : {}),
       },
     });

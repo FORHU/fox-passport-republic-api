@@ -1,18 +1,18 @@
 // Passport progression, badges, favourites and reviews.
 
 model Passport {
-  id         String          @id @default(uuid())
-  userId     String          @unique
-  coins      Int             @default(0)
+  id             String          @id @default(uuid())
+  userId         String          @unique
+  coins          Int             @default(0)
   // Bought with money (api#659): voice packages only.
-  purchasedCoins Int         @default(0)
-  perks      String[]        @default([])
-  createdAt  DateTime        @default(now())
-  updatedAt  DateTime        @updatedAt
-  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
-  paths      PassportPath[]
-  stamps     PassportStamp[]
-  userBadges UserBadge[]
+  purchasedCoins Int             @default(0)
+  perks          String[]        @default([])
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  paths          PassportPath[]
+  stamps         PassportStamp[]
+  userBadges     UserBadge[]
 
   @@map("passports")
 }

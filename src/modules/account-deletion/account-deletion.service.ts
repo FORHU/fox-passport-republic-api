@@ -1,0 +1,209 @@
+import { DeleteObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import {
+  AssetStatus,
+  Prisma,
+  EventTemplateStatus,
+  ServiceStatus,
+  VenueStatus,
+} from "@prisma/client";
+import { prisma } from "../../utils/prisma";
+import { s3ClientConfig } from "../../utils/s3";
+import { AWS_S3_BUCKET, AWS_S3_PRIVATE_BUCKET } from "../../config";
+import { userCache } from "../../utils/cache-namespaces";
+
+/** What `anonymize` did, for the audit log and the caller. */
+export interface AnonymizeResult {
+  sessionsRevoked: number;
+  documentsRemoved: number;
+  documentsLeftInStorage: number;
+  listingsArchived: number;
+}
+
+/** The address a deleted account is left with: unique, and never deliverable. */
+export const deletedEmail = (userId: string) =>
+  `deleted-${userId}@deleted.foxpassport.invalid`;
+
+const s3 = new S3Client(s3ClientConfig);
+
+/**
+ * Deletes an account the way the owner decided (api#684, decision 2b,
+ * 2026-12-12): the person goes, the history others depend on stays.
+ *
+ * The `User` row is kept and scrubbed instead of removed. A hard delete
+ * cascaded through 72 relations (other people's messages, investments,
+ * reward history) and failed outright on any booking, payment or payout.
+ * Kept as they are, under the anonymised name: bookings, invoices,
+ * payments, refunds, payouts, reviews, conversations, ledger rows.
+ *
+ * Removed:
+ * - every sign-in: sessions, credential and social accounts, pending
+ *   verification codes. The password and Google id on the user go too, so
+ *   the account cannot sign in again.
+ * - personal data on the user: name, username, address, phone, photo, bio,
+ *   links. The email becomes an undeliverable placeholder.
+ * - private documents (IDs, selfies, clearances, proof of funds): the
+ *   stored objects, from both buckets (a document uploaded before the
+ *   private bucket existed may sit in the public one), and the rows'
+ *   storage keys. The rows stay, marked deleted, so a verification record
+ *   still says that a document existed.
+ * - follows, blocks, favourites, notifications, and email not yet sent.
+ *
+ * Their listings (venues, gear, services, packages, places) are archived,
+ * so nobody books them again; past bookings of them keep their record.
+ *
+ * Idempotent: deleting a deleted account changes nothing more.
+ */
+export default class AccountDeletionSvc {
+  static async anonymize(userId: string): Promise<AnonymizeResult> {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, deletedAt: true },
+    });
+    if (!user) throw new Error("User not found");
+
+    const now = new Date();
+    const { sessionsRevoked, keys, listingsArchived } =
+      await prisma.$transaction(async (tx) => {
+        const files = await tx.file.findMany({
+          where: { uploadedBy: userId, isPrivate: true, deletedAt: null },
+          select: { id: true, storageKey: true },
+        });
+        await tx.file.updateMany({
+          where: { id: { in: files.map((f) => f.id) } },
+          data: { deletedAt: now, storageKey: null, url: "" },
+        });
+
+        const sessions = await tx.session.deleteMany({ where: { userId } });
+        await tx.account.deleteMany({ where: { userId } });
+        await tx.verification.deleteMany({
+          where: { identifier: { contains: user.email } },
+        });
+
+        await tx.follow.deleteMany({
+          where: { OR: [{ followerId: userId }, { followingId: userId }] },
+        });
+        await tx.block.deleteMany({
+          where: { OR: [{ blockerId: userId }, { blockedId: userId }] },
+        });
+        await tx.favorite.deleteMany({ where: { userId } });
+        await tx.notification.deleteMany({ where: { userId } });
+        // Mail not yet sent would go out to a deleted person; what was sent
+        // stays as the record, without the address.
+        await tx.emailOutbox.deleteMany({
+          where: { to: user.email, status: "pending" },
+        });
+        await tx.emailOutbox.updateMany({
+          where: { to: user.email },
+          data: { to: deletedEmail(userId) },
+        });
+
+        const archived = await Promise.all([
+          tx.venue.updateMany({
+            where: { mayorId: userId, status: { not: VenueStatus.archived } },
+            data: { status: VenueStatus.archived },
+          }),
+          tx.asset.updateMany({
+            where: { ownerId: userId, status: { not: AssetStatus.archived } },
+            data: { status: AssetStatus.archived },
+          }),
+          tx.service.updateMany({
+            where: {
+              ownerId: userId,
+              status: { not: ServiceStatus.archived },
+            },
+            data: { status: ServiceStatus.archived },
+          }),
+          tx.eventTemplate.updateMany({
+            where: {
+              ownerId: userId,
+              status: { not: EventTemplateStatus.archived },
+            },
+            data: { status: EventTemplateStatus.archived },
+          }),
+          tx.place.updateMany({
+            where: { creatorId: userId, archivedAt: null },
+            data: { archivedAt: now },
+          }),
+        ]);
+
+        await tx.user.update({
+          where: { id: userId },
+          data: {
+            email: deletedEmail(userId),
+            name: "Deleted user",
+            username: null,
+            password: null,
+            passwordHash: null,
+            googleId: null,
+            isEmailVerified: false,
+            address: null,
+            city: null,
+            state: null,
+            district: null,
+            country: null,
+            phone: null,
+            imgId: null,
+            image: null,
+            bio: null,
+            socialLinks: Prisma.DbNull,
+            isPrivate: true,
+            roleType: [],
+            deletedAt: user.deletedAt ?? now,
+          },
+        });
+
+        return {
+          sessionsRevoked: sessions.count,
+          keys: files
+            .map((f) => f.storageKey)
+            .filter((k): k is string => Boolean(k)),
+          listingsArchived: archived.reduce((n, r) => n + r.count, 0),
+        };
+      });
+
+    // Storage is not part of the database transaction: an object that could
+    // not be removed is logged for a person, never left silently.
+    const left = await this.removeStoredDocuments(userId, keys);
+    await userCache.invalidateAll();
+
+    return {
+      sessionsRevoked,
+      documentsRemoved: keys.length - left,
+      documentsLeftInStorage: left,
+      listingsArchived,
+    };
+  }
+
+  /** Deletes each key from the private bucket and the public one. */
+  private static async removeStoredDocuments(
+    userId: string,
+    keys: string[],
+  ): Promise<number> {
+    const buckets = [
+      ...new Set([AWS_S3_PRIVATE_BUCKET, AWS_S3_BUCKET].filter(Boolean)),
+    ] as string[];
+    if (keys.length > 0 && buckets.length === 0) {
+      console.error(
+        "[ACCOUNT-DELETION-ATTENTION] no storage bucket configured: private documents not removed",
+        { userId, keys: keys.length },
+      );
+      return keys.length;
+    }
+    let left = 0;
+    for (const key of keys) {
+      const results = await Promise.allSettled(
+        buckets.map((Bucket) =>
+          s3.send(new DeleteObjectCommand({ Bucket, Key: key })),
+        ),
+      );
+      if (results.some((r) => r.status === "rejected")) {
+        left += 1;
+        console.error(
+          "[ACCOUNT-DELETION-ATTENTION] private document not removed from storage",
+          { userId, key },
+        );
+      }
+    }
+    return left;
+  }
+}
