@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import Joi from "joi";
-import { sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import PublicAgreementSvc from "./public-agreement.service";
 
 const declineBody = Joi.object({
@@ -37,7 +37,7 @@ export default class PublicAgreementCtrl {
 
   static async decline(req: Request, res: Response) {
     const { error, value } = declineBody.validate(req.body ?? {});
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
     try {
       const data = await PublicAgreementSvc.decline(
         req.params.id,
@@ -52,7 +52,7 @@ export default class PublicAgreementCtrl {
 
   static async counter(req: Request, res: Response) {
     const { error, value } = counterBody.validate(req.body ?? {});
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
     try {
       const data = await PublicAgreementSvc.counter(
         req.params.id,

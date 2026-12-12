@@ -1,4 +1,4 @@
-import { AppError } from "../../utils/errors";
+import { AppError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import EventCheckoutSvc, {
@@ -100,7 +100,7 @@ export default class CheckoutController {
   static async createEventCheckout(req: Request, res: Response) {
     const { error, value } = voucherSchema.validate(req.body ?? {});
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {
@@ -135,7 +135,7 @@ export default class CheckoutController {
     });
     const { error, value } = schema.validate(req.query);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {
@@ -174,7 +174,7 @@ export default class CheckoutController {
   static async createSponsorshipCheckout(req: Request, res: Response) {
     const { error, value } = sponsorshipVoucherSchema.validate(req.body ?? {});
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {

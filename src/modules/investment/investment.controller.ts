@@ -2,7 +2,12 @@ import { NextFunction, Request, Response } from "express";
 import Joi from "joi";
 import { InvestmentType, InventoryCategory } from "@prisma/client";
 import InvestmentSvc from "./investment.service";
-import { AppError, unauthorized } from "../../utils/errors";
+import {
+  AppError,
+  unauthorized,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
 import { quantityJoi } from "../../utils/limits";
 import { sendValidationError, VALIDATE_ALL } from "../../utils/validation";
 
@@ -119,7 +124,7 @@ export default class InvestmentCtrl {
       // Errors with their own status (a missing target is 404) keep it.
       if (e instanceof AppError) return next(e);
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -162,7 +167,7 @@ export default class InvestmentCtrl {
       });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -193,7 +198,7 @@ export default class InvestmentCtrl {
       return res.status(200).json({ success: true, data: pins });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -213,7 +218,7 @@ export default class InvestmentCtrl {
       return res.status(200).json({ success: true, data: nearby });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendClientError(res, err, 404, { success: true });
     }
   }
 
@@ -224,7 +229,7 @@ export default class InvestmentCtrl {
       return res.status(200).json({ success: true, data: investment });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendClientError(res, err, 404, { success: true });
     }
   }
 

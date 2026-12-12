@@ -1,4 +1,8 @@
-import { sendFailure, sendServerError } from "../../utils/errors";
+import {
+  sendFailure,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import BookingDoorSvc from "./booking-door.service";
@@ -30,7 +34,7 @@ export default class BookingCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await BookingSvc.bookFromTemplate({
         userId: req.user!.userId,
@@ -67,7 +71,7 @@ export default class BookingCtrl {
         quantity: quantityJoi().optional(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await BookingSvc.addAdHocItem({
         bookingId: req.params.id,
@@ -110,7 +114,7 @@ export default class BookingCtrl {
 
       const { error, value } = schema.validate(req.body);
       if (error) {
-        return res.status(400).json({ message: error.message });
+        return sendClientError(res, error, 400);
       }
 
       const booking = await BookingSvc.createBooking({
@@ -121,7 +125,7 @@ export default class BookingCtrl {
       return res.status(201).json({ success: true, data: booking });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -144,7 +148,7 @@ export default class BookingCtrl {
       }).xor("venueId", "eventId");
 
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const booking = await BookingSvc.createBooking({
         userId: req.user!.userId,
@@ -171,7 +175,7 @@ export default class BookingCtrl {
         voucherCode: Joi.string().trim().uppercase().allow("").optional(),
       });
       const { error, value } = schema.validate(req.query);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const pricing = await BookingSvc.previewVenuePrice({
         ...value,
@@ -180,7 +184,7 @@ export default class BookingCtrl {
       return res.status(200).json({ success: true, data: pricing });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -193,7 +197,7 @@ export default class BookingCtrl {
         endDate: Joi.date().iso().required(),
       });
       const { error, value } = schema.validate(req.query);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const conflicts = await BookingSvc.getScheduleConflicts(
         req.user!.userId,
@@ -203,7 +207,7 @@ export default class BookingCtrl {
       return res.status(200).json({ success: true, data: conflicts });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -229,7 +233,7 @@ export default class BookingCtrl {
         id: Joi.string().required(),
       });
       const { error, value } = schema.validate(req.params);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await RefundSvc.checkEligibility(
         value.id,
@@ -238,7 +242,7 @@ export default class BookingCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -249,7 +253,7 @@ export default class BookingCtrl {
         id: Joi.string().required(),
       });
       const { error, value } = schema.validate(req.params);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await BookingSvc.cancelWithRefunds(
         value.id,
@@ -258,7 +262,7 @@ export default class BookingCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -268,7 +272,7 @@ export default class BookingCtrl {
       cause: Joi.string().valid("busy", "other").optional(),
     });
     const { error, value } = schema.validate(req.body ?? {});
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
     try {
       const result = await BookingHostDeclineSvc.decline(
         req.params.id as string,
@@ -285,7 +289,7 @@ export default class BookingCtrl {
           .json({ success: false, message: e.message, code: e.code });
       }
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -328,7 +332,7 @@ export default class BookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -416,7 +420,7 @@ export default class BookingCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await BookingSvc.confirmPayment(
         req.params.id,
@@ -426,7 +430,7 @@ export default class BookingCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -440,8 +444,7 @@ export default class BookingCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error)
-        return res.status(400).json({ success: false, message: error.message });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const booking = await BookingSvc.updateStatus(
         req.params.id,
@@ -466,7 +469,7 @@ export default class BookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -475,7 +478,7 @@ export default class BookingCtrl {
     try {
       const schema = Joi.object({ ticketCode: Joi.string().required() });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await BookingSvc.checkInByTicketCode(
         value.ticketCode,
@@ -511,7 +514,7 @@ export default class BookingCtrl {
     try {
       const schema = Joi.object({ ticketCode: Joi.string().required() });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const updated = await BookingSvc.checkInAttendeeByTicketCode(
         value.ticketCode,
@@ -542,7 +545,7 @@ export default class BookingCtrl {
         changeAnswer: Joi.boolean(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const data = await BookingDoorSvc.checkInByPersonalCode(
         value.personalCode,
@@ -579,7 +582,7 @@ export default class BookingCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const results = await BookingSvc.addAttendees(
         req.params.id,

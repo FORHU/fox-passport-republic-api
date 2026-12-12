@@ -1,4 +1,4 @@
-import { AppError, sendAppError } from "../../utils/errors";
+import { AppError, sendAppError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import ConversationService from "./conversation.service";
@@ -26,7 +26,7 @@ export default class ConversationController {
       res.json({ success: true, data: conversations });
     } catch (e: unknown) {
       const error = e as Error;
-      res.status(400).json({ success: false, message: error.message });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -38,7 +38,7 @@ export default class ConversationController {
       res.json({ success: true, data: { canMessage } });
     } catch (e: unknown) {
       const err = e as Error;
-      res.status(400).json({ success: false, message: err.message });
+      sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -51,7 +51,7 @@ export default class ConversationController {
       guestId: Joi.string(),
     }).xor("venueId", "eventId");
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const conversation = await ConversationService.startInboxConversation(
@@ -101,7 +101,7 @@ export default class ConversationController {
       contextLabel: Joi.string().optional(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const conversation = await ConversationService.startConversation({
@@ -175,7 +175,7 @@ export default class ConversationController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
     try {
       const message = await ConversationService.setPinnedMessage(
@@ -234,7 +234,7 @@ export default class ConversationController {
       isForwarded: Joi.boolean().optional(),
     }).or("content", "sharedPostId", "attachmentUrls");
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const message = await ConversationService.sendMessage({
@@ -283,7 +283,7 @@ export default class ConversationController {
     const { error, value } = Joi.object({
       action: Joi.string().valid("stop", "resume", "take").required(),
     }).validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const data = await ConversationService.setVoicePayer(
@@ -338,7 +338,7 @@ export default class ConversationController {
       content: Joi.string().min(1).required(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const message = await ConversationService.editMessage(
@@ -363,7 +363,7 @@ export default class ConversationController {
       emoji: Joi.string().max(8).allow(null).required(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const result = await ConversationService.reactToMessage(
@@ -413,7 +413,7 @@ export default class ConversationController {
       imgId: Joi.string().allow("", null).required(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const conversation = await ConversationService.setGroupPhoto(
@@ -436,7 +436,7 @@ export default class ConversationController {
       participantIds: Joi.array().items(Joi.string()).min(2).required(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const conversation = await ConversationService.createGroupConversation({
@@ -456,7 +456,7 @@ export default class ConversationController {
   static async setMuted(req: Request, res: Response) {
     const schema = Joi.object({ muted: Joi.boolean().required() });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const conversation = await ConversationService.setMuted(
@@ -476,7 +476,7 @@ export default class ConversationController {
   static async setPinned(req: Request, res: Response) {
     const schema = Joi.object({ pinned: Joi.boolean().required() });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const conversation = await ConversationService.setPinned(
@@ -498,7 +498,7 @@ export default class ConversationController {
       name: Joi.string().max(100).allow("", null).required(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const conversation = await ConversationService.renameGroup(
@@ -520,7 +520,7 @@ export default class ConversationController {
       userIds: Joi.array().items(Joi.string()).min(1).required(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const conversation = await ConversationService.addParticipantsToGroup(

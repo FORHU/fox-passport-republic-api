@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import Joi from "joi";
-import { sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import FoxerAvailabilitySvc from "./foxer-availability.service";
 
 /** A calendar day, `YYYY-MM-DD`. */
@@ -28,8 +28,7 @@ export default class FoxerAvailabilityCtrl {
       reason: Joi.string().trim().max(200).allow("", null).optional(),
     });
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const data = await FoxerAvailabilitySvc.block(req.user!.userId, value);
@@ -56,8 +55,7 @@ export default class FoxerAvailabilityCtrl {
       to: dayJoi().optional(),
     });
     const { error, value } = schema.validate(req.query, { stripUnknown: true });
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const data = await FoxerAvailabilitySvc.unavailableDates(
