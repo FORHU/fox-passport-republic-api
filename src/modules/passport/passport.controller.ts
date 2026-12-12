@@ -1,6 +1,7 @@
 import { sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import PassportSvc from "./passport.service";
+import { can } from "../../types/permissions";
 
 export default class PassportCtrl {
   static async getMyPassport(req: Request, res: Response) {
@@ -21,9 +22,24 @@ export default class PassportCtrl {
         return res
           .status(404)
           .json({ success: false, message: "Passport not found" });
-      return res
-        .status(200)
-        .json({ success: true, data: PassportSvc.withoutXp(passport) });
+      // DEC-002: Token balances are private to the owner (and admins).
+      const viewer = req.user;
+      const canSeeBalance =
+        viewer?.userId === req.params.userId ||
+        (!!viewer && can(viewer, "users:read"));
+      const data = PassportSvc.withoutXp(passport);
+      if (!canSeeBalance) {
+        const {
+          coins: _c,
+          purchasedCoins: _p,
+          ...rest
+        } = data as typeof data & {
+          coins?: unknown;
+          purchasedCoins?: unknown;
+        };
+        return res.status(200).json({ success: true, data: rest });
+      }
+      return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
     }
