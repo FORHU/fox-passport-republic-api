@@ -185,6 +185,12 @@ jobs:
             [ -n "$v" ] && printf '%s=%s\n' "$k" "$v" >> env.tmp
           done
 
+          # No private bucket yet (api#737): let the API start, with
+          # confidential document uploads off. Remove once the variable is set.
+          if [ -z "${AWS_S3_PRIVATE_BUCKET:-}" ]; then
+            echo "ALLOW_MISSING_PRIVATE_BUCKET=true" >> env.tmp
+          fi
+
           aws ssm put-parameter \
             --name "${{ env.ENV_PARAM }}" \
             --type SecureString --overwrite \
