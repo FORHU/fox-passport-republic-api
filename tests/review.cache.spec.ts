@@ -82,6 +82,8 @@ const db = vi.hoisted(() => ({
       id: "b1",
       userId: "u1",
       status: "completed",
+      // #719: the target sent below has to belong to the booking.
+      venueTransactions: [{ venueId: "v1" }],
       event: { venueTransactions: [] },
     })),
   },

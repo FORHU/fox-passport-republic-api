@@ -71,6 +71,8 @@ beforeEach(() => {
     id: "b1",
     userId: "u1",
     status: "completed",
+    // #719: `VALID` names this venue, so the booking has to own it.
+    venueTransactions: [{ venueId: "v1" }],
     event: { venueTransactions: [] },
   });
   db.review.findFirst.mockResolvedValue(null);
