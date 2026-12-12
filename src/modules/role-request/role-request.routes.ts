@@ -5,10 +5,17 @@ import {
   requirePermission,
 } from "../../middleware/auth.middleware";
 import multer from "multer";
+import {
+  MULTER_FIELD_ARRAY_INDEX_LIMIT,
+  safeMulter,
+} from "../../middleware/safeMulter";
 
-const upload = multer({
+const upload = safeMulter({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 }, // 15MB per file
+  limits: {
+    fileSize: 15 * 1024 * 1024, // 15MB per file
+    fieldArrayIndexLimit: MULTER_FIELD_ARRAY_INDEX_LIMIT,
+  },
 });
 
 // The file fields accepted in a role application

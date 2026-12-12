@@ -1,9 +1,11 @@
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import { maxPriceFilter } from "../../utils/price-filter";
 import Joi from "joi";
 import { totalPages } from "../../utils/pagination";
 import { searchQuery } from "../../utils/search-terms";
 import AssetSvc from "./asset.service";
+import { can } from "../../types/permissions";
 import {
   AssetCondition,
   AssetStatus,
@@ -80,7 +82,7 @@ export default class AssetCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendClientError(res, error, 400);
     }
 
     try {
@@ -101,9 +103,9 @@ export default class AssetCtrl {
     } catch (e: unknown) {
       const error = e as Error;
       if (error?.message?.startsWith("Category with slug")) {
-        return res.status(404).json({ message: error.message });
+        return sendClientError(res, error, 404);
       }
-      return res.status(400).json({ message: error.message || error });
+      return sendClientError(res, error, 400);
     }
   }
 
@@ -126,7 +128,7 @@ export default class AssetCtrl {
       return res.status(200).json({ assets, total });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ message: error.message || error });
+      return sendServerError(res, error);
     }
   }
 
@@ -162,7 +164,7 @@ export default class AssetCtrl {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -175,11 +177,14 @@ export default class AssetCtrl {
         return res.status(400).json({ message: "Invalid asset id" });
       }
 
-      const asset = await AssetSvc.getAssetById(idNum);
+      const asset = await AssetSvc.getAssetById(idNum, {
+        viewerId: req.user?.userId,
+        canSeeAny: req.user ? can(req.user, "queue:read") : false,
+      });
       return res.status(200).json({ asset });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ message: error.message || error });
+      return sendClientError(res, error, 404);
     }
   }
 
@@ -220,7 +225,7 @@ export default class AssetCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendClientError(res, error, 400);
     }
 
     try {
@@ -245,7 +250,7 @@ export default class AssetCtrl {
         .json({ message: "Asset updated successfully", asset });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ message: error.message || error });
+      return sendClientError(res, error, 400);
     }
   }
 

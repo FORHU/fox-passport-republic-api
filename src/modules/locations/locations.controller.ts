@@ -20,7 +20,10 @@ export default class LocationsCtrl {
       return res.status(200).json({ status: "success", data: { locations } });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ status: "error", message: err.message });
+      console.error("Location search failed:", err);
+      return res
+        .status(500)
+        .json({ status: "error", message: "Something went wrong" });
     }
   }
 

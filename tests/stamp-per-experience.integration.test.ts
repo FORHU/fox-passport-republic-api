@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "../src/utils/prisma";
 import BookingSvc from "../src/modules/booking/booking.service";
 import PassportSvc from "../src/modules/passport/passport.service";
+import InvitationSvc from "../src/modules/invitation/invitation.service";
+import MilestoneRepo from "../src/modules/milestone/milestone.repository";
 
 /** A passport stamp per experience, at a Venue or a Place (api#522). */
 describe("a passport stamp", () => {
@@ -74,7 +76,7 @@ describe("a passport stamp", () => {
     ).id;
 
   const stampOf = (bookingId: string) =>
-    prisma.passportStamp.findUnique({ where: { bookingId } });
+    prisma.passportStamp.findFirst({ where: { bookingId, forGuest: false } });
 
   beforeAll(async () => {
     host = await makeUser("host");
@@ -248,6 +250,151 @@ describe("a passport stamp", () => {
     });
     await BookingSvc.checkInAndSettle(bookingId, host);
     expect((await stampOf(bookingId))?.eventId).toBe(eventId);
+  });
+
+  describe("for each checked-in guest (api#571)", () => {
+    const friends: string[] = [];
+
+    const addFriend = async (bookingId: string, over: object = {}) => {
+      const userId = await makeUser(`friend${friends.length}`);
+      friends.push(userId);
+      const row = await prisma.bookingAttendee.create({
+        data: {
+          bookingId,
+          userId,
+          firstName: "F",
+          lastName: "Friend",
+          isDraft: false,
+          checkedIn: true,
+          ...over,
+        },
+      });
+      return { userId, attendeeId: row.id };
+    };
+    const stampFor = (attendeeId: string) =>
+      prisma.passportStamp.findUnique({ where: { attendeeId } });
+    const night = async (booking: object = {}) => {
+      const eventId = await makeEvent();
+      await venueLine(eventId);
+      return { eventId, bookingId: await makeBooking(eventId, booking) };
+    };
+
+    afterAll(async () => {
+      await prisma.passportStamp.deleteMany({
+        where: { passport: { userId: { in: friends } } },
+      });
+      await prisma.bookingAttendee.deleteMany({
+        where: { userId: { in: friends } },
+      });
+      await prisma.passport.deleteMany({
+        where: { userId: { in: friends } },
+      });
+      await prisma.user.deleteMany({ where: { id: { in: friends } } });
+    });
+
+    it("gives the guest their own, beside the booker's, once", async () => {
+      const { eventId, bookingId } = await night();
+      const friend = await addFriend(bookingId);
+      await PassportSvc.issueStamp(bookingId);
+      await PassportSvc.issueStamp(bookingId);
+      await PassportSvc.stampGuests(bookingId);
+
+      expect(await stampFor(friend.attendeeId)).toMatchObject({
+        eventId,
+        bookingId,
+        forGuest: true,
+        xpEarned: 0,
+        locationName: `Stamp Hall ${run}`,
+      });
+      expect((await stampOf(bookingId))?.forGuest).toBe(false);
+      expect(await prisma.passportStamp.count({ where: { eventId } })).toBe(2);
+    });
+
+    it("still stamps a guest who arrives after the booker's stamp", async () => {
+      const { bookingId } = await night();
+      await PassportSvc.issueStamp(bookingId);
+      const friend = await addFriend(bookingId);
+      await PassportSvc.stampGuests(bookingId);
+      expect(await stampFor(friend.attendeeId)).not.toBeNull();
+    });
+
+    it("stamps nobody before the booking completes", async () => {
+      const { bookingId } = await night({ status: "confirmed" });
+      const friend = await addFriend(bookingId);
+      await PassportSvc.stampGuests(bookingId);
+      expect(await stampFor(friend.attendeeId)).toBeNull();
+    });
+
+    it("stamps no guest who wasn't checked in, or was taken off", async () => {
+      const { bookingId } = await night();
+      const absent = await addFriend(bookingId, { checkedIn: false });
+      const removed = await addFriend(bookingId, {
+        inviteStatus: "cancelled",
+      });
+      await PassportSvc.stampGuests(bookingId);
+      expect(await stampFor(absent.attendeeId)).toBeNull();
+      expect(await stampFor(removed.attendeeId)).toBeNull();
+    });
+
+    it("stamps no seeded booking", async () => {
+      const { bookingId } = await night({ isSeed: true });
+      const friend = await addFriend(bookingId);
+      await PassportSvc.stampGuests(bookingId);
+      expect(await stampFor(friend.attendeeId)).toBeNull();
+    });
+
+    it("adds none for a second booking on the same event", async () => {
+      const { eventId, bookingId } = await night();
+      const friend = await addFriend(bookingId);
+      const second = await makeBooking(eventId);
+      const again = await prisma.bookingAttendee.create({
+        data: {
+          bookingId: second,
+          userId: friend.userId,
+          firstName: "F",
+          lastName: "Friend",
+          checkedIn: true,
+        },
+      });
+      await PassportSvc.stampGuests(bookingId);
+      await PassportSvc.stampGuests(second);
+      expect(await stampFor(again.id)).toBeNull();
+    });
+
+    it("waits for a guest's account, then stamps when their email is linked", async () => {
+      const { bookingId } = await night();
+      const email = `stamp-later-${run}@test.com`;
+      const row = await prisma.bookingAttendee.create({
+        data: {
+          bookingId,
+          email,
+          firstName: "L",
+          lastName: "Later",
+          isDraft: false,
+          checkedIn: true,
+        },
+      });
+      await PassportSvc.stampGuests(bookingId);
+      expect(await stampFor(row.id)).toBeNull();
+
+      const later = await prisma.user.create({
+        data: { email, password: "pw", name: "Later", isEmailVerified: true },
+      });
+      friends.push(later.id);
+      await InvitationSvc.linkVerifiedEmail(later.id);
+
+      expect(await stampFor(row.id)).not.toBeNull();
+    });
+
+    it("counts toward no milestone, which pays Tokens", async () => {
+      const { bookingId } = await night();
+      const friend = await addFriend(bookingId);
+      await PassportSvc.stampGuests(bookingId);
+
+      const counted = await MilestoneRepo.getCounters(friend.userId);
+      expect(counted.attendedEvents).toBe(0);
+      expect(counted.distinctVenues).toBe(0);
+    });
   });
 
   describe("in the database", () => {

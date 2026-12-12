@@ -17,6 +17,7 @@ export default class ServiceBookingRepo {
       platformFeeAmount: number;
       discountAmount?: number;
       voucherId?: string | null;
+      cancellationPolicySnapshot?: Prisma.InputJsonValue;
     },
     tx: AppTransactionClient = prisma,
   ) {
@@ -33,6 +34,7 @@ export default class ServiceBookingRepo {
         platformFeeAmount: data.platformFeeAmount,
         discountAmount: data.discountAmount ?? 0,
         voucherId: data.voucherId ?? null,
+        cancellationPolicySnapshot: data.cancellationPolicySnapshot,
       },
       include: {
         service: { include: { images: true } },

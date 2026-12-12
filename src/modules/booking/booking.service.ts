@@ -1,4 +1,5 @@
 import EventChatSvc from "../event-chat/event-chat.service";
+import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { bookingDays } from "../../utils/booking-days";
 import { venueItemsTotal } from "../pricing/venue-price";
 import { AppError, notFound } from "../../utils/errors";
@@ -6,6 +7,7 @@ import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
 import {
   bookingForViewer,
+  guestTicketForBooking,
   guestForDoor,
   seesWholeBooking,
 } from "./booking.view";
@@ -48,6 +50,13 @@ import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { tellGuestsCancelled } from "./booking-guest-notice";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import { prisma } from "../../utils/prisma";
+import {
+  BOOKING_NOT_OPEN,
+  bookingNotOpenMessage,
+  bookingWindowDecision,
+  windowNeedsIdentity,
+  type BookingWindow,
+} from "./booking-window";
 import AvailabilitySvc from "../availability/availability.service";
 import {
   AvailabilityConflictError,
@@ -108,12 +117,13 @@ const AVAILABILITY_TTL = 300;
 const BOOKING_TTL = 30;
 
 /**
- * When the door may check a booking's guests in: from 12 hours before it
- * starts (early arrivals, and a wide margin for time zones) to 12 hours after
- * it ends (late check-ins at a long night).
+ * When the door may check a booking's people in: from 3 hours before it
+ * starts (early arrivals) to 3 hours after it ends (late check-ins at a long
+ * night). The booking's own code, guest codes and personal QRs all use these
+ * (api#597).
  */
-export const GUEST_DOOR_OPENS_BEFORE_MS = 12 * 3_600_000;
-export const GUEST_DOOR_CLOSES_AFTER_MS = 12 * 3_600_000;
+export const GUEST_DOOR_OPENS_BEFORE_MS = 3 * 3_600_000;
+export const GUEST_DOOR_CLOSES_AFTER_MS = 3 * 3_600_000;
 
 /**
  * A booking is on three screens at once: the guest's, the host's, and the admin
@@ -147,16 +157,23 @@ export class BookingError extends AppError {
 
 /**
  * Whether the door may let someone in on this booking now (api#583): only a
- * paid booking, and only from 12 hours before it starts to 12 hours after it
+ * paid booking, and only from 3 hours before it starts to 3 hours after it
  * ends. A cancelled booking, an unpaid one, or another day is refused.
  */
 export function assertDoorOpen(booking: {
   status: string;
   startAt: Date;
   endAt: Date;
+  event?: { eventStatus?: string | null } | null;
 }) {
   if (booking.status === "cancelled") {
     throw new BookingError("This booking was cancelled.", 409);
+  }
+  // Checked on its own too (api#704): a booking that somehow stayed
+  // `confirmed` must not admit anyone to a cancelled event, nor release
+  // its payout through the check-in.
+  if (booking.event?.eventStatus === "cancelled") {
+    throw new BookingError("This event was cancelled.", 409);
   }
   if (booking.status === "pending" || booking.status === "disputed") {
     throw new BookingError("This booking isn't confirmed or paid.", 409);
@@ -263,6 +280,33 @@ export interface BookingViewerContext {
 }
 
 export default class BookingSvc {
+  /**
+   * A package's booking windows (api#675): before `publicOpenAt`, only a
+   * Citizen whose identity an admin verified (`User.identityVerifiedAt`) can
+   * book, and only from `priorityOpenAt`. Opens nothing else: the booking is
+   * priced, reserved and paid exactly like any other. Reads the user only
+   * while the priority window is the one that decides.
+   */
+  static async assertBookingWindow(userId: string, window: BookingWindow) {
+    const now = new Date();
+    let identityVerified = false;
+    if (windowNeedsIdentity(window, now)) {
+      const user = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { identityVerifiedAt: true },
+      });
+      identityVerified = Boolean(user?.identityVerifiedAt);
+    }
+    const decision = bookingWindowDecision(window, identityVerified, now);
+    if (!decision.open) {
+      throw new AppError(
+        bookingNotOpenMessage(decision),
+        403,
+        BOOKING_NOT_OPEN,
+      );
+    }
+  }
+
   private static async requireVerifiedIdentity(userId: string) {
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -615,57 +659,44 @@ export default class BookingSvc {
       const needsApproval = pricing.needsApproval;
 
       // Create a minimal Event (no template — direct venue booking)
-      const event = await prisma.event.create({
-        data: {
-          clientId: userId,
-          organizerId: venue.mayorId,
-          name: `${venue.name} Booking`,
-          description: venue.description,
-          eventCategory: EventCategory.other,
-          startAt,
-          endAt,
-          guestCount: data.guestCount || 1,
-          totalAmount,
-          itemsTotal,
-          hostMarkupAmount: 0,
-          platformFeeAmount,
-          discountAmount,
-          voucherId,
-          requestStatus: "approved",
-          eventStatus: "pending",
-          targetCity: venue.city,
-          targetState: venue.state,
-          targetCountry: venue.country,
-        },
-      });
-
-      // Create EventVenueTransaction — agreedPrice is already net of the
-      // voucher discount, same as AssetBooking/ServiceBooking's totalAmount:
-      // the payout logic (PayoutSvc.createPayoutsForEventBooking) adds the
-      // discount back only when the voucher was platform-funded, restoring
-      // the venue owner's undiscounted cut in that case.
-      //
-      // The conflict check and this insert must share one transaction — a
-      // venue has no `quantity` to oversell against, so the FOR UPDATE lock
-      // AvailabilitySvc.reserve takes on the venue row is the only thing
-      // stopping two citizens from booking the same dates. Checking outside
-      // this transaction (or inserting outside it) would leave a window
-      // where both requests pass the check before either's row exists.
-      //
-      // A request that exceeds capacity starts in
-      // pending_provider_confirmation instead of pending — the mayor has to
-      // confirm the venue can actually fit the extra guests before this
-      // becomes payable (see TransactionStatusSvc.transitionVenue and the
-      // create-payment-intent gate in payment.service.ts). It still reserves
-      // the dates immediately: RESERVING_TRANSACTION_STATUSES treats a
-      // pending request as occupying the calendar, so nobody else can book
-      // over it while the mayor is deciding.
+      const expiresAt = new Date();
+      expiresAt.setHours(expiresAt.getHours() + 24);
       const confirmationDeadline = needsApproval
         ? new Date(
             Date.now() + this.CONFIRMATION_DEADLINE_HOURS * 60 * 60 * 1000,
           )
         : null;
-      await prisma.$transaction(async (tx) => {
+
+      // Keep every database row for this booking in one transaction. If the
+      // locked availability check rejects it, the Event, supplier line,
+      // Booking, invoice and pending Payment all roll back together.
+      const booking = await prisma.$transaction(async (tx) => {
+        const event = await EventRepo.create(
+          {
+            clientId: userId,
+            organizerId: venue.mayorId,
+            name: `${venue.name} Booking`,
+            description: venue.description,
+            eventCategory: EventCategory.other,
+            startAt,
+            endAt,
+            guestCount: data.guestCount || 1,
+            totalAmount,
+            itemsTotal,
+            hostMarkupAmount: 0,
+            platformFeeAmount,
+            discountAmount,
+            voucherId,
+            requestStatus: "approved",
+            eventStatus: "pending",
+            targetCity: venue.city,
+            targetState: venue.state,
+            targetCountry: venue.country,
+          },
+          tx,
+        );
+
+        // The venue row lock and its supplier reservation use the same tx.
         await AvailabilitySvc.reserve(tx, [
           {
             kind: "venue",
@@ -673,9 +704,30 @@ export default class BookingSvc {
             dateRange: { start: startAt, end: endAt },
           },
         ]);
+
+        // `specialRequests` is deliberately not stored on the Booking.
+        const { specialRequests: _specialRequests, ...bookingData } = rest;
+        const createdBooking = await BookingRepo.create(
+          {
+            ...bookingData,
+            guestCount: data.guestCount ?? 1,
+            totalAmount,
+            startAt,
+            endAt,
+            expiresAt,
+            ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
+            event: { connect: { id: event.id } },
+            user: { connect: { id: userId } },
+          },
+          tx,
+        );
+
+        // Agreed price is net of the voucher discount. The payout logic adds
+        // back platform-funded discounts when it calculates the supplier cut.
         await tx.eventVenueTransaction.create({
           data: {
             eventId: event.id,
+            bookingId: createdBooking.id,
             venueId: venue.id,
             providerId: venue.mayorId,
             agreedPrice: discountedItemsTotal,
@@ -684,47 +736,22 @@ export default class BookingSvc {
             currency: "PHP",
           },
         });
+
+        await PaymentSvc.createPayment(
+          {
+            bookingId: createdBooking.id,
+            amount: Number(totalAmount),
+            currency: data.currency ?? "PHP",
+            method: "pending",
+            paymentType: "full",
+            expiresAt,
+          },
+          tx,
+        );
+
+        return createdBooking;
       });
-
-      // Create Booking
-      const expiresAt = new Date();
-      expiresAt.setHours(expiresAt.getHours() + 24);
-
-      // `specialRequests` is pulled out to keep it *off* bookingData, not to be
-      // used. The `_` prefix is what marks a deliberate discard here.
-      const { specialRequests: _specialRequests, ...bookingData } = rest;
-
-      const booking = await BookingRepo.create({
-        ...bookingData,
-        guestCount: data.guestCount ?? 1,
-        totalAmount,
-        startAt,
-        endAt,
-        expiresAt,
-        ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
-        event: { connect: { id: event.id } },
-        user: { connect: { id: userId } },
-      });
-
-      // The EventVenueTransaction above was created before this Booking
-      // existed, so it couldn't be linked at creation time — link it now.
-      // Without this, PayoutSvc.createPayoutsForEventBooking's
-      // `booking.venueTransactions` (filtered through this FK) never finds
-      // it, and the venue owner is never paid for a direct venue booking.
-      await prisma.eventVenueTransaction.updateMany({
-        where: { eventId: event.id },
-        data: { bookingId: booking.id },
-      });
-
-      await PaymentSvc.createPayment({
-        bookingId: booking.id,
-        amount: Number(totalAmount),
-        currency: data.currency ?? "PHP",
-        method: "pending",
-        paymentType: "full",
-        expiresAt,
-      });
-
+      await this.invalidateCaches();
       // Award bookEvent reward via RewardService (idempotent, budget-capped)
       import("../reward/reward.service")
         .then(({ default: RewardService }) => {
@@ -758,22 +785,11 @@ export default class BookingSvc {
       );
     }
 
-    // early_bird: if template has publicOpenAt in the future, only early_bird holders can book
-    const { default: PassportSvc } =
-      await import("../passport/passport.service");
-    const template = event.template;
-    if (
-      template?.publicOpenAt &&
-      new Date() < new Date(template.publicOpenAt)
-    ) {
-      const hasEarlyBird = await PassportSvc.hasPerk(userId, "early_bird");
-      if (!hasEarlyBird) {
-        const opensAt = new Date(template.publicOpenAt);
-        throw new AppError(
-          `Bookings open on ${opensAt.toLocaleDateString()} — Early Bird members can book now`,
-          403,
-        );
-      }
+    // The package's booking windows (api#675), the same check
+    // `bookFromTemplate` runs before it creates anything. No perk opens
+    // them: the `early_bird` check this replaces is retired.
+    if (event.template) {
+      await this.assertBookingWindow(userId, event.template);
     }
 
     const guestCount = data.guestCount ?? 1;
@@ -1097,9 +1113,13 @@ export default class BookingSvc {
     if (!userId) throw notFound("Booking");
     const attendeeCount = booking.attendees.length;
 
-    if (seesWholeBooking(booking, viewer)) return { ...booking, attendeeCount };
+    if (seesWholeBooking(booking, viewer)) {
+      return { ...bookingForViewer(booking, viewer), attendeeCount };
+    }
 
-    const own = booking.attendees.filter((a) => a.userId === userId);
+    const own = booking.attendees
+      .filter((a) => a.userId === userId)
+      .map((attendee) => guestTicketForBooking(booking, attendee));
     const withGuests = (others: ReturnType<typeof guestForDoor>[]) => ({
       ...bookingForViewer(booking, viewer),
       attendees: [...own, ...others],
@@ -1187,7 +1207,8 @@ export default class BookingSvc {
     attendees: AttendeeInput[],
     inviterId: string,
   ) {
-    return BookingRepo.addAttendees(
+    let ticketActive = false;
+    const added = await BookingRepo.addAttendees(
       bookingId,
       attendees.map((a) => ({
         firstName: a.firstName,
@@ -1200,6 +1221,11 @@ export default class BookingSvc {
         ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
       })),
       (booking) => {
+        ticketActive =
+          (booking.status === BookingStatus.confirmed ||
+            booking.status === BookingStatus.active ||
+            booking.status === BookingStatus.completed) &&
+          (!!booking.stripePaymentId || booking.totalAmount.toNumber() === 0);
         if (booking.userId !== inviterId) {
           throw new AppError("Unauthorized", 403);
         }
@@ -1234,6 +1260,13 @@ export default class BookingSvc {
         }
       },
     );
+    // Guest ticket codes are door credentials. Assignment and invitation
+    // responses are allowed before payment, but those credentials activate
+    // only once the booking reaches a paid lifecycle state.
+    if (!ticketActive) {
+      return added.map((attendee) => ({ ...attendee, ticketCode: null }));
+    }
+    return added;
   }
 
   static async removeAttendee(attendeeId: string, userId: string) {
@@ -1635,6 +1668,9 @@ export default class BookingSvc {
     if (!template) {
       throw new BookingError("Template not found or not approved", 404);
     }
+    // Before anything is created or reserved (api#675): a booking refused
+    // for its window leaves no Event, reservation or payment behind.
+    await this.assertBookingWindow(input.userId, template);
     if (
       !hasLocation(template.templateVenues, template.place, excludedVenueIds)
     ) {
@@ -1704,106 +1740,8 @@ export default class BookingSvc {
         : { agreedPrice: fallbackPrice as Prisma.Decimal };
     };
 
-    const event = await EventRepo.createFromTemplate({
-      templateId: template.id,
-      clientId: input.userId,
-      organizerId: template.ownerId,
-      name: template.name,
-      description: template.description ?? "",
-      eventCategory: template.category,
-      startAt: input.startAt,
-      endAt: input.endAt,
-      guestCount: input.guestCount,
-      totalAmount,
-      itemsTotal,
-      hostMarkupAmount,
-      platformFeeAmount,
-      processingFeeAmount,
-      commissionPct,
-      requestStatus: "approved",
-      eventStatus: "pending",
-      targetCity: template.targetCity ?? undefined,
-      targetState: template.targetState ?? undefined,
-      targetCountry: template.targetCountry ?? undefined,
-    });
-
-    // What this booking takes off the calendar: every included asset, service
-    // and venue, for the booked dates. Venues are on it: they used to be left
-    // off, so two package bookings (or a package and a direct venue booking)
-    // could take the same venue on the same night. Excluded items
-    // (included: false) consume nothing.
-    const dateRange = { start: input.startAt, end: input.endAt };
-    const reservations: AvailabilityCheckItem[] = [
-      ...template.templateAssets
-        .filter(
-          (ta) =>
-            ta.assetId &&
-            ta.asset?.ownerId &&
-            !excludedAssetIds.includes(ta.id),
-        )
-        .map((ta) => ({
-          kind: "asset" as const,
-          itemId: ta.assetId!,
-          dateRange,
-          quantity: ta.quantity ?? 1,
-        })),
-      ...template.templateServices
-        .filter(
-          (ts) =>
-            ts.serviceId &&
-            ts.service?.ownerId &&
-            !excludedServiceIds.includes(ts.id),
-        )
-        .map((ts) => ({
-          kind: "service" as const,
-          itemId: ts.serviceId!,
-          dateRange,
-          eventId: event.id,
-        })),
-      ...template.templateVenues
-        .filter(
-          (tv) =>
-            tv.venueId &&
-            tv.venue?.mayorId &&
-            !excludedVenueIds.includes(tv.id),
-        )
-        .map((tv) => ({
-          kind: "venue" as const,
-          itemId: tv.venueId!,
-          dateRange,
-        })),
-    ];
-
-    // Checked before the booking (and its payment) exist, so the usual clash
-    // leaves nothing behind but this Event, which is removed. The inputs are
-    // the ones the locked reserve below sees, so the two cannot disagree; that
-    // one still decides, for two bookings racing for the same date.
-    try {
-      await prisma.$transaction((tx) =>
-        AvailabilitySvc.reserve(tx, reservations),
-      );
-    } catch (err) {
-      await EventRepo.deleteUnbooked(event.id).catch((e) =>
-        console.error(`Failed to remove unbooked event ${event.id}`, e),
-      );
-      throw toPackageConflict(err);
-    }
-
-    const booking = await this.createBooking(
-      {
-        userId: input.userId,
-        eventId: event.id,
-        guestCount: input.guestCount,
-        totalAmount,
-      },
-      // Checked above; its venue line is made below, with the booking's id.
-      { venueChecked: true },
-    );
-
-    // ADR 0010: with AUTO_BOOK_MATCHED_ONLY, a Supplier the Event Foxer is
-    // not matched with is asked first: its line waits for its answer (24
-    // hours, as for an added item), and checkout waits for it. Matched ones,
-    // and every item while the flag is off, are booked as before.
+    // ADR 0010: unmatched Suppliers must answer before checkout. The same
+    // status and deadline are stored on their reservation lines below.
     const confirmationDeadline = new Date(
       Date.now() + this.CONFIRMATION_DEADLINE_HOURS * 60 * 60 * 1000,
     );
@@ -1812,78 +1750,171 @@ export default class BookingSvc {
       status: "pending_provider_confirmation" as const,
       confirmationDeadline,
     };
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
-    // Per-partner escrow transactions for all matched template items
-    const escrowRows = {
-      assets: template.templateAssets
-        .filter((ta) => ta.assetId && ta.asset?.ownerId)
-        .map((ta) => ({
-          eventId: event.id,
-          bookingId: booking.id,
-          assetId: ta.assetId!,
-          providerId: ta.asset!.ownerId,
-          quantity: ta.quantity,
-          // The line's price and how it was priced (#264 T7). An excluded
-          // row has no line and keeps its old price; it is never paid.
-          ...snapshotFor(ta.id, ta.agreedPrice),
-          included: !excludedAssetIds.includes(ta.id),
-          ...(askFirst(hasAgreed(ta))
-            ? awaiting
-            : { status: "pending" as const }),
-        })),
-      services: template.templateServices
-        .filter((ts) => ts.serviceId && ts.service?.ownerId)
-        .map((ts) => ({
-          eventId: event.id,
-          bookingId: booking.id,
-          serviceId: ts.serviceId!,
-          providerId: ts.service!.ownerId,
-          ...snapshotFor(ts.id, ts.agreedPrice),
-          included: !excludedServiceIds.includes(ts.id),
-          ...(askFirst(hasAgreed(ts))
-            ? awaiting
-            : { status: "pending" as const }),
-        })),
-      venues: template.templateVenues
-        .filter((tv) => tv.venueId && tv.venue?.mayorId)
-        .map((tv) => ({
-          eventId: event.id,
-          bookingId: booking.id,
-          venueId: tv.venueId!,
-          providerId: tv.venue!.mayorId,
-          ...snapshotFor(tv.id, tv.agreedPrice),
-          included: !excludedVenueIds.includes(tv.id),
-          ...(askFirst(hasAgreed(tv))
-            ? awaiting
-            : {
-                status: hasAgreed(tv)
-                  ? ("approved" as const)
-                  : ("pending" as const),
-              }),
-        })),
+    // Event, availability lock, Booking, escrow lines and the pending
+    // invoice/payment are one database decision. A conflict or failed insert
+    // rolls the entire booking back; no cleanup delete can be lost afterward.
+    let made: {
+      booking: Awaited<ReturnType<typeof BookingRepo.create>>;
+      eventId: string;
     };
-    // The reserve that decides: under its row locks, in the same transaction
-    // as the inserts, so nothing can book the same dates in between.
     try {
-      await prisma.$transaction(async (tx) => {
+      made = await prisma.$transaction(async (tx) => {
+        const event = await EventRepo.createFromTemplate(
+          {
+            templateId: template.id,
+            clientId: input.userId,
+            organizerId: template.ownerId,
+            name: template.name,
+            description: template.description ?? "",
+            eventCategory: template.category,
+            startAt: input.startAt,
+            endAt: input.endAt,
+            guestCount: input.guestCount,
+            totalAmount,
+            itemsTotal,
+            hostMarkupAmount,
+            platformFeeAmount,
+            processingFeeAmount,
+            commissionPct,
+            requestStatus: "approved",
+            eventStatus: "pending",
+            targetCity: template.targetCity ?? undefined,
+            targetState: template.targetState ?? undefined,
+            targetCountry: template.targetCountry ?? undefined,
+          },
+          tx,
+        );
+
+        const dateRange = { start: input.startAt, end: input.endAt };
+        const reservations: AvailabilityCheckItem[] = [
+          ...template.templateAssets
+            .filter(
+              (ta) =>
+                ta.assetId &&
+                ta.asset?.ownerId &&
+                !excludedAssetIds.includes(ta.id),
+            )
+            .map((ta) => ({
+              kind: "asset" as const,
+              itemId: ta.assetId!,
+              dateRange,
+              quantity: ta.quantity ?? 1,
+            })),
+          ...template.templateServices
+            .filter(
+              (ts) =>
+                ts.serviceId &&
+                ts.service?.ownerId &&
+                !excludedServiceIds.includes(ts.id),
+            )
+            .map((ts) => ({
+              kind: "service" as const,
+              itemId: ts.serviceId!,
+              dateRange,
+              eventId: event.id,
+            })),
+          ...template.templateVenues
+            .filter(
+              (tv) =>
+                tv.venueId &&
+                tv.venue?.mayorId &&
+                !excludedVenueIds.includes(tv.id),
+            )
+            .map((tv) => ({
+              kind: "venue" as const,
+              itemId: tv.venueId!,
+              dateRange,
+            })),
+        ];
         await AvailabilitySvc.reserve(tx, reservations);
-        return EventRepo.createEscrowTransactions(tx, escrowRows);
+
+        const booking = await BookingRepo.create(
+          {
+            user: { connect: { id: input.userId } },
+            event: { connect: { id: event.id } },
+            guestCount: input.guestCount,
+            totalAmount,
+            hostMarkup: hostMarkupAmount,
+            platformFee: platformFeeAmount,
+            processingFee: processingFeeAmount,
+            startAt: input.startAt,
+            endAt: input.endAt,
+            expiresAt,
+            ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
+          },
+          tx,
+        );
+
+        // One escrow row per package line; all are inserted before this tx
+        // commits, along with the reservation checks that protect their dates.
+        const escrowRows = {
+          assets: template.templateAssets
+            .filter((ta) => ta.assetId && ta.asset?.ownerId)
+            .map((ta) => ({
+              eventId: event.id,
+              bookingId: booking.id,
+              assetId: ta.assetId!,
+              providerId: ta.asset!.ownerId,
+              quantity: ta.quantity,
+              ...snapshotFor(ta.id, ta.agreedPrice),
+              included: !excludedAssetIds.includes(ta.id),
+              ...(askFirst(hasAgreed(ta))
+                ? awaiting
+                : { status: "pending" as const }),
+            })),
+          services: template.templateServices
+            .filter((ts) => ts.serviceId && ts.service?.ownerId)
+            .map((ts) => ({
+              eventId: event.id,
+              bookingId: booking.id,
+              serviceId: ts.serviceId!,
+              providerId: ts.service!.ownerId,
+              ...snapshotFor(ts.id, ts.agreedPrice),
+              included: !excludedServiceIds.includes(ts.id),
+              ...(askFirst(hasAgreed(ts))
+                ? awaiting
+                : { status: "pending" as const }),
+            })),
+          venues: template.templateVenues
+            .filter((tv) => tv.venueId && tv.venue?.mayorId)
+            .map((tv) => ({
+              eventId: event.id,
+              bookingId: booking.id,
+              venueId: tv.venueId!,
+              providerId: tv.venue!.mayorId,
+              ...snapshotFor(tv.id, tv.agreedPrice),
+              included: !excludedVenueIds.includes(tv.id),
+              ...(askFirst(hasAgreed(tv))
+                ? awaiting
+                : {
+                    status: hasAgreed(tv)
+                      ? ("approved" as const)
+                      : ("pending" as const),
+                  }),
+            })),
+        };
+        await EventRepo.createEscrowTransactions(tx, escrowRows);
+
+        await PaymentSvc.createPayment(
+          {
+            bookingId: booking.id,
+            amount: Number(totalAmount),
+            currency: "PHP",
+            method: "pending",
+            paymentType: "full",
+            expiresAt,
+          },
+          tx,
+        );
+
+        return { booking, eventId: event.id };
       });
     } catch (err) {
-      // Lost a race for the dates after the check above passed. The booking
-      // and its pending payment already exist; cancel the booking rather than
-      // leave it open with no items (the payment expires with it).
-      if (err instanceof AvailabilityConflictError) {
-        await BookingRepo.cancel(booking.id).catch((e) =>
-          console.error(`Failed to cancel unreserved booking ${booking.id}`, e),
-        );
-      }
       throw toPackageConflict(err);
     }
-
-    // The one bump left in this service. `BookingRepo` retired the cache when
-    // the booking was created - before these rows existed - and they were
-    // written through `EventRepo`, which owns no booking cache.
+    const { booking, eventId } = made;
     await this.invalidateCaches();
     announceToUser(input.userId, "bookings");
 
@@ -1892,7 +1923,6 @@ export default class BookingSvc {
       guestCount: input.guestCount,
       startAt: input.startAt,
     });
-
     // Each Supplier asked first is told, best effort: the request already
     // shows in its list of requests either way.
     const asked = [
@@ -1931,7 +1961,7 @@ export default class BookingSvc {
           type: "EVENT_ITEM_REQUEST",
           title: "A new event request",
           message: `${template.name} would like ${a.item} on ${input.startAt.toDateString()}. Confirm or decline within ${this.CONFIRMATION_DEADLINE_HOURS} hours.`,
-          metadata: { eventId: event.id, bookingId: booking.id },
+          metadata: { eventId, bookingId: booking.id },
         }).catch((e) =>
           console.error(`Event request for booking ${booking.id} not sent`, e),
         ),
@@ -1939,7 +1969,7 @@ export default class BookingSvc {
     );
 
     // How many Suppliers must answer before the citizen can pay.
-    return { booking, eventId: event.id, awaitingConfirmation: asked.length };
+    return { booking, eventId, awaitingConfirmation: asked.length };
   }
 
   // Ad-hoc marketplace items always require provider confirmation (Design
@@ -2178,15 +2208,17 @@ export default class BookingSvc {
       apiVersion: "2025-08-27.basil",
     });
 
-    const cancellationPolicy =
+    const cancellationPolicy = agreedPolicy(
+      booking.cancellationPolicySnapshot,
       booking.event.template?.cancellationPolicy ??
-      booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
-      booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy;
+        booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
+        booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy,
+    );
     const computed = RefundSvc.computeRefund(
       booking.startAt,
       cancellationPolicy,
     );
-    const { hoursUntilEvent, matchedRule } = computed;
+    const { hoursUntilEvent } = computed;
 
     if (hoursUntilEvent <= 0) {
       throw new BookingError(
@@ -2201,14 +2233,11 @@ export default class BookingSvc {
     const refundPercent = fullRefund ? 100 : computed.refundPercent;
 
     const policyName = cancellationPolicy?.name ?? null;
-    const ruleDesc = matchedRule
-      ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-      : null;
     const matchedRuleInfo = fullRefund
       ? "Full refund: a Supplier was not replaced within its deadline"
       : policyName
-        ? `Policy: ${policyName} — ${ruleDesc ?? "no rule matched"}`
-        : ruleDesc;
+        ? `Policy: ${policyName} — ${computed.reason}`
+        : computed.reason;
 
     const bookingPayments = await PaymentRepo.getBookingPayments(id);
     const completedPayments = bookingPayments.filter(
@@ -2747,6 +2776,9 @@ export default class BookingSvc {
       );
     }
 
+    // Checking in releases the payout, so only around the event (api#597).
+    assertDoorOpen(booking);
+
     const result = await this.checkInAndSettle(booking.id, hostId);
     // The booker is in, so a later scan of their personal QR says so (api#605).
     await BookingRepo.markBookerCheckedIn(booking.id);
@@ -2789,6 +2821,9 @@ export default class BookingSvc {
     if (!updated) {
       throw new BookingError("Attendee already checked in", 409);
     }
+    const { default: PassportSvc } =
+      await import("../passport/passport.service");
+    await PassportSvc.stampGuests(attendee.booking.id);
 
     // The host's door list and the guest's own booking both show this. No admin
     // emit: the admin Bookings tab lists bookings, not attendees.

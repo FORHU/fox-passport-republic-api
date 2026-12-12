@@ -327,8 +327,32 @@ describe("booking status rules (HTTP)", () => {
       expect(await eventStatus()).toBe("completed");
     });
 
-    it("pay out once when several people check in at once", async () => {
+    /** The event, confirmed and starting `fromNow` ms away, 6 hours long. */
+    const setEventAt = async (fromNow: number) => {
+      const startAt = new Date(Date.now() + fromNow);
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt, endAt: new Date(startAt.getTime() + 6 * 3_600_000) },
+      });
       await setEvent("confirmed");
+    };
+
+    it("refuses the booking's code outside the door window, paying nothing", async () => {
+      const ticketCode = `BKG-S${run}`;
+      // 4 hours early, then 4 hours after it ended.
+      for (const fromNow of [4 * 3_600_000, -10 * 3_600_000]) {
+        await setEventAt(fromNow);
+        const res = await call("patch", host, "/bookings/check-in", {
+          ticketCode,
+        });
+        expect(res.status).toBe(409);
+        expect(await eventStatus()).toBe("confirmed");
+      }
+      expect(payout.event).not.toHaveBeenCalled();
+    });
+
+    it("pay out once when several people check in at once", async () => {
+      await setEventAt(0);
       const ticketCode = `BKG-S${run}`;
       const all = await Promise.all(
         [host, door, host, door].map((u) =>

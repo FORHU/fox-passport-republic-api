@@ -35,21 +35,21 @@ vi.mock("../src/utils/prisma", () => ({
         async ({ where }: { where: { systemRole: string } }) =>
           db.users.filter((u) => u.systemRole === where.systemRole).length,
       ),
-      delete: vi.fn(
-        async ({ where }: { where: { id: string } }) => {
-          const idx = db.users.findIndex((u) => u.id === where.id);
-          if (idx !== -1) {
-            const [removed] = db.users.splice(idx, 1);
-            return removed;
-          }
-          return null;
-        },
-      ),
+      delete: vi.fn(async ({ where }: { where: { id: string } }) => {
+        const idx = db.users.findIndex((u) => u.id === where.id);
+        if (idx !== -1) {
+          const [removed] = db.users.splice(idx, 1);
+          return removed;
+        }
+        return null;
+      }),
     },
     roleRequest: { updateMany: vi.fn(async () => ({ count: 0 })) },
     identityVerification: { updateMany: vi.fn(async () => ({ count: 0 })) },
     report: { updateMany: vi.fn(async () => ({ count: 0 })) },
-    venueEventFoxerAffiliation: { updateMany: vi.fn(async () => ({ count: 0 })) },
+    venueEventFoxerAffiliation: {
+      updateMany: vi.fn(async () => ({ count: 0 })),
+    },
     appointment: { updateMany: vi.fn(async () => ({ count: 0 })) },
     bookingAttendee: { updateMany: vi.fn(async () => ({ count: 0 })) },
     file: { updateMany: vi.fn(async () => ({ count: 0 })) },
@@ -83,6 +83,25 @@ vi.mock("../src/modules/auth/sessions.service", () => ({
   }),
 }));
 
+// Deletion anonymises the account (api#684); its own effects are covered by
+// account-deletion.anonymize.integration.test.ts. Here: that it is called,
+// after the checks, and what it reports reaches the audit row.
+vi.mock("../src/modules/account-deletion/account-deletion.service", () => ({
+  default: {
+    anonymize: vi.fn(async (id: string) => {
+      const user = db.users.find((u) => u.id === id);
+      if (user) (user as { deletedAt?: Date }).deletedAt = new Date();
+      db.revoked.push(id);
+      return {
+        sessionsRevoked: 2,
+        documentsRemoved: 0,
+        documentsLeftInStorage: 0,
+        listingsArchived: 0,
+      };
+    }),
+  },
+}));
+
 vi.mock("../src/modules/appointment/appointment.service", () => ({
   default: {
     endForRevokedOrganizer: vi.fn(async (userId: string) => {
@@ -101,11 +120,11 @@ const admin = { userId: "admin-1", email: "admin@example.com" };
 
 function tokenFor(user: { id: string; email: string; systemRole: string }) {
   return signTestSession({
-      userId: user.id,
-      email: user.email,
-      systemRole: user.systemRole,
-      roleType: [],
-    });
+    userId: user.id,
+    email: user.email,
+    systemRole: user.systemRole,
+    roleType: [],
+  });
 }
 
 beforeEach(() => {
@@ -144,10 +163,18 @@ const lastAudit = () => db.audits[db.audits.length - 1];
 
 describe("Admin delete user service", () => {
   it("deletes a user, revokes sessions, ends appointments, and records audit", async () => {
-    const result = await AdminSvc.deleteUser(admin, "user-1", "Violated terms of service");
+    const result = await AdminSvc.deleteUser(
+      admin,
+      "user-1",
+      "Violated terms of service",
+    );
 
     expect(result).toEqual({ id: "user-1", email: "user@example.com" });
-    expect(db.users.find((u) => u.id === "user-1")).toBeUndefined();
+    // Kept, anonymised: bookings and other people's records still point at it.
+    expect(
+      (db.users.find((u) => u.id === "user-1") as { deletedAt?: Date })
+        ?.deletedAt,
+    ).toBeInstanceOf(Date);
     expect(db.revoked).toContain("user-1");
     expect(db.endedAppointments).toContain("organizer:user-1");
     expect(db.endedAppointments).toContain("owner:user-1");
@@ -200,7 +227,9 @@ describe("Admin delete user service", () => {
   });
 
   it("throws 404 when target is not found", async () => {
-    await expect(AdminSvc.deleteUser(admin, "nonexistent-id")).rejects.toThrow(AppError);
+    await expect(AdminSvc.deleteUser(admin, "nonexistent-id")).rejects.toThrow(
+      AppError,
+    );
   });
 });
 
@@ -233,11 +262,11 @@ describe("Admin delete user HTTP endpoint", () => {
 
   it("DELETE /api/v1/admin/users/:id rejects admin_secretary with 403", async () => {
     const secToken = signTestSession({
-        userId: "sec-1",
-        email: "sec@example.com",
-        systemRole: "admin_secretary",
-        roleType: [],
-      });
+      userId: "sec-1",
+      email: "sec@example.com",
+      systemRole: "admin_secretary",
+      roleType: [],
+    });
     const res = await request(apiApp)
       .delete("/api/v1/admin/users/user-1")
       .set("Authorization", `Bearer ${secToken}`);

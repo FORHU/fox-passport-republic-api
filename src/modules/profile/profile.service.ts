@@ -1,6 +1,7 @@
 import type { IncomingHttpHeaders } from "http";
 import { fromNodeHeaders } from "better-auth/node";
 import { APIError } from "better-auth/api";
+import AccountDeletionSvc from "../account-deletion/account-deletion.service";
 import ProfileRepo, { type CredentialState } from "./profile.repository";
 import { auth } from "../../infrastructure/auth/better-auth";
 import { normalizeSocialLinks } from "../../utils/social-links";
@@ -10,8 +11,6 @@ import { hashPassword, verifyPassword } from "../../utils/password";
 import OnboardingSvc from "../onboarding/onboarding.service";
 import { recordChange, type AuditActor } from "../audit/audit.service";
 import { notFound } from "../../utils/errors";
-import VenueSvc from "../venue/venue.service";
-import PlaceSvc from "../place/place.service";
 import { RoleType } from "@prisma/client";
 import ProviderSpecialtySvc from "../users/provider-specialty.service";
 import AppointmentService from "../appointment/appointment.service";
@@ -395,12 +394,8 @@ export default class ProfileSvc {
       throw new Error("Password is incorrect");
     }
 
-    // Their venues go with them, unless something still uses one (api#482).
-    await VenueSvc.assertOwnerDeletable(userId);
-    await PlaceSvc.assertCreatorDeletable(userId);
-
-    // Delete user (cascade will handle related records)
-    await ProfileRepo.deleteUser(userId);
+    // Anonymised, not removed (api#684): see AccountDeletionSvc.
+    await AccountDeletionSvc.anonymize(userId);
 
     return { message: "Account deleted successfully" };
   }

@@ -2,6 +2,7 @@ import express from "express";
 import AssetCtrl from "./asset.controller";
 import {
   authenticate,
+  optionalAuth,
   requirePermission,
 } from "../../middleware/auth.middleware";
 
@@ -10,7 +11,9 @@ const router = express.Router();
 // Public routes
 router.get("/", AssetCtrl.getAssets);
 router.get("/browse", AssetCtrl.browseAssets);
-router.get("/:id", AssetCtrl.getAssetById);
+// Public, but a listing that is deleted or not live is shown only to its owner
+// or an admin, so signing in is optional here (api#683).
+router.get("/:id", optionalAuth, AssetCtrl.getAssetById);
 
 // Protected routes
 router.post(

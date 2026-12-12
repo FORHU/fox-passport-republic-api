@@ -1,4 +1,5 @@
 import { AppError, notFound } from "../../utils/errors";
+import { stampAgreedPolicies } from "../cancellation-policy/agreed-policy";
 import PaymentRepo, { PENDING_PAYMENT_TTL_MS } from "./payment.repository";
 import { tellGuestsCancelled } from "../booking/booking-guest-notice";
 import BookingRepo from "../booking/booking.repository";
@@ -14,7 +15,7 @@ import {
   TransactionStatus,
 } from "@prisma/client";
 import Stripe from "stripe";
-import { prisma } from "../../utils/prisma";
+import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { bookingCache } from "../../utils/cache-namespaces";
 
 /**
@@ -214,6 +215,8 @@ export default class PaymentSvc {
     return prisma.$transaction(
       async (tx) => {
         await PayableRepo.lockForPayment(data.bookingId, tx);
+        // api#710: the policy shown now is what the customer pays under.
+        await stampAgreedPolicies(data.bookingId, tx);
         const paid = await PayableRepo.paidForBooking(
           data.bookingId,
           undefined,
@@ -497,39 +500,45 @@ export default class PaymentSvc {
   }
 
   // CREATE PAYMENT
-  static async createPayment(data: {
-    bookingId: string;
-    amount: number;
-    currency: string;
-    method: string;
-    paymentType: "deposit" | "full";
-    paymentStatus?: PaymentStatus;
-    expiresAt?: Date;
-    transactionId?: string;
-    paidAt?: Date;
-  }) {
+  static async createPayment(
+    data: {
+      bookingId: string;
+      amount: number;
+      currency: string;
+      method: string;
+      paymentType: "deposit" | "full";
+      paymentStatus?: PaymentStatus;
+      expiresAt?: Date;
+      transactionId?: string;
+      paidAt?: Date;
+    },
+    tx?: AppTransactionClient,
+  ) {
     let transactionId = data.transactionId || this.generateTransactionId();
     while (
       !data.transactionId &&
-      (await PaymentRepo.transactionIdExists(transactionId))
+      (await PaymentRepo.transactionIdExists(transactionId, tx))
     ) {
       transactionId = this.generateTransactionId();
     }
 
     const paymentStatus = data.paymentStatus || PaymentStatus.pending;
-    const payment = await PaymentRepo.createPayment({
-      bookingId: data.bookingId,
-      amount: data.amount,
-      currency: data.currency || "PHP",
-      method: data.method,
-      paymentType: data.paymentType,
-      paymentStatus,
-      transactionId,
-      expiresAt: data.expiresAt,
-      paidAt:
-        data.paidAt ||
-        (paymentStatus === PaymentStatus.paid ? new Date() : undefined),
-    });
+    const payment = await PaymentRepo.createPayment(
+      {
+        bookingId: data.bookingId,
+        amount: data.amount,
+        currency: data.currency || "PHP",
+        method: data.method,
+        paymentType: data.paymentType,
+        paymentStatus,
+        transactionId,
+        expiresAt: data.expiresAt,
+        paidAt:
+          data.paidAt ||
+          (paymentStatus === PaymentStatus.paid ? new Date() : undefined),
+      },
+      tx,
+    );
 
     // If this payment is a Stripe payment (either method explicitly 'stripe'
     // or the transactionId looks like a Stripe PaymentIntent ID), store the
@@ -540,7 +549,7 @@ export default class PaymentSvc {
       const looksLikeStripeId =
         String(transactionId).startsWith("pi_") || data.method === "stripe";
       if (looksLikeStripeId) {
-        await BookingRepo.setStripePaymentId(data.bookingId, transactionId);
+        await BookingRepo.setStripePaymentId(data.bookingId, transactionId, tx);
       }
     } catch (err) {
       // Non-fatal: log and continue. Do not fail the payment creation because
@@ -548,6 +557,11 @@ export default class PaymentSvc {
       console.error("Failed to write stripePaymentId to booking:", err);
     }
 
+    if (paymentStatus === PaymentStatus.paid && tx) {
+      throw new Error(
+        "Paid payments must be recorded after the booking transaction commits",
+      );
+    }
     if (paymentStatus === PaymentStatus.paid) {
       await this.recordPaidForPackage(data.bookingId, data.amount);
     }

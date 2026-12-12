@@ -543,23 +543,19 @@ export default class RewardRepo {
     minSubtotal: number;
   }) {
     return prisma.$transaction(async (tx) => {
-      // 1. Verify user's spendable coins balance
-      const passport = await tx.passport.findUnique({
-        where: { userId: data.userId },
-        select: { coins: true },
+      // 1–2. Spend the coins only if the balance still covers them. One
+      // conditional statement, so concurrent redemptions can't all pass a
+      // balance read before any of them decrements (api#720).
+      const spent = await tx.passport.updateMany({
+        where: { userId: data.userId, coins: { gte: data.reward.coinCost } },
+        data: { coins: { decrement: data.reward.coinCost } },
       });
-
-      const currentCoins = passport?.coins ?? 0;
-      if (currentCoins < data.reward.coinCost) {
+      if (spent.count === 0) {
         throw new Error("Insufficient coins balance.");
       }
-
-      // 2. Decrement cached passport coins
-      const updatedPassport = await tx.passport.update({
+      const updatedPassport = await tx.passport.findUniqueOrThrow({
         where: { userId: data.userId },
-        data: {
-          coins: { decrement: data.reward.coinCost },
-        },
+        select: { coins: true },
       });
 
       // 3. Create Promotion

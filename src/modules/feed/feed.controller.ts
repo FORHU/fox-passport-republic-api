@@ -1,4 +1,4 @@
-import { sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { AppError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
@@ -65,6 +65,42 @@ export default class FeedController {
       });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /** GET /feed/reels?country&city&province: reels, nearest first (api#646). */
+  static async getReels(req: Request, res: Response) {
+    const place = Joi.string().trim().max(100);
+    const { error, value } = Joi.object({
+      country: place.required(),
+      city: place,
+      province: place,
+      limit: Joi.number().integer().min(1).max(50),
+      cursor: Joi.string(),
+    }).validate(req.query, VALIDATE_ALL);
+    if (error) return sendValidationError(res, error, { success: true });
+
+    try {
+      const result = await FeedService.getReels({
+        viewer: {
+          country: value.country,
+          city: value.city ?? null,
+          province: value.province ?? null,
+        },
+        viewerId: req.user?.userId,
+        limit: value.limit,
+        cursor: value.cursor,
+      });
+      return res.status(200).json({
+        success: true,
+        data: result.posts,
+        nextCursor: result.nextCursor,
+      });
+    } catch (e: unknown) {
+      const err = e as Error;
+      return res
+        .status(statusForError(err))
+        .json({ success: false, message: err.message });
     }
   }
 
@@ -137,6 +173,11 @@ export default class FeedController {
         .min(2)
         .max(10)
         .optional(),
+      location: Joi.object({
+        city: Joi.string().trim().max(100).required(),
+        province: Joi.string().trim().max(100).allow(""),
+        country: Joi.string().trim().max(100).required(),
+      }).optional(),
     });
 
     const { error, value } = schema.validate(req.body, VALIDATE_ALL);
@@ -252,7 +293,7 @@ export default class FeedController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
     try {
       const { id } = req.params;
@@ -285,7 +326,7 @@ export default class FeedController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {
@@ -379,7 +420,7 @@ export default class FeedController {
 
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {
@@ -406,7 +447,7 @@ export default class FeedController {
 
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {
@@ -449,7 +490,7 @@ export default class FeedController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
     try {
       const { id, commentId } = req.params;
@@ -490,7 +531,7 @@ export default class FeedController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
     try {
       const { id } = req.params;

@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import { RequestStatus } from "@prisma/client";
-import { sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import FileSvc from "../file/file.service";
 import { signPrivateFiles } from "../../utils/private-files";
 import {
@@ -10,6 +10,7 @@ import {
 import IdentityVerificationSvc, {
   isIdType,
 } from "./identity-verification.service";
+import { recordAudit } from "../audit/audit.service";
 
 // An ID is a photo or a scan — no video, unlike S3Svc's general allowance.
 const isDocument = (file: Express.Multer.File) =>
@@ -77,7 +78,7 @@ export default class IdentityVerificationCtrl {
       if (!(e instanceof Error) || e.constructor !== Error) {
         return sendServerError(res, e, { success: true });
       }
-      return res.status(400).json({ success: false, message: e.message });
+      return sendClientError(res, e, 400, { success: true });
     }
   }
 
@@ -96,6 +97,18 @@ export default class IdentityVerificationCtrl {
       // Admin-only route: the ID files get their short-lived links here.
       const data = await signPrivateFiles(
         await IdentityVerificationSvc.list(status as RequestStatus | undefined),
+        (fileId, fileType) =>
+          recordAudit({
+            actorId: req.user!.userId,
+            actorEmail: req.user!.email,
+            action: "privateDocument.linkIssued",
+            targetId: fileId,
+            outcome: "allowed",
+            metadata: {
+              context: "identity-verification-review",
+              fileType,
+            },
+          }),
       );
       return res.status(200).json({ success: true, data });
     } catch (e) {

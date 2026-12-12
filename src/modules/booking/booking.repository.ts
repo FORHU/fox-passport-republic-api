@@ -58,17 +58,19 @@ export default class BookingRepo {
     return result;
   }
 
-  static async create(data: Prisma.BookingCreateInput) {
-    return this.retiring(
-      prisma.booking.create({
-        data,
-        include: {
-          event: true,
-          user: { select: { name: true, email: true } },
-          attendees: true,
-        },
-      }),
-    );
+  static async create(
+    data: Prisma.BookingCreateInput,
+    tx?: AppTransactionClient,
+  ) {
+    const write = (tx ?? prisma).booking.create({
+      data,
+      include: {
+        event: true,
+        user: { select: { name: true, email: true } },
+        attendees: true,
+      },
+    });
+    return tx ? write : this.retiring(write);
   }
 
   /**
@@ -215,7 +217,14 @@ export default class BookingRepo {
     return prisma.booking.findUnique({
       where: { ticketCode },
       include: {
-        event: { select: { id: true, organizerId: true, name: true } },
+        event: {
+          select: {
+            id: true,
+            organizerId: true,
+            name: true,
+            eventStatus: true,
+          },
+        },
       },
     });
   }
@@ -231,7 +240,14 @@ export default class BookingRepo {
       include: {
         booking: {
           include: {
-            event: { select: { id: true, organizerId: true, name: true } },
+            event: {
+              select: {
+                id: true,
+                organizerId: true,
+                name: true,
+                eventStatus: true,
+              },
+            },
           },
         },
       },
@@ -339,10 +355,16 @@ export default class BookingRepo {
     });
   }
 
-  static async setStripePaymentId(id: string, stripePaymentId: string) {
-    return this.retiring(
-      prisma.booking.update({ where: { id }, data: { stripePaymentId } }),
-    );
+  static async setStripePaymentId(
+    id: string,
+    stripePaymentId: string,
+    tx?: AppTransactionClient,
+  ) {
+    const write = (tx ?? prisma).booking.update({
+      where: { id },
+      data: { stripePaymentId },
+    });
+    return tx ? write : this.retiring(write);
   }
 
   /** A payment confirms only a booking still waiting for one (api#553). */
@@ -652,7 +674,14 @@ export default class BookingRepo {
       },
       orderBy: { startAt: "asc" },
       include: {
-        event: { select: { id: true, organizerId: true, name: true } },
+        event: {
+          select: {
+            id: true,
+            organizerId: true,
+            name: true,
+            eventStatus: true,
+          },
+        },
         attendees: { where: { userId: personId, ...ON_LIST } },
       },
     });
@@ -677,6 +706,9 @@ export default class BookingRepo {
     rows: Prisma.BookingAttendeeUncheckedCreateWithoutBookingInput[],
     check: (booking: {
       userId: string;
+      status: BookingStatus;
+      stripePaymentId: string | null;
+      totalAmount: Prisma.Decimal;
       guestCount: number;
       isGuestListLocked: boolean;
       attendees: { email: string | null }[];
@@ -690,6 +722,9 @@ export default class BookingRepo {
           where: { id: bookingId },
           select: {
             userId: true,
+            status: true,
+            stripePaymentId: true,
+            totalAmount: true,
             guestCount: true,
             isGuestListLocked: true,
             attendees: { where: ON_LIST, select: { email: true } },

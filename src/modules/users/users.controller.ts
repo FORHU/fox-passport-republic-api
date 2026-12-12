@@ -1,8 +1,10 @@
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import { maxPriceFilter } from "../../utils/price-filter";
 import Joi from "joi";
 import { RoleType } from "@prisma/client";
 import UsersSvc from "./users.service";
+import { can } from "../../types/permissions";
 import { totalPages } from "../../utils/pagination";
 import { usernameJoi } from "../../utils/username";
 import { passwordJoi } from "../../utils/password-policy";
@@ -29,7 +31,7 @@ export default class UsersCtrl {
       return res.status(201).json(user);
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ message: err.message });
+      return sendClientError(res, err, 400);
     }
   }
 
@@ -108,7 +110,7 @@ export default class UsersCtrl {
       });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -119,7 +121,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: foxer });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendClientError(res, err, 404, { success: true });
     }
   }
 
@@ -133,7 +135,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: profile });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendClientError(res, err, 404, { success: true });
     }
   }
 
@@ -145,18 +147,22 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: presence });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
   // READ ONE
   static async getUserById(req: Request, res: Response) {
     try {
-      const user = await UsersSvc.getUserById(req.params.id);
+      // Email, system role and verification status are private (api#681):
+      // only the person themselves or an admin who can read users sees them.
+      const full =
+        req.user!.userId === req.params.id || can(req.user!, "users:read");
+      const user = await UsersSvc.getUserById(req.params.id, { full });
       return res.json(user);
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ message: err.message });
+      return sendClientError(res, err, 404);
     }
   }
 
@@ -180,7 +186,7 @@ export default class UsersCtrl {
       return res.json(updatedUser);
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ message: err.message });
+      return sendClientError(res, err, 400);
     }
   }
 
@@ -197,7 +203,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: stats });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 

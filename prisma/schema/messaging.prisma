@@ -21,26 +21,26 @@ enum ConversationStatus {
 // thread between people who already have a real relationship (or that
 // already exists) starts `accepted` outright, same as before.
 model Conversation {
-  id            String                    @id @default(uuid())
+  id                   String                    @id @default(uuid())
   // Nullable so a group thread (isGroup=true) can leave these unset and
   // rely on `participants` instead — every existing 1:1 thread keeps using
   // the pair columns unchanged, so no migration of prior rows is needed.
-  userAId       String?
-  userBId       String?
-  isGroup       Boolean                   @default(false)
+  userAId              String?
+  userBId              String?
+  isGroup              Boolean                   @default(false)
   // Only meaningful when isGroup — a 1:1 thread's "name" is just the other
   // participant, resolved client-side from userA/userB instead.
-  name          String?
+  name                 String?
   // Group photo — a CloudFront URL, same convention as User.imgId, not a
   // raw S3 key. Null shows the generic group icon client-side.
-  imgId         String?
-  initiatorId   String
-  status        ConversationStatus        @default(accepted)
-  contextType   String?
-  contextId     String?
-  contextLabel  String?
-  lastMessageAt DateTime?
-  createdAt     DateTime                  @default(now())
+  imgId                String?
+  initiatorId          String
+  status               ConversationStatus        @default(accepted)
+  contextType          String?
+  contextId            String?
+  contextLabel         String?
+  lastMessageAt        DateTime?
+  createdAt            DateTime                  @default(now())
   // "Delete Chat" is per-user, Messenger-style: it drops the thread from
   // that side's list without touching the other person's view or the
   // message history itself, and clears back to false the next time either
@@ -48,8 +48,8 @@ model Conversation {
   // resurfaces exactly the way a real chat app reintroduces a re-activated
   // thread instead of staying hidden forever. Only meaningful for 1:1
   // threads — group membership (leaving) is tracked via `participants`.
-  hiddenForA    Boolean                   @default(false)
-  hiddenForB    Boolean                   @default(false)
+  hiddenForA           Boolean                   @default(false)
+  hiddenForB           Boolean                   @default(false)
   // Shared Inbox (CONTEXT.md; docs/adr/0005): a thread that belongs to a Venue
   // or an Event rather than to two people. Exactly one of inboxVenueId /
   // inboxEventId is set, `guestId` is the person on the other side, and the
@@ -65,27 +65,27 @@ model Conversation {
   // thread (`event:message-attendees` or `event:message-suppliers`). Set on
   // every inbox thread, null on the rest. Someone who is both keeps the one
   // thread, as whichever they were when it started.
-  inboxVenueId  String?
-  inboxEventId  String?
-  guestId       String?
-  inboxWith     InboxCounterpart?
+  inboxVenueId         String?
+  inboxEventId         String?
+  guestId              String?
+  inboxWith            InboxCounterpart?
   // The group chat of a booked event (api#645): its members follow the guest
   // list, it takes voice messages only, and it goes when the event is over.
-  bookingId     String?                   @unique
+  bookingId            String?                   @unique
   // Who pays for the voice messages of a private chat between citizens
   // (api#658). Empty means whoever started it.
   voicePayerId         String?
   voicePayingStoppedAt DateTime?
-  booking       Booking?                  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  userA         User?                     @relation("ConversationUserA", fields: [userAId], references: [id], onDelete: Cascade)
-  userB         User?                     @relation("ConversationUserB", fields: [userBId], references: [id], onDelete: Cascade)
-  inboxVenue    Venue?                    @relation(fields: [inboxVenueId], references: [id], onDelete: Cascade)
-  inboxEvent    Event?                    @relation(fields: [inboxEventId], references: [id], onDelete: Cascade)
-  guest         User?                     @relation("ConversationGuest", fields: [guestId], references: [id], onDelete: Cascade)
-  messages      Message[]
-  participants  ConversationParticipant[]
-  reads         ConversationRead[]
-  settings      ConversationSettings[]
+  booking              Booking?                  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  userA                User?                     @relation("ConversationUserA", fields: [userAId], references: [id], onDelete: Cascade)
+  userB                User?                     @relation("ConversationUserB", fields: [userBId], references: [id], onDelete: Cascade)
+  inboxVenue           Venue?                    @relation(fields: [inboxVenueId], references: [id], onDelete: Cascade)
+  inboxEvent           Event?                    @relation(fields: [inboxEventId], references: [id], onDelete: Cascade)
+  guest                User?                     @relation("ConversationGuest", fields: [guestId], references: [id], onDelete: Cascade)
+  messages             Message[]
+  participants         ConversationParticipant[]
+  reads                ConversationRead[]
+  settings             ConversationSettings[]
 
   @@unique([userAId, userBId])
   @@index([userBId, status])

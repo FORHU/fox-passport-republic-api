@@ -157,6 +157,33 @@ describe("door check-in by personal code (HTTP)", () => {
     expect(booking.checkedIn).toBe(true);
   });
 
+  it("stamps the guest's passport at the door (api#571)", async () => {
+    const { eventId, bookingId } = await makeEvent({ by: booker });
+    const place = await prisma.place.create({
+      data: {
+        creatorId: host.id,
+        name: `Door garden ${run}`,
+        city: "Cebu City",
+        addressLine: "1 Lane",
+        lat: 10.3,
+        lng: 123.9,
+      },
+    });
+    await prisma.event.update({
+      where: { id: eventId },
+      data: { placeId: place.id },
+    });
+    const row = await addGuest(bookingId, guest);
+
+    await scan(host, guest.personalCode);
+
+    expect(
+      await prisma.passportStamp.findUnique({ where: { attendeeId: row.id } }),
+    ).toMatchObject({ eventId, forGuest: true });
+    await clearEvents();
+    await prisma.place.delete({ where: { id: place.id } });
+  });
+
   it("stops a guest who declined at the entrance, without checking them in", async () => {
     const { eventId, bookingId } = await makeEvent({ by: booker });
     const row = await addGuest(bookingId, guest, { inviteStatus: "declined" });

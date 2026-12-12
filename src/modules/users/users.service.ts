@@ -1,3 +1,4 @@
+import AccountDeletionSvc from "../account-deletion/account-deletion.service";
 import UsersRepo from "./users.repository";
 import { RoleType, SystemRole } from "@prisma/client";
 import { toRoleTypes } from "../../utils/enums";
@@ -18,8 +19,6 @@ import ProviderSpecialtySvc from "./provider-specialty.service";
  */
 const USER_TTL = 120;
 import { isOnline } from "../../infrastructure/socket/presence";
-import VenueSvc from "../venue/venue.service";
-import PlaceSvc from "../place/place.service";
 
 export default class UsersSvc {
   static async getPresence(userId: string) {
@@ -167,12 +166,21 @@ export default class UsersSvc {
    * it would put a stale row in front of the checks that guard writes, to save
    * an indexed lookup.
    */
-  static async getUserById(id: string) {
+  static async getUserById(id: string, opts: { full?: boolean } = {}) {
     const user = await UsersRepo.findUserById(id);
     if (!user) {
       throw new Error("User not found");
     }
-    return user;
+    if (opts.full) return user;
+    // Someone else's record: no email, system role or verification status
+    // (api#681, audit SEC-05).
+    const {
+      email: _email,
+      systemRole: _systemRole,
+      isEmailVerified: _isEmailVerified,
+      ...publicFields
+    } = user;
+    return publicFields;
   }
 
   // CREATE USER
@@ -243,10 +251,8 @@ export default class UsersSvc {
     }
     const user = await UsersRepo.findUserById(id);
     if (!user) throw new Error("User not found");
-    // Their venues go with them, unless something still uses one (api#482).
-    await VenueSvc.assertOwnerDeletable(id);
-    await PlaceSvc.assertCreatorDeletable(id);
-
-    return UsersRepo.deleteUser(id);
+    // Anonymised, not removed (api#684): see AccountDeletionSvc.
+    await AccountDeletionSvc.anonymize(id);
+    return { id };
   }
 }

@@ -1,4 +1,8 @@
 import Stripe from "stripe";
+import {
+  agreedPolicy,
+  itemPolicySnapshot,
+} from "../cancellation-policy/agreed-policy";
 import ServiceBookingRepo from "./service-booking.repository";
 import { prisma } from "../../utils/prisma";
 import {
@@ -281,6 +285,12 @@ export default class ServiceBookingSvc {
       return ServiceBookingRepo.create(
         {
           serviceId: data.serviceId,
+          // api#710: the policy the customer agrees to now stays with the booking.
+          cancellationPolicySnapshot: await itemPolicySnapshot(
+            "service",
+            data.serviceId,
+            tx,
+          ),
           userId: data.userId,
           scheduledDate,
           endDate: data.endDate ? endDate : undefined,
@@ -487,9 +497,12 @@ export default class ServiceBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
     }
 
-    const { refundPercent, matchedRule } = RefundSvc.computeRefund(
+    const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
       booking.scheduledDate,
-      booking.service?.cancellationPolicy ?? null,
+      agreedPolicy(
+        booking.cancellationPolicySnapshot,
+        booking.service?.cancellationPolicy ?? null,
+      ),
     );
 
     let refund = null;
@@ -506,9 +519,7 @@ export default class ServiceBookingSvc {
             amount: 0,
             providerReference: null,
             status: RefundStatus.succeeded,
-            reason: matchedRule
-              ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-              : "No cancellation policy matched — 0% refund",
+            reason: policyReason,
           },
         });
       } else {
@@ -528,9 +539,7 @@ export default class ServiceBookingSvc {
                   : sr.status === "failed"
                     ? RefundStatus.failed
                     : RefundStatus.pending,
-              reason: matchedRule
-                ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-                : "No cancellation policy matched — 0% refund",
+              reason: policyReason,
             },
           });
         } catch (e: unknown) {

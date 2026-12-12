@@ -89,7 +89,7 @@ describe("seeded activity", () => {
     ).id;
 
   const stampOf = (bookingId: string) =>
-    prisma.passportStamp.findUnique({ where: { bookingId } });
+    prisma.passportStamp.findFirst({ where: { bookingId, forGuest: false } });
 
   beforeAll(async () => {
     host = await makeUser("host");

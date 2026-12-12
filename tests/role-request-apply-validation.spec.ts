@@ -47,6 +47,15 @@ const { default: RoleRequestCtrl } =
 
 type Result = { statusCode: number; body: any };
 
+// api#680: a complete Foxer application carries its five documents.
+const DOCS = {
+  validId1FileId: "f-id",
+  nbiFileId: "f-nbi",
+  tinIdFileId: "f-tin",
+  birPermitFileId: "f-bir",
+  selfieFileId: "f-selfie",
+};
+
 function apply(
   roleType: string,
   data: unknown,
@@ -54,8 +63,12 @@ function apply(
     withFile?: boolean;
     raw?: boolean;
     files?: Record<string, object[]>;
+    noDocs?: boolean;
   } = {},
 ): Promise<Result> {
+  if (!opts.raw && !opts.noDocs && data && typeof data === "object") {
+    data = { ...DOCS, ...(data as object) };
+  }
   const res = {
     statusCode: 0,
     body: undefined as unknown,
@@ -420,5 +433,51 @@ describe("Who may apply is checked first", () => {
     expect(res.body.message).toMatch(/Provider specialty/);
     expect(storePrivateDocument).not.toHaveBeenCalled();
     expect(submitApplication).not.toHaveBeenCalled();
+  });
+});
+
+describe("api#680: Foxer applications need their documents", () => {
+  it.each([
+    ["venueFoxer", venue],
+    ["eventFoxer", { specializations: ["wedding"] }],
+    ["providerFoxer", { specializations: ["dj"] }],
+  ])(
+    "refuses a %s application with no documents, naming them",
+    async (roleType, data) => {
+      const res = await apply(roleType, data, { noDocs: true });
+      expect(res.statusCode).toBe(400);
+      expect(res.body.message).toMatch(/Missing documents: a valid ID/);
+      expect(res.body.message).toMatch(/a verification selfie/);
+      expect(submitApplication).not.toHaveBeenCalled();
+    },
+  );
+
+  it("names only what is missing", async () => {
+    const { nbiFileId: _n, ...rest } = DOCS;
+    const res = await apply(
+      "venueFoxer",
+      { ...venue, ...rest },
+      { noDocs: true },
+    );
+    expect(res.statusCode).toBe(400);
+    expect(res.body.message).toBe("Missing documents: an NBI clearance");
+  });
+
+  it("doesn't ask a verified person for their ID and selfie again", async () => {
+    const { prisma } = await import("../src/utils/prisma");
+    const spy = vi
+      .spyOn(prisma.identityVerification, "findFirst")
+      .mockResolvedValueOnce({ id: "iv1" } as never);
+    const { validId1FileId: _i, selfieFileId: _s, ...business } = DOCS;
+    const res = await apply(
+      "venueFoxer",
+      { ...venue, ...business },
+      { noDocs: true },
+    );
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { userId: "u1", status: "approved" } }),
+    );
+    expect(res.statusCode).toBe(201);
+    spy.mockRestore();
   });
 });

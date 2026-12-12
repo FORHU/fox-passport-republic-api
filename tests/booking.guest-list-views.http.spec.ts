@@ -120,7 +120,7 @@ describe("guest list views (HTTP)", () => {
           startAt,
           endAt,
           guestCount: 5,
-          totalAmount: 100,
+          totalAmount: 0,
         },
       })
     ).id;
@@ -130,7 +130,7 @@ describe("guest list views (HTTP)", () => {
           eventId,
           userId: owner.id,
           guestCount: 5,
-          totalAmount: 100,
+          totalAmount: 0,
           status: "confirmed",
           startAt,
           endAt,
@@ -143,7 +143,7 @@ describe("guest list views (HTTP)", () => {
         bookingId,
         venueId,
         providerId: mayor.id,
-        agreedPrice: 100,
+        agreedPrice: 0,
         status: "approved",
       },
     });
@@ -173,7 +173,7 @@ describe("guest list views (HTTP)", () => {
         },
       ],
     });
-    await set({ isGuestListLocked: false, status: "confirmed", startAt });
+    await set({ isGuestListLocked: false, status: "pending", startAt });
   });
 
   afterAll(async () => {
@@ -193,7 +193,7 @@ describe("guest list views (HTTP)", () => {
     });
   });
 
-  it("the citizen who booked and an admin see the whole list", async () => {
+  it("the citizen who booked and an admin see the full unpaid list without ticket codes", async () => {
     for (const locked of [false, true]) {
       await set({ isGuestListLocked: locked });
       for (const u of [owner, admin]) {
@@ -201,7 +201,8 @@ describe("guest list views (HTTP)", () => {
         expect(data.attendees).toHaveLength(2);
         expect(data.attendeeCount).toBe(2);
         const text = JSON.stringify(data.attendees);
-        for (const s of secrets) expect(text).toContain(s);
+        for (const s of secrets.slice(0, 2)) expect(text).toContain(s);
+        for (const s of secrets.slice(2)) expect(text).not.toContain(s);
       }
     }
   });
@@ -214,10 +215,10 @@ describe("guest list views (HTTP)", () => {
       expect(data.attendees).toHaveLength(1);
       expect(data.attendees[0]).toMatchObject({
         firstName: "Gael",
-        ticketCode: secrets[3],
+        ticketCode: null,
       });
       const text = JSON.stringify(data);
-      for (const s of secrets.slice(0, 3)) expect(text).not.toContain(s);
+      for (const s of secrets.slice(0, 4)) expect(text).not.toContain(s);
     }
   });
 
@@ -273,7 +274,7 @@ describe("guest list views (HTTP)", () => {
     expect(data.attendees).toHaveLength(3);
     const own = data.attendees.filter((a: any) => a.firstName === "Host");
     expect(own).toHaveLength(1);
-    expect(own[0].ticketCode).toBe(`TKT-H${run}`);
+    expect(own[0].ticketCode).toBeNull();
   });
 
   it("one person's view never becomes another's", async () => {
@@ -384,20 +385,20 @@ describe("guest list views (HTTP)", () => {
     });
 
     it("refuses an old or early code on another day", async () => {
-      await onAt(13 * HOUR);
+      await onAt(4 * HOUR);
       const early = await scan(door);
       expect(early.status).toBe(409);
       expect(early.body.message).toBe(
         "It's too early to check guests in for this event.",
       );
-      // 11 hours before it starts: the door is open.
-      await onAt(11 * HOUR);
+      // 2 hours before it starts: the door is open.
+      await onAt(2 * HOUR);
       expect((await scan(door)).status).toBe(200);
     });
 
     it("refuses a code after the event is over", async () => {
-      // Ended 13 hours ago.
-      await onAt(-19 * HOUR);
+      // Ended 4 hours ago.
+      await onAt(-10 * HOUR);
       const late = await scan(door);
       expect(late.status).toBe(409);
       expect(late.body.message).toBe("This event is over.");

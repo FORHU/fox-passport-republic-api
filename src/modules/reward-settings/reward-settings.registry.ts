@@ -5,6 +5,7 @@ import {
   LEADERBOARD_PAWS_PRIOR,
   LEADERBOARD_TOP_RATED_MIN_BOOKINGS,
   VOICE_CHARGING_ENABLED,
+  VOICE_MONEY_SALES_ENABLED,
 } from "../../config";
 
 /**
@@ -45,6 +46,13 @@ export const REWARD_SETTINGS = {
     description:
       "1 makes voice messages between citizens take one from the payer's package. Leave at 0 until packages can be bought.",
     defaultValue: VOICE_CHARGING_ENABLED,
+    schema: wholeNumber(1),
+  },
+  "voice.moneySalesEnabled": {
+    label: "Voice messages: sales for money",
+    description:
+      "1 sells Token top-ups and voice packages for money. Needs charging on. Leave at 0 until the legal check on stored credit is done.",
+    defaultValue: VOICE_MONEY_SALES_ENABLED,
     schema: wholeNumber(1),
   },
   "leaderboard.pawsPrior": {

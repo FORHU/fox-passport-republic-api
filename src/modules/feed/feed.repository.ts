@@ -1,4 +1,5 @@
 import { prisma } from "../../utils/prisma";
+import { reelLocationOf, ReelLocation } from "../../utils/reel-location";
 import {
   PostType,
   FeedTab,
@@ -6,6 +7,32 @@ import {
   PostVisibility,
   ReactionType,
 } from "@prisma/client";
+
+const CITY_SELECT = {
+  select: { city: true, state: true, country: true },
+} as const;
+
+/** Everything `reelLocationOf` reads, and nothing more precise. */
+const LOCATION_SELECT = {
+  locationCity: true,
+  locationProvince: true,
+  locationCountry: true,
+  venue: CITY_SELECT,
+  event: {
+    select: {
+      targetCity: true,
+      targetState: true,
+      targetCountry: true,
+      place: CITY_SELECT,
+      venueTransactions: {
+        where: { status: { notIn: ["rejected", "cancelled"] } },
+        orderBy: { id: "asc" },
+        take: 1,
+        select: { venue: CITY_SELECT },
+      },
+    },
+  },
+} satisfies Prisma.PostSelect;
 
 const COMMENT_AUTHOR_SELECT = {
   select: {
@@ -304,9 +331,11 @@ export default class FeedRepo {
       shares?: { userId: string }[];
     },
   >(posts: T[], viewerId: string | undefined, followingIds: Set<string>) {
-    const reactionCounts = await FeedRepo.findReactionCounts(
-      posts.map((p) => p.id),
-    );
+    const ids = posts.map((p) => p.id);
+    const [reactionCounts, locations] = await Promise.all([
+      FeedRepo.findReactionCounts(ids),
+      FeedRepo.findLocations(ids),
+    ]);
     return posts.map((p) => {
       const myReaction = viewerId ? p.likes?.[0] : undefined;
       const { likes: _likes, shares, ...rest } = p;
@@ -317,8 +346,69 @@ export default class FeedRepo {
         myReaction: myReaction?.type ?? null,
         isFollowingAuthor: viewerId ? followingIds.has(p.authorId) : false,
         reactionCounts: reactionCounts.get(p.id) ?? [],
+        location: locations.get(p.id) ?? null,
       };
     });
+  }
+
+  /** Where each post is; posts with no location are absent. */
+  static async findLocations(ids: string[]) {
+    const found = new Map<string, ReelLocation>();
+    if (ids.length === 0) return found;
+    const rows = await prisma.post.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, ...LOCATION_SELECT },
+    });
+    for (const row of rows) {
+      const location = reelLocationOf(row);
+      if (location) found.set(row.id, location);
+    }
+    return found;
+  }
+
+  /**
+   * Every video post the viewer may see up to `anchor`, newest first, with
+   * where it is and whether they had seen it by then.
+   */
+  static async findReelCandidates(
+    filters: FeedFilters,
+    followingIds: Set<string>,
+    anchor: Date,
+  ) {
+    const videos = await prisma.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "feed_posts"
+      WHERE EXISTS (
+        SELECT 1 FROM unnest("mediaUrls") AS url
+        WHERE split_part(url, '?', 1) ~* '\\.(mp4|mov|webm|m4v)$'
+      )`;
+    const { viewerId } = filters;
+    const rows = await prisma.post.findMany({
+      where: {
+        AND: [
+          FeedRepo.buildFeedWhere(filters, followingIds),
+          { id: { in: videos.map((v) => v.id) } },
+          { createdAt: { lte: anchor } },
+        ],
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: {
+        id: true,
+        ...LOCATION_SELECT,
+        ...(viewerId
+          ? {
+              views: {
+                where: { userId: viewerId, createdAt: { lte: anchor } },
+                select: { userId: true },
+              },
+            }
+          : {}),
+      },
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      location: reelLocationOf(row),
+      seen: ("views" in row ? (row.views as unknown[]).length : 0) > 0,
+    }));
   }
 
   /** Recent: newest first, paged by post id. */
@@ -573,9 +663,13 @@ export default class FeedRepo {
           .then((f) => !!f)
       : false;
     const { likes: _likes, shares, ...rest } = post;
-    const reactionCounts = await FeedRepo.findReactionCounts([post.id]);
+    const [reactionCounts, locations] = await Promise.all([
+      FeedRepo.findReactionCounts([post.id]),
+      FeedRepo.findLocations([post.id]),
+    ]);
     return {
       ...rest,
+      location: locations.get(post.id) ?? null,
       isLikedByMe: !!myReaction,
       isSharedByMe: (shares?.length ?? 0) > 0,
       myReaction: myReaction?.type ?? null,
@@ -598,6 +692,9 @@ export default class FeedRepo {
     reviewId?: string | null;
     stampId?: string | null;
     originalPostId?: string | null;
+    locationCity?: string | null;
+    locationProvince?: string | null;
+    locationCountry?: string | null;
     mediaTags?: { mediaUrl: string; userId: string; x: number; y: number }[];
     pollOptions?: string[];
   }) {
@@ -617,6 +714,9 @@ export default class FeedRepo {
           reviewId: data.reviewId || null,
           stampId: data.stampId || null,
           originalPostId: data.originalPostId || null,
+          locationCity: data.locationCity || null,
+          locationProvince: data.locationProvince || null,
+          locationCountry: data.locationCountry || null,
         },
       });
 
@@ -967,9 +1067,11 @@ export default class FeedRepo {
     const hasNextPage = saved.length > limit;
     const items = hasNextPage ? saved.slice(0, limit) : saved;
     const nextCursor = hasNextPage ? items[items.length - 1].postId : null;
-    const reactionCounts = await FeedRepo.findReactionCounts(
-      items.map(({ post }) => post.id),
-    );
+    const ids = items.map(({ post }) => post.id);
+    const [reactionCounts, locations] = await Promise.all([
+      FeedRepo.findReactionCounts(ids),
+      FeedRepo.findLocations(ids),
+    ]);
     const posts = items.map(({ post }) => {
       const { likes, shares, ...rest } = post;
       const myReaction = likes[0];
@@ -979,6 +1081,7 @@ export default class FeedRepo {
         isSharedByMe: (shares?.length ?? 0) > 0,
         myReaction: myReaction?.type ?? null,
         reactionCounts: reactionCounts.get(post.id) ?? [],
+        location: locations.get(post.id) ?? null,
       };
     });
     return { posts, nextCursor };

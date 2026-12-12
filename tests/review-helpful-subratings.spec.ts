@@ -83,7 +83,12 @@ describe("Review Sub-Ratings, Helpful Votes & Reviewer XP (§9.3)", () => {
       userId: "author-1",
       status: "completed",
       checkedIn: true,
-      event: { venueTransactions: [] },
+      event: {
+        organizerId: "host1",
+        venueTransactions: [{ venueId: "venue-1", providerId: "mayor1" }],
+        assetTransactions: [],
+        serviceTransactions: [],
+      },
     });
     mockFindFirstReview.mockResolvedValue(null);
   });

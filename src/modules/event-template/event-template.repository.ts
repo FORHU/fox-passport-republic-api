@@ -90,6 +90,8 @@ export default class EventTemplateRepo {
     isPublic?: boolean;
     imgIds?: string[];
     maxAttendees?: number;
+    priorityOpenAt?: Date | null;
+    publicOpenAt?: Date | null;
   }) {
     const { imgIds, ...rest } = data;
     return this.retiring(

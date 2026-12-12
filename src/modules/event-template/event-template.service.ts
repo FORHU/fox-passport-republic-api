@@ -30,6 +30,11 @@ import {
 import { prisma } from "../../utils/prisma";
 import EventTemplateRepo from "./event-template.repository";
 import { listAuditForTarget, recordChangeBy } from "../audit/audit.service";
+import {
+  BOOKING_WINDOW_INVALID,
+  bookingWindowProblem,
+  type BookingWindow,
+} from "../booking/booking-window";
 
 /** The package details its History tracks, as the template stores them. */
 const HISTORY_FIELDS = [
@@ -41,7 +46,22 @@ const HISTORY_FIELDS = [
   "targetState",
   "targetCountry",
   "maxAttendees",
+  "priorityOpenAt",
+  "publicOpenAt",
 ] as const;
+
+/** A History value compared by what it says: two Dates for one instant are equal. */
+const historyValue = (v: unknown) =>
+  v instanceof Date ? v.toISOString() : (v ?? null);
+
+/**
+ * Refuses booking windows that can't be saved (api#675): a priority date
+ * without a later public one. `window` is what the package will hold.
+ */
+function assertBookingWindowSavable(window: BookingWindow) {
+  const problem = bookingWindowProblem(window);
+  if (problem) throw new AppError(problem, 400, BOOKING_WINDOW_INVALID);
+}
 import PricingSvc from "../pricing/pricing.service";
 import {
   breakdownTotals,
@@ -108,7 +128,10 @@ export default class EventTemplateSvc {
     lat?: number;
     lng?: number;
     maxAttendees?: number;
+    priorityOpenAt?: Date | null;
+    publicOpenAt?: Date | null;
   }) {
+    assertBookingWindowSavable(data);
     // A draft may be saved before it has a description (the Studio only
     // recommends one), but the column is required: store it empty.
     const template = await EventTemplateRepo.createTemplate({
@@ -135,6 +158,8 @@ export default class EventTemplateSvc {
       lat?: number;
       lng?: number;
       maxAttendees: number | null;
+      priorityOpenAt: Date | null;
+      publicOpenAt: Date | null;
     }>;
   }) {
     const { id, ownerId } = params;
@@ -144,15 +169,32 @@ export default class EventTemplateSvc {
     if (data.isPublic && existing.status !== EventTemplateStatus.published) {
       delete data.isPublic;
     }
+    // The window the package will hold: the request's dates over the stored
+    // ones, so clearing one can't leave an invalid pair (api#675).
+    if ("priorityOpenAt" in data || "publicOpenAt" in data) {
+      assertBookingWindowSavable({
+        priorityOpenAt:
+          "priorityOpenAt" in data
+            ? data.priorityOpenAt
+            : existing.priorityOpenAt,
+        publicOpenAt:
+          "publicOpenAt" in data ? data.publicOpenAt : existing.publicOpenAt,
+      });
+    }
     const template = await EventTemplateRepo.updateTemplate(id, data);
+    // Booking reads the package through the cache (`getPublicTemplateWithItemOwners`):
+    // retire it so a changed window applies now, not after the TTL (api#675).
+    if ("priorityOpenAt" in data || "publicOpenAt" in data) {
+      await eventTemplateCache.invalidateAll();
+    }
 
     // The package's History: each detail that actually changed, before and
     // after. Only the owner can edit, so they are the actor.
     const changes: Record<string, { from: unknown; to: unknown }> = {};
     for (const field of HISTORY_FIELDS) {
       if (!(field in data)) continue;
-      const from = existing[field] ?? null;
-      const to = data[field] ?? null;
+      const from = historyValue(existing[field]);
+      const to = historyValue(data[field]);
       if (from !== to) changes[field] = { from, to };
     }
     if (data.imgIds) {
@@ -231,15 +273,16 @@ export default class EventTemplateSvc {
   }
 
   /**
-   * Sends a package for review, once every required Supplier has accepted
-   * (api#461): the admin's approval then puts it live. Optional lines don't
-   * hold it up.
+   * A package with the required Supplier lines that haven't accepted yet.
+   * Submit and the admin's approval both refuse while any are waiting
+   * (api#461, api#718). Null when the package doesn't exist.
    */
-  static async submitTemplate(id: string, ownerId: string) {
+  static async withSuppliersWaitingOn(id: string) {
     const template = await prisma.eventTemplate.findUnique({
       where: { id },
       select: {
         ownerId: true,
+        status: true,
         place: { select: { archivedAt: true } },
         templateVenues: {
           select: {
@@ -267,26 +310,38 @@ export default class EventTemplateSvc {
         },
       },
     });
+    if (!template) return null;
+    const waitingOn = [
+      // A venue is never optional (api#481).
+      ...template.templateVenues
+        .filter((l) => l.venueId)
+        .map((l) => ({ ...l, isOptional: false, name: l.venue?.name })),
+      ...template.templateAssets
+        .filter((l) => l.assetId)
+        .map((l) => ({ ...l, name: l.asset?.name })),
+      ...template.templateServices
+        .filter((l) => l.serviceId)
+        .map((l) => ({ ...l, name: l.service?.name })),
+    ].filter(
+      (l) => !l.isOptional && !ACCEPTED_MATCH.includes(l.matchRequestStatus),
+    );
+    return { ...template, waitingOn };
+  }
+
+  /**
+   * Sends a package for review, once every required Supplier has accepted
+   * (api#461): the admin's approval then puts it live. Optional lines don't
+   * hold it up.
+   */
+  static async submitTemplate(id: string, ownerId: string) {
+    const template = await this.withSuppliersWaitingOn(id);
     if (template && template.ownerId === ownerId) {
       if (!hasLocation(template.templateVenues, template.place)) {
         throw venueRequired(
           "Add a venue that is taking bookings, or a place, before sending this package for review.",
         );
       }
-      const waitingOn = [
-        // A venue is never optional (api#481).
-        ...template.templateVenues
-          .filter((l) => l.venueId)
-          .map((l) => ({ ...l, isOptional: false, name: l.venue?.name })),
-        ...template.templateAssets
-          .filter((l) => l.assetId)
-          .map((l) => ({ ...l, name: l.asset?.name })),
-        ...template.templateServices
-          .filter((l) => l.serviceId)
-          .map((l) => ({ ...l, name: l.service?.name })),
-      ].filter(
-        (l) => !l.isOptional && !ACCEPTED_MATCH.includes(l.matchRequestStatus),
-      );
+      const { waitingOn } = template;
       if (waitingOn.length > 0) {
         throw conflict(
           `Waiting on ${waitingOn.map((l) => l.name ?? "a Supplier").join(", ")}. Every required Supplier must accept before review.`,
@@ -580,7 +635,7 @@ export default class EventTemplateSvc {
     if (!template) throw notFound("Template");
 
     const asset = await prisma.asset.findUnique({ where: { id: assetId } });
-    if (!asset) throw notFound("Asset");
+    if (!asset || asset.deletedAt) throw notFound("Asset");
 
     // Only enforce location mismatch when both sides have explicit state/country data.
     // If either the template or the resource has no location set, allow the attachment.
@@ -1050,7 +1105,7 @@ export default class EventTemplateSvc {
       });
     else if (params.type === "asset")
       provider = await prisma.asset.findUnique({
-        where: { id: params.providerId },
+        where: { id: params.providerId, deletedAt: null },
       });
 
     if (!provider) throw notFound("Provider");

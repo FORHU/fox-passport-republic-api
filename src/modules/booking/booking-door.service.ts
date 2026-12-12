@@ -134,6 +134,9 @@ export default class BookingDoorSvc {
         { acceptDeclined: changeAnswer },
       );
       if (!updated) throw new BookingError("Already checked in", 409);
+      const { default: PassportSvc } =
+        await import("../passport/passport.service");
+      await PassportSvc.stampGuests(place.id);
     }
 
     announceToUser(staffId, "bookings");

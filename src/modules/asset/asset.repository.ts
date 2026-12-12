@@ -256,12 +256,13 @@ export default class AssetRepo {
     );
   }
 
-  // DELETE (Soft delete)
+  // DELETE (Soft delete). Also archived, so every lookup that only lists
+  // available or reserved gear leaves it out (api#683).
   static async deleteAsset(id: string) {
     return this.retiring(
       prisma.asset.update({
         where: { id: String(id) },
-        data: { deletedAt: new Date() },
+        data: { deletedAt: new Date(), status: AssetStatus.archived },
       }),
     );
   }

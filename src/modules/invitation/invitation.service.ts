@@ -9,6 +9,7 @@ import EmailOutboxSvc, {
   OutboxEmail,
 } from "../email-outbox/email-outbox.service";
 import InvitationRepo, { InvitationRow } from "./invitation.repository";
+import PassportSvc from "../passport/passport.service";
 import AppointmentAccess from "../appointment/appointment.access";
 
 /**
@@ -327,24 +328,30 @@ export default class InvitationSvc {
       const user = await InvitationRepo.findUserEmail(userId);
       if (!user?.isEmailVerified || !user.email) return 0;
       const now = new Date();
-      const { count, coming } = await InvitationRepo.transaction(async (tx) => {
-        const linked = await InvitationRepo.linkByEmail(
-          userId,
-          user.email,
-          now,
-          tx,
-        );
-        const coming = await InvitationRepo.findAccepted(
-          linked.map((g) => g.id),
-          tx,
-        );
-        const emails = coming.flatMap((g) =>
-          this.bookerEmail(g, "accepted", now),
-        );
-        if (emails.length) await EmailOutboxSvc.enqueue(emails, tx);
-        return { count: linked.length, coming };
-      });
+      const { count, coming, linked } = await InvitationRepo.transaction(
+        async (tx) => {
+          const linked = await InvitationRepo.linkByEmail(
+            userId,
+            user.email,
+            now,
+            tx,
+          );
+          // Nobody is "coming" to an event they have already been to.
+          const coming = await InvitationRepo.findAccepted(
+            linked.filter((g) => !g.checkedIn).map((g) => g.id),
+            tx,
+          );
+          const emails = coming.flatMap((g) =>
+            this.bookerEmail(g, "accepted", now),
+          );
+          if (emails.length) await EmailOutboxSvc.enqueue(emails, tx);
+          return { count: linked.length, coming, linked };
+        },
+      );
       if (count > 0) await InvitationRepo.invalidate();
+      for (const g of linked.filter((g) => g.checkedIn)) {
+        await PassportSvc.stampGuests(g.bookingId);
+      }
       for (const guest of coming) {
         this.tellBooker(guest, "accepted");
         await EventChatSvc.sync(guest.booking.id);

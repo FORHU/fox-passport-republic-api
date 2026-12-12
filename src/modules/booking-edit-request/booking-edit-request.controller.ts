@@ -1,6 +1,8 @@
+import { sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import BookingEditRequestSvc from "./booking-edit-request.service";
+import { can } from "../../types/permissions";
 
 export default class BookingEditRequestCtrl {
   // POST /booking-edit-requests
@@ -16,8 +18,7 @@ export default class BookingEditRequestCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const request = await BookingEditRequestSvc.create({
@@ -27,7 +28,7 @@ export default class BookingEditRequestCtrl {
       return res.status(201).json({ success: true, data: request });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -55,11 +56,12 @@ export default class BookingEditRequestCtrl {
         bookingKind,
         bookingId,
         req.user!.userId,
+        can(req.user!, "bookings:read:all"),
       );
       return res.status(200).json({ success: true, data: request });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -73,7 +75,7 @@ export default class BookingEditRequestCtrl {
       return res.status(200).json({ success: true, data: request });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -89,7 +91,7 @@ export default class BookingEditRequestCtrl {
       return res.status(200).json({ success: true, data: request });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -103,7 +105,7 @@ export default class BookingEditRequestCtrl {
       return res.status(200).json({ success: true, data: request });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -117,7 +119,7 @@ export default class BookingEditRequestCtrl {
       return res.status(200).json({ success: true, data: request });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 }

@@ -9,6 +9,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const prisma = vi.hoisted(() => ({
   savedPost: { findMany: vi.fn() },
   postLike: { groupBy: vi.fn() },
+  // Where each post is (api#646): no locations here.
+  post: { findMany: vi.fn(() => Promise.resolve([])) },
 }));
 vi.mock("../src/utils/prisma", () => ({ prisma }));
 

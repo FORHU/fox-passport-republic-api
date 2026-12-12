@@ -20,6 +20,7 @@ import {
 } from "../../utils/geo";
 import { isPhAddress, isPhilippines } from "../locations/ph-geo";
 import {
+  assertListingPrice,
   PUBLISH_NEEDS_DESCRIPTION,
   PUBLISH_NEEDS_IMAGE,
 } from "../../utils/listing-images";
@@ -117,15 +118,28 @@ function assertPublishableAddress(v: {
   }
 }
 
+function assertVenuePrice(
+  status: VenueStatus,
+  price: number | Prisma.Decimal | null | undefined,
+) {
+  try {
+    assertListingPrice(status, price == null ? price : Number(price));
+  } catch (e: unknown) {
+    throw new AppError((e as Error).message, 400);
+  }
+}
+
 /**
- * Everything a venue needs before it leaves `draft` (api#365). A draft may be
- * saved with only a name, its required columns stored blank (see createVenue),
- * so publishing - on create or later from the draft - checks them all here.
+ * Everything a venue needs before it leaves `draft` (api#365, api#662). A draft
+ * may be saved with only a name, its required columns stored blank (see
+ * createVenue), so publishing - on create or later from the draft - checks them
+ * all here.
  */
 function assertPublishableVenue(v: {
   description?: string | null;
   category?: string | null;
   capacity?: number | null;
+  price?: number | Prisma.Decimal | null;
   address?: string | null;
   country?: string | null;
   state?: string | null;
@@ -152,6 +166,7 @@ function assertPublishableVenue(v: {
     throw new AppError(PUBLISH_NEEDS_IMAGE, 400);
   }
   assertPublishableAddress(v);
+  assertVenuePrice(VenueStatus.pending, v.price);
 }
 
 export default class VenueSvc {
@@ -655,11 +670,12 @@ export default class VenueSvc {
         (k) => data[k] !== undefined && data[k] !== (venue[k] ?? undefined),
       );
       if (venue.status === VenueStatus.draft) {
-        // A draft going out: everything it could be saved without (api#365).
+        // A draft going out: everything it could be saved without (api#365, api#662).
         assertPublishableVenue({
           description: data.description ?? venue.description,
           category: data.category ?? venue.category,
           capacity: data.capacity ?? venue.capacity,
+          price: data.price !== undefined ? data.price : venue.price,
           address: data.address ?? venue.address,
           country: data.country ?? venue.country,
           state: data.state ?? venue.state,
@@ -667,18 +683,31 @@ export default class VenueSvc {
           district: data.district ?? venue.district,
           imageCount: data.imgIds?.length ?? venue.images.length,
         });
-      } else if (data.imgIds !== undefined && data.imgIds.length === 0) {
-        // Only when this edit removes every image, so an older venue saved
-        // without one can still be edited.
-        throw new AppError(PUBLISH_NEEDS_IMAGE, 400);
-      } else if (addressChanged) {
-        assertPublishableAddress({
-          address: data.address ?? venue.address,
-          country: data.country ?? venue.country,
-          state: data.state ?? venue.state,
-          city: data.city ?? venue.city,
-          district: data.district ?? venue.district,
-        });
+      } else {
+        if (
+          data.status === VenueStatus.pending ||
+          (data.price !== undefined &&
+            data.status !== VenueStatus.archived &&
+            data.status !== VenueStatus.rejected)
+        ) {
+          assertVenuePrice(
+            finalStatus,
+            data.price !== undefined ? data.price : venue.price,
+          );
+        }
+        if (data.imgIds !== undefined && data.imgIds.length === 0) {
+          // Only when this edit removes every image, so an older venue saved
+          // without one can still be edited.
+          throw new AppError(PUBLISH_NEEDS_IMAGE, 400);
+        } else if (addressChanged) {
+          assertPublishableAddress({
+            address: data.address ?? venue.address,
+            country: data.country ?? venue.country,
+            state: data.state ?? venue.state,
+            city: data.city ?? venue.city,
+            district: data.district ?? venue.district,
+          });
+        }
       }
       if (resolvedBoundary) {
         const validationError = validatePolygon(resolvedBoundary);

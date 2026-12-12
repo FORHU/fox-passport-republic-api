@@ -1,3 +1,4 @@
+import { prisma } from "../../utils/prisma";
 import { Request, Response } from "express";
 import RoleRequestService, { retiredRoleError } from "./role-request.service";
 import FileSvc from "../file/file.service";
@@ -22,6 +23,7 @@ import {
   isPrismaError,
   sendFailure,
   sendServerError,
+  sendClientError,
 } from "../../utils/errors";
 import { sendValidationError, VALIDATE_ALL } from "../../utils/validation";
 import Joi from "joi";
@@ -39,6 +41,7 @@ import {
   announceAdminQueueChanged,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
+import { recordAudit } from "../audit/audit.service";
 
 // Maps multer field names → application DB column names
 const FILE_FIELD_TO_DB_COLUMN: Record<string, string> = {
@@ -68,6 +71,23 @@ const ORGANIZER_REQUIRED_DOCUMENTS = [
   "backgroundClearanceFileId",
   "selfieFileId",
 ] as const;
+
+// Every Foxer application gives the business-verification set the web and
+// mobile forms ask for (api#680, owner decision 2a). A person whose identity
+// is already verified isn't asked for the ID and selfie again.
+const FOXER_REQUIRED_DOCUMENTS: Record<string, string> = {
+  validId1FileId: "a valid ID",
+  nbiFileId: "an NBI clearance",
+  tinIdFileId: "a TIN ID or certificate",
+  birPermitFileId: "a BIR 2303 or permit",
+  selfieFileId: "a verification selfie",
+};
+const IDENTITY_DOCUMENTS = new Set(["validId1FileId", "selfieFileId"]);
+const FOXER_ROLES_NEEDING_DOCUMENTS = new Set<RoleType>([
+  RoleType.venueFoxer,
+  RoleType.eventFoxer,
+  RoleType.providerFoxer,
+]);
 
 // A list column the application table requires (`String[]`, no default): a
 // client that leaves it out means "none", so it is stored as [] rather than
@@ -530,6 +550,29 @@ export default class RoleRequestController {
         }
       }
 
+      if (FOXER_ROLES_NEEDING_DOCUMENTS.has(roleType)) {
+        const identityVerified = !!(await prisma.identityVerification.findFirst(
+          {
+            where: { userId, status: "approved" },
+            select: { id: true },
+          },
+        ));
+        const missing = Object.entries(FOXER_REQUIRED_DOCUMENTS)
+          .filter(
+            ([field]) => !(identityVerified && IDENTITY_DOCUMENTS.has(field)),
+          )
+          .filter(
+            ([field]) => typeof data[field] !== "string" || data[field] === "",
+          )
+          .map(([, label]) => label);
+        if (missing.length > 0) {
+          return res.status(400).json({
+            success: false,
+            message: `Missing documents: ${missing.join(", ")}`,
+          });
+        }
+      }
+
       // Venue and Event Foxers declare at most 3 specializations; a Provider has
       // no maximum (checked above).
       if (
@@ -612,7 +655,7 @@ export default class RoleRequestController {
       return res.status(200).json({ success: true, data: requests });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -625,6 +668,18 @@ export default class RoleRequestController {
       // Admin-only route, so the documents get their short-lived links here.
       const requests = await signPrivateFiles(
         await RoleRequestService.getRequests(status as RequestStatus),
+        (fileId, fileType) =>
+          recordAudit({
+            actorId: req.user!.userId,
+            actorEmail: req.user!.email,
+            action: "privateDocument.linkIssued",
+            targetId: fileId,
+            outcome: "allowed",
+            metadata: {
+              context: "role-request-review",
+              fileType,
+            },
+          }),
       );
 
       return res.status(200).json({
@@ -633,7 +688,7 @@ export default class RoleRequestController {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -711,7 +766,7 @@ export default class RoleRequestController {
     } catch (e: unknown) {
       const error = e as Error;
       console.error("Review error:", error);
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -793,7 +848,7 @@ export default class RoleRequestController {
     } catch (e: unknown) {
       const error = e as Error;
       console.error("Resubmit error:", error);
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 }

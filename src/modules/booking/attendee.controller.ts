@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import BookingSvc from "./booking.service";
-import { sendFailure } from "../../utils/errors";
+import { sendFailure, sendClientError } from "../../utils/errors";
 import Joi from "joi";
 
 export default class AttendeeCtrl {
@@ -15,7 +15,7 @@ export default class AttendeeCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const attendee = await BookingSvc.addAttendee(
         req.params.bookingId,
@@ -45,7 +45,7 @@ export default class AttendeeCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const attendee = await BookingSvc.respondToInvite(
         req.params.id,

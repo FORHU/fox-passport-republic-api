@@ -13,6 +13,7 @@ const repo = vi.hoisted(() => ({
   upsertPassport: vi.fn(async () => ({ id: "p1" })),
   findStampByBooking: vi.fn(async () => null),
   findStampForEvent: vi.fn(async () => null),
+  findCheckedInGuests: vi.fn(async () => []),
   findApprovedVenueForBooking: vi.fn(),
   findVenueForEvent: vi.fn(async () => null),
   findDistinctStampVenues: vi.fn(async () => []),

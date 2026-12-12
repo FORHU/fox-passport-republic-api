@@ -69,6 +69,43 @@ export class StripeAdapter implements PaymentProvider {
     };
   }
 
+  /**
+   * A Checkout Session for Tokens or a voice package (api#659). It pays no
+   * invoice: the webhook finds the purchase by its metadata.
+   */
+  async createWalletCheckout(purchase: {
+    id: string;
+    name: string;
+    pricePhp: number;
+    successUrl: string;
+    cancelUrl: string;
+  }): Promise<{ providerSessionId: string; url: string }> {
+    const session = await stripe.checkout.sessions.create(
+      {
+        mode: "payment",
+        line_items: [
+          {
+            price_data: {
+              currency: "php",
+              product_data: { name: purchase.name },
+              unit_amount: toStripeCents(purchase.pricePhp),
+            },
+            quantity: 1,
+          },
+        ],
+        success_url: purchase.successUrl,
+        cancel_url: purchase.cancelUrl,
+        client_reference_id: purchase.id,
+        metadata: { walletPurchaseId: purchase.id },
+      },
+      { idempotencyKey: `wallet:${purchase.id}` },
+    );
+    if (!session.url) {
+      throw new Error("Failed to create Stripe checkout session URL");
+    }
+    return { providerSessionId: session.id, url: session.url };
+  }
+
   async getPaymentStatus(
     providerSessionId: string,
   ): Promise<PaymentStatusData> {

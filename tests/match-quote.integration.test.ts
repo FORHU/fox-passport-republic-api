@@ -494,7 +494,7 @@ describe("a quotation", () => {
         };
         const first = await quoteAndAccept();
         const second = await quoteAndAccept();
-        await MatchRequestSvc.pay(first, ids.client);
+        const paid = await MatchRequestSvc.pay(first, ids.client);
         await expect(
           MatchRequestSvc.pay(second, ids.client),
         ).rejects.toMatchObject({ status: 409, code: "AVAILABILITY_CONFLICT" });
@@ -502,6 +502,15 @@ describe("a quotation", () => {
         expect(
           (await MatchRequestSvc.get(second, ids.client)).bookingId,
         ).toBeNull();
+        const eventsForDate = await prisma.event.findMany({
+          where: {
+            clientId: ids.client,
+            organizerId: ids.foxer,
+            startAt: when,
+          },
+          select: { id: true },
+        });
+        expect(eventsForDate).toEqual([{ id: paid.eventId }]);
       } finally {
         intent.mockRestore();
       }

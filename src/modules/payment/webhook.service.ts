@@ -3,6 +3,7 @@ import { prisma } from "../../utils/prisma";
 import PaymentPayoutSvc from "./payout.service";
 import PaymentSvc from "./payment.service";
 import PayableRepo from "./payable.repository";
+import PaymentRepo from "./payment.repository";
 import { SqsService } from "../../infrastructure/queue/sqs.service";
 
 export default class WebhookSvc {
@@ -169,7 +170,12 @@ export default class WebhookSvc {
     // Partnership and sponsorship invoices bill no booking. Before payouts,
     // so a failure here is retried with the delivery like everything else.
     const bookingId = await PayableRepo.bookingIdForInvoice(invoiceId);
-    if (bookingId) await PaymentSvc.settleBooking(bookingId);
+    if (bookingId) {
+      await PaymentSvc.settleBooking(bookingId);
+      // The checkout's invoice is the one that was paid: the placeholder
+      // opened when the booking was made no longer bills anything (api#705).
+      await PaymentRepo.retireSupersededBookingInvoices(bookingId, invoiceId);
+    }
 
     // Outside the transaction above — allocatePayouts opens (and fires
     // Stripe transfers outside) its own transaction, and re-reads the

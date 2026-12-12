@@ -1,3 +1,9 @@
+import {
+  countryCodeOf,
+  NEARNESS,
+  nearnessOf,
+  ReelLocation,
+} from "../../utils/reel-location";
 import { AppError, notFound } from "../../utils/errors";
 import {
   PostType,
@@ -77,6 +83,8 @@ export interface CreatePostInput {
   stampId?: string;
   mediaTags?: MediaTagInput[];
   pollOptions?: string[];
+  /** For a reel with no linked venue or event (api#646). */
+  location?: { city: string; province?: string; country: string };
 }
 
 // Matches @handle tokens in post/comment text — letters, digits, underscore,
@@ -326,6 +334,67 @@ export default class FeedService {
   }
 
   /**
+   * Reels for a viewer who shares where they are (api#646): their city, then
+   * their province, their country and everywhere else, newest first in each.
+   * Those already seen come after all the unseen ones, in the same order. The
+   * cursor carries the anchor time, so watching never reshuffles later pages.
+   */
+  static async getReels(options: {
+    viewer: ReelLocation;
+    viewerId?: string;
+    limit?: number;
+    cursor?: string;
+  }) {
+    const { viewer, viewerId, limit = 10, cursor } = options;
+    let seed = newSeed();
+    let anchor = new Date();
+    let offset = 0;
+    if (cursor) {
+      const decoded = decodeForYouCursor(cursor);
+      if (!decoded) {
+        throw new AppError(
+          "This feed page has expired. Refresh to load the feed again.",
+          400,
+        );
+      }
+      ({ seed, anchor, offset } = decoded);
+    }
+
+    const filters: FeedFilters = { viewerId };
+    const followingIds: Set<string> = viewerId
+      ? await FeedRepo.getFollowingIds(viewerId)
+      : new Set();
+    const candidates = await FeedRepo.findReelCandidates(
+      filters,
+      followingIds,
+      anchor,
+    );
+    // A stable sort, so each group stays newest first.
+    const ranked = candidates
+      .map((c) => ({ ...c, nearness: nearnessOf(c.location, viewer) }))
+      .sort(
+        (a, b) =>
+          Number(a.seen) - Number(b.seen) ||
+          NEARNESS.indexOf(a.nearness) - NEARNESS.indexOf(b.nearness),
+      );
+
+    const page = ranked.slice(offset, offset + limit);
+    const nearness = new Map(page.map((e) => [e.id, e.nearness]));
+    const posts = await FeedRepo.findPostsByIds(
+      page.map((e) => e.id),
+      filters,
+      followingIds,
+    );
+    return {
+      posts: posts.map((p) => ({ ...p, nearness: nearness.get(p.id)! })),
+      nextCursor:
+        offset + limit < ranked.length
+          ? encodeForYouCursor({ seed, anchor, offset: offset + limit })
+          : null,
+    };
+  }
+
+  /**
    * Deletes resurfacing rows past the boost cap, keeping each post's latest
    * (the only one a boost reads). Run daily by the prune job.
    */
@@ -366,7 +435,13 @@ export default class FeedService {
       stampId,
       mediaTags,
       pollOptions,
+      location,
     } = input;
+
+    const locationCountry = location ? countryCodeOf(location.country) : null;
+    if (location && !locationCountry) {
+      throw new AppError("Choose a country from the list.", 400);
+    }
 
     if (!content.trim() && mediaUrls.length === 0) {
       throw new AppError("Post must include text or media", 400);
@@ -591,6 +666,9 @@ export default class FeedService {
       stampId,
       mediaTags,
       pollOptions: trimmedPollOptions,
+      locationCity: location?.city,
+      locationProvince: location?.province,
+      locationCountry,
     });
 
     notifyMentions(

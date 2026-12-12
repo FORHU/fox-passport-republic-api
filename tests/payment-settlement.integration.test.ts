@@ -367,7 +367,9 @@ describe("settled once, by every way of paying", () => {
     expect((await lineOf(lineId)).status).toBe("approved");
     await BookingSvc.checkInAndSettle(bookingId, host);
     expect(
-      await prisma.passportStamp.findUnique({ where: { bookingId } }),
+      await prisma.passportStamp.findFirst({
+        where: { bookingId, forGuest: false },
+      }),
     ).not.toBeNull();
   });
 
@@ -404,7 +406,9 @@ describe("settled once, by every way of paying", () => {
     expect((await lineOf(lineId)).status).toBe("approved");
     await BookingSvc.checkInAndSettle(bookingId, host);
     expect(
-      await prisma.passportStamp.findUnique({ where: { bookingId } }),
+      await prisma.passportStamp.findFirst({
+        where: { bookingId, forGuest: false },
+      }),
     ).not.toBeNull();
   });
 
