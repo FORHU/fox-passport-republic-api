@@ -113,6 +113,23 @@ vi.mock("../src/utils/prisma", () => ({
         mockDb.passports.set(where.userId, updated);
         return updated;
       }),
+      // The conditional spend (api#720): decrements only when coins >= gte.
+      updateMany: vi.fn(async ({ where, data }: any) => {
+        const current = mockDb.passports.get(where.userId);
+        if (!current) return { count: 0 };
+        const min = where.coins?.gte ?? -Infinity;
+        if (current.coins < min) return { count: 0 };
+        mockDb.passports.set(where.userId, {
+          ...current,
+          coins: current.coins - (data.coins?.decrement ?? 0),
+        });
+        return { count: 1 };
+      }),
+      findUniqueOrThrow: vi.fn(async ({ where }: any) => {
+        const found = mockDb.passports.get(where.userId);
+        if (!found) throw new Error("No Passport found");
+        return found;
+      }),
     },
     $transaction: vi.fn(async (cb: (tx: any) => Promise<any>) => {
       // Execute the callback against mocked prisma methods

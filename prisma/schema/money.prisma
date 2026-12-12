@@ -130,8 +130,8 @@ model Promotion {
 }
 
 model Voucher {
-  id          String @id @default(uuid())
-  code        String @unique
+  id          String  @id @default(uuid())
+  code        String  @unique
   promotionId String
   ownerUserId String?
 
@@ -275,15 +275,14 @@ model Payment {
   createdAt         DateTime      @default(now())
   updatedAt         DateTime      @updatedAt
 
-  invoice         Invoice?         @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
-  assetBooking    AssetBooking?    @relation(fields: [assetBookingId], references: [id])
-  serviceBooking  ServiceBooking?  @relation(fields: [serviceBookingId], references: [id])
-  refunds         Refund[]
-  disputes        PaymentDispute[]
+  invoice        Invoice?         @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  assetBooking   AssetBooking?    @relation(fields: [assetBookingId], references: [id])
+  serviceBooking ServiceBooking?  @relation(fields: [serviceBookingId], references: [id])
+  refunds        Refund[]
+  disputes       PaymentDispute[]
 
   @@index([assetBookingId])
   @@index([serviceBookingId])
-
   @@map("payments")
 }
 

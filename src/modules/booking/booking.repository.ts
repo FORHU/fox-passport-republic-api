@@ -217,7 +217,14 @@ export default class BookingRepo {
     return prisma.booking.findUnique({
       where: { ticketCode },
       include: {
-        event: { select: { id: true, organizerId: true, name: true } },
+        event: {
+          select: {
+            id: true,
+            organizerId: true,
+            name: true,
+            eventStatus: true,
+          },
+        },
       },
     });
   }
@@ -233,7 +240,14 @@ export default class BookingRepo {
       include: {
         booking: {
           include: {
-            event: { select: { id: true, organizerId: true, name: true } },
+            event: {
+              select: {
+                id: true,
+                organizerId: true,
+                name: true,
+                eventStatus: true,
+              },
+            },
           },
         },
       },
@@ -660,7 +674,14 @@ export default class BookingRepo {
       },
       orderBy: { startAt: "asc" },
       include: {
-        event: { select: { id: true, organizerId: true, name: true } },
+        event: {
+          select: {
+            id: true,
+            organizerId: true,
+            name: true,
+            eventStatus: true,
+          },
+        },
         attendees: { where: { userId: personId, ...ON_LIST } },
       },
     });

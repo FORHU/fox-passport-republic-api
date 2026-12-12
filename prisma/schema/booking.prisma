@@ -1,60 +1,60 @@
 // Bookings across every resource type, and the waitlist.
 
 model Booking {
-  id                    String                    @id @default(uuid())
-  eventId               String
-  userId                String
-  guestCount            Int
-  totalAmount           Decimal                   @db.Decimal(12, 2)
-  hostMarkup            Decimal                   @default(0) @db.Decimal(12, 2)
-  platformFee           Decimal                   @default(0) @db.Decimal(12, 2)
+  id                       String                         @id @default(uuid())
+  eventId                  String
+  userId                   String
+  guestCount               Int
+  totalAmount              Decimal                        @db.Decimal(12, 2)
+  hostMarkup               Decimal                        @default(0) @db.Decimal(12, 2)
+  platformFee              Decimal                        @default(0) @db.Decimal(12, 2)
   // This booking's share of the 3% processing fee that pays Stripe.
-  processingFee         Decimal                   @default(0) @db.Decimal(12, 2)
-  stripePaymentId       String?                   @unique
+  processingFee            Decimal                        @default(0) @db.Decimal(12, 2)
+  stripePaymentId          String?                        @unique
   // The PaymentIntent last made to pay this booking (api#562), paid or not,
   // so another way of paying can ask Stripe whether it is still under way.
   // Not the paid one: that is stripePaymentId.
-  openPaymentIntentId   String?
-  status                BookingStatus             @default(pending)
-  startAt               DateTime
-  endAt                 DateTime
-  expiresAt             DateTime?
-  createdAt             DateTime                  @default(now())
-  updatedAt             DateTime                  @updatedAt
-  isGuestListLocked     Boolean                   @default(false)
-  hasReview             Boolean                   @default(false)
+  openPaymentIntentId      String?
+  status                   BookingStatus                  @default(pending)
+  startAt                  DateTime
+  endAt                    DateTime
+  expiresAt                DateTime?
+  createdAt                DateTime                       @default(now())
+  updatedAt                DateTime                       @updatedAt
+  isGuestListLocked        Boolean                        @default(false)
+  hasReview                Boolean                        @default(false)
   // The Citizen's door ticket (QR). The database fills it on every insert
   // (api#634), so no creation path can leave a booking impossible to check
   // in; it never changes after. A code alone doesn't make a booking
   // checkable: the scan still requires it paid and an authorized host.
-  ticketCode            String?                   @unique @default(dbgenerated("('BKG-'::text || upper(substr(replace((gen_random_uuid())::text, '-'::text, ''::text), 1, 10)))"))
-  checkedIn             Boolean                   @default(false)
+  ticketCode               String?                        @unique @default(dbgenerated("('BKG-'::text || upper(substr(replace((gen_random_uuid())::text, '-'::text, ''::text), 1, 10)))"))
+  checkedIn                Boolean                        @default(false)
   // When the citizen who booked was themself checked in at the door by their
   // personal code (api#605), so a scan of theirs counts once, whoever came first.
-  bookerCheckedInAt     DateTime?
-  reminderSentAt        DateTime?
-  paymentReminderSentAt DateTime?
-  event                 Event                     @relation(fields: [eventId], references: [id])
-  user                  User                      @relation(fields: [userId], references: [id])
-  attendees             BookingAttendee[]
-  groupChat             Conversation?
-  publicListing         BookingPublicListing?
-  assetTransactions     EventAssetTransaction[]
-  serviceTransactions   EventServiceTransaction[]
-  venueTransactions     EventVenueTransaction[]
-  reviews               Review[]
-  refunds               Refund[]
-  editRequests          BookingEditRequest[]
-  publicAgreements      PublicEventAgreement[]
-  publicDepartures      PublicEventDeparture[]
-  eventEditProposals    EventEditProposal[]
-  stamps                PassportStamp[]
+  bookerCheckedInAt        DateTime?
+  reminderSentAt           DateTime?
+  paymentReminderSentAt    DateTime?
+  event                    Event                          @relation(fields: [eventId], references: [id])
+  user                     User                           @relation(fields: [userId], references: [id])
+  attendees                BookingAttendee[]
+  groupChat                Conversation?
+  publicListing            BookingPublicListing?
+  assetTransactions        EventAssetTransaction[]
+  serviceTransactions      EventServiceTransaction[]
+  venueTransactions        EventVenueTransaction[]
+  reviews                  Review[]
+  refunds                  Refund[]
+  editRequests             BookingEditRequest[]
+  publicAgreements         PublicEventAgreement[]
+  publicDepartures         PublicEventDeparture[]
+  eventEditProposals       EventEditProposal[]
+  stamps                   PassportStamp[]
   locationAcknowledgements EventLocationAcknowledgement[]
   // Seeded demo/test booking (api#524), set by the seeders. A real Citizen's
   // booking on a seeded event is real: only this flag or a seeded user makes
   // a booking seeded activity (src/utils/seed-activity.ts).
-  isSeed                Boolean                   @default(false)
-  matchRequest MatchRequest?
+  isSeed                   Boolean                        @default(false)
+  matchRequest             MatchRequest?
 
   @@map("bookings")
 }
@@ -63,9 +63,9 @@ model Booking {
 /// Its own table so that nothing including a booking or event shows it.
 /// Guest list + openSpots never exceed the booking's guestCount.
 model BookingPublicListing {
-  bookingId   String   @id
-  name        String   @db.VarChar(100)
-  description String   @db.VarChar(1000)
+  bookingId   String    @id
+  name        String    @db.VarChar(100)
+  description String    @db.VarChar(1000)
   openSpots   Int
   // When everyone who must agree did (api#578); null while waiting. Not
   // listed, joinable or payable until then.
@@ -73,47 +73,47 @@ model BookingPublicListing {
   // The time to pay after everyone agreed, for an unpaid booking.
   payBy       DateTime?
   // House rules agreed with the venue owner.
-  notes       String?  @db.VarChar(500)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  booking     Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  notes       String?   @db.VarChar(500)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  booking     Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
 
   @@map("booking_public_listings")
 }
 
 model BookingAttendee {
-  id                 String       @id @default(uuid())
-  bookingId          String
-  userId             String?
-  invitedById        String?
-  firstName          String
-  lastName           String
-  email              String?
-  phone              String?
-  inviteStatus       InviteStatus @default(pending)
-  isDraft            Boolean      @default(true)
-  reasonForRejection String?
-  ticketCode         String?      @unique
-  checkedIn          Boolean      @default(false)
+  id                  String         @id @default(uuid())
+  bookingId           String
+  userId              String?
+  invitedById         String?
+  firstName           String
+  lastName            String
+  email               String?
+  phone               String?
+  inviteStatus        InviteStatus   @default(pending)
+  isDraft             Boolean        @default(true)
+  reasonForRejection  String?
+  ticketCode          String?        @unique
+  checkedIn           Boolean        @default(false)
   // Set when the citizen joined from the public list (api#566).
-  joinedAt           DateTime?
+  joinedAt            DateTime?
   // Their own stamp for turning up (api#571).
-  stamp              PassportStamp?
+  stamp               PassportStamp?
   // Asked whether they still go after the event turned private (api#577),
   // and their answer: true = still going, null = no answer (keeps the place).
-  askedToStayAt      DateTime?
-  staysAfterPrivate  Boolean?
+  askedToStayAt       DateTime?
+  staysAfterPrivate   Boolean?
   // The invitation (api#569). Only the SHA-256 of the link token is kept; it
   // works until the booking's start, whatever that is now, and a resend
   // replaces it.
-  invitationTokenHash String?     @unique
+  invitationTokenHash String?        @unique
   invitedAt           DateTime?
   respondedAt         DateTime?
-  createdAt          DateTime     @default(now())
-  updatedAt          DateTime     @updatedAt
-  booking            Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  user               User?        @relation(fields: [userId], references: [id], onDelete: Cascade)
-  invitedBy          User?        @relation("Inviter", fields: [invitedById], references: [id])
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+  booking             Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  user                User?          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  invitedBy           User?          @relation("Inviter", fields: [invitedById], references: [id])
 
   @@map("booking_attendees")
 }

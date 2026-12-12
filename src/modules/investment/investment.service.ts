@@ -11,7 +11,13 @@ import { can } from "../../types/permissions";
 import FeedRepo from "../feed/feed.repository";
 import VenueRepo from "../venue/venue.repository";
 import NotificationService from "../notifications/user-notification.service";
-import { badRequest, conflict, forbidden, notFound } from "../../utils/errors";
+import {
+  badRequest,
+  conflict,
+  forbidden,
+  notFound,
+  AppError,
+} from "../../utils/errors";
 
 type ConsentFields = {
   targetVenueId: string | null;
@@ -100,6 +106,23 @@ export type UpdateInvestmentDTO = Partial<
     | "mediaUrls"
   >
 >;
+
+/**
+ * An accepted revenue share that still pays: not withdrawn, or withdrawn but
+ * not yet past its notice (ADR 0014). Ending one takes 30 days' notice from
+ * either side, never an instant cancel, archive or delete.
+ */
+const shareInForce = (
+  inv: {
+    revenueSharePercent: number | null;
+    ownerAcceptedAt: Date | null;
+    shareEndsAt: Date | null;
+  },
+  now = new Date(),
+) =>
+  (inv.revenueSharePercent ?? 0) > 0 &&
+  inv.ownerAcceptedAt !== null &&
+  (inv.shareEndsAt === null || inv.shareEndsAt > now);
 
 export default class InvestmentSvc {
   // CREATE INVESTMENT
@@ -233,12 +256,26 @@ export default class InvestmentSvc {
         "This investment targets both a Venue and an Event. The investor has to cancel it and send one per target.",
       );
     }
-    const changed = await InvestmentRepo.acceptIfPending(
+    const target = investment.targetVenueId
+      ? { targetVenueId: investment.targetVenueId }
+      : { targetEventId: investment.targetEventId! };
+    const percent = investment.revenueSharePercent ?? 0;
+    const { accepted, inForce } = await InvestmentRepo.acceptWithinLimit(
       id,
       callerId,
       new Date(),
+      target,
+      percent,
     );
-    if (!changed) throw conflict("This investment changed. Reload it.");
+    if (!accepted && Math.round((inForce + percent) * 100) > 100 * 100) {
+      // DEC-007: every accepted share must be payable in full.
+      throw new AppError(
+        `Accepting this ${percent}% share would bring the revenue shares on this ${investment.targetVenueId ? "venue" : "event"} to ${+(inForce + percent).toFixed(2)}%. Shares already in force total ${+inForce.toFixed(2)}%, so at most ${+Math.max(0, 100 - inForce).toFixed(2)}% can be accepted.`,
+        409,
+        "REVENUE_SHARE_LIMIT",
+      );
+    }
+    if (!accepted) throw conflict("This investment changed. Reload it.");
 
     const where =
       investment.targetVenue?.name ?? investment.targetEvent?.name ?? "";
@@ -473,12 +510,49 @@ export default class InvestmentSvc {
         `Cannot ${status === "cancelled" ? "cancel" : "archive"} an investment that is ${investment.status}`,
       );
     }
+    if (shareInForce(investment)) {
+      throw conflict(
+        "This revenue share was accepted. Withdraw it instead: it ends 30 days after the notice.",
+      );
+    }
     return InvestmentRepo.updateInvestment(id, { status });
   }
 
-  /** An investor's exit from a revenue-share/inventory pledge. */
+  /**
+   * An investor's exit from a revenue-share/inventory pledge. One the owner
+   * hasn't accepted ends at once. An accepted share takes the same 30 days'
+   * notice an owner's withdrawal does (owner decision, 2026-12-12): bookings
+   * paid before the end still pay it, and nothing already paid changes.
+   */
   static async cancelInvestment(id: string, requesterId: string) {
-    return this.retire(id, requesterId, "cancelled");
+    const investment = await this.findManageable(id, requesterId);
+    if (!shareInForce(investment)) {
+      return this.retire(id, requesterId, "cancelled");
+    }
+    if (investment.withdrawnAt) {
+      throw conflict("This revenue share is already withdrawn.");
+    }
+    const at = new Date();
+    const endsAt = shareEndDate(at);
+    const changed = await InvestmentRepo.withdrawIfAccepted(
+      id,
+      requesterId,
+      at,
+      endsAt,
+    );
+    if (!changed) throw conflict("This investment changed. Reload it.");
+
+    const ownerId = await InvestmentRepo.findTargetOwnerId(investment);
+    if (ownerId) {
+      await NotificationService.create({
+        userId: ownerId,
+        type: "investment_share_withdrawn_by_investor",
+        title: "Investor withdrew a revenue share",
+        message: `${investment.partner?.name ?? "The investor"} withdrew their ${investment.revenueSharePercent}% revenue share in "${investment.title}". It ends on ${formatEndDate(endsAt)}: bookings paid before then still pay it.`,
+        metadata: { investmentId: id, shareEndsAt: endsAt.toISOString() },
+      });
+    }
+    return this.getInvestmentById(id);
   }
 
   static async archiveInvestment(id: string, requesterId: string) {
@@ -503,7 +577,12 @@ export default class InvestmentSvc {
 
   /** Soft delete: the row is kept so payout history still resolves. */
   static async deleteInvestment(id: string, requesterId: string) {
-    await this.findManageable(id, requesterId);
+    const investment = await this.findManageable(id, requesterId);
+    if (shareInForce(investment)) {
+      throw conflict(
+        "This revenue share was accepted. Withdraw it instead: it ends 30 days after the notice.",
+      );
+    }
     return InvestmentRepo.updateInvestment(id, { status: "deleted" });
   }
 }

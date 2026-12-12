@@ -15,7 +15,7 @@ import {
 import AdminRepo, { queuePage } from "./admin.repository";
 import EventRequestSvc from "../event-request/event-request.service";
 import RefundSvc from "../refund/refund.service";
-import PaymentRepo from "../payment/payment.repository";
+import PayableRepo from "../payment/payable.repository";
 import { eventBreakdownLines } from "../payment/event-breakdown-snapshot";
 import { shareOf } from "../pricing/event-breakdown";
 import { prisma } from "../../utils/prisma";
@@ -23,11 +23,9 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents } from "../../utils/pricing";
 import IdempotencySvc from "../idempotency/idempotency.service";
 import { AppError } from "../../utils/errors";
-import VenueSvc from "../venue/venue.service";
-import PlaceSvc from "../place/place.service";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
-import { revokeAllSessions } from "../auth/sessions.service";
 import AppointmentService from "../appointment/appointment.service";
+import AccountDeletionSvc from "../account-deletion/account-deletion.service";
 import { userCache } from "../../utils/cache-namespaces";
 
 type ModerationTarget =
@@ -375,28 +373,197 @@ export default class AdminSvc {
     return result;
   }
 
+  /**
+   * A whole-booking bookkeeping refund: no Stripe call (DEC-004 keeps it a
+   * record), but it may never say more went back than was paid. The amount
+   * is capped at the payment's remaining refundable balance — what was
+   * captured, minus refunds that succeeded or are still pending — read under
+   * a lock on the payment row, so concurrent requests see each other's
+   * refunds. Every attempt, allowed or refused, is written to the audit log.
+   */
   static async createManualRefund(data: {
     bookingId: string;
     amount: number;
     reason: string;
     adminId: string;
+    adminEmail?: string;
+    paymentId?: string;
+    idempotencyKey?: string;
   }) {
-    // `Refund.paymentId` is required — an admin picks a booking and an
-    // amount, not a specific payment row, so resolve the one to attach to:
-    // the booking's latest paid payment. Refunding a booking with no paid
-    // payment isn't a real manual-refund case.
-    const payments = await PaymentRepo.getBookingPayments(data.bookingId);
-    const paidPayment = payments.find((p) => p.status === PaymentStatus.paid);
-    if (!paidPayment) {
-      throw new Error("This booking has no paid payment to refund");
-    }
+    if (!data.idempotencyKey) return this.executeManualRefund(data);
 
-    const refund = await AdminRepo.createManualRefund({
-      ...data,
-      paymentId: paidPayment.id,
+    const endpoint = "POST /admin/refunds/manual";
+    const claim = await IdempotencySvc.claim({
+      endpoint,
+      idempotencyKey: data.idempotencyKey,
+      requesterId: data.adminId,
+      requestPayload: {
+        bookingId: data.bookingId,
+        paymentId: data.paymentId ?? null,
+        amount: data.amount,
+      },
     });
-    await this.announceRefundChanged(refund.bookingId);
-    return refund;
+    if (claim.status === "cached") return claim.responseBody;
+    if (claim.status === "in_progress") {
+      throw new AppError(
+        "A refund request with this idempotency key is already in progress",
+        409,
+      );
+    }
+    try {
+      const result = await this.executeManualRefund(data);
+      await IdempotencySvc.complete({
+        endpoint,
+        idempotencyKey: data.idempotencyKey,
+        executionToken: claim.executionToken,
+        status: "succeeded",
+        responseBody: result,
+      });
+      return result;
+    } catch (err) {
+      await IdempotencySvc.complete({
+        endpoint,
+        idempotencyKey: data.idempotencyKey,
+        executionToken: claim.executionToken,
+        status: "failed",
+      });
+      throw err;
+    }
+  }
+
+  private static async executeManualRefund(data: {
+    bookingId: string;
+    amount: number;
+    reason: string;
+    adminId: string;
+    adminEmail?: string;
+    paymentId?: string;
+  }) {
+    const amount = new Prisma.Decimal(data.amount);
+    const audit = (
+      outcome: "allowed" | "refused",
+      metadata: Record<string, unknown>,
+    ) =>
+      recordAudit({
+        actorId: data.adminId,
+        actorEmail: data.adminEmail ?? "",
+        action: "refund.manual",
+        targetId: data.bookingId,
+        outcome,
+        metadata: { amount: amount.toString(), ...metadata },
+      });
+
+    let refused: Record<string, unknown> | null = null;
+    try {
+      if (amount.lte(0)) {
+        throw new AppError("Refund amount must be greater than zero", 400);
+      }
+
+      // A booking's payments hang off its invoices.
+      const invoiceIds = await PayableRepo.invoiceIdsForBooking(data.bookingId);
+      const refund = await prisma.$transaction(async (tx) => {
+        // `Refund.paymentId` is required: an admin picks a booking (and, when
+        // it has more than one paid payment, which one), not a payment row.
+        const paid = await tx.payment.findMany({
+          where: { invoiceId: { in: invoiceIds }, status: PaymentStatus.paid },
+          select: { id: true },
+          orderBy: { createdAt: "desc" },
+        });
+        if (paid.length === 0) {
+          throw new AppError("This booking has no paid payment to refund", 409);
+        }
+        let paymentId = data.paymentId;
+        if (paymentId) {
+          if (!paid.some((p) => p.id === paymentId)) {
+            throw new AppError(
+              "That payment is not a paid payment of this booking",
+              409,
+            );
+          }
+        } else if (paid.length > 1) {
+          throw new AppError(
+            "This booking has more than one paid payment: name the payment to refund",
+            409,
+          );
+        } else {
+          paymentId = paid[0].id;
+        }
+
+        // Lock, then read fresh: a concurrent refund that got here first has
+        // committed, and its amount is in the sum below.
+        await tx.$executeRaw`SELECT id FROM payments WHERE id = ${paymentId} FOR UPDATE`;
+        const payment = await tx.payment.findUniqueOrThrow({
+          where: { id: paymentId },
+          select: {
+            id: true,
+            amount: true,
+            status: true,
+            invoice: { select: { currency: true } },
+          },
+        });
+        const currency = payment.invoice?.currency ?? "PHP";
+        if (payment.status !== PaymentStatus.paid) {
+          throw new AppError("This payment is no longer paid", 409);
+        }
+        const refunded = await tx.refund.aggregate({
+          _sum: { amount: true },
+          where: {
+            paymentId,
+            status: { in: [RefundStatus.succeeded, RefundStatus.pending] },
+          },
+        });
+        // Legacy rows can already exceed the payment (refunds recorded before
+        // this cap existed); report that as nothing left, not a negative.
+        const remaining = Prisma.Decimal.max(
+          payment.amount.sub(refunded._sum.amount ?? 0),
+          0,
+        );
+        if (amount.gt(remaining)) {
+          refused = {
+            paymentId,
+            paid: payment.amount.toString(),
+            currency,
+            remaining: remaining.toString(),
+          };
+          throw new AppError(
+            `Refund amount exceeds the remaining refundable balance for this payment (remaining: ${remaining.toFixed(2)} ${currency})`,
+            409,
+            "REFUND_EXCEEDS_REMAINING",
+          );
+        }
+
+        const created = await AdminRepo.createManualRefund(
+          {
+            bookingId: data.bookingId,
+            paymentId,
+            amount: data.amount,
+            reason: data.reason,
+          },
+          tx,
+        );
+        return {
+          created,
+          meta: {
+            paymentId,
+            refundId: created.id,
+            paid: payment.amount.toString(),
+            currency,
+            remainingAfter: remaining.sub(amount).toString(),
+          },
+        };
+      });
+
+      await audit("allowed", refund.meta);
+      await this.announceRefundChanged(refund.created.bookingId);
+      return refund.created;
+    } catch (err) {
+      await audit("refused", {
+        paymentId: data.paymentId ?? null,
+        ...(refused ?? {}),
+        error: (err as Error).message,
+      });
+      throw err;
+    }
   }
 
   /**
@@ -1204,11 +1371,6 @@ export default class AdminSvc {
       }
     }
 
-    // Their venues go with them, unless something still uses one (api#482).
-    // Checked before anything is ended or revoked.
-    await VenueSvc.assertOwnerDeletable(target.id);
-    await PlaceSvc.assertCreatorDeletable(target.id);
-
     // End active appointments and teams if applicable
     // A Coordinator is a Provider now (api#527); legacy holders too.
     if (
@@ -1226,11 +1388,11 @@ export default class AdminSvc {
       actor.userId,
     );
 
-    // Delete user and dependent references
-    await AdminRepo.deleteUser(target.id);
-
-    // End every session
-    const sessionsRevoked = await revokeAllSessions(target.id);
+    // Anonymised, not removed (api#684): sessions, sign-ins, personal data
+    // and private documents go; bookings, payments and other people's
+    // records stay. Their listings are archived.
+    const deletion = await AccountDeletionSvc.anonymize(target.id);
+    const sessionsRevoked = deletion.sessionsRevoked;
 
     // Record audit log
     await recordAudit({
@@ -1244,6 +1406,9 @@ export default class AdminSvc {
         systemRole: target.systemRole,
         roleType: target.roleType,
         sessionsRevoked,
+        documentsRemoved: deletion.documentsRemoved,
+        documentsLeftInStorage: deletion.documentsLeftInStorage,
+        listingsArchived: deletion.listingsArchived,
         ...(reason ? { reason } : {}),
       },
     });
