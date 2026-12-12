@@ -65,6 +65,7 @@ import { notifyDecision } from "../notifications/decision-notification";
 import { sendDecisionEmail } from "../notifications/decision-email";
 import { hasLocation, venueRequired } from "../event-template/package-venue";
 import EventTemplateRepo from "../event-template/event-template.repository";
+import EventTemplateSvc from "../event-template/event-template.service";
 import {
   announceAdminQueueChanged,
   announceToAdmins,
@@ -1150,6 +1151,24 @@ export default class AdminSvc {
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    // api#718: only a submitted package, and only while every required
+    // Supplier still accepts (one can decline or leave after submit).
+    const pkg = await EventTemplateSvc.withSuppliersWaitingOn(id);
+    if (!pkg) throw new AppError("Package not found", 404, "NOT_FOUND");
+    if (pkg.status !== EventTemplateStatus.pending) {
+      throw new AppError(
+        `Only a package sent for review can be approved; this one is ${pkg.status}.`,
+        409,
+        "PACKAGE_NOT_SUBMITTED",
+      );
+    }
+    if (pkg.waitingOn.length > 0) {
+      throw new AppError(
+        `Waiting on ${pkg.waitingOn.map((l) => l.name ?? "a Supplier").join(", ")}. Every required Supplier must accept before the package goes live.`,
+        409,
+        "SUPPLIERS_NOT_READY",
+      );
+    }
     const location = await EventTemplateRepo.findLocation(id);
     if (!hasLocation(location.lines, location.place)) {
       throw venueRequired(
