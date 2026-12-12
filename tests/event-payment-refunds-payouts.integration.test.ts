@@ -416,6 +416,13 @@ describe("event payment refunds and payouts (database)", () => {
       where: { id: ids.invoice },
     });
     expect(invoice.status).toBe("partially_refunded");
+
+    // The booking goes with its event, so its ticket no longer opens the
+    // door (api#704).
+    const booking = await prisma.booking.findUniqueOrThrow({
+      where: { id: ids.booking },
+    });
+    expect(booking.status).toBe("cancelled");
   });
 
   it("won't let an admin refund a line the cancellation already refunded", async () => {
