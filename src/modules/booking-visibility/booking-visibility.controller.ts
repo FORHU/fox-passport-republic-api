@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import Joi from "joi";
-import { sendServerError, sendFailure } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import BookingVisibilitySvc from "./booking-visibility.service";
 
 const schema = Joi.alternatives().conditional(
@@ -33,7 +33,7 @@ export default class BookingVisibilityCtrl {
 
   static async set(req: Request, res: Response) {
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
     try {
       const { visibility, ...listing } = value;
       const data = await BookingVisibilitySvc.set(

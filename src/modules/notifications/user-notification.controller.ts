@@ -1,4 +1,4 @@
-import { sendFailure } from "../../utils/errors";
+import { sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import NotificationService from "./user-notification.service";
 
@@ -11,7 +11,7 @@ export default class NotificationController {
       res.json({ success: true, notifications, unreadCount });
     } catch (e: unknown) {
       const err = e as Error;
-      sendFailure(res, err, 400, { success: true });
+      sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -25,7 +25,7 @@ export default class NotificationController {
       res.json({ success: true, data: notification });
     } catch (e: unknown) {
       const err = e as Error;
-      sendFailure(res, err, 400, { success: true });
+      sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -35,7 +35,7 @@ export default class NotificationController {
       res.json({ success: true, message: "All notifications marked as read" });
     } catch (e: unknown) {
       const err = e as Error;
-      sendFailure(res, err, 400, { success: true });
+      sendClientError(res, err, 400, { success: true });
     }
   }
 }

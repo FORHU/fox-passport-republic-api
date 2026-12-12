@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import InvitationSvc from "./invitation.service";
-import { sendFailure } from "../../utils/errors";
+import { sendFailure, sendClientError } from "../../utils/errors";
 
 const answerSchema = Joi.object({
   status: Joi.string().valid("accepted", "declined").required(),
@@ -22,7 +22,7 @@ export default class InvitationCtrl {
   static async respond(req: Request, res: Response) {
     try {
       const { error, value } = answerSchema.validate(req.body);
-      if (error) return sendFailure(res, error, 400);
+      if (error) return sendClientError(res, error, 400);
       const data = await InvitationSvc.respondByToken(
         req.params.token,
         value.status,

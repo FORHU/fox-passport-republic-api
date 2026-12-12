@@ -5,8 +5,8 @@ import InvestmentSvc from "./investment.service";
 import {
   AppError,
   unauthorized,
-  sendFailure,
   sendServerError,
+  sendClientError,
 } from "../../utils/errors";
 import { quantityJoi } from "../../utils/limits";
 import { sendValidationError, VALIDATE_ALL } from "../../utils/validation";
@@ -124,7 +124,7 @@ export default class InvestmentCtrl {
       // Errors with their own status (a missing target is 404) keep it.
       if (e instanceof AppError) return next(e);
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -218,7 +218,7 @@ export default class InvestmentCtrl {
       return res.status(200).json({ success: true, data: nearby });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 404, { success: true });
+      return sendClientError(res, err, 404, { success: true });
     }
   }
 
@@ -229,7 +229,7 @@ export default class InvestmentCtrl {
       return res.status(200).json({ success: true, data: investment });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 404, { success: true });
+      return sendClientError(res, err, 404, { success: true });
     }
   }
 

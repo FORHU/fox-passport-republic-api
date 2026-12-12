@@ -22,6 +22,7 @@ import {
   isPrismaError,
   sendFailure,
   sendServerError,
+  sendClientError,
 } from "../../utils/errors";
 import { sendValidationError, VALIDATE_ALL } from "../../utils/validation";
 import Joi from "joi";
@@ -711,7 +712,7 @@ export default class RoleRequestController {
     } catch (e: unknown) {
       const error = e as Error;
       console.error("Review error:", error);
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -793,7 +794,7 @@ export default class RoleRequestController {
     } catch (e: unknown) {
       const error = e as Error;
       console.error("Resubmit error:", error);
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 }

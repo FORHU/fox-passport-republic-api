@@ -1,4 +1,4 @@
-import { sendFailure, sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import { ReportTargetType } from "@prisma/client";
@@ -56,7 +56,7 @@ export default class ReportsController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {
@@ -73,7 +73,7 @@ export default class ReportsController {
   static async resolveReport(req: Request, res: Response) {
     const { error, value } = resolveReportSchema.validate(req.body);
     if (error) {
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {

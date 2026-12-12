@@ -1,4 +1,4 @@
-import { sendFailure } from "../../utils/errors";
+import { sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import BiddingSvc from "./bidding.service";
@@ -11,7 +11,7 @@ export default class BiddingCtrl {
       res.status(200).json({ success: true, data: slots });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -26,7 +26,7 @@ export default class BiddingCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400, { success: true });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const bid = await BiddingSvc.submitServiceBid({
         ...value,
@@ -36,7 +36,7 @@ export default class BiddingCtrl {
       res.status(201).json({ success: true, data: bid });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -47,7 +47,7 @@ export default class BiddingCtrl {
       res.status(200).json({ success: true, data: result });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -58,7 +58,7 @@ export default class BiddingCtrl {
       res.status(200).json({ success: true, data: result });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -72,7 +72,7 @@ export default class BiddingCtrl {
       res.status(200).json({ success: true, data: bids });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -89,7 +89,7 @@ export default class BiddingCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400, { success: true });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const bid = await BiddingSvc.submitAssetBid({
         ...value,
@@ -99,7 +99,7 @@ export default class BiddingCtrl {
       res.status(201).json({ success: true, data: bid });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -110,7 +110,7 @@ export default class BiddingCtrl {
       res.status(200).json({ success: true, data: result });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -121,7 +121,7 @@ export default class BiddingCtrl {
       res.status(200).json({ success: true, data: result });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -135,7 +135,7 @@ export default class BiddingCtrl {
       res.status(200).json({ success: true, data: bids });
     } catch (err: unknown) {
       const error = err as Error;
-      sendFailure(res, error, 400, { success: true });
+      sendClientError(res, error, 400, { success: true });
     }
   }
 }

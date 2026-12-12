@@ -2,7 +2,7 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import FileSvc from "./file.service";
 import S3Svc from "../s3/s3.service";
-import { AppError, sendServerError, sendFailure } from "../../utils/errors";
+import { AppError, sendServerError, sendClientError } from "../../utils/errors";
 import { isPrivateUploadPurpose } from "../../utils/file-signature";
 
 export default class FileCtrl {
@@ -108,7 +108,7 @@ export default class FileCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
 
     try {

@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import MatchRequestSvc from "./match-request.service";
-import { AppError, sendAppError, sendFailure } from "../../utils/errors";
+import { AppError, sendAppError, sendClientError } from "../../utils/errors";
 import { VALIDATE_ALL } from "../../utils/validation";
 
 /** Sends a service error as its status, anything else as a 500. */
@@ -64,7 +64,7 @@ const declineQuoteSchema = Joi.object({
 export default class MatchRequestCtrl {
   static async submit(req: Request, res: Response) {
     const { error, value } = submitSchema.validate(req.body, VALIDATE_ALL);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
     try {
       const data = await MatchRequestSvc.submit(req.user!.userId, value);
       return res.status(201).json({ success: true, data });
@@ -102,7 +102,7 @@ export default class MatchRequestCtrl {
 
   static async mayorRespond(req: Request, res: Response) {
     const { error, value } = respondSchema.validate(req.body, VALIDATE_ALL);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
     try {
       const data = await MatchRequestSvc.mayorRespond(
         req.params.id,
@@ -118,7 +118,7 @@ export default class MatchRequestCtrl {
 
   static async foxerRespond(req: Request, res: Response) {
     const { error, value } = respondSchema.validate(req.body, VALIDATE_ALL);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
     try {
       const data = await MatchRequestSvc.foxerRespond(
         req.params.id,
@@ -156,7 +156,7 @@ export default class MatchRequestCtrl {
   /** The Foxer sends a quotation (api#526). */
   static async sendQuote(req: Request, res: Response) {
     const { error, value } = quoteSchema.validate(req.body, VALIDATE_ALL);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
     try {
       const data = await MatchRequestSvc.sendQuote(
         req.params.id,
@@ -188,7 +188,7 @@ export default class MatchRequestCtrl {
       req.body ?? {},
       VALIDATE_ALL,
     );
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
     try {
       const data = await MatchRequestSvc.declineQuote(
         req.params.id,

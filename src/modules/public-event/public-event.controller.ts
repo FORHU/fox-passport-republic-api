@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import Joi from "joi";
-import { sendServerError, sendFailure } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import PublicEventSvc, { MAX_PAGE_SIZE } from "./public-event.service";
 
 const answerBody = Joi.object({ stay: Joi.boolean().required() });
@@ -21,7 +21,7 @@ const DAY = 24 * 60 * 60 * 1000;
 export default class PublicEventCtrl {
   static async list(req: Request, res: Response) {
     const { error, value } = listQuery.validate(req.query);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
     try {
       const { items, page, limit, total } = await PublicEventSvc.list(
         value.page,
@@ -70,7 +70,7 @@ export default class PublicEventCtrl {
   /** Still going after the event turned private, or not (api#577). */
   static async answer(req: Request, res: Response) {
     const { error, value } = answerBody.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
     try {
       const data = await PublicEventSvc.answer(
         req.params.id,

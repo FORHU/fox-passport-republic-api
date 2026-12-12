@@ -1,4 +1,4 @@
-import { sendServerError, sendFailure } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import CategorySvc from "./category.service";
@@ -115,7 +115,7 @@ export default class CategoryController {
 
       const { error, value } = schema.validate(req.params);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       const category = await CategorySvc.getCategoryById(value.id);
@@ -137,7 +137,7 @@ export default class CategoryController {
 
       const { error, value } = schema.validate(req.params);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       const category = await CategorySvc.getCategoryBySlug(value.slug);
@@ -223,7 +223,7 @@ export default class CategoryController {
 
       const { error, value } = schema.validate(req.params);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       await CategorySvc.deleteCategory(value.id);

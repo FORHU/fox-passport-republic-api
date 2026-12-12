@@ -1,4 +1,4 @@
-import { sendFailure, sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import ReviewSvc from "./review.service";
@@ -33,7 +33,7 @@ export default class ReviewCtrl {
       return res.status(201).json({ success: true, data: review });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -128,7 +128,7 @@ export default class ReviewCtrl {
       return res.status(201).json({ success: true, data: reply });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -151,7 +151,7 @@ export default class ReviewCtrl {
 
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {

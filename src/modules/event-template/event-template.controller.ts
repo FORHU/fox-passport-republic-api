@@ -2,7 +2,7 @@ import {
   AppError,
   sendAppError,
   sendServerError,
-  sendFailure,
+  sendClientError,
 } from "../../utils/errors";
 import { maxPriceFilter } from "../../utils/price-filter";
 import { Request, Response } from "express";
@@ -54,7 +54,7 @@ export default class EventTemplateCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const ownerId = req.user?.userId;
@@ -71,7 +71,7 @@ export default class EventTemplateCtrl {
       if (e instanceof AppError) return sendAppError(res, e);
       if (isPrismaError(e)) return sendServerError(res, e);
       const error = e as Error;
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
   }
 
@@ -102,7 +102,7 @@ export default class EventTemplateCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const ownerId = req.user?.userId;
@@ -221,7 +221,7 @@ export default class EventTemplateCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      return sendFailure(res, error, 404);
+      return sendClientError(res, error, 404);
     }
   }
 
@@ -235,7 +235,7 @@ export default class EventTemplateCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      return sendFailure(res, error, 404);
+      return sendClientError(res, error, 404);
     }
   }
 
@@ -253,7 +253,7 @@ export default class EventTemplateCtrl {
     }).or("assetId", "description");
 
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const ownerId = req.user?.userId;
@@ -308,7 +308,7 @@ export default class EventTemplateCtrl {
       const { error, value } = Joi.object({
         isOptional: Joi.boolean().required(),
       }).validate(req.body);
-      if (error) return sendFailure(res, error, 400);
+      if (error) return sendClientError(res, error, 400);
       try {
         const ownerId = req.user?.userId;
         if (!ownerId) return res.status(401).json({ message: "Unauthorized" });
@@ -369,7 +369,7 @@ export default class EventTemplateCtrl {
     }).or("serviceId", "description");
 
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const ownerId = req.user?.userId;
@@ -441,7 +441,7 @@ export default class EventTemplateCtrl {
     }).or("venueId", "description");
 
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const ownerId = req.user?.userId;
@@ -481,7 +481,7 @@ export default class EventTemplateCtrl {
     const { error, value } = Joi.object({
       placeId: Joi.string().required(),
     }).validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
     try {
       const result = await EventTemplateSvc.setPlace(
         req.params.id,
@@ -556,10 +556,10 @@ export default class EventTemplateCtrl {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
       if (error.message.includes("not found"))
-        return sendFailure(res, error, 404);
+        return sendClientError(res, error, 404);
       if (error.message.includes("Unauthorized"))
-        return sendFailure(res, error, 403);
-      return sendFailure(res, error, 400);
+        return sendClientError(res, error, 403);
+      return sendClientError(res, error, 400);
     }
   }
 
@@ -595,7 +595,7 @@ export default class EventTemplateCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
   }
 
@@ -611,7 +611,7 @@ export default class EventTemplateCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const ownerId = req.user?.userId;
@@ -667,7 +667,7 @@ export default class EventTemplateCtrl {
     const { error, value } = Joi.object({
       type: Joi.string().valid("asset", "service", "venue").required(),
     }).validate(req.query, { allowUnknown: true });
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
     try {
       const data = await EventTemplateSvc.getMatchPreview({
         matchId: req.params.matchId,
@@ -691,7 +691,7 @@ export default class EventTemplateCtrl {
         .required(),
       note: Joi.string().trim().max(300).allow("").optional(),
     }).validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
     try {
       const result = await EventTemplateSvc.leaveMatch({
         matchId: req.params.matchId,
@@ -716,7 +716,7 @@ export default class EventTemplateCtrl {
       note: Joi.string().trim().max(300).allow("").optional(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400);
+    if (error) return sendClientError(res, error, 400);
 
     try {
       const responderId = req.user?.userId;

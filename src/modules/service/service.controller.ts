@@ -14,7 +14,7 @@ import {
   AppError,
   fromPrisma,
   sendAppError,
-  sendFailure,
+  sendClientError,
 } from "../../utils/errors";
 
 /**
@@ -115,7 +115,7 @@ export default class ServiceCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
 
     try {
@@ -259,7 +259,7 @@ export default class ServiceCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
 
     try {

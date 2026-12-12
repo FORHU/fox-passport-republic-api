@@ -15,7 +15,7 @@ import AssetSvc from "../asset/asset.service";
 import ServiceSvc from "../service/service.service";
 import RefundSvc from "../refund/refund.service";
 import Joi from "joi";
-import { AppError, sendFailure, sendServerError } from "../../utils/errors";
+import { AppError, sendServerError, sendClientError } from "../../utils/errors";
 import RoleAssignmentSvc, {
   RoleAssignmentError,
 } from "./role-assignment.service";
@@ -58,7 +58,7 @@ export default class AdminCtrl {
       reason: ADMIN_REASON,
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const result = await RoleAssignmentSvc.changeSystemRole(
@@ -85,7 +85,7 @@ export default class AdminCtrl {
       reason: ADMIN_REASON,
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const result = await RoleAssignmentSvc.changeRoleTypes(
@@ -241,7 +241,7 @@ export default class AdminCtrl {
         adminNotes: Joi.string().optional(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400);
+      if (error) return sendClientError(res, error, 400);
 
       const updated = await AdminSvc.resolveDispute(
         req.params.id,
@@ -252,7 +252,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: updated });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -284,7 +284,7 @@ export default class AdminCtrl {
         resolution: Joi.string().valid("completed", "cancelled").required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400, { success: true });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const booking = await AdminSvc.resolveAssetBookingDispute(
         req.params.id,
@@ -302,7 +302,7 @@ export default class AdminCtrl {
           message: "No disputed booking with that id",
         });
       }
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -332,7 +332,7 @@ export default class AdminCtrl {
         resolution: Joi.string().valid("completed", "cancelled").required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400, { success: true });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const booking = await AdminSvc.resolveServiceBookingDispute(
         req.params.id,
@@ -350,7 +350,7 @@ export default class AdminCtrl {
           message: "No disputed booking with that id",
         });
       }
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -362,7 +362,7 @@ export default class AdminCtrl {
         reason: Joi.string().required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400);
+      if (error) return sendClientError(res, error, 400);
 
       const refund = await AdminSvc.createManualRefund({
         bookingId: value.bookingId,
@@ -401,7 +401,7 @@ export default class AdminCtrl {
         reason: Joi.string().required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400);
+      if (error) return sendClientError(res, error, 400);
 
       const refund = await AdminSvc.createItemizedRefund({
         transactionId: req.params.id,
@@ -412,7 +412,7 @@ export default class AdminCtrl {
       return res.status(201).json({ success: true, data: refund });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -461,7 +461,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: venue });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404, { success: true });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -476,7 +476,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: venue });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404, { success: true });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -504,7 +504,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: asset });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404, { success: true });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -519,7 +519,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: asset });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404, { success: true });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -557,7 +557,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: service });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404, { success: true });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -572,7 +572,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: service });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404, { success: true });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -764,7 +764,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: event });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404, { success: true });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -780,7 +780,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: event });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404, { success: true });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -802,7 +802,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -815,7 +815,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -825,7 +825,7 @@ export default class AdminCtrl {
         notes: Joi.string().required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400);
+      if (error) return sendClientError(res, error, 400);
 
       const result = await AdminSvc.resolveManualRefund(
         req.params.id,
@@ -835,7 +835,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 }

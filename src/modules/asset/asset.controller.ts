@@ -1,4 +1,4 @@
-import { sendFailure, sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import { maxPriceFilter } from "../../utils/price-filter";
 import Joi from "joi";
@@ -82,7 +82,7 @@ export default class AssetCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
 
     try {
@@ -103,9 +103,9 @@ export default class AssetCtrl {
     } catch (e: unknown) {
       const error = e as Error;
       if (error?.message?.startsWith("Category with slug")) {
-        return sendFailure(res, error, 404);
+        return sendClientError(res, error, 404);
       }
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
   }
 
@@ -184,7 +184,7 @@ export default class AssetCtrl {
       return res.status(200).json({ asset });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 404);
+      return sendClientError(res, error, 404);
     }
   }
 
@@ -225,7 +225,7 @@ export default class AssetCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
 
     try {
@@ -250,7 +250,7 @@ export default class AssetCtrl {
         .json({ message: "Asset updated successfully", asset });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
   }
 

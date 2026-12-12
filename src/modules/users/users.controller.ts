@@ -1,4 +1,4 @@
-import { sendFailure, sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import { maxPriceFilter } from "../../utils/price-filter";
 import Joi from "joi";
@@ -31,7 +31,7 @@ export default class UsersCtrl {
       return res.status(201).json(user);
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400);
+      return sendClientError(res, err, 400);
     }
   }
 
@@ -121,7 +121,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: foxer });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 404, { success: true });
+      return sendClientError(res, err, 404, { success: true });
     }
   }
 
@@ -135,7 +135,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: profile });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 404, { success: true });
+      return sendClientError(res, err, 404, { success: true });
     }
   }
 
@@ -147,7 +147,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: presence });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -162,7 +162,7 @@ export default class UsersCtrl {
       return res.json(user);
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 404);
+      return sendClientError(res, err, 404);
     }
   }
 
@@ -186,7 +186,7 @@ export default class UsersCtrl {
       return res.json(updatedUser);
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400);
+      return sendClientError(res, err, 400);
     }
   }
 

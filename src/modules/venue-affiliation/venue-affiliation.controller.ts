@@ -1,4 +1,4 @@
-import { sendFailure, sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import VenueAffiliationSvc from "./venue-affiliation.service";
@@ -14,7 +14,7 @@ export default class VenueAffiliationCtrl {
   static async apply(req: Request, res: Response) {
     const schema = Joi.object({ venueId: Joi.string().required() });
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const affiliation = await VenueAffiliationSvc.apply(
@@ -36,7 +36,7 @@ export default class VenueAffiliationCtrl {
       eventFoxerId: Joi.string().required(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const affiliation = await VenueAffiliationSvc.invite(
@@ -73,7 +73,7 @@ export default class VenueAffiliationCtrl {
       rejectionReason: Joi.string().allow("").optional(),
     });
     const { error, value } = schema.validate(req.body);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const affiliation = await VenueAffiliationSvc.reject(

@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import S3Svc from "./s3.service";
-import { AppError, sendFailure } from "../../utils/errors";
+import { AppError, sendClientError } from "../../utils/errors";
 
 class S3Controller {
   static async getPutUrl(req: Request, res: Response) {
@@ -24,7 +24,7 @@ class S3Controller {
     });
 
     if (error) {
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
 
     try {
@@ -57,7 +57,7 @@ class S3Controller {
     });
 
     if (error) {
-      return sendFailure(res, error, 400);
+      return sendClientError(res, error, 400);
     }
 
     try {

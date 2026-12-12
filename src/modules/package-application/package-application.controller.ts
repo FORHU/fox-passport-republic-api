@@ -6,7 +6,7 @@ import {
   PackageLineKind,
 } from "@prisma/client";
 import PackageApplicationSvc from "./package-application.service";
-import { AppError, sendAppError, sendFailure } from "../../utils/errors";
+import { AppError, sendAppError, sendClientError } from "../../utils/errors";
 
 /** Sends a service error as its status, anything else as a 500. */
 function fail(res: Response, e: unknown) {
@@ -26,7 +26,7 @@ export default class PackageApplicationCtrl {
       page: Joi.number().integer().min(1),
       limit: Joi.number().integer().min(1).max(50),
     }).validate(req.query);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
     try {
       const data = await PackageApplicationSvc.listOpen(req.user!.userId, {
         ...value,
@@ -58,7 +58,7 @@ export default class PackageApplicationCtrl {
       listingId: Joi.string().required(),
       message: Joi.string().trim().max(500).allow(""),
     }).validate(req.body);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
     try {
       const data = await PackageApplicationSvc.apply(
         req.user!.userId,
@@ -102,7 +102,7 @@ export default class PackageApplicationCtrl {
       reason: Joi.string().valid(...Object.values(MatchDeclineReason)),
       note: Joi.string().trim().max(300).allow(""),
     }).validate(req.body);
-    if (error) return sendFailure(res, error, 400, { success: true });
+    if (error) return sendClientError(res, error, 400, { success: true });
     try {
       const data = await PackageApplicationSvc.answer(
         req.user!.userId,

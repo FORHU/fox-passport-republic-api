@@ -1,4 +1,4 @@
-import { sendFailure, sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import FollowService from "./follow.service";
 
@@ -60,7 +60,7 @@ export default class FollowController {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -81,7 +81,7 @@ export default class FollowController {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -102,7 +102,7 @@ export default class FollowController {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 

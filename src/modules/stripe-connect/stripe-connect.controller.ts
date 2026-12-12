@@ -1,4 +1,4 @@
-import { sendFailure } from "../../utils/errors";
+import { sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import StripeConnectSvc, {
   ONBOARDING_CLIENTS,
@@ -25,7 +25,7 @@ export default class StripeConnectCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -37,7 +37,7 @@ export default class StripeConnectCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -48,7 +48,7 @@ export default class StripeConnectCtrl {
       return res.status(200).json({ success: true, data: status });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 }

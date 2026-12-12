@@ -1,4 +1,4 @@
-import { sendServerError, sendFailure } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import { PaymentStatus, Prisma } from "@prisma/client";
@@ -40,7 +40,7 @@ export default class PaymentController {
 
       const { error, value } = schema.validate(req.query);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       const payments = await PaymentSvc.getAllPayments(value);
@@ -63,7 +63,7 @@ export default class PaymentController {
 
       const { error, value } = schema.validate(req.params);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       const payment = await PaymentSvc.getPaymentById(value.id);
@@ -85,7 +85,7 @@ export default class PaymentController {
 
       const { error, value } = schema.validate(req.params);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       const payment = await PaymentSvc.getPaymentByTransactionIdForViewer(
@@ -118,7 +118,7 @@ export default class PaymentController {
 
       const { error, value } = schema.validate(req.body);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       const { paymentMethod, ...rest } = value;
@@ -182,7 +182,7 @@ export default class PaymentController {
 
       const { error, value } = schema.validate(req.params);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       await PaymentSvc.assertCanViewBookingPayments(value.bookingId, req.user!);
@@ -206,7 +206,7 @@ export default class PaymentController {
 
       const { error, value } = schema.validate(req.params);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       const balance = await PaymentSvc.getRemainingBalance(
@@ -236,7 +236,7 @@ export default class PaymentController {
 
       const { error, value } = schema.validate(req.body);
       if (error) {
-        return sendFailure(res, error, 400);
+        return sendClientError(res, error, 400);
       }
 
       const intentData = await PaymentSvc.createPaymentIntent(value, req.user!);

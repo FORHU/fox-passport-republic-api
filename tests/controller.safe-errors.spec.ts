@@ -12,7 +12,7 @@ import { Prisma } from "@prisma/client";
 
 import AdminCtrl from "../src/modules/admin/admin.controller";
 import AdminSvc from "../src/modules/admin/admin.service";
-import { sendFailure } from "../src/utils/errors";
+import { AppError, sendClientError, sendFailure } from "../src/utils/errors";
 import { isDev } from "../src/config";
 
 const originalDelete = AdminSvc.deleteUser;
@@ -92,5 +92,38 @@ describe("Controller errors never echo Prisma's text (api#706)", () => {
     sendFailure(res as never, new Error("Review not found"), 404);
     expect(res.statusCode).toBe(404);
     expect(res.payload.message).toBe("Review not found");
+  });
+
+  it("keeps a route's fixed client status for an AppError, as before", () => {
+    // These routes always answered 400 with the message; only Prisma text was
+    // the problem, so the status the client sees must not change.
+    const res = response();
+    sendClientError(
+      res as never,
+      new AppError("This booking isn't paid yet", 409),
+      400,
+      { success: true },
+    );
+    expect(res.statusCode).toBe(400);
+    expect(res.payload).toEqual({
+      success: false,
+      message: "This booking isn't paid yet",
+    });
+  });
+
+  it("answers a Prisma error on a fixed-status route without its text", () => {
+    const res = response();
+    sendClientError(
+      res as never,
+      new Prisma.PrismaClientUnknownRequestError(
+        "Invalid `prisma.payout.findMany()` invocation: skip -40",
+        { clientVersion: "7" },
+      ),
+      400,
+    );
+    expect(res.statusCode).toBe(500);
+    // Production never shows it; development keeps it for debugging.
+    if (!isDev)
+      expect(JSON.stringify(res.payload)).not.toMatch(/prisma\.payout/);
   });
 });

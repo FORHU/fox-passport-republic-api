@@ -1,4 +1,8 @@
-import { sendFailure, sendServerError } from "../../utils/errors";
+import {
+  sendFailure,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
 import { Request, Response } from "express";
 import FavoriteSvc from "./favorite.service";
 import {
@@ -37,7 +41,7 @@ export default class FavoriteCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -77,7 +81,7 @@ export default class FavoriteCtrl {
       return res.status(201).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -107,7 +111,7 @@ export default class FavoriteCtrl {
         .json({ success: true, message: "Favorite removed successfully" });
     } catch (e: unknown) {
       const error = e as Error;
-      return sendFailure(res, error, 400, { success: true });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 }

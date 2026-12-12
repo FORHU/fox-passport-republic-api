@@ -1,4 +1,4 @@
-import { sendFailure } from "../../utils/errors";
+import { sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import WaitlistSvc from "./waitlist.service";
@@ -13,7 +13,7 @@ export default class WaitlistCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return sendFailure(res, error, 400, { success: true });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const result = await WaitlistSvc.joinWaitlist(
         value.templateId,
@@ -23,7 +23,7 @@ export default class WaitlistCtrl {
       return res.status(201).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -35,7 +35,7 @@ export default class WaitlistCtrl {
       });
 
       const { error, value } = schema.validate(req.params);
-      if (error) return sendFailure(res, error, 400, { success: true });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       await WaitlistSvc.leaveWaitlist(value.id, req.user!.userId);
       announceToUser(req.user!.userId, "waitlist");
@@ -44,7 +44,7 @@ export default class WaitlistCtrl {
         .json({ success: true, message: "Removed from waitlist" });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 
@@ -56,7 +56,7 @@ export default class WaitlistCtrl {
       });
 
       const { error, value } = schema.validate(req.query);
-      if (error) return sendFailure(res, error, 400, { success: true });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const result = await WaitlistSvc.getWaitlistStatus(
         value.templateId,
@@ -65,7 +65,7 @@ export default class WaitlistCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendFailure(res, err, 400, { success: true });
+      return sendClientError(res, err, 400, { success: true });
     }
   }
 }

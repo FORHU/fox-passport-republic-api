@@ -159,3 +159,22 @@ export function sendFailure(
     .status(typeof status === "function" ? status(message) : status)
     .json({ ...(opts.success ? { success: false } : {}), message });
 }
+
+/**
+ * The tail of a catch block that answers with a fixed client status (a 400 or
+ * 404 the route has always sent). Only a Prisma error changes: its text quotes
+ * the query, so it goes through `sendServerError` instead (api#706). Anything
+ * else keeps the route's status and its message, exactly as before.
+ */
+export function sendClientError(
+  res: Response,
+  err: unknown,
+  status: number,
+  opts: { success?: boolean } = {},
+) {
+  if (isPrismaError(err)) return sendServerError(res, err, opts);
+  const message = (err as Error)?.message ?? "Something went wrong";
+  return res
+    .status(status)
+    .json({ ...(opts.success ? { success: false } : {}), message });
+}
