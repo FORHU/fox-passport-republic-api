@@ -27,6 +27,7 @@ import {
   PayoutSourceType,
   Prisma,
   RefundStatus,
+  type Refund,
   TransactionStatus,
 } from "@prisma/client";
 import PayableRepo from "./payable.repository";
@@ -970,6 +971,36 @@ export default class EventCheckoutSvc {
     // are only recorded once payment succeeds — see WebhookSvc.
     // handlePaymentSuccess) — just cancel everything.
     if (!invoice || invoice.status !== "paid") {
+      // A booking paid on its own invoice (a PaymentIntent: web and mobile
+      // booking payment, an own-idea request) has nothing on the lines'
+      // invoice. It is cancelled the way its owner's own cancellation does
+      // it, refunds included; cancelling it here without them kept the
+      // client's money (api#704).
+      const paidDirectly: { id: string; userId: string }[] = [];
+      for (const b of liveBookings) {
+        if ((await PayableRepo.paidForBooking(b.id)) > 0) paidDirectly.push(b);
+      }
+      if (paidDirectly.some((b) => b.userId !== requesterId)) {
+        throw new AppError(
+          "A booking on this event was paid by someone else: it has to be cancelled from that booking",
+          409,
+        );
+      }
+      const directRefunds: Refund[] = [];
+      if (paidDirectly.length > 0) {
+        // Loaded here, not at the top: BookingSvc reaches this module
+        // through its own imports.
+        const { default: BookingSvc } =
+          await import("../booking/booking.service");
+        for (const b of paidDirectly) {
+          const out = await BookingSvc.cancelWithRefunds(b.id, requesterId);
+          directRefunds.push(...out.refunds);
+        }
+      }
+      const directTotal = directRefunds
+        .filter((r) => COUNTED_REFUND_STATUSES.includes(r.status))
+        .reduce((sum, r) => sum.add(r.amount), new Prisma.Decimal(0));
+
       if (invoice && invoice.status === "pending") {
         await InvoiceSvc.cancelInvoice(invoice.id);
       }
@@ -999,7 +1030,10 @@ export default class EventCheckoutSvc {
         }),
       ]);
       await afterBookingsCancelled();
-      return { refunds: [], totalRefunded: 0 };
+      return {
+        refunds: directRefunds,
+        totalRefunded: directTotal.toNumber(),
+      };
     }
 
     const fullInvoice = await prisma.invoice.findUnique({

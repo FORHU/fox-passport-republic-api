@@ -28,6 +28,8 @@ const { assertDoorOpen } =
   await import("../src/modules/booking/booking.service");
 const InvoiceSvc = (await import("../src/modules/payment/invoice.service"))
   .default;
+const BookingSvc = (await import("../src/modules/booking/booking.service"))
+  .default;
 
 describe("Cancelling an event cancels its bookings (api#704)", () => {
   const runId = Math.random().toString(36).substring(7);
@@ -92,7 +94,7 @@ describe("Cancelling an event cancels its bookings (api#704)", () => {
   /**
    * An event a month out with one gear line (a 0% cancellation policy), a confirmed booking with a ticket, and a completed one.
    */
-  async function setup(paid: boolean) {
+  async function setup(paid: boolean, direct = false) {
     const start = new Date(Date.now() + 30 * 86_400_000);
     const end = new Date(start.getTime() + 4 * 3_600_000);
     const event = await prisma.event.create({
@@ -158,7 +160,35 @@ describe("Cancelling an event cancels its bookings (api#704)", () => {
       },
     });
     let invoiceId: string | undefined;
-    if (paid) {
+    if (paid && direct) {
+      // Paid by PaymentIntent: the booking's own invoice, not the lines'.
+      const invoice = await InvoiceSvc.createInvoice({
+        payerId: clientId,
+        items: [
+          {
+            amount: 1000,
+            description: "Booking",
+            sourceType: "booking" as never,
+            sourceId: booking.id,
+          },
+        ],
+      });
+      invoiceId = invoice.id;
+      invoiceIds.push(invoice.id);
+      await prisma.invoice.update({
+        where: { id: invoice.id },
+        data: { status: "paid" },
+      });
+      await prisma.payment.create({
+        data: {
+          invoiceId: invoice.id,
+          amount: 1000,
+          method: "stripe",
+          status: "paid",
+          providerReference: `pi_test_direct_${runId}_${eventIds.length}`,
+        },
+      });
+    } else if (paid) {
       const invoice = await InvoiceSvc.createInvoice({
         payerId: clientId,
         items: [
@@ -213,6 +243,19 @@ describe("Cancelling an event cancels its bookings (api#704)", () => {
       where: { id: invoiceId },
     });
     expect(invoice.status).toBe("paid");
+  });
+
+  it("cancels a booking paid on its own invoice through the refunding cancellation", async () => {
+    const { eventId, bookingId } = await setup(true, true);
+    const cancelWithRefunds = vi.spyOn(BookingSvc, "cancelWithRefunds");
+
+    await EventCheckoutSvc.cancelEvent(eventId, clientId);
+
+    // Its owner's own cancellation runs, so the policy refund is issued
+    // instead of the booking being cancelled with the money kept.
+    expect(cancelWithRefunds).toHaveBeenCalledWith(bookingId, clientId);
+    expect(await statusOf(bookingId)).toBe("cancelled");
+    cancelWithRefunds.mockRestore();
   });
 
   it("cancels the booking of an event that was never paid", async () => {
