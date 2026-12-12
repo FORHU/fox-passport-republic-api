@@ -171,6 +171,8 @@ describe("events and packages at a Place", () => {
     });
 
     it("admin approval", async () => {
+      // Only a package sent for review can be approved (api#718).
+      await EventTemplateSvc.submitTemplate(template, ids.owner);
       await AdminSvc.approveEventTemplate(template);
       expect(
         (await prisma.eventTemplate.findUnique({ where: { id: template } }))

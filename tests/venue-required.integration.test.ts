@@ -202,8 +202,9 @@ describe("a package and an event need a venue", () => {
     });
 
     it("is refused while a required Supplier hasn't accepted", async () => {
-      await prisma.eventTemplateVenue.updateMany({
-        where: { templateId: template },
+      const line = await addLine(venue);
+      await prisma.eventTemplateVenue.update({
+        where: { id: line.id },
         data: { matchRequestStatus: "pending" },
       });
       await markSubmitted();
