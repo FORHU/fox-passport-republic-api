@@ -46,6 +46,15 @@ vi.mock("../src/modules/category/category.repository", () => ({
 const { default: RoleRequestCtrl } =
   await import("../src/modules/role-request/role-request.controller");
 
+// api#680: a complete Foxer application carries its five documents.
+const DOCS = {
+  validId1FileId: "f-id",
+  nbiFileId: "f-nbi",
+  tinIdFileId: "f-tin",
+  birPermitFileId: "f-bir",
+  selfieFileId: "f-selfie",
+};
+
 function apply(
   roleType: string,
   data: Record<string, unknown>,
@@ -65,7 +74,7 @@ function apply(
   };
   const req = {
     user: { userId: "u1" },
-    body: { roleType, data: JSON.stringify(data) },
+    body: { roleType, data: JSON.stringify({ ...DOCS, ...data }) },
     files: withFile
       ? { validId1File: [{ originalname: "id.png" }] }
       : undefined,
