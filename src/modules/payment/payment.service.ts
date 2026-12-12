@@ -1,4 +1,5 @@
 import { AppError, notFound } from "../../utils/errors";
+import { stampAgreedPolicies } from "../cancellation-policy/agreed-policy";
 import PaymentRepo, { PENDING_PAYMENT_TTL_MS } from "./payment.repository";
 import { tellGuestsCancelled } from "../booking/booking-guest-notice";
 import BookingRepo from "../booking/booking.repository";
@@ -214,6 +215,8 @@ export default class PaymentSvc {
     return prisma.$transaction(
       async (tx) => {
         await PayableRepo.lockForPayment(data.bookingId, tx);
+        // api#710: the policy shown now is what the customer pays under.
+        await stampAgreedPolicies(data.bookingId, tx);
         const paid = await PayableRepo.paidForBooking(
           data.bookingId,
           undefined,

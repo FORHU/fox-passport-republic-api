@@ -1,4 +1,8 @@
 import { AppError, notFound } from "../../utils/errors";
+import {
+  agreedPolicy,
+  stampAgreedPolicies,
+} from "../cancellation-policy/agreed-policy";
 import Stripe from "stripe";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import InvoiceSvc from "./invoice.service";
@@ -555,6 +559,8 @@ export default class EventCheckoutSvc {
         // One outstanding balance, whichever way it is paid (api#562): the
         // same lock as the normal booking payment, and the same ledger.
         await PayableRepo.lockForPayment(booking.id, tx);
+        // api#710: the policies shown now are what the customer pays under.
+        await stampAgreedPolicies(booking.id, tx);
         const bookingRow = await tx.booking.findUniqueOrThrow({
           where: { id: booking.id },
           select: { status: true, totalAmount: true },
@@ -915,21 +921,30 @@ export default class EventCheckoutSvc {
         status: tx.status,
         providerId: tx.providerId,
         sourceType: InvoiceSourceType.event_venue_transaction,
-        policy: tx.venue.cancellationPolicy,
+        policy: agreedPolicy(
+          tx.cancellationPolicySnapshot,
+          tx.venue.cancellationPolicy,
+        ),
       })),
       ...event.assetTransactions.map((tx) => ({
         id: tx.id,
         status: tx.status,
         providerId: tx.providerId,
         sourceType: InvoiceSourceType.event_asset_transaction,
-        policy: tx.asset.cancellationPolicy,
+        policy: agreedPolicy(
+          tx.cancellationPolicySnapshot,
+          tx.asset.cancellationPolicy,
+        ),
       })),
       ...event.serviceTransactions.map((tx) => ({
         id: tx.id,
         status: tx.status,
         providerId: tx.providerId,
         sourceType: InvoiceSourceType.event_service_transaction,
-        policy: tx.service.cancellationPolicy,
+        policy: agreedPolicy(
+          tx.cancellationPolicySnapshot,
+          tx.service.cancellationPolicy,
+        ),
       })),
     ].filter((tx) => tx.status !== "cancelled");
 
