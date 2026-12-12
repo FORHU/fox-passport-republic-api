@@ -219,6 +219,25 @@ describe("AdminSvc.createManualRefund — capped at the remaining refundable amo
     expect(await refundedOn(payments[0].id)).toBe(1000);
   });
 
+  it("reports nothing left, never a negative, on an already over-refunded payment", async () => {
+    const { bookingId, payments } = await makeBooking([
+      { amount: 1000, status: "paid" },
+    ]);
+    // A row written before the cap existed, larger than the payment.
+    await prisma.refund.create({
+      data: {
+        bookingId,
+        paymentId: payments[0].id,
+        amount: 5000,
+        status: "succeeded",
+      },
+    });
+    await expect(refund(bookingId, 1)).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("remaining: 0.00"),
+    });
+  });
+
   it("does not count a failed refund", async () => {
     const { bookingId, payments } = await makeBooking([
       { amount: 1000, status: "paid" },
@@ -292,9 +311,7 @@ describe("AdminSvc.createManualRefund — capped at the remaining refundable amo
   });
 
   it("writes an audit row for allowed and refused attempts", async () => {
-    const { bookingId } = await makeBooking([
-      { amount: 1000, status: "paid" },
-    ]);
+    const { bookingId } = await makeBooking([{ amount: 1000, status: "paid" }]);
     await refund(bookingId, 200);
     await expect(refund(bookingId, 5000)).rejects.toBeTruthy();
     const rows = await prisma.auditLog.findMany({

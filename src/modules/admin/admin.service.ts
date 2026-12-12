@@ -514,7 +514,12 @@ export default class AdminSvc {
             status: { in: [RefundStatus.succeeded, RefundStatus.pending] },
           },
         });
-        const remaining = payment.amount.sub(refunded._sum.amount ?? 0);
+        // Legacy rows can already exceed the payment (refunds recorded before
+        // this cap existed); report that as nothing left, not a negative.
+        const remaining = Prisma.Decimal.max(
+          payment.amount.sub(refunded._sum.amount ?? 0),
+          0,
+        );
         if (amount.gt(remaining)) {
           refused = {
             paymentId,
