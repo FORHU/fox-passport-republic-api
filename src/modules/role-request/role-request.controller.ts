@@ -1,3 +1,4 @@
+import { prisma } from "../../utils/prisma";
 import { Request, Response } from "express";
 import RoleRequestService, { retiredRoleError } from "./role-request.service";
 import FileSvc from "../file/file.service";
@@ -69,6 +70,23 @@ const ORGANIZER_REQUIRED_DOCUMENTS = [
   "backgroundClearanceFileId",
   "selfieFileId",
 ] as const;
+
+// Every Foxer application gives the business-verification set the web and
+// mobile forms ask for (api#680, owner decision 2a). A person whose identity
+// is already verified isn't asked for the ID and selfie again.
+const FOXER_REQUIRED_DOCUMENTS: Record<string, string> = {
+  validId1FileId: "a valid ID",
+  nbiFileId: "an NBI clearance",
+  tinIdFileId: "a TIN ID or certificate",
+  birPermitFileId: "a BIR 2303 or permit",
+  selfieFileId: "a verification selfie",
+};
+const IDENTITY_DOCUMENTS = new Set(["validId1FileId", "selfieFileId"]);
+const FOXER_ROLES_NEEDING_DOCUMENTS = new Set<RoleType>([
+  RoleType.venueFoxer,
+  RoleType.eventFoxer,
+  RoleType.providerFoxer,
+]);
 
 // A list column the application table requires (`String[]`, no default): a
 // client that leaves it out means "none", so it is stored as [] rather than
@@ -528,6 +546,29 @@ export default class RoleRequestController {
 
           // Inject the file ID into application data
           data[dbColumn] = dbFile.id;
+        }
+      }
+
+      if (FOXER_ROLES_NEEDING_DOCUMENTS.has(roleType)) {
+        const identityVerified = !!(await prisma.identityVerification.findFirst(
+          {
+            where: { userId, status: "approved" },
+            select: { id: true },
+          },
+        ));
+        const missing = Object.entries(FOXER_REQUIRED_DOCUMENTS)
+          .filter(
+            ([field]) => !(identityVerified && IDENTITY_DOCUMENTS.has(field)),
+          )
+          .filter(
+            ([field]) => typeof data[field] !== "string" || data[field] === "",
+          )
+          .map(([, label]) => label);
+        if (missing.length > 0) {
+          return res.status(400).json({
+            success: false,
+            message: `Missing documents: ${missing.join(", ")}`,
+          });
         }
       }
 
