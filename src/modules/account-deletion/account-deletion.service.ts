@@ -7,6 +7,9 @@ import {
   VenueStatus,
 } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
+import { AppError } from "../../utils/errors";
+import VenueSvc from "../venue/venue.service";
+import PlaceSvc from "../place/place.service";
 import { s3ClientConfig } from "../../utils/s3";
 import { AWS_S3_BUCKET, AWS_S3_PRIVATE_BUCKET } from "../../config";
 import { userCache } from "../../utils/cache-namespaces";
@@ -54,12 +57,141 @@ const s3 = new S3Client(s3ClientConfig);
  * Idempotent: deleting a deleted account changes nothing more.
  */
 export default class AccountDeletionSvc {
+  /**
+   * DEC-005 (owner decision, 2026-12-12): an account isn't deleted while it
+   * still has business or financial obligations. Checked before anything is
+   * revoked or anonymised; the refusal names what is still open so it can be
+   * fulfilled, cancelled or refunded through the usual workflows first.
+   */
+  static async openObligations(userId: string, now = new Date()) {
+    const LIVE = ["pending", "confirmed", "active"] as const;
+    const live = { in: [...LIVE] };
+    const [
+      bookingsAsGuest,
+      bookingsAsOrganizer,
+      itemBookingsAsCustomer,
+      itemBookingsAsProvider,
+      disputedBookings,
+      appointments,
+      pendingRefunds,
+      pendingPayouts,
+      revenueShares,
+    ] = await Promise.all([
+      prisma.booking.count({
+        where: { userId, status: { in: [...LIVE] }, endAt: { gt: now } },
+      }),
+      prisma.booking.count({
+        where: {
+          event: { organizerId: userId },
+          status: { in: [...LIVE] },
+          endAt: { gt: now },
+        },
+      }),
+      Promise.all([
+        prisma.assetBooking.count({ where: { userId, status: live } }),
+        prisma.serviceBooking.count({ where: { userId, status: live } }),
+      ]).then(([a, b]) => a + b),
+      Promise.all([
+        prisma.assetBooking.count({
+          where: { asset: { ownerId: userId }, status: live },
+        }),
+        prisma.serviceBooking.count({
+          where: { service: { ownerId: userId }, status: live },
+        }),
+      ]).then(([a, b]) => a + b),
+      Promise.all([
+        prisma.booking.count({
+          where: {
+            status: "disputed",
+            OR: [{ userId }, { event: { organizerId: userId } }],
+          },
+        }),
+        prisma.assetBooking.count({
+          where: {
+            status: "disputed",
+            OR: [{ userId }, { asset: { ownerId: userId } }],
+          },
+        }),
+        prisma.serviceBooking.count({
+          where: {
+            status: "disputed",
+            OR: [{ userId }, { service: { ownerId: userId } }],
+          },
+        }),
+      ]).then(([a, b, c]) => a + b + c),
+      prisma.appointment.count({ where: { userId, status: "active" } }),
+      prisma.refund.count({
+        where: { status: "pending", booking: { userId } },
+      }),
+      prisma.payout.count({ where: { providerId: userId, status: "pending" } }),
+      prisma.partnerInvestment.count({
+        where: {
+          status: "active",
+          revenueSharePercent: { gt: 0 },
+          ownerAcceptedAt: { not: null },
+          OR: [{ shareEndsAt: null }, { shareEndsAt: { gt: now } }],
+          AND: [
+            {
+              OR: [
+                { partnerId: userId },
+                { targetVenue: { mayorId: userId } },
+                { targetEvent: { organizerId: userId } },
+              ],
+            },
+          ],
+        },
+      }),
+    ]);
+    const open = {
+      bookingsAsGuest,
+      bookingsAsOrganizer,
+      itemBookingsAsCustomer,
+      itemBookingsAsProvider,
+      disputedBookings,
+      appointments,
+      pendingRefunds,
+      pendingPayouts,
+      revenueShares,
+    };
+    return Object.fromEntries(
+      Object.entries(open).filter(([, n]) => n > 0),
+    ) as Partial<typeof open>;
+  }
+
+  /** Refuses (409) while `openObligations` finds anything (DEC-005). */
+  static async assertDeletable(userId: string) {
+    // Listings other people's records still point at (api#482).
+    await VenueSvc.assertOwnerDeletable(userId);
+    await PlaceSvc.assertCreatorDeletable(userId);
+    const open = await this.openObligations(userId);
+    const labels: Record<string, string> = {
+      bookingsAsGuest: "upcoming bookings",
+      bookingsAsOrganizer: "upcoming bookings on events they run",
+      itemBookingsAsCustomer: "open gear or service bookings",
+      itemBookingsAsProvider: "open bookings of their gear or services",
+      disputedBookings: "disputed bookings",
+      appointments: "active organizer or helper appointments",
+      pendingRefunds: "pending refunds",
+      pendingPayouts: "pending payouts",
+      revenueShares: "active revenue-share agreements",
+    };
+    const parts = Object.entries(open).map(([k, n]) => `${n} ${labels[k]}`);
+    if (parts.length > 0) {
+      throw new AppError(
+        `This account still has ${parts.join(", ")}. Fulfil, cancel or settle them first; then it can be deleted.`,
+        409,
+        "ACCOUNT_HAS_OBLIGATIONS",
+      );
+    }
+  }
+
   static async anonymize(userId: string): Promise<AnonymizeResult> {
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, email: true, deletedAt: true },
     });
     if (!user) throw new Error("User not found");
+    await this.assertDeletable(userId);
 
     const now = new Date();
     const { sessionsRevoked, keys, listingsArchived } =
