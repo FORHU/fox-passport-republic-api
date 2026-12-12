@@ -30,6 +30,11 @@ import {
   TransactionStatus,
 } from "@prisma/client";
 import PayableRepo from "./payable.repository";
+import { bookingCache } from "../../utils/cache-namespaces";
+import {
+  announceToAdmins,
+  announceToUser,
+} from "../../infrastructure/socket/invalidate";
 import PaymentAttemptSvc, { alreadyPaid } from "./payment-attempt.service";
 
 /**
@@ -930,6 +935,30 @@ export default class EventCheckoutSvc {
     if (allTx.length === 0) {
       throw new AppError("Nothing to cancel for this event.", 400);
     }
+    // The event's bookings are cancelled with it, in the same transaction
+    // (api#704): a booking left `confirmed` kept a ticket the door admitted,
+    // and a check-in then released the payout of a cancelled event. A
+    // completed booking was paid out already and is left as it is.
+    const LIVE_BOOKING_STATUSES: BookingStatus[] = [
+      BookingStatus.pending,
+      BookingStatus.confirmed,
+      BookingStatus.active,
+    ];
+    const liveBookings = await prisma.booking.findMany({
+      where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
+      select: { id: true, userId: true },
+    });
+    const cancelLiveBookings = prisma.booking.updateMany({
+      where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
+      data: { status: BookingStatus.cancelled },
+    });
+    const afterBookingsCancelled = async () => {
+      if (liveBookings.length === 0) return;
+      await bookingCache.invalidateAll();
+      for (const b of liveBookings) announceToUser(b.userId, "bookings");
+      announceToUser(event.organizerId, "bookings");
+      announceToAdmins("bookings");
+    };
 
     const invoice = await InvoiceSvc.findInvoiceForSource(
       allTx[0].sourceType,
@@ -963,11 +992,13 @@ export default class EventCheckoutSvc {
             data: { status: TransactionStatus.cancelled },
           }),
         ),
+        cancelLiveBookings,
         prisma.event.update({
           where: { id: eventId },
           data: { eventStatus: "cancelled" },
         }),
       ]);
+      await afterBookingsCancelled();
       return { refunds: [], totalRefunded: 0 };
     }
 
@@ -1129,18 +1160,22 @@ export default class EventCheckoutSvc {
       prisma.invoice.update({
         where: { id: invoice.id },
         data: {
-          status:
-            refundedBefore.add(totalRefunded).toNumber() >=
-            fullInvoice.grossAmount.toNumber()
-              ? "refunded"
-              : "partially_refunded",
+          // Nothing went back (a 0% policy): still `paid`, not
+          // `partially_refunded` (api#704).
+          status: refundedBefore.add(totalRefunded).gte(fullInvoice.grossAmount)
+            ? "refunded"
+            : refundedBefore.add(totalRefunded).gt(0)
+              ? "partially_refunded"
+              : "paid",
         },
       }),
+      cancelLiveBookings,
       prisma.event.update({
         where: { id: eventId },
         data: { eventStatus: "cancelled" },
       }),
     ]);
+    await afterBookingsCancelled();
 
     // Voucher slots only free up once the cancellation itself has committed
     // — releasing first and having the transaction above fail would let a
