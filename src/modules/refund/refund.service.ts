@@ -199,8 +199,13 @@ export default class RefundSvc {
     } else if (fullRefund) {
       message = "Full refund — a Supplier was not replaced in time";
     } else if (!matchedRule) {
+      // No rule applied: with no policy at all that is a full refund
+      // (DEC-001); with a policy, it is too late for any of its rules.
       eligible = refundPercent > 0;
-      message = "No refund available under the applicable cancellation policy";
+      message =
+        refundPercent > 0
+          ? "Full refund — this booking has no cancellation policy"
+          : "No refund available under the applicable cancellation policy";
     } else {
       message =
         refundPercent > 0
