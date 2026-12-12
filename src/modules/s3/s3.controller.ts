@@ -44,32 +44,6 @@ class S3Controller {
       return res.status(500).json({ message });
     }
   }
-
-  static async getGetUrl(req: Request, res: Response) {
-    const { key } = req.query;
-
-    const schema = Joi.object({
-      key: Joi.string().min(1).required(),
-    });
-
-    const { error, value } = schema.validate({
-      key,
-    });
-
-    if (error) {
-      return res.status(400).json({ message: error.message });
-    }
-
-    try {
-      const result = await S3Svc.generateDownloadUrl(value.key);
-
-      return res.status(200).json(result);
-    } catch (e: unknown) {
-      const err = e as Error;
-      const message = err?.message || "Failed to generate presigned URL";
-      return res.status(500).json({ message });
-    }
-  }
 }
 
 export { S3Controller };

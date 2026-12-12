@@ -160,7 +160,13 @@ export default class RoleRequestRepo {
         venueFoxerApplication: true,
         eventFoxerApplication: true,
         providerFoxerApplication: { include: { specialtyDetails: true } },
-        investorApplication: { include: { proofOfFunds: true } },
+        investorApplication: {
+          include: {
+            proofOfFunds: {
+              select: { id: true, type: true, createdAt: true },
+            },
+          },
+        },
         organizerApplication: true,
       },
       orderBy: { createdAt: "desc" },

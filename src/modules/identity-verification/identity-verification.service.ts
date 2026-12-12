@@ -34,6 +34,7 @@ const ADMIN_SELECT = {
   // isPrivate + storageKey let signPrivateFiles swap in a short-lived link.
   idFile: {
     select: {
+      id: true,
       url: true,
       name: true,
       type: true,
@@ -43,6 +44,7 @@ const ADMIN_SELECT = {
   },
   selfieFile: {
     select: {
+      id: true,
       url: true,
       name: true,
       type: true,

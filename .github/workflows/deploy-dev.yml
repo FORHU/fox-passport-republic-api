@@ -153,6 +153,7 @@ jobs:
           MAILER_TRANSPORT_HOST: ${{ vars.MAILER_TRANSPORT_HOST }}
           MAILER_TRANSPORT_PORT: ${{ vars.MAILER_TRANSPORT_PORT }}
           MAILER_TRANSPORT_SECURE: ${{ vars.MAILER_TRANSPORT_SECURE }}
+          AWS_S3_PRIVATE_BUCKET: ${{ vars.AWS_S3_PRIVATE_BUCKET }}
         run: |
           set -euo pipefail
           umask 077
@@ -179,7 +180,7 @@ jobs:
                    FACEBOOK_PAGES_APP_ID FACEBOOK_PAGES_APP_SECRET \
                    FACEBOOK_LOGIN_CONFIG_ID FACEBOOK_PAGES_REDIRECT_URI \
                    MAILER_TRANSPORT_HOST MAILER_TRANSPORT_PORT \
-                   MAILER_TRANSPORT_SECURE; do
+                   MAILER_TRANSPORT_SECURE AWS_S3_PRIVATE_BUCKET; do
             v="${!k:-}"
             [ -n "$v" ] && printf '%s=%s\n' "$k" "$v" >> env.tmp
           done

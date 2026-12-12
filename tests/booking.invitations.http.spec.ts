@@ -137,6 +137,12 @@ describe("guest invitations (HTTP)", () => {
 
   beforeEach(async () => {
     await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
+    // Earlier acceptance cases can enqueue `guest_going` to this same fixture
+    // account. The invitation email assertion below must not read that older
+    // outbox row as if it were the current invitation.
+    await prisma.emailOutbox.deleteMany({
+      where: { to: { equals: guest.email, mode: "insensitive" } },
+    });
     await prisma.notification.deleteMany({
       where: { userId: { in: [booker.id, guest.id] } },
     });
@@ -147,6 +153,14 @@ describe("guest invitations (HTTP)", () => {
   });
 
   afterAll(async () => {
+    await prisma.emailOutbox.deleteMany({
+      where: {
+        to: {
+          in: [guest.email, booker.email],
+          mode: "insensitive",
+        },
+      },
+    });
     await prisma.notification.deleteMany({
       where: { userId: { in: [booker.id, guest.id] } },
     });
