@@ -1028,7 +1028,7 @@ export default class EventCheckoutSvc {
       const invoiceItem = fullInvoice.items.find((i) => i.sourceId === tx.id);
       if (!invoiceItem) continue; // every transaction here was invoiced together — should always be found
 
-      const { refundPercent, matchedRule } = RefundSvc.computeRefund(
+      const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
         event.startAt,
         tx.policy,
       );
@@ -1086,9 +1086,7 @@ export default class EventCheckoutSvc {
           amount: refundAmount,
           providerReference: stripeRefundId,
           status,
-          reason: matchedRule
-            ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-            : "No cancellation policy matched — 0% refund",
+          reason: policyReason,
         },
       });
       refunds.push(refundRow);

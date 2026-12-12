@@ -2208,7 +2208,7 @@ export default class BookingSvc {
       booking.startAt,
       cancellationPolicy,
     );
-    const { hoursUntilEvent, matchedRule } = computed;
+    const { hoursUntilEvent } = computed;
 
     if (hoursUntilEvent <= 0) {
       throw new BookingError(
@@ -2223,14 +2223,11 @@ export default class BookingSvc {
     const refundPercent = fullRefund ? 100 : computed.refundPercent;
 
     const policyName = cancellationPolicy?.name ?? null;
-    const ruleDesc = matchedRule
-      ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-      : null;
     const matchedRuleInfo = fullRefund
       ? "Full refund: a Supplier was not replaced within its deadline"
       : policyName
-        ? `Policy: ${policyName} — ${ruleDesc ?? "no rule matched"}`
-        : ruleDesc;
+        ? `Policy: ${policyName} — ${computed.reason}`
+        : computed.reason;
 
     const bookingPayments = await PaymentRepo.getBookingPayments(id);
     const completedPayments = bookingPayments.filter(

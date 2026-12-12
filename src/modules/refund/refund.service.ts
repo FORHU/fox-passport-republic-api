@@ -30,9 +30,16 @@ export default class RefundSvc {
    *
    * Algorithm:
    *  1. hoursUntilEvent = (startAt - now) / 1h
-   *  2. Sort rules by hoursBefore DESC
-   *  3. Take the first rule where hoursUntilEvent >= rule.hoursBefore
-   *  4. If none match -> 0% refund
+   *  2. No policy at all (none configured, or one with no rules): a full
+   *     refund until the booking starts, nothing after (DEC-001, owner
+   *     2026-12-12). A Foxer who set no policy cannot keep a customer's
+   *     money for a cancellation made before anything was delivered.
+   *  3. Otherwise sort rules by hoursBefore DESC and take the first rule
+   *     where hoursUntilEvent >= rule.hoursBefore
+   *  4. If none match -> 0% refund: the policy the customer accepted says so
+   *
+   * `reason` is the line recorded on the refund, so every booking method
+   * says the same thing for the same outcome.
    */
   static computeRefund(
     startAt: Date,
@@ -42,12 +49,25 @@ export default class RefundSvc {
     refundPercent: number;
     hoursUntilEvent: number;
     matchedRule: CancellationRule | null;
+    reason: string;
   } {
     const hoursUntilEvent =
       (startAt.getTime() - now.getTime()) / (1000 * 60 * 60);
 
     if (!policy || !policy.rules || policy.rules.length === 0) {
-      return { refundPercent: 0, hoursUntilEvent, matchedRule: null };
+      return hoursUntilEvent > 0
+        ? {
+            refundPercent: 100,
+            hoursUntilEvent,
+            matchedRule: null,
+            reason: "No cancellation policy — full refund before the start",
+          }
+        : {
+            refundPercent: 0,
+            hoursUntilEvent,
+            matchedRule: null,
+            reason: "No cancellation policy — the booking has already started",
+          };
     }
 
     const sortedRules = [...policy.rules].sort(
@@ -62,6 +82,9 @@ export default class RefundSvc {
       refundPercent: matchedRule ? matchedRule.refundPercent : 0,
       hoursUntilEvent,
       matchedRule,
+      reason: matchedRule
+        ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
+        : "Too close to the start for any rule of the cancellation policy — 0% refund",
     };
   }
 

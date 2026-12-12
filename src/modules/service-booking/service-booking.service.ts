@@ -487,7 +487,7 @@ export default class ServiceBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
     }
 
-    const { refundPercent, matchedRule } = RefundSvc.computeRefund(
+    const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
       booking.scheduledDate,
       booking.service?.cancellationPolicy ?? null,
     );
@@ -506,9 +506,7 @@ export default class ServiceBookingSvc {
             amount: 0,
             providerReference: null,
             status: RefundStatus.succeeded,
-            reason: matchedRule
-              ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-              : "No cancellation policy matched — 0% refund",
+            reason: policyReason,
           },
         });
       } else {
@@ -528,9 +526,7 @@ export default class ServiceBookingSvc {
                   : sr.status === "failed"
                     ? RefundStatus.failed
                     : RefundStatus.pending,
-              reason: matchedRule
-                ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-                : "No cancellation policy matched — 0% refund",
+              reason: policyReason,
             },
           });
         } catch (e: unknown) {
