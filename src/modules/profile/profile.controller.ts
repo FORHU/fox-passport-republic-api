@@ -9,7 +9,7 @@ import { usernameJoi } from "../../utils/username";
 import { passwordJoi } from "../../utils/password-policy";
 import { normalizePhone } from "../../utils/phone";
 import { nameJoi } from "../../utils/limits";
-import { sendServerError } from "../../utils/errors";
+import { AppError, sendAppError, sendServerError } from "../../utils/errors";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
 
 // Kept in step with the web's usernameSchema (shared/lib/schema.ts) and
@@ -275,6 +275,8 @@ export default class ProfileCtrl {
         message: "Account deleted successfully",
       });
     } catch (e: unknown) {
+      // Open obligations (DEC-005) answer 409 with their code.
+      if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
       return res.status(400).json({
         success: false,
