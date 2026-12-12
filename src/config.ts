@@ -125,7 +125,10 @@ export const FFPROBE_PATH = process.env.FFPROBE_PATH || "ffprobe";
 export const AWS_S3_PRIVATE_BUCKET = readPrivateBucketEnv(
   process.env.AWS_S3_PRIVATE_BUCKET,
   process.env.AWS_S3_BUCKET,
-  { isDev },
+  {
+    isDev,
+    allowMissing: process.env.ALLOW_MISSING_PRIVATE_BUCKET === "true",
+  },
 );
 
 // Amazon SQS Queues (replaces RabbitMQ for async event/job processing)
