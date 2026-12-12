@@ -35,6 +35,19 @@ Three questions were left open after api#537's phases 1–4:
    - The investor is notified when the withdrawal is made (with the end
      date) and when it takes effect.
    - Until api#630 is built and tested, payout behaviour does not change.
+   - **Amended 2026-12-12 (api#723):** the notice applies to both sides. An
+     investor who cancels an accepted share starts the same 30-day notice,
+     and the owner is told. A share can't be withdrawn twice, and while it
+     is in force it can't be archived or deleted. A pending or unaccepted
+     share can still be declined or withdrawn at once. An earlier end by
+     mutual consent is a proposal only: it needs its own design before it
+     is built.
+   - **Amended 2026-12-12 (api#723, DEC-007):** an owner can't accept a
+     share that would bring the shares in force on one Venue or Event above
+     100%. Shares in their notice period still count. The check runs in one
+     transaction with the target locked, so two acceptances at once can't
+     both pass. There is no priority order between investors, and accepted
+     shares are never reduced to fit.
 3. **Only an existing Provider Foxer may apply as Event Coordinator.** This
    is already how the API works (`role-request.service.ts`: anyone else is
    told to apply as a Provider and pick the `event_coordinators` specialty).
