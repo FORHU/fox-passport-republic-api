@@ -1,3 +1,4 @@
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import { ReportTargetType } from "@prisma/client";
@@ -40,7 +41,7 @@ export default class ReportsController {
       });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -55,7 +56,7 @@ export default class ReportsController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {
@@ -72,7 +73,7 @@ export default class ReportsController {
   static async resolveReport(req: Request, res: Response) {
     const { error, value } = resolveReportSchema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
 
     try {

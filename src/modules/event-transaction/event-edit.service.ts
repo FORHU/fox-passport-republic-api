@@ -1,4 +1,5 @@
 import Stripe from "stripe";
+import { stampEventLinePolicies } from "../cancellation-policy/agreed-policy";
 import { PaymentStatus, Prisma, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import {
@@ -1187,6 +1188,8 @@ export default class EventEditSvc {
             data: { totalAmount: { increment: delta } },
           });
         }
+        // api#710: the customer accepted this line under its current policy.
+        await stampEventLinePolicies(row.eventId, tx);
         return line;
       });
     } catch (err) {

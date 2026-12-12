@@ -1,4 +1,4 @@
-import { sendServerError } from "../../utils/errors";
+import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import { PayoutFailureReason, PayoutStatus } from "@prisma/client";
@@ -65,7 +65,7 @@ export default class PayoutCtrl {
     try {
       const { error, value } = adminListSchema.validate(req.query);
       if (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return sendClientError(res, error, 400, { success: true });
       }
       const result = await PayoutSvc.listForAdmin(value);
       return res.status(200).json({
@@ -96,7 +96,7 @@ export default class PayoutCtrl {
     try {
       const { error, value } = holdSchema.validate(req.body);
       if (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return sendClientError(res, error, 400, { success: true });
       }
       const actor = { userId: req.user!.userId, email: req.user!.email };
       const hold = req.path.endsWith("/payout-hold")
@@ -114,7 +114,7 @@ export default class PayoutCtrl {
     try {
       const { error, value } = releaseSchema.validate(req.body ?? {});
       if (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return sendClientError(res, error, 400, { success: true });
       }
       const actor = { userId: req.user!.userId, email: req.user!.email };
       const note = value.note ? value.note : null;
@@ -132,7 +132,7 @@ export default class PayoutCtrl {
     try {
       const { error, value } = holdListSchema.validate(req.query);
       if (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return sendClientError(res, error, 400, { success: true });
       }
       const result = await PayoutHoldSvc.list(value);
       return res.status(200).json({
@@ -150,7 +150,7 @@ export default class PayoutCtrl {
     try {
       const { error, value } = disputeListSchema.validate(req.query);
       if (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return sendClientError(res, error, 400, { success: true });
       }
       const result = await PaymentDisputeSvc.list(value);
       return res.status(200).json({

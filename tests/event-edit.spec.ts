@@ -44,6 +44,11 @@ vi.mock("stripe", () => ({
     refunds = { create: db.stripeRefund };
   },
 }));
+// api#710: stamping reads the line tables, which this stub of prisma omits.
+const stampLines = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("../src/modules/cancellation-policy/agreed-policy", () => ({
+  stampEventLinePolicies: stampLines,
+}));
 vi.mock("../src/modules/payment/payment.repository", () => ({
   default: { getBookingPayments: db.payments, createPayment: db.createPayment },
 }));
@@ -366,6 +371,11 @@ describe("EventEditSvc.accept", () => {
     const out = await EventEditSvc.accept("citizen1", "p1", NOW);
 
     expect(out).toEqual({ proposalId: "p1", transactionId: "new" });
+    // The customer accepted the new line: its policy is kept (api#710).
+    expect(stampLines).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.anything(),
+    );
     expect(db.proposalUpdateMany.mock.calls[0][0]).toEqual({
       where: { id: "p1", status: { in: ["pending"] } },
       data: { status: "accepted", respondedAt: NOW },

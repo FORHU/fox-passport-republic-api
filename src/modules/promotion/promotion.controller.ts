@@ -1,4 +1,9 @@
-import { AppError, sendAppError } from "../../utils/errors";
+import {
+  AppError,
+  sendAppError,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import PromotionSvc from "./promotion.service";
@@ -107,7 +112,7 @@ export default class PromotionCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -115,28 +120,28 @@ export default class PromotionCtrl {
     try {
       const schema = Joi.object({ id: Joi.string().uuid().required() });
       const { error, value } = schema.validate(req.params);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const promotion = await PromotionSvc.getById(value.id);
       return res.status(200).json({ success: true, data: promotion });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
   static async create(req: Request, res: Response) {
     try {
       const { error, value } = CREATE_BODY_SCHEMA.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const promotion = await PromotionSvc.create(value, actorOf(req));
       return res.status(201).json({ success: true, data: promotion });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -150,7 +155,7 @@ export default class PromotionCtrl {
         return res.status(400).json({ message: paramsError.message });
 
       const { error, value } = UPDATE_BODY_SCHEMA.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const promotion = await PromotionSvc.update(
         params.id,
@@ -161,7 +166,7 @@ export default class PromotionCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -169,7 +174,7 @@ export default class PromotionCtrl {
     try {
       const schema = Joi.object({ id: Joi.string().uuid().required() });
       const { error, value } = schema.validate(req.params);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       await PromotionSvc.remove(value.id, actorOf(req));
       return res
@@ -178,7 +183,7 @@ export default class PromotionCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -192,7 +197,7 @@ export default class PromotionCtrl {
         return res.status(400).json({ message: paramsError.message });
 
       const { error, value } = GENERATE_VOUCHERS_SCHEMA.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const vouchers = await PromotionSvc.generateVouchers(
         params.id,
@@ -204,7 +209,7 @@ export default class PromotionCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -218,7 +223,7 @@ export default class PromotionCtrl {
         return res.status(400).json({ message: paramsError.message });
 
       const { error, value } = IMPORT_VOUCHERS_SCHEMA.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await PromotionSvc.importVouchers(
         params.id,
@@ -229,7 +234,7 @@ export default class PromotionCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -237,13 +242,13 @@ export default class PromotionCtrl {
     try {
       const schema = Joi.object({ id: Joi.string().uuid().required() });
       const { error, value } = schema.validate(req.params);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const entries = await PromotionSvc.history(value.id);
       return res.status(200).json({ success: true, data: entries });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -251,14 +256,14 @@ export default class PromotionCtrl {
     try {
       const schema = Joi.object({ id: Joi.string().uuid().required() });
       const { error, value } = schema.validate(req.params);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const analytics = await PromotionSvc.getAnalytics(value.id);
       return res.status(200).json({ success: true, data: analytics });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -275,7 +280,7 @@ export default class PromotionCtrl {
 
       const schema = Joi.object({ active: Joi.boolean().required() });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const voucher = await PromotionSvc.setVoucherActive(
         params.voucherId,
@@ -286,7 +291,7 @@ export default class PromotionCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -300,7 +305,7 @@ export default class PromotionCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e, { success: true });
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -308,7 +313,7 @@ export default class PromotionCtrl {
     try {
       const providerId = req.user!.userId;
       const { error, value } = CREATE_OWN_BODY_SCHEMA.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const promotion = await PromotionSvc.createOwn(
         providerId,
@@ -337,7 +342,7 @@ export default class PromotionCtrl {
         return res.status(400).json({ message: paramsError.message });
 
       const { error, value } = UPDATE_OWN_BODY_SCHEMA.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const promotion = await PromotionSvc.updateOwn(
         providerId,
@@ -361,7 +366,7 @@ export default class PromotionCtrl {
       const providerId = req.user!.userId;
       const schema = Joi.object({ id: Joi.string().uuid().required() });
       const { error, value } = schema.validate(req.params);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       await PromotionSvc.removeOwn(providerId, value.id, actorOf(req));
       return res
@@ -388,7 +393,7 @@ export default class PromotionCtrl {
         return res.status(400).json({ message: paramsError.message });
 
       const { error, value } = GENERATE_VOUCHERS_SCHEMA.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const vouchers = await PromotionSvc.generateVouchersOwn(
         providerId,
@@ -419,7 +424,7 @@ export default class PromotionCtrl {
         return res.status(400).json({ message: paramsError.message });
 
       const { error, value } = IMPORT_VOUCHERS_SCHEMA.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await PromotionSvc.importVouchersOwn(
         providerId,
@@ -443,7 +448,7 @@ export default class PromotionCtrl {
       const providerId = req.user!.userId;
       const schema = Joi.object({ id: Joi.string().uuid().required() });
       const { error, value } = schema.validate(req.params);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const analytics = await PromotionSvc.getAnalyticsOwn(
         providerId,
@@ -474,7 +479,7 @@ export default class PromotionCtrl {
 
       const schema = Joi.object({ active: Joi.boolean().required() });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const voucher = await PromotionSvc.setVoucherActiveOwn(
         providerId,

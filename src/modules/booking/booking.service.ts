@@ -1,4 +1,5 @@
 import EventChatSvc from "../event-chat/event-chat.service";
+import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { bookingDays } from "../../utils/booking-days";
 import { venueItemsTotal } from "../pricing/venue-price";
 import { AppError, notFound } from "../../utils/errors";
@@ -163,9 +164,16 @@ export function assertDoorOpen(booking: {
   status: string;
   startAt: Date;
   endAt: Date;
+  event?: { eventStatus?: string | null } | null;
 }) {
   if (booking.status === "cancelled") {
     throw new BookingError("This booking was cancelled.", 409);
+  }
+  // Checked on its own too (api#704): a booking that somehow stayed
+  // `confirmed` must not admit anyone to a cancelled event, nor release
+  // its payout through the check-in.
+  if (booking.event?.eventStatus === "cancelled") {
+    throw new BookingError("This event was cancelled.", 409);
   }
   if (booking.status === "pending" || booking.status === "disputed") {
     throw new BookingError("This booking isn't confirmed or paid.", 409);
@@ -2200,15 +2208,17 @@ export default class BookingSvc {
       apiVersion: "2025-08-27.basil",
     });
 
-    const cancellationPolicy =
+    const cancellationPolicy = agreedPolicy(
+      booking.cancellationPolicySnapshot,
       booking.event.template?.cancellationPolicy ??
-      booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
-      booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy;
+        booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
+        booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy,
+    );
     const computed = RefundSvc.computeRefund(
       booking.startAt,
       cancellationPolicy,
     );
-    const { hoursUntilEvent, matchedRule } = computed;
+    const { hoursUntilEvent } = computed;
 
     if (hoursUntilEvent <= 0) {
       throw new BookingError(
@@ -2223,14 +2233,11 @@ export default class BookingSvc {
     const refundPercent = fullRefund ? 100 : computed.refundPercent;
 
     const policyName = cancellationPolicy?.name ?? null;
-    const ruleDesc = matchedRule
-      ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-      : null;
     const matchedRuleInfo = fullRefund
       ? "Full refund: a Supplier was not replaced within its deadline"
       : policyName
-        ? `Policy: ${policyName} — ${ruleDesc ?? "no rule matched"}`
-        : ruleDesc;
+        ? `Policy: ${policyName} — ${computed.reason}`
+        : computed.reason;
 
     const bookingPayments = await PaymentRepo.getBookingPayments(id);
     const completedPayments = bookingPayments.filter(

@@ -10,7 +10,12 @@ import { announceAdminQueueChanged } from "../../infrastructure/socket/invalidat
 import { can, isPerformerServiceCategory } from "../../types/permissions";
 import { MAX_LISTING_IMAGES } from "../../utils/listing-images";
 import { descriptionJoi, nameJoi, priceJoi } from "../../utils/limits";
-import { AppError, fromPrisma, sendAppError } from "../../utils/errors";
+import {
+  AppError,
+  fromPrisma,
+  sendAppError,
+  sendClientError,
+} from "../../utils/errors";
 
 /**
  * The route-level gate (`requirePermissionAny(["service:manage",
@@ -110,7 +115,7 @@ export default class ServiceCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendClientError(res, error, 400);
     }
 
     try {
@@ -254,7 +259,7 @@ export default class ServiceCtrl {
 
     const { error, value } = schema.validate(req.body, { stripUnknown: true });
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendClientError(res, error, 400);
     }
 
     try {

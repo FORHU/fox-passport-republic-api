@@ -82,7 +82,12 @@ const db = vi.hoisted(() => ({
       id: "b1",
       userId: "u1",
       status: "completed",
-      event: { venueTransactions: [] },
+      event: {
+        organizerId: "host1",
+        venueTransactions: [{ venueId: "v1", providerId: "mayor1" }],
+        assetTransactions: [],
+        serviceTransactions: [],
+      },
     })),
   },
 }));

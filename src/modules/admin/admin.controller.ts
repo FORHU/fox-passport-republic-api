@@ -15,7 +15,7 @@ import AssetSvc from "../asset/asset.service";
 import ServiceSvc from "../service/service.service";
 import RefundSvc from "../refund/refund.service";
 import Joi from "joi";
-import { AppError } from "../../utils/errors";
+import { AppError, sendServerError, sendClientError } from "../../utils/errors";
 import RoleAssignmentSvc, {
   RoleAssignmentError,
 } from "./role-assignment.service";
@@ -58,8 +58,7 @@ export default class AdminCtrl {
       reason: ADMIN_REASON,
     });
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const result = await RoleAssignmentSvc.changeSystemRole(
@@ -76,7 +75,7 @@ export default class AdminCtrl {
           .json({ success: false, message: e.message, reason: e.reason });
       }
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -86,8 +85,7 @@ export default class AdminCtrl {
       reason: ADMIN_REASON,
     });
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
       const result = await RoleAssignmentSvc.changeRoleTypes(
@@ -104,7 +102,7 @@ export default class AdminCtrl {
           .json({ success: false, message: e.message, reason: e.reason });
       }
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -129,7 +127,7 @@ export default class AdminCtrl {
           .json({ success: false, message: e.message, code: e.code });
       }
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -196,7 +194,7 @@ export default class AdminCtrl {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -232,7 +230,7 @@ export default class AdminCtrl {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -243,7 +241,7 @@ export default class AdminCtrl {
         adminNotes: Joi.string().optional(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const updated = await AdminSvc.resolveDispute(
         req.params.id,
@@ -254,7 +252,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: updated });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -276,7 +274,7 @@ export default class AdminCtrl {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -286,8 +284,7 @@ export default class AdminCtrl {
         resolution: Joi.string().valid("completed", "cancelled").required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error)
-        return res.status(400).json({ success: false, message: error.message });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const booking = await AdminSvc.resolveAssetBookingDispute(
         req.params.id,
@@ -305,7 +302,7 @@ export default class AdminCtrl {
           message: "No disputed booking with that id",
         });
       }
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -325,7 +322,7 @@ export default class AdminCtrl {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -335,8 +332,7 @@ export default class AdminCtrl {
         resolution: Joi.string().valid("completed", "cancelled").required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error)
-        return res.status(400).json({ success: false, message: error.message });
+      if (error) return sendClientError(res, error, 400, { success: true });
 
       const booking = await AdminSvc.resolveServiceBookingDispute(
         req.params.id,
@@ -354,7 +350,7 @@ export default class AdminCtrl {
           message: "No disputed booking with that id",
         });
       }
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -362,17 +358,25 @@ export default class AdminCtrl {
     try {
       const schema = Joi.object({
         bookingId: Joi.string().required(),
-        amount: Joi.number().min(0).required(),
-        reason: Joi.string().required(),
+        // Positive and in centavos: a refund is capped at what is left on
+        // the payment (DEC-004), checked in the service under a lock.
+        amount: Joi.number().positive().precision(2).strict().required(),
+        reason: Joi.string().trim().min(1).required(),
+        paymentId: Joi.string().optional(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
+      // Optional: a client that sends one gets a double-submit recorded once.
+      const idempotencyKey = req.header("Idempotency-Key") || undefined;
       const refund = await AdminSvc.createManualRefund({
         bookingId: value.bookingId,
         amount: value.amount,
         reason: value.reason,
+        paymentId: value.paymentId,
         adminId: req.user!.userId,
+        adminEmail: req.user!.email,
+        idempotencyKey,
       });
       return res.status(201).json({ success: true, data: refund });
     } catch (e: unknown) {
@@ -382,7 +386,7 @@ export default class AdminCtrl {
           .json({ success: false, message: e.message, code: e.code });
       }
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -405,7 +409,7 @@ export default class AdminCtrl {
         reason: Joi.string().required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const refund = await AdminSvc.createItemizedRefund({
         transactionId: req.params.id,
@@ -416,7 +420,7 @@ export default class AdminCtrl {
       return res.status(201).json({ success: true, data: refund });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -427,7 +431,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -439,7 +443,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: venues });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -451,7 +455,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: venues });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -465,7 +469,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: venue });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -480,7 +484,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: venue });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -494,7 +498,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: assets });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -508,7 +512,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: asset });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -523,7 +527,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: asset });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -533,7 +537,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: assets });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -547,7 +551,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: services });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -561,7 +565,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: service });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -576,7 +580,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: service });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -586,7 +590,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: services });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -614,7 +618,7 @@ export default class AdminCtrl {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -638,7 +642,7 @@ export default class AdminCtrl {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -660,7 +664,7 @@ export default class AdminCtrl {
           .status(404)
           .json({ success: false, message: "Event template not found" });
       }
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -689,7 +693,7 @@ export default class AdminCtrl {
           .status(404)
           .json({ success: false, message: "Event template not found" });
       }
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -703,7 +707,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: events });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -713,7 +717,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: events });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -740,7 +744,7 @@ export default class AdminCtrl {
           .json({ success: false, message: e.message, code: e.code });
       }
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -753,7 +757,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: events });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -768,7 +772,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: event });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -784,7 +788,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: event });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(404).json({ success: false, message: error.message });
+      return sendClientError(res, error, 404, { success: true });
     }
   }
 
@@ -796,7 +800,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: refunds });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -806,7 +810,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -819,7 +823,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 
@@ -829,7 +833,7 @@ export default class AdminCtrl {
         notes: Joi.string().required(),
       });
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendClientError(res, error, 400);
 
       const result = await AdminSvc.resolveManualRefund(
         req.params.id,
@@ -839,7 +843,7 @@ export default class AdminCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
   }
 }

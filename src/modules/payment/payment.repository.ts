@@ -13,6 +13,13 @@ import {
   RefundStatus,
 } from "@prisma/client";
 
+/** An invoice still waiting to be paid: the only kind a payment can settle. */
+const OPEN_INVOICE_STATUSES: InvoiceStatus[] = [
+  InvoiceStatus.pending,
+  InvoiceStatus.processing,
+  InvoiceStatus.failed,
+];
+
 /**
  * A ceiling on the all-payments list, not pagination. Same reasoning as the
  * admin queues: it read the whole table of all time, newest-first, and the
@@ -197,18 +204,28 @@ export default class PaymentRepo {
       tx,
     );
 
-    const write = (tx ?? prisma).payment.create({
-      data: {
-        invoiceId,
-        amount: data.amount,
-        method: data.method,
-        status: data.paymentStatus,
-        providerReference: data.transactionId,
-        paidAt: data.paidAt,
-      },
-      include: bookingInvoiceInclude,
-    });
-    return tx ? write : this.retiring(write);
+    const create = async (client: AppTransactionClient) => {
+      const created = await client.payment.create({
+        data: {
+          invoiceId,
+          amount: data.amount,
+          method: data.method,
+          status: data.paymentStatus,
+          providerReference: data.transactionId,
+          paidAt: data.paidAt,
+        },
+        include: bookingInvoiceInclude,
+      });
+      // Recorded already paid (a webhook with no pending payment to
+      // settle): its invoice is paid too, as `updatePayment` does (api#705).
+      if (data.paymentStatus === PaymentStatus.paid) {
+        await this.settleInvoiceIfCovered(created.invoiceId, client);
+      }
+      return created;
+    };
+    return tx
+      ? create(tx)
+      : this.retiring(prisma.$transaction((t) => create(t)));
   }
 
   // UPDATE
@@ -220,13 +237,97 @@ export default class PaymentRepo {
     }>,
   ) {
     return this.retiring(
-      prisma.payment.update({
-        where: { id: String(id) },
-        data: {
-          ...(data.paymentStatus ? { status: data.paymentStatus } : {}),
-          ...(data.paidAt ? { paidAt: data.paidAt } : {}),
-        },
-        include: bookingInvoiceInclude,
+      prisma.$transaction(async (tx) => {
+        const updated = await tx.payment.update({
+          where: { id: String(id) },
+          data: {
+            ...(data.paymentStatus ? { status: data.paymentStatus } : {}),
+            ...(data.paidAt ? { paidAt: data.paidAt } : {}),
+          },
+          include: bookingInvoiceInclude,
+        });
+        if (data.paymentStatus === PaymentStatus.paid) {
+          await this.settleInvoiceIfCovered(updated.invoiceId, tx);
+        }
+        return updated;
+      }),
+    );
+  }
+
+  /**
+   * An invoice is paid once its paid payments cover what it bills (api#705).
+   * Before this, a booking paid by PaymentIntent kept a `pending` invoice
+   * next to its `paid` payment, so anything reading `invoices.status`
+   * counted it as still owed. Only an invoice still open moves: a
+   * refunded, cancelled or already paid one is left as it is. Idempotent.
+   */
+  static async settleInvoiceIfCovered(
+    invoiceId: string | null | undefined,
+    tx: AppTransactionClient = prisma,
+  ): Promise<boolean> {
+    if (!invoiceId) return false;
+    const invoice = await tx.invoice.findUnique({
+      where: { id: invoiceId },
+      select: { grossAmount: true, status: true },
+    });
+    if (!invoice || !OPEN_INVOICE_STATUSES.includes(invoice.status)) {
+      return false;
+    }
+    const paid = await tx.payment.aggregate({
+      _sum: { amount: true },
+      where: { invoiceId, status: PaymentStatus.paid },
+    });
+    if ((paid._sum.amount ?? new Prisma.Decimal(0)).lt(invoice.grossAmount)) {
+      return false;
+    }
+    const moved = await tx.invoice.updateMany({
+      where: { id: invoiceId, status: { in: OPEN_INVOICE_STATUSES } },
+      data: { status: InvoiceStatus.paid },
+    });
+    return moved.count > 0;
+  }
+
+  /**
+   * An event checkout bills a booking's lines on an invoice of its own, so
+   * the placeholder invoice `bookFromTemplate` opened for the same booking
+   * (one `booking` item, a `pending` payment) is superseded once the
+   * checkout's invoice is paid (api#705). It is cancelled with its open
+   * payments, never deleted, and only while nothing was paid against it.
+   */
+  static async retireSupersededBookingInvoices(
+    bookingId: string,
+    paidInvoiceId: string,
+  ): Promise<number> {
+    return this.retiring(
+      prisma.$transaction(async (tx) => {
+        const placeholders = await tx.invoice.findMany({
+          where: {
+            id: { not: paidInvoiceId },
+            status: { in: OPEN_INVOICE_STATUSES },
+            items: {
+              some: {
+                sourceType: InvoiceSourceType.booking,
+                sourceId: bookingId,
+              },
+            },
+            payments: { none: { status: PaymentStatus.paid } },
+          },
+          select: { id: true },
+        });
+        if (placeholders.length === 0) return 0;
+        const ids = placeholders.map((i) => i.id);
+        await tx.payment.updateMany({
+          where: {
+            invoiceId: { in: ids },
+            status: { in: [PaymentStatus.pending, PaymentStatus.failed] },
+          },
+          data: { status: PaymentStatus.cancelled },
+        });
+        const moved = await tx.invoice.updateMany({
+          where: { id: { in: ids }, status: { in: OPEN_INVOICE_STATUSES } },
+          data: { status: InvoiceStatus.cancelled },
+        });
+        return moved.count;
       }),
     );
   }

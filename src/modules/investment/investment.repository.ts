@@ -337,6 +337,52 @@ export default class InvestmentRepo {
     return count;
   }
 
+  /**
+   * Accepts a pending share only if the shares still in force on the same
+   * Venue or Event, plus this one, stay within 100% (DEC-007). The target row
+   * is locked first, so two acceptances on one target can't both read the
+   * old total. A withdrawn share still counts until its `shareEndsAt`, since
+   * bookings paid before then still pay it. Returns `{ accepted, inForce }`.
+   */
+  static async acceptWithinLimit(
+    id: string,
+    ownerId: string,
+    at: Date,
+    target: { targetVenueId: string } | { targetEventId: string },
+    percent: number,
+  ) {
+    const result = await prisma.$transaction(async (tx) => {
+      if ("targetVenueId" in target) {
+        await tx.$executeRaw`SELECT 1 FROM "venues" WHERE "id" = ${target.targetVenueId} FOR UPDATE`;
+      } else {
+        await tx.$executeRaw`SELECT 1 FROM "events" WHERE "id" = ${target.targetEventId} FOR UPDATE`;
+      }
+      const others = await tx.partnerInvestment.aggregate({
+        where: {
+          ...target,
+          id: { not: id },
+          status: "active",
+          revenueSharePercent: { gt: 0 },
+          ownerAcceptedAt: { not: null },
+          OR: [{ shareEndsAt: null }, { shareEndsAt: { gt: at } }],
+        },
+        _sum: { revenueSharePercent: true },
+      });
+      const inForce = others._sum.revenueSharePercent ?? 0;
+      // Float column: compare in hundredths so 33.33 + 66.67 is exactly 100.
+      if (Math.round((inForce + percent) * 100) > 100 * 100) {
+        return { accepted: 0, inForce };
+      }
+      const { count } = await tx.partnerInvestment.updateMany({
+        where: { id, status: "active", ownerAcceptedAt: null },
+        data: { ownerAcceptedAt: at, ownerAcceptedById: ownerId },
+      });
+      return { accepted: count, inForce };
+    });
+    await investmentCache.invalidateAll();
+    return result;
+  }
+
   /** Declines only while active and not accepted. Returns rows changed. */
   static async declineIfPending(id: string) {
     const { count } = await this.retiring(

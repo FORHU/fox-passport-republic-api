@@ -3,29 +3,29 @@
 /// own. Private by default: only its creator lists it; who else sees the
 /// street address is decided per viewer in `place-view.ts` (api#519).
 model Place {
-  id          String    @id @default(uuid())
+  id            String                @id @default(uuid())
   /// The Citizen or Provider Foxer who made it, and who reuses it.
-  creatorId   String
+  creatorId     String
   /// Public: shown to anyone who can see the event.
-  name        String
-  city        String
-  state       String?
-  country     String    @default("Philippines")
+  name          String
+  city          String
+  state         String?
+  country       String                @default("Philippines")
   /// Private: only for people taking part (see `canSeePlaceAddress`).
-  addressLine String
-  lat         Float
-  lng         Float
-  notes       String?
+  addressLine   String
+  lat           Float
+  lng           Float
+  notes         String?
   /// Archived instead of deleted, so events that used it keep it.
-  archivedAt  DateTime?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
-  creator     User      @relation(fields: [creatorId], references: [id], onDelete: Cascade)
-  templates   EventTemplate[]
-  events      Event[]
-  stamps      PassportStamp[]
-  changesFrom EventLocationChange[] @relation("LocationChangeFrom")
-  changesTo   EventLocationChange[] @relation("LocationChangeTo")
+  archivedAt    DateTime?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+  creator       User                  @relation(fields: [creatorId], references: [id], onDelete: Cascade)
+  templates     EventTemplate[]
+  events        Event[]
+  stamps        PassportStamp[]
+  changesFrom   EventLocationChange[] @relation("LocationChangeFrom")
+  changesTo     EventLocationChange[] @relation("LocationChangeTo")
   matchRequests MatchRequest[]
 
   @@index([creatorId, archivedAt])
@@ -36,23 +36,23 @@ model Place {
 /// confirmed (api#521). Snapshots keep where it was and where it went, so the
 /// history survives later edits; a location is never silently overwritten.
 model EventLocationChange {
-  id            String    @id @default(uuid())
-  eventId       String
-  fromPlaceId   String?
-  toPlaceId     String
+  id               String                         @id @default(uuid())
+  eventId          String
+  fromPlaceId      String?
+  toPlaceId        String
   /// { name, addressLine, city, state, country, lat, lng } at the time.
-  fromSnapshot  Json
-  toSnapshot    Json
-  reason        String
+  fromSnapshot     Json
+  toSnapshot       Json
+  reason           String
   /// A different city, province or country: confirmed guests must
   /// acknowledge it, and keep their booking's cancellation and refund terms.
-  material      Boolean
+  material         Boolean
   /// The Event Owner or Event Coordinator who made it.
-  requestedById String
-  createdAt     DateTime  @default(now())
-  event         Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  fromPlace     Place?    @relation("LocationChangeFrom", fields: [fromPlaceId], references: [id], onDelete: Restrict)
-  toPlace       Place     @relation("LocationChangeTo", fields: [toPlaceId], references: [id], onDelete: Restrict)
+  requestedById    String
+  createdAt        DateTime                       @default(now())
+  event            Event                          @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  fromPlace        Place?                         @relation("LocationChangeFrom", fields: [fromPlaceId], references: [id], onDelete: Restrict)
+  toPlace          Place                          @relation("LocationChangeTo", fields: [toPlaceId], references: [id], onDelete: Restrict)
   acknowledgements EventLocationAcknowledgement[]
 
   @@index([eventId, createdAt])

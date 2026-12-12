@@ -1,4 +1,8 @@
 import Stripe from "stripe";
+import {
+  agreedPolicy,
+  itemPolicySnapshot,
+} from "../cancellation-policy/agreed-policy";
 import AssetBookingRepo from "./asset-booking.repository";
 import { prisma } from "../../utils/prisma";
 import {
@@ -266,6 +270,12 @@ export default class AssetBookingSvc {
       return AssetBookingRepo.create(
         {
           assetId: data.assetId,
+          // api#710: the policy the customer agrees to now stays with the booking.
+          cancellationPolicySnapshot: await itemPolicySnapshot(
+            "asset",
+            data.assetId,
+            tx,
+          ),
           userId: data.userId,
           startDate,
           endDate,
@@ -479,9 +489,12 @@ export default class AssetBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
     }
 
-    const { refundPercent, matchedRule } = RefundSvc.computeRefund(
+    const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
       booking.startDate,
-      booking.asset?.cancellationPolicy ?? null,
+      agreedPolicy(
+        booking.cancellationPolicySnapshot,
+        booking.asset?.cancellationPolicy ?? null,
+      ),
     );
 
     let refund = null;
@@ -498,9 +511,7 @@ export default class AssetBookingSvc {
             amount: 0,
             providerReference: null,
             status: RefundStatus.succeeded,
-            reason: matchedRule
-              ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-              : "No cancellation policy matched — 0% refund",
+            reason: policyReason,
           },
         });
       } else {
@@ -520,9 +531,7 @@ export default class AssetBookingSvc {
                   : sr.status === "failed"
                     ? RefundStatus.failed
                     : RefundStatus.pending,
-              reason: matchedRule
-                ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
-                : "No cancellation policy matched — 0% refund",
+              reason: policyReason,
             },
           });
         } catch (e: unknown) {

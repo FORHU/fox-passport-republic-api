@@ -1,3 +1,4 @@
+import { sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import { AppointmentKind } from "@prisma/client";
@@ -72,7 +73,7 @@ export default class AppointmentController {
   static async appoint(req: Request, res: Response) {
     const { error, value } = appointSchema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
     try {
       const data = await AppointmentService.appoint(
@@ -251,7 +252,7 @@ export default class AppointmentController {
       acceptsOrganizerRequests: Joi.boolean().required(),
     }).validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendClientError(res, error, 400, { success: true });
     }
     try {
       const data = await AppointmentService.setSettings(

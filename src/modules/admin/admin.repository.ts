@@ -1,4 +1,4 @@
-import { prisma } from "../../utils/prisma";
+import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { REAL_BOOKING } from "../../utils/seed-activity";
 import {
   venueCache,
@@ -346,16 +346,19 @@ export default class AdminRepo {
     });
   }
 
-  static async createManualRefund(data: {
-    bookingId: string;
-    amount: number;
-    reason: string;
-    adminId: string;
-    paymentId: string;
-  }) {
+  static async createManualRefund(
+    data: {
+      bookingId: string;
+      amount: number;
+      reason: string;
+      paymentId: string;
+    },
+    tx: AppTransactionClient = prisma,
+  ) {
     // No `currency`/`initiatedBy`/`resolved`/`resolvedBy`/`resolvedAt`
-    // columns any more — see `resolveRefund` above.
-    return prisma.refund.create({
+    // columns any more — see `resolveRefund` above. Who recorded it is in
+    // the audit log (`refund.manual`).
+    return tx.refund.create({
       data: {
         bookingId: data.bookingId,
         paymentId: data.paymentId,

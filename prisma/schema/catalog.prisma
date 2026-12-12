@@ -31,9 +31,9 @@ model Asset {
   posts                Post[]
   recommendedByVenues  Venue[]                 @relation("VenueRecommendedAssets")
   eventAssetBids       EventAssetBid[]
+  matchQuoteLines      MatchQuoteLine[]
 
   @@map("assets")
-  matchQuoteLines      MatchQuoteLine[]
 }
 
 model Service {
@@ -67,9 +67,9 @@ model Service {
   posts                Post[]
   eventServiceBids     EventServiceBid[]
   recommendedByVenues  Venue[]                   @relation("VenueRecommendedServices")
+  matchQuoteLines      MatchQuoteLine[]
 
   @@map("services")
-  matchQuoteLines      MatchQuoteLine[]
 }
 
 model Venue {
@@ -164,18 +164,18 @@ model Venue {
   // 10. Event Foxer affiliations — who may attach this venue to a template
   // and manage its blockedDates on the mayor's behalf. See
   // VenueEventFoxerAffiliation in venue-affiliation.prisma.
-  affiliations VenueEventFoxerAffiliation[]
-  appointments Appointment[]
+  affiliations             VenueEventFoxerAffiliation[]
+  appointments             Appointment[]
   // Whether approved Organizers may ask to join this Venue's team. Off until
   // the Mayor turns it on, so nobody gets requests they didn't ask for.
-  acceptsOrganizerRequests Boolean @default(false)
-  inboxConversations Conversation[]
+  acceptsOrganizerRequests Boolean                      @default(false)
+  inboxConversations       Conversation[]
   // Seeded demo/test Venue (api#524), set by the seeders.
-  isSeed Boolean @default(false)
-  matchRequests MatchRequest[]
+  isSeed                   Boolean                      @default(false)
+  matchRequests            MatchRequest[]
+  matchQuoteLines          MatchQuoteLine[]
 
   @@map("venues")
-  matchQuoteLines      MatchQuoteLine[]
 }
 
 enum ServiceCategory {
