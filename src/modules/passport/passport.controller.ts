@@ -1,6 +1,7 @@
 import { sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import PassportSvc from "./passport.service";
+import { can } from "../../types/permissions";
 
 export default class PassportCtrl {
   static async getMyPassport(req: Request, res: Response) {
@@ -24,7 +25,8 @@ export default class PassportCtrl {
       // DEC-002: Token balances are private to the owner (and admins).
       const viewer = req.user;
       const canSeeBalance =
-        viewer?.userId === req.params.userId || viewer?.systemRole === "admin";
+        viewer?.userId === req.params.userId ||
+        (!!viewer && can(viewer, "users:read"));
       const data = PassportSvc.withoutXp(passport);
       if (!canSeeBalance) {
         const {
