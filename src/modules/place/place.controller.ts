@@ -2,7 +2,7 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import PlaceSvc from "./place.service";
 import PlaceLocationSvc from "./place-location.service";
-import { AppError, sendAppError } from "../../utils/errors";
+import { AppError, sendAppError, sendFailure } from "../../utils/errors";
 
 /** Sends a service error as its status, anything else as a 500. */
 function fail(res: Response, e: unknown) {
@@ -39,8 +39,7 @@ const updateSchema = Joi.object(fields).min(1);
 export default class PlaceCtrl {
   static async create(req: Request, res: Response) {
     const { error, value } = createSchema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
     try {
       const data = await PlaceSvc.create(req.user!.userId, value);
       return res.status(201).json({ success: true, data });
@@ -72,8 +71,7 @@ export default class PlaceCtrl {
       placeId: Joi.string().required(),
       reason: Joi.string().trim().min(3).max(500).required(),
     }).validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
     try {
       const data = await PlaceLocationSvc.changeEventPlace(
         req.user!,
@@ -118,8 +116,7 @@ export default class PlaceCtrl {
 
   static async update(req: Request, res: Response) {
     const { error, value } = updateSchema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
     try {
       const data = await PlaceSvc.update(
         req.user!.userId,

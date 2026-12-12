@@ -22,7 +22,7 @@ export default class InvitationCtrl {
   static async respond(req: Request, res: Response) {
     try {
       const { error, value } = answerSchema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendFailure(res, error, 400);
       const data = await InvitationSvc.respondByToken(
         req.params.token,
         value.status,

@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import { can } from "../../types/permissions";
-import { sendFailure } from "../../utils/errors";
+import { sendFailure, sendServerError } from "../../utils/errors";
 import ServiceBookingSvc from "./service-booking.service";
 
 export default class ServiceBookingCtrl {
@@ -19,8 +19,7 @@ export default class ServiceBookingCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const userId = req.user!.userId;
@@ -42,8 +41,7 @@ export default class ServiceBookingCtrl {
       voucherCode: Joi.string().trim().uppercase().allow("").optional(),
     });
     const { error, value } = schema.validate(req.query);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const userId = req.user!.userId;
@@ -75,7 +73,7 @@ export default class ServiceBookingCtrl {
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendFailure(res, err, 404, { success: true });
     }
   }
 
@@ -106,7 +104,7 @@ export default class ServiceBookingCtrl {
       return res.status(200).json({ success: true, data: bookings });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -129,7 +127,7 @@ export default class ServiceBookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendFailure(res, err, 404, { success: true });
     }
   }
 
@@ -142,8 +140,7 @@ export default class ServiceBookingCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const booking = await ServiceBookingSvc.confirmPayment(
@@ -167,8 +164,7 @@ export default class ServiceBookingCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const booking = await ServiceBookingSvc.updateStatus(
@@ -192,7 +188,7 @@ export default class ServiceBookingCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -206,7 +202,7 @@ export default class ServiceBookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -222,7 +218,7 @@ export default class ServiceBookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -233,8 +229,7 @@ export default class ServiceBookingCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const booking = await ServiceBookingSvc.providerCancel(
@@ -245,7 +240,7 @@ export default class ServiceBookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 }

@@ -1,4 +1,4 @@
-import { sendServerError } from "../../utils/errors";
+import { sendServerError, sendFailure } from "../../utils/errors";
 import { AppError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
@@ -293,7 +293,7 @@ export default class FeedController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
     try {
       const { id } = req.params;
@@ -326,7 +326,7 @@ export default class FeedController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
 
     try {
@@ -420,7 +420,7 @@ export default class FeedController {
 
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
 
     try {
@@ -447,7 +447,7 @@ export default class FeedController {
 
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
 
     try {
@@ -490,7 +490,7 @@ export default class FeedController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
     try {
       const { id, commentId } = req.params;
@@ -531,7 +531,7 @@ export default class FeedController {
     });
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
     try {
       const { id } = req.params;

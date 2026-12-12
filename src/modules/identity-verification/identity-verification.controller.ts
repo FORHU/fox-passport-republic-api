@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import { RequestStatus } from "@prisma/client";
-import { sendServerError } from "../../utils/errors";
+import { sendServerError, sendFailure } from "../../utils/errors";
 import FileSvc from "../file/file.service";
 import { signPrivateFiles } from "../../utils/private-files";
 import {
@@ -77,7 +77,7 @@ export default class IdentityVerificationCtrl {
       if (!(e instanceof Error) || e.constructor !== Error) {
         return sendServerError(res, e, { success: true });
       }
-      return res.status(400).json({ success: false, message: e.message });
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 

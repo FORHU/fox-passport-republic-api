@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import { can } from "../../types/permissions";
-import { sendFailure } from "../../utils/errors";
+import { sendFailure, sendServerError } from "../../utils/errors";
 import AssetBookingSvc from "./asset-booking.service";
 
 /** The most units one booking can ask for (mobile#382). The app caps its field at the same number. */
@@ -35,8 +35,7 @@ export default class AssetBookingCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const userId = req.user!.userId;
@@ -57,8 +56,7 @@ export default class AssetBookingCtrl {
       voucherCode: Joi.string().trim().uppercase().allow("").optional(),
     });
     const { error, value } = schema.validate(req.query);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const userId = req.user!.userId;
@@ -81,7 +79,7 @@ export default class AssetBookingCtrl {
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendFailure(res, err, 404, { success: true });
     }
   }
 
@@ -112,7 +110,7 @@ export default class AssetBookingCtrl {
       return res.status(200).json({ success: true, data: bookings });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -135,7 +133,7 @@ export default class AssetBookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendFailure(res, err, 404, { success: true });
     }
   }
 
@@ -148,8 +146,7 @@ export default class AssetBookingCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const booking = await AssetBookingSvc.confirmPayment(
@@ -173,8 +170,7 @@ export default class AssetBookingCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const booking = await AssetBookingSvc.updateStatus(
@@ -198,7 +194,7 @@ export default class AssetBookingCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -212,7 +208,7 @@ export default class AssetBookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -228,7 +224,7 @@ export default class AssetBookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -239,8 +235,7 @@ export default class AssetBookingCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error)
-      return res.status(400).json({ success: false, message: error.message });
+    if (error) return sendFailure(res, error, 400, { success: true });
 
     try {
       const booking = await AssetBookingSvc.providerCancel(
@@ -251,7 +246,7 @@ export default class AssetBookingCtrl {
       return res.status(200).json({ success: true, data: booking });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 }

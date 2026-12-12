@@ -15,7 +15,7 @@ export default class AttendeeCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendFailure(res, error, 400);
 
       const attendee = await BookingSvc.addAttendee(
         req.params.bookingId,
@@ -45,7 +45,7 @@ export default class AttendeeCtrl {
       });
 
       const { error, value } = schema.validate(req.body);
-      if (error) return res.status(400).json({ message: error.message });
+      if (error) return sendFailure(res, error, 400);
 
       const attendee = await BookingSvc.respondToInvite(
         req.params.id,

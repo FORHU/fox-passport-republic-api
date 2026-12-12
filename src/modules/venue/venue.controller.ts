@@ -1,4 +1,10 @@
-import { AppError, sendAppError, fromPrisma } from "../../utils/errors";
+import {
+  AppError,
+  sendAppError,
+  fromPrisma,
+  sendFailure,
+  sendServerError,
+} from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import VenueSvc from "./venue.service";
@@ -224,7 +230,7 @@ export default class VenueCtrl {
 
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendFailure(res, error, 400);
     }
 
     try {
@@ -328,7 +334,7 @@ export default class VenueCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      return res.status(500).json({ message: error.message || error });
+      return sendServerError(res, error);
     }
   }
 
@@ -342,7 +348,7 @@ export default class VenueCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      return res.status(404).json({ message: error.message || error });
+      return sendFailure(res, error, 404);
     }
   }
 
@@ -426,7 +432,7 @@ export default class VenueCtrl {
 
     const { error, value } = schema.validate(req.body);
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendFailure(res, error, 400);
     }
 
     try {
@@ -527,7 +533,7 @@ export default class VenueCtrl {
 
     const { error, value } = schema.validate(req.query);
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendFailure(res, error, 400);
     }
 
     try {
@@ -536,7 +542,7 @@ export default class VenueCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      return res.status(500).json({ message: error.message || error });
+      return sendServerError(res, error);
     }
   }
 
@@ -551,7 +557,7 @@ export default class VenueCtrl {
 
     const { error, value } = schema.validate(req.query);
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendFailure(res, error, 400);
     }
 
     try {
@@ -560,7 +566,7 @@ export default class VenueCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      return res.status(500).json({ message: error.message || error });
+      return sendServerError(res, error);
     }
   }
 
@@ -576,7 +582,7 @@ export default class VenueCtrl {
 
     const { error, value } = schema.validate(req.query);
     if (error) {
-      return res.status(400).json({ message: error.message });
+      return sendFailure(res, error, 400);
     }
 
     try {
@@ -589,7 +595,7 @@ export default class VenueCtrl {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      return res.status(500).json({ message: error.message || error });
+      return sendServerError(res, error);
     }
   }
 
@@ -631,7 +637,7 @@ export default class VenueCtrl {
       }),
     );
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
 
     const dates =
       "date" in value
@@ -674,7 +680,7 @@ export default class VenueCtrl {
       end: Joi.date().iso().min(Joi.ref("start")).required(),
     });
     const { error, value } = schema.validate(req.query, { stripUnknown: true });
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
 
     const dates = VenueCtrl.daysBetween(value.start, value.end);
     if (!dates)
@@ -707,7 +713,7 @@ export default class VenueCtrl {
   static async unblockDate(req: Request, res: Response) {
     const schema = Joi.object({ date: Joi.date().iso().required() });
     const { error, value } = schema.validate({ date: req.params.date });
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
 
     try {
       const requesterId = req.user?.userId;

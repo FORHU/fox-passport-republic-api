@@ -9,7 +9,7 @@ import { usernameJoi } from "../../utils/username";
 import { passwordJoi } from "../../utils/password-policy";
 import { normalizePhone } from "../../utils/phone";
 import { nameJoi } from "../../utils/limits";
-import { sendServerError } from "../../utils/errors";
+import { sendServerError, sendFailure } from "../../utils/errors";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
 
 // Kept in step with the web's usernameSchema (shared/lib/schema.ts) and
@@ -149,10 +149,7 @@ export default class ProfileCtrl {
 
       const { error, value } = schema.validate(req.body);
       if (error) {
-        return res.status(400).json({
-          success: false,
-          message: error.message,
-        });
+        return sendFailure(res, error, 400, { success: true });
       }
 
       await ProfileSvc.changePassword(
@@ -262,10 +259,7 @@ export default class ProfileCtrl {
 
       const { error, value } = schema.validate(req.body);
       if (error) {
-        return res.status(400).json({
-          success: false,
-          message: error.message,
-        });
+        return sendFailure(res, error, 400, { success: true });
       }
 
       await ProfileSvc.deleteAccount(userId, value.password);

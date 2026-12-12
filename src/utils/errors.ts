@@ -151,6 +151,9 @@ export function sendFailure(
 ) {
   const safe = err instanceof AppError ? err : fromPrisma(err);
   if (safe) return sendAppError(res, safe, opts);
+  // A Prisma error `fromPrisma` does not know is unexpected, and its text
+  // quotes the query: never the person's message (api#706).
+  if (isPrismaError(err)) return sendServerError(res, err, opts);
   const message = (err as Error)?.message ?? "Something went wrong";
   return res
     .status(typeof status === "function" ? status(message) : status)

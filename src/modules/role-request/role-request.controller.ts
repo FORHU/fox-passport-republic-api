@@ -612,7 +612,7 @@ export default class RoleRequestController {
       return res.status(200).json({ success: true, data: requests });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -633,7 +633,7 @@ export default class RoleRequestController {
       });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ success: false, message: error.message });
+      return sendServerError(res, error, { success: true });
     }
   }
 
@@ -711,7 +711,7 @@ export default class RoleRequestController {
     } catch (e: unknown) {
       const error = e as Error;
       console.error("Review error:", error);
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
   }
 
@@ -793,7 +793,7 @@ export default class RoleRequestController {
     } catch (e: unknown) {
       const error = e as Error;
       console.error("Resubmit error:", error);
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
   }
 }

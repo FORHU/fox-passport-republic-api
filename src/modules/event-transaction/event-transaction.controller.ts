@@ -5,7 +5,7 @@ import EventEditSvc from "./event-edit.service";
 import EventRescheduleSvc from "./event-reschedule.service";
 import Joi from "joi";
 import { SupplierDeclineReason } from "@prisma/client";
-import { AppError, sendServerError } from "../../utils/errors";
+import { AppError, sendServerError, sendFailure } from "../../utils/errors";
 
 const KIND = Joi.string().valid("asset", "service", "venue").required();
 
@@ -18,7 +18,7 @@ export default class EventTransactionCtrl {
       return res.status(200).json(data);
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ message: error.message });
+      return sendServerError(res, error);
     }
   }
 
@@ -35,7 +35,7 @@ export default class EventTransactionCtrl {
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(500).json({ message: error.message });
+      return sendServerError(res, error);
     }
   }
 
@@ -57,7 +57,7 @@ export default class EventTransactionCtrl {
         return res.status(e.status).json({ message: e.message, code: e.code });
       }
       const error = e as Error;
-      return res.status(500).json({ message: error.message });
+      return sendServerError(res, error);
     }
   }
 
@@ -101,7 +101,7 @@ export default class EventTransactionCtrl {
     });
 
     const { error, value } = schema.validate(req.body);
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
 
     try {
       const { id } = req.params;
@@ -134,7 +134,7 @@ export default class EventTransactionCtrl {
         return res.status(e.status).json({ message: e.message, code: e.code });
       }
       const error = e as Error;
-      return res.status(400).json({ message: error.message });
+      return sendFailure(res, error, 400);
     }
   }
 
@@ -146,7 +146,7 @@ export default class EventTransactionCtrl {
     const { error, value } = Joi.object({ kind: KIND }).validate(req.query, {
       allowUnknown: true,
     });
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
     try {
       const data = await EventEditSvc.replacements(
         req.user!.userId,
@@ -167,7 +167,7 @@ export default class EventTransactionCtrl {
       note: Joi.string().max(500).allow("").optional(),
     });
     const { error, value } = schema.validate(req.body ?? {});
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
     try {
       const data = await EventEditSvc.propose(req.user!.userId, {
         kind: value.kind,
@@ -190,7 +190,7 @@ export default class EventTransactionCtrl {
     const { error, value } = Joi.object({
       startAt: Joi.date().iso().required(),
     }).validate(req.query, { allowUnknown: true });
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
     try {
       const data = await EventRescheduleSvc.preview(
         req.user!.userId,
@@ -209,7 +209,7 @@ export default class EventTransactionCtrl {
       startAt: Joi.date().iso().required(),
       note: Joi.string().max(500).allow("").optional(),
     }).validate(req.body ?? {});
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
     try {
       const data = await EventRescheduleSvc.propose(
         req.user!.userId,
@@ -246,7 +246,7 @@ export default class EventTransactionCtrl {
       // Date changes are listed only when asked for (ADR 0010 decision 6).
       include: Joi.string().valid("reschedule").optional(),
     }).validate(req.query, { allowUnknown: true });
-    if (error) return res.status(400).json({ message: error.message });
+    if (error) return sendFailure(res, error, 400);
     try {
       const data = await EventEditSvc.forBooking(
         req.user!.userId,

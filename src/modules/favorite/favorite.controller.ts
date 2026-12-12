@@ -37,7 +37,7 @@ export default class FavoriteCtrl {
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
   }
 
@@ -77,7 +77,7 @@ export default class FavoriteCtrl {
       return res.status(201).json({ success: true, data: result });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
   }
 
@@ -107,7 +107,7 @@ export default class FavoriteCtrl {
         .json({ success: true, message: "Favorite removed successfully" });
     } catch (e: unknown) {
       const error = e as Error;
-      return res.status(400).json({ success: false, message: error.message });
+      return sendFailure(res, error, 400, { success: true });
     }
   }
 }

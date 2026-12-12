@@ -1,4 +1,4 @@
-import { AppError, sendAppError } from "../../utils/errors";
+import { AppError, sendAppError, sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
@@ -79,7 +79,7 @@ export default class MatchController {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      res.status(500).json({ message: error.message });
+      sendServerError(res, error);
     }
   }
 
@@ -92,7 +92,7 @@ export default class MatchController {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      res.status(500).json({ message: error.message });
+      sendServerError(res, error);
     }
   }
 
@@ -146,7 +146,7 @@ export default class MatchController {
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
-      res.status(500).json({ message: error.message });
+      sendServerError(res, error);
     }
   }
 }

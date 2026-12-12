@@ -1,3 +1,4 @@
+import { sendFailure, sendServerError } from "../../utils/errors";
 import { Request, Response } from "express";
 import { maxPriceFilter } from "../../utils/price-filter";
 import Joi from "joi";
@@ -30,7 +31,7 @@ export default class UsersCtrl {
       return res.status(201).json(user);
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ message: err.message });
+      return sendFailure(res, err, 400);
     }
   }
 
@@ -109,7 +110,7 @@ export default class UsersCtrl {
       });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
@@ -120,7 +121,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: foxer });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendFailure(res, err, 404, { success: true });
     }
   }
 
@@ -134,7 +135,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: profile });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ success: false, message: err.message });
+      return sendFailure(res, err, 404, { success: true });
     }
   }
 
@@ -146,7 +147,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: presence });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ success: false, message: err.message });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -161,7 +162,7 @@ export default class UsersCtrl {
       return res.json(user);
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(404).json({ message: err.message });
+      return sendFailure(res, err, 404);
     }
   }
 
@@ -185,7 +186,7 @@ export default class UsersCtrl {
       return res.json(updatedUser);
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(400).json({ message: err.message });
+      return sendFailure(res, err, 400);
     }
   }
 
@@ -202,7 +203,7 @@ export default class UsersCtrl {
       return res.status(200).json({ success: true, data: stats });
     } catch (e: unknown) {
       const err = e as Error;
-      return res.status(500).json({ success: false, message: err.message });
+      return sendServerError(res, err, { success: true });
     }
   }
 
