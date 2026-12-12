@@ -120,8 +120,8 @@ export const FFMPEG_PATH = process.env.FFMPEG_PATH || "ffmpeg";
 export const FFPROBE_PATH = process.env.FFPROBE_PATH || "ffprobe";
 // A bucket with no public access and no CDN in front of it, for identity
 // documents (government IDs, clearances, proof of funds). Read only through
-// short-lived presigned links. Production refuses to start unless this is
-// distinct from AWS_S3_BUCKET; local development keeps the existing fallback.
+// short-lived presigned links. Production refuses to start unless configured;
+// it must be distinct from AWS_S3_BUCKET. Local operations fail closed if absent.
 export const AWS_S3_PRIVATE_BUCKET = readPrivateBucketEnv(
   process.env.AWS_S3_PRIVATE_BUCKET,
   process.env.AWS_S3_BUCKET,

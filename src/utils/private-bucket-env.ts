@@ -1,12 +1,13 @@
 export interface PrivateBucketEnvOptions {
-  /** Local development keeps its existing public-media fallback. */
+  /** Production fails at startup when the dedicated bucket is missing. */
   isDev: boolean;
 }
 
 /**
- * Production must not accept identity documents without a dedicated private
- * bucket, or when that setting aliases the public media bucket. Development
- * may omit the value and retain its existing fallback behavior.
+ * Confidential uploads must never use the public media bucket. Production
+ * fails at startup when the dedicated bucket is missing. Development may
+ * leave it unset so unrelated app features work, but private operations fail
+ * closed until a bucket is configured.
  */
 export function readPrivateBucketEnv(
   value: string | undefined,
@@ -21,12 +22,23 @@ export function readPrivateBucketEnv(
       "AWS_S3_PRIVATE_BUCKET is not set. Refusing to start in production.",
     );
   }
-  if (!isDev && privateBucket === publicBucket) {
+  if (privateBucket && privateBucket === publicBucket) {
     throw new Error(
       "AWS_S3_PRIVATE_BUCKET must be separate from AWS_S3_BUCKET. " +
-        "Refusing to start in production.",
+        "Refusing to expose confidential documents.",
     );
   }
 
+  return privateBucket;
+}
+
+/** Private operations fail closed in development when no bucket is configured. */
+export function requirePrivateBucket(value: string | undefined): string {
+  const privateBucket = value?.trim() ?? "";
+  if (!privateBucket) {
+    throw new Error(
+      "AWS_S3_PRIVATE_BUCKET is not set. Refusing to handle confidential documents.",
+    );
+  }
   return privateBucket;
 }

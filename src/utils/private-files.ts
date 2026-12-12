@@ -1,5 +1,10 @@
 import { getPrivateObjectUrl } from "./s3";
 
+export type PrivateDocumentLinkAudit = (
+  fileId: string,
+  fileType: string,
+) => Promise<void>;
+
 /**
  * Fills in a short-lived link for every private File record in a response.
  *
@@ -12,7 +17,10 @@ import { getPrivateObjectUrl } from "./s3";
  * admin reviewing an application): the links work for whoever holds them.
  * Public files pass through untouched.
  */
-export async function signPrivateFiles<T>(value: T): Promise<T> {
+export async function signPrivateFiles<T>(
+  value: T,
+  auditLinkIssued: PrivateDocumentLinkAudit,
+): Promise<T> {
   const pending: Promise<void>[] = [];
   const seen = new WeakSet<object>();
 
@@ -27,11 +35,20 @@ export async function signPrivateFiles<T>(value: T): Promise<T> {
     }
     const record = node as Record<string, unknown>;
     if (record.isPrivate === true && typeof record.storageKey === "string") {
+      if (typeof record.id !== "string" || !record.id) {
+        throw new Error(
+          "Cannot issue a private document link without a file ID",
+        );
+      }
       const key = record.storageKey;
+      const fileId = record.id;
+      const fileType =
+        typeof record.type === "string" ? record.type : "unknown";
       delete record.storageKey;
       pending.push(
-        getPrivateObjectUrl(key).then((url) => {
+        getPrivateObjectUrl(key).then(async (url) => {
           record.url = url;
+          await auditLinkIssued(fileId, fileType);
         }),
       );
       return;

@@ -25,6 +25,7 @@ import {
   AWS_VIDEO_SECRET_ACCESS_KEY,
   VIDEO_CDN_URL,
 } from "../config";
+import { requirePrivateBucket } from "./private-bucket-env";
 
 // Static keys only when both are set (local MinIO, or running off AWS). On an
 // AWS host none are configured: the instance role grants S3 and the SDK's
@@ -358,17 +359,17 @@ export async function getVideoObject(
 // through presigned links that expire in minutes, minted per request for
 // whoever is allowed to see them.
 
-const PRIVATE_BUCKET = AWS_S3_PRIVATE_BUCKET || AWS_S3_BUCKET;
+const getPrivateBucket = () => requirePrivateBucket(AWS_S3_PRIVATE_BUCKET);
 
 if (!AWS_S3_PRIVATE_BUCKET) {
   console.warn(
-    "[s3] AWS_S3_PRIVATE_BUCKET is not set — identity documents fall back to " +
-      "the public media bucket. Set it before handling real documents.",
+    "[s3] AWS_S3_PRIVATE_BUCKET is not set — confidential document operations " +
+      "will fail closed until a dedicated bucket is configured.",
   );
 }
 
 /** How long a link to a private document works. */
-export const PRIVATE_LINK_TTL_SECONDS = 15 * 60;
+export const PRIVATE_LINK_TTL_SECONDS = 5 * 60;
 
 let privateBucketReady: Promise<void> | null = null;
 
@@ -379,12 +380,13 @@ let privateBucketReady: Promise<void> | null = null;
  * infrastructure, never from here.
  */
 function ensurePrivateBucket(): Promise<void> {
-  if (!S3_ENDPOINT || !AWS_S3_PRIVATE_BUCKET) return Promise.resolve();
+  const privateBucket = getPrivateBucket();
+  if (!S3_ENDPOINT) return Promise.resolve();
   privateBucketReady ??= (async () => {
     try {
-      await s3Client.send(new HeadBucketCommand({ Bucket: PRIVATE_BUCKET }));
+      await s3Client.send(new HeadBucketCommand({ Bucket: privateBucket }));
     } catch {
-      await s3Client.send(new CreateBucketCommand({ Bucket: PRIVATE_BUCKET }));
+      await s3Client.send(new CreateBucketCommand({ Bucket: privateBucket }));
     }
   })().catch((err) => {
     privateBucketReady = null; // retry on the next upload
@@ -398,10 +400,11 @@ export async function uploadPrivateToS3(params: {
   body: Buffer;
   contentType: string;
 }) {
+  const privateBucket = getPrivateBucket();
   await ensurePrivateBucket();
   await s3Client.send(
     new PutObjectCommand({
-      Bucket: PRIVATE_BUCKET,
+      Bucket: privateBucket,
       Key: params.key,
       Body: params.body,
       ContentType: params.contentType,
@@ -412,9 +415,10 @@ export async function uploadPrivateToS3(params: {
 
 /** A link to a private document that stops working after a few minutes. */
 export async function getPrivateObjectUrl(key: string): Promise<string> {
+  const privateBucket = getPrivateBucket();
   return getSignedUrl(
     s3Client,
-    new GetObjectCommand({ Bucket: PRIVATE_BUCKET, Key: key }),
+    new GetObjectCommand({ Bucket: privateBucket, Key: key }),
     { expiresIn: PRIVATE_LINK_TTL_SECONDS },
   );
 }

@@ -39,6 +39,7 @@ import {
   announceAdminQueueChanged,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
+import { recordAudit } from "../audit/audit.service";
 
 // Maps multer field names → application DB column names
 const FILE_FIELD_TO_DB_COLUMN: Record<string, string> = {
@@ -625,6 +626,18 @@ export default class RoleRequestController {
       // Admin-only route, so the documents get their short-lived links here.
       const requests = await signPrivateFiles(
         await RoleRequestService.getRequests(status as RequestStatus),
+        (fileId, fileType) =>
+          recordAudit({
+            actorId: req.user!.userId,
+            actorEmail: req.user!.email,
+            action: "privateDocument.linkIssued",
+            targetId: fileId,
+            outcome: "allowed",
+            metadata: {
+              context: "role-request-review",
+              fileType,
+            },
+          }),
       );
 
       return res.status(200).json({
