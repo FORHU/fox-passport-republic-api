@@ -10,6 +10,7 @@ import {
 import IdentityVerificationSvc, {
   isIdType,
 } from "./identity-verification.service";
+import { recordAudit } from "../audit/audit.service";
 
 // An ID is a photo or a scan — no video, unlike S3Svc's general allowance.
 const isDocument = (file: Express.Multer.File) =>
@@ -96,6 +97,18 @@ export default class IdentityVerificationCtrl {
       // Admin-only route: the ID files get their short-lived links here.
       const data = await signPrivateFiles(
         await IdentityVerificationSvc.list(status as RequestStatus | undefined),
+        (fileId, fileType) =>
+          recordAudit({
+            actorId: req.user!.userId,
+            actorEmail: req.user!.email,
+            action: "privateDocument.linkIssued",
+            targetId: fileId,
+            outcome: "allowed",
+            metadata: {
+              context: "identity-verification-review",
+              fileType,
+            },
+          }),
       );
       return res.status(200).json({ success: true, data });
     } catch (e) {
