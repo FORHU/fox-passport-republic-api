@@ -96,6 +96,14 @@ export default class ReviewSvc {
       );
     }
 
+    // api#719: the main rating is a whole number from 1 to 5, like the
+    // sub-ratings.
+    const rating = Number(data.rating);
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      throw new Error("rating must be a whole number from 1 to 5");
+    }
+    data.rating = rating;
+
     const validatedSubRatings: Partial<
       Record<(typeof SUB_RATING_FIELDS)[number], number | null>
     > = {};
@@ -111,7 +119,11 @@ export default class ReviewSvc {
         where: { id: String(bookingId) },
         include: {
           event: {
-            include: { venueTransactions: { take: 1 } },
+            include: {
+              venueTransactions: true,
+              assetTransactions: true,
+              serviceTransactions: true,
+            },
           },
         },
       });
@@ -134,6 +146,31 @@ export default class ReviewSvc {
         where: { bookingId: String(bookingId) },
       });
       if (existing) throw new Error("A review for this booking already exists");
+
+      // api#719: a review is about something this booking was for: its
+      // event, venue, gear or service, or one of its Foxers.
+      if (data.entityId) {
+        const ev = booking.event;
+        const allowed: Record<string, string[]> = {
+          event: booking.eventId ? [booking.eventId] : [],
+          venue: ev?.venueTransactions.map((t) => t.venueId) ?? [],
+          asset: ev?.assetTransactions.map((t) => t.assetId) ?? [],
+          service: ev?.serviceTransactions.map((t) => t.serviceId) ?? [],
+          foxer: [
+            ev?.organizerId,
+            ...(ev?.venueTransactions.map((t) => t.providerId) ?? []),
+            ...(ev?.assetTransactions.map((t) => t.providerId) ?? []),
+            ...(ev?.serviceTransactions.map((t) => t.providerId) ?? []),
+          ].filter((id): id is string => !!id),
+        };
+        if (
+          !allowed[String(data.entityType)]?.includes(String(data.entityId))
+        ) {
+          throw new Error(
+            "You can only review the event, venue, listings or Foxers of this booking",
+          );
+        }
+      }
 
       if (!data.entityId) {
         const venueTx = booking.event?.venueTransactions?.[0];
