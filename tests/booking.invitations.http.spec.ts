@@ -140,6 +140,11 @@ describe("guest invitations (HTTP)", () => {
     await prisma.notification.deleteMany({
       where: { userId: { in: [booker.id, guest.id] } },
     });
+    // An earlier accept leaves a "guest_going" email; the outbox checks read
+    // the first row unordered, so clear it between tests.
+    await prisma.emailOutbox.deleteMany({
+      where: { to: { in: [booker.email, guest.email], mode: "insensitive" } },
+    });
     await prisma.booking.update({
       where: { id: bookingId },
       data: { isGuestListLocked: false, status: "confirmed", startAt },
