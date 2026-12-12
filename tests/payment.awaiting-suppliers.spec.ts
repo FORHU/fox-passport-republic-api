@@ -20,6 +20,10 @@ vi.mock("stripe", () => ({
 }));
 // The citizen's own open booking of 1000 pesos, so only the Supplier checks
 // below can refuse it (api#559).
+// api#710: stamping the agreed policy reads tables this stub of prisma omits.
+vi.mock("../src/modules/cancellation-policy/agreed-policy", () => ({
+  stampAgreedPolicies: vi.fn(async () => {}),
+}));
 vi.mock("../src/modules/payment/payable.repository", () => ({
   default: {
     find: async () => ({

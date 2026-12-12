@@ -1,4 +1,5 @@
 import EventChatSvc from "../event-chat/event-chat.service";
+import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { bookingDays } from "../../utils/booking-days";
 import { venueItemsTotal } from "../pricing/venue-price";
 import { AppError, notFound } from "../../utils/errors";
@@ -2207,10 +2208,12 @@ export default class BookingSvc {
       apiVersion: "2025-08-27.basil",
     });
 
-    const cancellationPolicy =
+    const cancellationPolicy = agreedPolicy(
+      booking.cancellationPolicySnapshot,
       booking.event.template?.cancellationPolicy ??
-      booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
-      booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy;
+        booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
+        booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy,
+    );
     const computed = RefundSvc.computeRefund(
       booking.startAt,
       cancellationPolicy,

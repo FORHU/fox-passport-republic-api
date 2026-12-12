@@ -58,6 +58,8 @@ const PayoutSvc = (await import("../src/modules/payout/payout.service"))
 const AdminSvc = (await import("../src/modules/admin/admin.service")).default;
 const { eventBreakdownLines } =
   await import("../src/modules/payment/event-breakdown-snapshot");
+const { stampAgreedPolicies } =
+  await import("../src/modules/cancellation-policy/agreed-policy");
 
 describe("event payment refunds and payouts (database)", () => {
   const runId = Math.random().toString(36).substring(7);
@@ -279,6 +281,19 @@ describe("event payment refunds and payouts (database)", () => {
       processingFeeAmount: 60,
     });
 
+    // api#710: starting the payment keeps each line's policy as agreed now.
+    expect(dj.cancellationPolicySnapshot).toEqual({
+      name: `Refunds 100% ${runId}`,
+      rules: [{ hoursBeforeEvent: 0, refundPercent: 100 }],
+    });
+    const venueLine = await prisma.eventVenueTransaction.findFirstOrThrow({
+      where: { eventId: ids.event },
+    });
+    expect(venueLine.cancellationPolicySnapshot).toEqual({
+      name: `Refunds 50% ${runId}`,
+      rules: [{ hoursBeforeEvent: 0, refundPercent: 50 }],
+    });
+
     // Paid.
     await prisma.invoice.update({
       where: { id: invoice.id },
@@ -380,6 +395,31 @@ describe("event payment refunds and payouts (database)", () => {
       amount: args.amount,
     }));
     const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
+
+    // api#710: after the client paid, the venue moves to the 100% policy and
+    // its old 50% policy is edited to 0%. Neither changes this refund: the
+    // venue line keeps the 50% agreed at checkout.
+    const [full, half] = policyIds;
+    await prisma.venue.update({
+      where: { id: ids.venue },
+      data: { cancellationPolicyId: full },
+    });
+    await prisma.cancellationRule.updateMany({
+      where: { policyId: half },
+      data: { refundPercent: 0 },
+    });
+    // A second payment start (a retry) keeps what was agreed first.
+    await stampAgreedPolicies(ids.booking);
+    const stampedVenue = await prisma.eventVenueTransaction.findFirstOrThrow({
+      where: { eventId: ids.event },
+    });
+    expect(stampedVenue.cancellationPolicySnapshot).toMatchObject({
+      rules: [{ hoursBeforeEvent: 0, refundPercent: 50 }],
+    });
+    const stampedBooking = await prisma.booking.findUniqueOrThrow({
+      where: { id: ids.booking },
+    });
+    expect(stampedBooking.cancellationPolicySnapshot).not.toBeNull();
 
     const { totalRefunded } = await EventCheckoutSvc.cancelEvent(
       ids.event,

@@ -1,4 +1,5 @@
 import Stripe from "stripe";
+import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { Prisma, PaymentStatus, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import PaymentRepo from "../payment/payment.repository";
@@ -176,10 +177,13 @@ export default class RefundSvc {
 
     const now = new Date();
 
-    const policy = (booking.event.template?.cancellationPolicy ??
-      booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
-      booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy) as
-      CancellationPolicy | undefined;
+    const policy = agreedPolicy(
+      booking.cancellationPolicySnapshot,
+      (booking.event.template?.cancellationPolicy ??
+        booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
+        booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy) as
+        CancellationPolicy | undefined,
+    );
 
     const computed = RefundSvc.computeRefund(booking.startAt, policy, now);
     const { hoursUntilEvent, matchedRule } = computed;

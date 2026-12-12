@@ -262,6 +262,9 @@ model EventAssetTransaction {
   provider             User                   @relation("AssetProvider", fields: [providerId], references: [id])
   refunds              Refund[]
 
+  /// api#710: the cancellation policy agreed when this line was paid for.
+  cancellationPolicySnapshot Json?
+
   @@map("event_asset_transactions")
 }
 
@@ -302,6 +305,9 @@ model EventServiceTransaction {
   provider             User                   @relation("ServiceProvider", fields: [providerId], references: [id])
   service              Service                @relation(fields: [serviceId], references: [id])
   refunds              Refund[]
+
+  /// api#710: the cancellation policy agreed when this line was paid for.
+  cancellationPolicySnapshot Json?
 
   @@map("event_service_transactions")
 }
@@ -349,6 +355,9 @@ model EventVenueTransaction {
   booking              Booking?               @relation(fields: [bookingId], references: [id])
   provider             User                   @relation("VenueProvider", fields: [providerId], references: [id])
   venue                Venue                  @relation(fields: [venueId], references: [id])
+
+  /// api#710: the cancellation policy agreed when this line was paid for.
+  cancellationPolicySnapshot Json?
 
   @@map("event_venue_transactions")
 }
