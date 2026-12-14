@@ -9,6 +9,7 @@ import {
 } from "../../src/types/permissions";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { makeApprovedCoordinator } from "./coordinator.seeder";
 
 /**
  * The Organizer scenario — docs/adr/0005-organizer-role-and-appointments.md.
@@ -81,8 +82,11 @@ const CAST = {
   maria: { name: "Maria Mayor", roleType: ["venueFoxer"] },
   juan: { name: "Juan Owner", roleType: ["eventFoxer"] },
   rico: { name: "Rico Rival", roleType: ["eventFoxer"] },
-  ben: { name: "Ben Organizer", roleType: ["organizer"] },
-  olive: { name: "Olive Organizer", roleType: ["organizer"] },
+  // Event Coordinators: Providers with the event_coordinators specialty and
+  // an approved, cleared application (api#747). Never the retired organizer
+  // role.
+  ben: { name: "Ben Organizer", roleType: ["providerFoxer"] },
+  olive: { name: "Olive Organizer", roleType: ["providerFoxer"] },
   sam: { name: "Sam Applicant", roleType: [] },
   lea: { name: "Lea Helper", roleType: [] },
   rosa: { name: "Rosa Guest", roleType: [] },
@@ -124,6 +128,27 @@ async function seedCast() {
       },
       select: { id: true },
     });
+    // Sign-in reads the password from the Better Auth credential account,
+    // not the user row: without one the login is refused (api#747).
+    const account = await prisma.account.findFirst({
+      where: { userId: user.id, providerId: "credential" },
+      select: { id: true },
+    });
+    if (account) {
+      await prisma.account.update({
+        where: { id: account.id },
+        data: { password },
+      });
+    } else {
+      await prisma.account.create({
+        data: {
+          userId: user.id,
+          accountId: user.id,
+          providerId: "credential",
+          password,
+        },
+      });
+    }
     ids[key] = user.id;
   }
   return ids;
@@ -204,6 +229,14 @@ async function main() {
   console.log("Seeding the Organizer scenario…");
 
   const u = await seedCast();
+  // What an admin's approval leaves behind, so both can be appointed.
+  const admin = await prisma.user.findUnique({
+    where: { email: "admin@example.com" },
+    select: { id: true },
+  });
+  for (const who of ["ben", "olive"] as const) {
+    await makeApprovedCoordinator(prisma, u[who], admin?.id ?? null);
+  }
   const venueId = await seedVenue(u.maria);
 
   // Jazz Night is running right now — started an hour ago, ends in four — so
@@ -413,11 +446,11 @@ async function main() {
   org.maria@${DOMAIN}  Mayor of "Sky Hall (Organizer Test)"
   org.juan@${DOMAIN}   Owner of "Jazz Night (Organizer Test)" — happening now,
                    held at Sky Hall — and of a pending client request
-  org.ben@${DOMAIN}    Organizer: on Sky Hall's team; invited to Jazz Night
-  org.olive@${DOMAIN}  Organizer on no team: sees Sky Hall and Jazz Night under
+  org.ben@${DOMAIN}    Event Coordinator: on Sky Hall's team; invited to Jazz Night
+  org.olive@${DOMAIN}  Event Coordinator on no team: sees Sky Hall and Jazz Night under
                    "Open to Organizers" and can ask to join
   org.lea@${DOMAIN}    Check-in Helper at Jazz Night
-  org.sam@${DOMAIN}    Citizen — apply for Organizer; can't be invited as one yet
+  org.sam@${DOMAIN}    Citizen — apply as a Provider with the Event Coordinator specialty; can't be invited as one yet
   org.rico@${DOMAIN}   Event Foxer with a priced application to Sky Hall
   org.rosa@${DOMAIN}   Guest: Jazz Night ticket ORGTEST-ROSA; has an inbox thread
                    with Sky Hall; the client on the pending request
