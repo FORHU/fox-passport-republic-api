@@ -9,6 +9,7 @@ const router = express.Router();
 // the invitation, and a guest may not have an account yet. Answering signed
 // in claims the invitation for that account if none holds it yet.
 router.get("/:token", optionalAuth, InvitationCtrl.view);
+router.get("/:token/letter", optionalAuth, InvitationCtrl.letter);
 router.patch(
   "/:token/respond",
   invitationAnswerRateLimit,

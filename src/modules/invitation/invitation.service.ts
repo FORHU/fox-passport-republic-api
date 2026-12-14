@@ -8,7 +8,11 @@ import { FRONTEND_URL } from "../../config";
 import EmailOutboxSvc, {
   OutboxEmail,
 } from "../email-outbox/email-outbox.service";
-import InvitationRepo, { InvitationRow } from "./invitation.repository";
+import InvitationRepo, {
+  InvitationRow,
+  findLetterExtras,
+} from "./invitation.repository";
+import { renderLetter } from "./invitation-letter.pdf";
 import PassportSvc from "../passport/passport.service";
 import AppointmentAccess from "../appointment/appointment.access";
 
@@ -237,6 +241,57 @@ export default class InvitationSvc {
       },
       await this.doorTeamOf(guest),
     );
+  }
+
+  /** The letter, by link: whoever holds the link, until the booking starts. */
+  static async letterByToken(token: string) {
+    const guest = await this.findLive(token);
+    return this.letterOf(guest, false);
+  }
+
+  /**
+   * The letter, by guest id, signed in: only the invited guest and the
+   * citizen who booked. Works after the event too, which is when it is
+   * stamped. Anyone else gets "not found".
+   */
+  static async letterAsAccount(attendeeId: string, userId?: string) {
+    if (!userId) throw new AppError("Sign in to open this letter.", 401);
+    const guest = await InvitationRepo.findById(attendeeId);
+    if (!guest || guest.inviteStatus === InviteStatus.cancelled) {
+      throw notFound();
+    }
+    const isHost = guest.booking.userId === userId;
+    if (!isHost) {
+      const byEmail =
+        !guest.userId && (await this.hasInvitedEmail(guest.email, userId));
+      if (guest.userId !== userId && !byEmail) throw notFound();
+    }
+    return this.letterOf(guest, isHost);
+  }
+
+  private static async letterOf(guest: InvitationRow, isHost: boolean) {
+    const extras = await findLetterExtras(guest.id);
+    const where = whereOf(guest.booking);
+    const stamp = extras?.stamp;
+    const pdf = await renderLetter({
+      eventName: guest.booking.event?.name ?? "an event",
+      startAt: guest.booking.startAt,
+      placeName: where.name,
+      city: where.city,
+      address:
+        isHost || guest.inviteStatus === InviteStatus.accepted
+          ? where.address
+          : null,
+      hostName: guest.booking.user?.name ?? "A citizen",
+      guestName: `${guest.firstName} ${extras?.lastName ?? ""}`.trim(),
+      qrUrl: extras?.user?.personalCode
+        ? `${FRONTEND_URL}/u/${extras.user.personalCode}`
+        : null,
+      stamp: stamp
+        ? { placeName: stamp.locationName, date: stamp.eventDate }
+        : null,
+    });
+    return { pdf, filename: "invitation-letter.pdf" };
   }
 
   /** Not the citizen who booked, and not on the booking already. */
