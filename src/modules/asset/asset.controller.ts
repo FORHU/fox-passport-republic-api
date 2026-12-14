@@ -1,4 +1,9 @@
-import { sendServerError, sendClientError } from "../../utils/errors";
+import {
+  AppError,
+  sendAppError,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
 import { Request, Response } from "express";
 import { maxPriceFilter } from "../../utils/price-filter";
 import Joi from "joi";
@@ -249,6 +254,8 @@ export default class AssetCtrl {
         .status(200)
         .json({ message: "Asset updated successfully", asset });
     } catch (e: unknown) {
+      // An owner status move refused by asset-status.ts keeps its 403 (api#745).
+      if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
       return sendClientError(res, error, 400);
     }
