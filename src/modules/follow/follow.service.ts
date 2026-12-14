@@ -1,4 +1,5 @@
 import FollowRepo from "./follow.repository";
+import { notFound } from "../../utils/errors";
 import { followCache, FOLLOW_TTL } from "../../utils/cache-namespaces";
 import BlockRepo from "../block/block.repository";
 import {
@@ -155,7 +156,7 @@ export default class FollowService {
 
     const target = await FollowRepo.getUserBasic(userId);
     if (!target) {
-      throw new Error("User not found");
+      throw notFound("User");
     }
     if (!target.isPrivate) return;
 
