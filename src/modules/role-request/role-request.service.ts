@@ -17,6 +17,7 @@ import {
   partnerRoleChangeError,
 } from "../../utils/partner-role-rules";
 import NotificationService from "../notifications/user-notification.service";
+import { recordChangeBy } from "../audit/audit.service";
 import {
   BASE_MAX_YEARS_OF_EXPERIENCE,
   EXPERIENCE_CV_PDF_MESSAGE,
@@ -471,6 +472,22 @@ export default class RoleRequestService {
         roleType: request.roleType,
       };
     });
+
+    // Who granted or refused the role (api#744). No reason or document
+    // contents: those stay on the request itself.
+    await recordChangeBy(
+      adminId,
+      `moderation.roleRequest.${status}`,
+      requestId,
+      {
+        targetType: "roleRequest",
+        decision: status,
+        roleType: result.roleType,
+        applicantId: result.userId,
+        previousStatus: RequestStatus.pending,
+        newStatus: status,
+      },
+    );
 
     console.log("About to create notification for userId:", result.userId);
 

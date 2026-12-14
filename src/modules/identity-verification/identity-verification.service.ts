@@ -4,6 +4,7 @@ import { badRequest, conflict, notFound } from "../../utils/errors";
 import { userCache } from "../../utils/cache-namespaces";
 import NotificationService from "../notifications/user-notification.service";
 import OnboardingSvc from "../onboarding/onboarding.service";
+import { recordChangeBy } from "../audit/audit.service";
 
 /** The documents an admin can be shown. Text in the DB, closed here. */
 export const ID_TYPES = [
@@ -175,6 +176,20 @@ export default class IdentityVerificationSvc {
       }
       return row;
     });
+
+    // Who decided (api#744). The rejection reason stays on the row.
+    await recordChangeBy(
+      reviewerId,
+      `moderation.identityVerification.${decision}`,
+      id,
+      {
+        targetType: "identityVerification",
+        decision,
+        applicantId: reviewed.userId,
+        previousStatus: RequestStatus.pending,
+        newStatus: decision,
+      },
+    );
 
     // Public profiles are cached with the badge field in them.
     if (decision === "approved") {
