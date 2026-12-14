@@ -6,6 +6,7 @@ import {
   emitToAll,
 } from "./socket.utils";
 import type { InvalidateTopic } from "./socket.types";
+import { invalidateAdminQueues } from "../../modules/admin/admin-cache";
 
 /**
  * One-line announcements for call sites that have just changed shared state.
@@ -34,7 +35,11 @@ export function announceToAdmins(topic: InvalidateTopic): void {
 
 /** Every admin's approval queue just changed. */
 export function announceAdminQueueChanged(): void {
-  announceToAdmins("admin:pending");
+  // The queues are cached for 30 s: drop them first, or the refetch this
+  // triggers is served the page from before the change (api#749).
+  void invalidateAdminQueues()
+    .catch(() => {})
+    .finally(() => announceToAdmins("admin:pending"));
 }
 
 /** Something this one user is looking at just changed. */

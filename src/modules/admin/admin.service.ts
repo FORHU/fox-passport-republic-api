@@ -60,7 +60,12 @@ async function recordModerationDecision(
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
 });
-import { cached, invalidate, versionedCache } from "../../utils/cache.util";
+import { cached } from "../../utils/cache.util";
+import {
+  ADMIN_CACHE_KEYS,
+  adminCache,
+  invalidateAdminQueues,
+} from "./admin-cache";
 import { notifyDecision } from "../notifications/decision-notification";
 import { sendDecisionEmail } from "../notifications/decision-email";
 import { hasLocation, venueRequired } from "../event-template/package-venue";
@@ -102,12 +107,7 @@ import {
  * exists for, and the reason it is the safer shape rather than merely the
  * cheaper one: one invalidation point to get right instead of one per key.
  */
-export const ADMIN_CACHE_KEYS = {
-  stats: "admin:stats",
-} as const;
-
-/** Every paginated admin queue. Retired wholesale by `invalidateQueues`. */
-const adminCache = versionedCache("admin");
+export { ADMIN_CACHE_KEYS };
 
 const STATS_TTL = 60;
 const QUEUE_TTL = 30;
@@ -260,13 +260,7 @@ export default class AdminSvc {
    * the first time someone adds an endpoint.
    */
   static async invalidateQueues(): Promise<void> {
-    // One `INCR` for every queue, every page and every status, instead of a
-    // list that had to be kept in step with the key builders by hand. `stats`
-    // is still named, because there is one of it.
-    await Promise.all([
-      invalidate(ADMIN_CACHE_KEYS.stats),
-      adminCache.invalidateAll(),
-    ]);
+    await invalidateAdminQueues();
   }
 
   // ─── DECISIONS ────────────────────────────────────────────────────────────
