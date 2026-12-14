@@ -143,17 +143,32 @@ export default class EventTransactionCtrl {
    * the place of one of the Event Foxer's lines that needs replacing (ADR 0010).
    */
   static async replacements(req: Request, res: Response) {
-    const { error, value } = Joi.object({ kind: KIND }).validate(req.query, {
-      allowUnknown: true,
-    });
+    // `radiusKm` is a number of km, or "any" for the wider search (api#653).
+    const { error, value } = Joi.object({
+      kind: KIND,
+      radiusKm: Joi.alternatives(
+        Joi.number().positive().max(1000),
+        Joi.string().valid("any"),
+      ).optional(),
+    }).validate(req.query, { allowUnknown: true });
     if (error) return sendClientError(res, error, 400);
     try {
-      const data = await EventEditSvc.replacements(
+      const out = await EventEditSvc.replacements(
         req.user!.userId,
         value.kind,
         req.params.id as string,
+        value.radiusKm === undefined
+          ? undefined
+          : value.radiusKm === "any"
+            ? null
+            : value.radiusKm,
       );
-      return res.status(200).json({ success: true, data });
+      return res.status(200).json({
+        success: true,
+        data: out.candidates,
+        radiusKm: out.radiusKm,
+        outsideRadius: out.outsideRadius,
+      });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: false });
     }
