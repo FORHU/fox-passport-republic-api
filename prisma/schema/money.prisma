@@ -316,6 +316,11 @@ model Payout {
   // request for the same attempt can never create a second transfer.
   transferAttempts Int                  @default(0)
 
+  // Completed item refund (api#702). On a paid payout this is the amount
+  // owed back by the supplier for manual recovery. Otherwise it blocks
+  // transfer. Cumulative, capped at the supplier's net payout.
+  itemRefundAmount Decimal? @db.Decimal(12, 2)
+
   providerUser User @relation(fields: [providerId], references: [id])
 
   // Admin pauses (api#609). A hold never changes this row; see PayoutHold.

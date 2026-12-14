@@ -41,6 +41,73 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
  * isn't dead duplication. Both end up calling `fireTransfer` below.
  */
 export default class PayoutSvc {
+  // Both Stripe's amount_refunded and our succeeded refund total are
+  // cumulative. A replay (including an older partial refund) cannot add to
+  // or reduce the supplier's debt. Never reverse an item transfer here.
+  static async reconcileItemRefund(
+    item: { assetBookingId?: string | null; serviceBookingId?: string | null },
+    total?: Prisma.Decimal,
+  ) {
+    const { assetBookingId, serviceBookingId } = item;
+    const sourceId = assetBookingId || serviceBookingId;
+    if (!sourceId) return;
+    const query = {
+      where: { id: sourceId },
+      select: { status: true },
+    } as const;
+    const booking = assetBookingId
+      ? await prisma.assetBooking.findUnique(query)
+      : await prisma.serviceBooking.findUnique(query);
+    if (booking?.status !== "completed") return;
+
+    if (!total) {
+      const refunds = await prisma.refund.aggregate({
+        where: {
+          status: "succeeded",
+          ...(assetBookingId ? { assetBookingId } : { serviceBookingId }),
+        },
+        _sum: { amount: true },
+      });
+      total = refunds._sum.amount ?? undefined;
+    }
+    if (!total?.gt(0)) return;
+    const payout = await prisma.payout.findFirst({
+      where: {
+        sourceId,
+        sourceType: assetBookingId
+          ? "event_asset_transaction"
+          : "event_service_transaction",
+      },
+      select: { id: true, payoutAmount: true },
+    });
+    if (!payout || payout.payoutAmount.lte(0)) return;
+    const itemRefundAmount = Prisma.Decimal.min(total, payout.payoutAmount);
+    const where = {
+      id: payout.id,
+      OR: [
+        { itemRefundAmount: null },
+        { itemRefundAmount: { lt: itemRefundAmount } },
+      ],
+    };
+    // Claim an unsent payout first. If a transfer won the race, retain its
+    // paid status and reference and record only what must be recovered.
+    const stopped = await prisma.payout.updateMany({
+      where: { ...where, status: { in: ["pending", "failed"] } },
+      data: {
+        itemRefundAmount,
+        status: "failed",
+        failureReason: "source_refunded",
+        failureMessage: "Completed item booking refunded",
+      },
+    });
+    if (!stopped.count) {
+      await prisma.payout.updateMany({
+        where: { ...where, status: "paid" },
+        data: { itemRefundAmount },
+      });
+    }
+  }
+
   /**
    * A Foxer's own payout ledger — every row they've been the recipient of,
    * newest first, plus paid/pending running totals so a dashboard doesn't
@@ -344,7 +411,15 @@ export default class PayoutSvc {
   private static async markPaid(payoutId: string, transferId: string) {
     try {
       await prisma.payout.update({
-        where: { id: payoutId, status: PayoutStatus.pending },
+        // An item refund can arrive while Stripe is sending the transfer.
+        // Preserve the debt and record the transfer for manual recovery.
+        where: {
+          id: payoutId,
+          OR: [
+            { status: PayoutStatus.pending },
+            { status: PayoutStatus.failed, itemRefundAmount: { not: null } },
+          ],
+        },
         data: {
           status: PayoutStatus.paid,
           providerReference: transferId,
@@ -494,7 +569,11 @@ export default class PayoutSvc {
     await audit("allowed");
     if (payout.status === PayoutStatus.failed) {
       await prisma.payout.updateMany({
-        where: { id: payoutId, status: PayoutStatus.failed },
+        where: {
+          id: payoutId,
+          status: PayoutStatus.failed,
+          itemRefundAmount: null,
+        },
         data: {
           status: PayoutStatus.pending,
           failureReason: null,

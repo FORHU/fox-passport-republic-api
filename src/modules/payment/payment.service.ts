@@ -1157,6 +1157,16 @@ export default class PaymentSvc {
 
     const full = charge.refunded;
     const { count } = await PaymentRepo.markRefundStatus(payment.id, full);
+    // A cumulative partial refund can grow without changing Payment.status.
+    if (payment.assetBookingId || payment.serviceBookingId) {
+      await PayoutSvc.reconcileItemRefund(
+        payment,
+        new Prisma.Decimal(
+          fromStripeAmount(charge.amount_refunded, charge.currency),
+        ),
+      );
+      return;
+    }
     if (!full || count === 0) return;
 
     const bookingId = payment.invoice?.items[0]?.sourceId;
