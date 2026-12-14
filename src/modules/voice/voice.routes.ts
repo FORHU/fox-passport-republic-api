@@ -94,6 +94,36 @@ router.post(
   ),
 );
 
+/**
+ * Card payment for the phone's payment sheet: answers with a client secret.
+ * Off unless `VOICE_IN_APP_CARD_ENABLED=1` (Stripe test keys).
+ */
+router.post(
+  "/packages/:id/pay",
+  authenticate,
+  handle((req) =>
+    VoiceShopService.payInApp(
+      req.user!.userId,
+      "voice_package",
+      req.params.id,
+      requestKey(req),
+    ),
+  ),
+);
+
+router.post(
+  "/token-packs/:id/pay",
+  authenticate,
+  handle((req) =>
+    VoiceShopService.payInApp(
+      req.user!.userId,
+      "token_pack",
+      req.params.id,
+      requestKey(req),
+    ),
+  ),
+);
+
 router.get(
   "/purchases",
   authenticate,
