@@ -71,6 +71,7 @@ import { sendDecisionEmail } from "../notifications/decision-email";
 import { hasLocation, venueRequired } from "../event-template/package-venue";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import EventTemplateSvc from "../event-template/event-template.service";
+import { suppliersNotReadyMessage } from "../event-template/suppliers-not-ready";
 import {
   announceAdminQueueChanged,
   announceToAdmins,
@@ -1158,7 +1159,10 @@ export default class AdminSvc {
     }
     if (pkg.waitingOn.length > 0) {
       throw new AppError(
-        `Waiting on ${pkg.waitingOn.map((l) => l.name ?? "a Supplier").join(", ")}. Every required Supplier must accept before the package goes live.`,
+        suppliersNotReadyMessage(
+          pkg.waitingOn,
+          "Every required Supplier must accept before the package goes live.",
+        ),
         409,
         "SUPPLIERS_NOT_READY",
       );
