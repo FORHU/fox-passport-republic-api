@@ -355,6 +355,20 @@ export default class BookingRepo {
     });
   }
 
+  static async findConfirmationDetails(id: string) {
+    return prisma.booking.findUnique({
+      where: { id },
+      select: {
+        startAt: true,
+        user: { select: { email: true } },
+        event: { select: { name: true } },
+        venueTransactions: {
+          select: { included: true, venue: { select: { name: true } } },
+        },
+      },
+    });
+  }
+
   static async setStripePaymentId(
     id: string,
     stripePaymentId: string,

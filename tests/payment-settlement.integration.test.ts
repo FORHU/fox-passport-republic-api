@@ -139,8 +139,15 @@ vi.mock("stripe", () => ({
 }));
 // Notifications are sent without waiting; stub them so none writes after
 // cleanup has deleted its user.
+const notices = vi.hoisted(() => ({
+  create: vi.fn().mockResolvedValue({}),
+  email: vi.fn().mockResolvedValue(true),
+}));
 vi.mock("../src/modules/notifications/user-notification.service", () => ({
-  default: { create: vi.fn().mockResolvedValue({}) },
+  default: { create: notices.create },
+}));
+vi.mock("../src/utils/emails/confirmation", () => ({
+  sendBookingConfirmationEmail: notices.email,
 }));
 
 const PaymentSvc = (await import("../src/modules/payment/payment.service"))
@@ -314,9 +321,26 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  notices.create.mockClear();
+  notices.email.mockClear();
   fake.cancelFails = false;
   fake.unreachable = false;
 });
+
+function expectOneConfirmation(bookingId: string) {
+  expect(notices.email).toHaveBeenCalledTimes(1);
+  expect(notices.email).toHaveBeenCalledWith(
+    expect.objectContaining({
+      bookingId,
+      to: `settle-client-${run}@test.com`,
+      eventName: "Settlement night",
+    }),
+  );
+  const recipients = notices.create.mock.calls
+    .filter(([notice]) => notice.type === "BOOKING_CONFIRMED")
+    .map(([notice]) => notice.userId);
+  expect(recipients.sort()).toEqual([client, host].sort());
+}
 
 /** Deletes everything these users made. */
 async function cleanUp(users: string[]) {
@@ -389,6 +413,7 @@ describe("settled once, by every way of paying", () => {
     ).toBe(payments);
     expect((await bookingOf(bookingId)).updatedAt).toEqual(confirmedAt);
     expect(await PaymentSvc.settleBooking(bookingId)).toBe(false);
+    expectOneConfirmation(bookingId);
   });
 
   it("legacy match payment (no pending payment) approves the line → check-in → stamp (api#563)", async () => {
@@ -428,6 +453,7 @@ describe("settled once, by every way of paying", () => {
       }),
     ).toBe(paid);
     expect(await PaymentSvc.settleBooking(bookingId)).toBe(false);
+    expectOneConfirmation(bookingId);
   });
 
   it("never changes a cancelled booking", async () => {
