@@ -1,4 +1,3 @@
-import crypto from "crypto";
 import { AppError, notFound } from "../../utils/errors";
 import { publicEventsOn } from "../../utils/public-events";
 import { bookingLink } from "../../utils/notification-links";
@@ -105,7 +104,6 @@ export default class PublicEventSvc {
         email: null,
         inviteStatus: "accepted",
         isDraft: false,
-        ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
         joinedAt: new Date(),
       },
       (booking) => {

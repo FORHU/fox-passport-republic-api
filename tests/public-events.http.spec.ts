@@ -338,7 +338,7 @@ describe("public events (HTTP)", () => {
   });
 
   describe("joining", () => {
-    it("puts the citizen on the guest list with their own ticket and takes a spot", async () => {
+    it("puts the citizen on the guest list and takes a spot", async () => {
       const res = await join(joiner);
       expect(res.status).toBe(201);
       expect(res.body.data).toMatchObject({
@@ -346,7 +346,7 @@ describe("public events (HTTP)", () => {
         address: "7 Secret Street",
         spotsLeft: 2,
       });
-      expect(res.body.data.ticketCode).toMatch(/^TKT-[0-9A-F]{8}$/);
+      expect(res.body.data.ticketCode).toBeNull();
 
       const guest = await prisma.bookingAttendee.findFirst({
         where: { bookingId, userId: joiner.id },
@@ -357,15 +357,14 @@ describe("public events (HTTP)", () => {
         email: null,
         inviteStatus: "accepted",
         isDraft: false,
-        ticketCode: res.body.data.ticketCode,
+        ticketCode: null,
       });
       expect(guest!.joinedAt).toBeInstanceOf(Date);
       expect(await listing()).toMatchObject({ openSpots: 2 });
 
-      // Reading it again shows the same ticket and the address.
+      // Reading it again shows the address.
       expect((await detail(joiner)).body.data).toMatchObject({
         joined: true,
-        ticketCode: res.body.data.ticketCode,
         address: "7 Secret Street",
       });
     });
@@ -554,12 +553,12 @@ describe("public events (HTTP)", () => {
       expect((await join(joiner)).status).toBe(404);
     });
 
-    it("leave someone who joined before the block their ticket", async () => {
+    it("leave someone who joined before the block on the list", async () => {
       expect((await join(joiner)).status).toBe(201);
       await block(owner, joiner);
       const res = await detail(joiner);
       expect(res.status).toBe(200);
-      expect(res.body.data.ticketCode).toBeTruthy();
+      expect(res.body.data.joined).toBe(true);
     });
   });
 

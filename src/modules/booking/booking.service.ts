@@ -64,7 +64,6 @@ import {
 } from "../availability/availability.types";
 import IdempotencySvc from "../idempotency/idempotency.service";
 import { recordChangeBy } from "../audit/audit.service";
-import crypto from "crypto";
 import {
   BookingStatus,
   ItemBookingStatus,
@@ -715,7 +714,6 @@ export default class BookingSvc {
             startAt,
             endAt,
             expiresAt,
-            ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
             event: { connect: { id: event.id } },
             user: { connect: { id: userId } },
           },
@@ -805,7 +803,6 @@ export default class BookingSvc {
       ...a,
       invitedById: userId,
       isDraft: true,
-      ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
     }));
 
     const expiresAt = new Date();
@@ -832,7 +829,6 @@ export default class BookingSvc {
       startAt: event.startAt,
       endAt: event.endAt,
       expiresAt,
-      ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
       // Always `pending`: only its payment confirms a booking. The
       // `priority_access` perk used to confirm it unpaid, which let a door
       // check-in pay its Suppliers out of platform funds (api#672, SEC-01).
@@ -896,9 +892,6 @@ export default class BookingSvc {
     const userId = str(query.userId);
     if (userId) where.userId = userId;
 
-    const ticketCode = str(query.ticketCode);
-    if (ticketCode) where.ticketCode = ticketCode;
-
     if (query.checkedIn === "true") where.checkedIn = true;
     if (query.checkedIn === "false") where.checkedIn = false;
 
@@ -930,9 +923,6 @@ export default class BookingSvc {
     await PaymentSvc.sweepExpiredPayments();
 
     const requested = this.buildFilters(query);
-    // Asking by ticket code answers only about one's own bookings, as the code
-    // is in no one else's answer (api#552).
-    const ownOnly = requested.ticketCode ? { userId: viewer?.userId } : {};
     // Asking for bookings on "my" events means every Event the viewer runs —
     // the ones they own and the ones they organise — not only `organizerId`,
     // which holds the Owner alone and would show an Organizer nothing.
@@ -949,7 +939,6 @@ export default class BookingSvc {
       where = {
         AND: [
           requested,
-          ownOnly,
           {
             OR: [
               { userId: viewer.userId },
@@ -1218,7 +1207,6 @@ export default class BookingSvc {
         userId: a.userId,
         invitedById: inviterId,
         isDraft: true,
-        ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
       })),
       (booking) => {
         ticketActive =
@@ -1842,7 +1830,6 @@ export default class BookingSvc {
             startAt: input.startAt,
             endAt: input.endAt,
             expiresAt,
-            ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
           },
           tx,
         );

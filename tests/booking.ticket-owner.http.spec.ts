@@ -268,16 +268,13 @@ describe("a booking's ticket (HTTP)", () => {
     expectNoSecrets((await get(host, path)).body, "again");
   });
 
-  it("can be searched for only by its owner and admins", async () => {
-    const path = `/bookings?ticketCode=${TICKET}`;
-    for (const u of [owner, admin]) {
-      expect(JSON.stringify((await get(u, path)).body)).toContain(bookingId);
-    }
-    for (const u of [host, sales, mayor]) {
-      const res = await get(u, path);
-      expect(res.status).toBe(200);
-      expect(JSON.stringify(res.body)).not.toContain(bookingId);
-    }
+  it("is no longer something a list can be searched by", async () => {
+    const res = await get(owner, `/bookings?ticketCode=${TICKET}`);
+    expect(res.status).toBe(200);
+    // The filter is ignored: the owner's own list answers, as without it.
+    expect(JSON.stringify(res.body)).toContain(bookingId);
+    const other = await get(host, `/bookings?ticketCode=${TICKET}`);
+    expect(JSON.stringify(other.body)).not.toContain(TICKET);
   });
 
   it("is not in what checking in answers, and checking in still works", async () => {
