@@ -4,7 +4,11 @@ import {
   AvailabilityConflictError,
   RESERVING_TRANSACTION_STATUSES,
 } from "./availability.types";
-import { blockedDayHitsRange } from "./blocked-days";
+import {
+  blockedDayHitsRange,
+  closedDayHitsRange,
+  closedWeekdays,
+} from "./blocked-days";
 import { findBlockedRanges } from "./foxer-unavailability";
 import {
   bufferedWindow,
@@ -244,7 +248,7 @@ export default class AvailabilitySvc {
 
     const venue = await tx.venue.findUniqueOrThrow({
       where: { id: item.itemId },
-      select: { blockedDates: true },
+      select: { blockedDates: true, operatingHours: true },
     });
 
     const { start, end } = item.dateRange;
@@ -254,6 +258,15 @@ export default class AvailabilitySvc {
     if (blockedConflict) {
       throw new AvailabilityConflictError(
         `Venue ${item.itemId} has a manually blocked date within the requested range`,
+        "venue",
+        item.itemId,
+      );
+    }
+
+    // The venue's weekly opening days (api#549).
+    if (closedDayHitsRange(closedWeekdays(venue.operatingHours), start, end)) {
+      throw new AvailabilityConflictError(
+        `Venue ${item.itemId} is closed on a day within the requested range`,
         "venue",
         item.itemId,
       );

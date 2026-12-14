@@ -82,6 +82,7 @@ import {
   blockedDayKeys,
 } from "../availability/foxer-unavailability";
 import { fingerprint } from "../../utils/cache.util";
+import { closedDayKeys } from "../availability/blocked-days";
 import {
   announceAdminQueueChanged,
   announceToAdmins,
@@ -1029,6 +1030,11 @@ export default class BookingSvc {
         const venueDays = [
           ...venueTaken.ranges.flatMap((r) => daysCovered(r.startAt, r.endAt)),
           ...venueTaken.blockedDates.map(dayKey),
+          ...closedDayKeys(
+            new Set(venueTaken.closedWeekdays),
+            new Date(),
+            new Date(now.getFullYear() + 3, 0, 1),
+          ),
         ].filter((d) => d >= today);
 
         return {

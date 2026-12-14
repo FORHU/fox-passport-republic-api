@@ -21,6 +21,7 @@ import {
   MAX_POLYGON_VERTICES,
   LngLat,
 } from "../../utils/geo";
+import { weeklyHoursProblem } from "../availability/blocked-days";
 import { announceAdminQueueChanged } from "../../infrastructure/socket/invalidate";
 import {
   LONG_DESCRIPTION_MAX,
@@ -95,6 +96,10 @@ const sameItem = (a: StudioItem, b: StudioItem) =>
  */
 const operatingHoursJoi = () =>
   Joi.any().custom((value, helpers) => {
+    const weeklyProblem = weeklyHoursProblem(value?.weekly);
+    if (weeklyProblem) {
+      return helpers.message({ custom: weeklyProblem }, {});
+    }
     const resources = value?.studioResources;
     if (!resources || typeof resources !== "object") return value;
     const included: StudioItem[] = Array.isArray(resources.includedItems)
