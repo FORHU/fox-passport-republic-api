@@ -122,6 +122,8 @@ const ALLOW_LIST = new Set([
   // InvitationSvc checks the session user is that guest. Ownership, not a
   // capability.
   "booking.routes.ts GET /attendees/:id/invitation",
+  // The guest's letter, checked in InvitationSvc (api#573).
+  "booking.routes.ts GET /attendees/:id/invitation/letter",
 
   // Account setup (api#419). A Google account sets the username and password
   // it lacks. Both act only on the session user: the availability check

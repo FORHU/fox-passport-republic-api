@@ -64,6 +64,13 @@ router.get(
   authenticate,
   InvitationCtrl.viewAsAccount,
 );
+// The guest's A4 letter (api#573); InvitationSvc checks the session user is
+// the guest or the citizen who booked. On validate-rbac-guards' allow-list.
+router.get(
+  "/attendees/:id/invitation/letter",
+  authenticate,
+  InvitationCtrl.letterAsAccount,
+);
 // static routes must come before /:id dynamic routes
 // Check-in is authorized per Event in BookingSvc via AppointmentAccess — the
 // Event Owner, their Organizers and Check-in Helpers, and the staff of the

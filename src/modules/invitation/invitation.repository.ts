@@ -304,3 +304,17 @@ export default class InvitationRepo {
     return prisma.$transaction(fn);
   }
 }
+
+/** What the guest's letter adds to the invitation: stamp and personal code. */
+export async function findLetterExtras(attendeeId: string) {
+  return prisma.bookingAttendee.findUnique({
+    where: { id: attendeeId },
+    select: {
+      lastName: true,
+      user: { select: { personalCode: true } },
+      stamp: {
+        select: { locationName: true, eventDate: true },
+      },
+    },
+  });
+}
