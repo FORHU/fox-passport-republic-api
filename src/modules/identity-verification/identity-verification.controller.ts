@@ -1,8 +1,15 @@
 import { Request, Response } from "express";
 import { RequestStatus } from "@prisma/client";
-import { sendServerError, sendClientError } from "../../utils/errors";
+import {
+  sendAppError,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
 import FileSvc from "../file/file.service";
-import { signPrivateFiles } from "../../utils/private-files";
+import {
+  documentsUnavailableForApproval,
+  signPrivateFiles,
+} from "../../utils/private-files";
 import {
   announceToAdmins,
   announceToUser,
@@ -124,6 +131,10 @@ export default class IdentityVerificationCtrl {
         success: false,
         message: "decision must be approved or rejected",
       });
+    }
+    if (decision === "approved") {
+      const blocked = documentsUnavailableForApproval();
+      if (blocked) return sendAppError(res, blocked, { success: true });
     }
     try {
       const { userId } = await IdentityVerificationSvc.review(

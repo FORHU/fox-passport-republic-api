@@ -1,3 +1,5 @@
+import { AWS_S3_PRIVATE_BUCKET } from "../config";
+import { AppError, conflict } from "./errors";
 import { getPrivateObjectUrl } from "./s3";
 
 export type PrivateDocumentLinkAudit = (
@@ -15,7 +17,8 @@ export type PrivateDocumentLinkAudit = (
  *
  * Call it only on responses for someone allowed to see those documents (an
  * admin reviewing an application): the links work for whoever holds them.
- * Public files pass through untouched.
+ * Public files pass through untouched. A document whose link can't be made
+ * comes back with an empty `url` and `unavailable: true`.
  */
 export async function signPrivateFiles<T>(
   value: T,
@@ -46,10 +49,24 @@ export async function signPrivateFiles<T>(
         typeof record.type === "string" ? record.type : "unknown";
       delete record.storageKey;
       pending.push(
-        getPrivateObjectUrl(key).then(async (url) => {
-          record.url = url;
-          await auditLinkIssued(fileId, fileType);
-        }),
+        getPrivateObjectUrl(key).then(
+          async (url) => {
+            record.url = url;
+            await auditLinkIssued(fileId, fileType);
+          },
+          (err: unknown) => {
+            // No link could be made (no private storage configured, api#773):
+            // the record says so instead of failing the whole response. No
+            // link was issued, so nothing is audited; the cause stays in the
+            // server log.
+            record.url = "";
+            record.unavailable = true;
+            console.error(
+              "[private-files] Document link unavailable:",
+              (err as Error)?.message,
+            );
+          },
+        ),
       );
       return;
     }
@@ -59,4 +76,18 @@ export async function signPrivateFiles<T>(
   visit(value);
   await Promise.all(pending);
   return value;
+}
+
+/**
+ * Refusal for approving an application while its documents can't be opened
+ * (no private storage configured, api#773). An admin must not approve what
+ * they could not check; rejecting or asking for changes stays possible.
+ * Returns null when documents can be opened.
+ */
+export function documentsUnavailableForApproval(): AppError | null {
+  if (AWS_S3_PRIVATE_BUCKET) return null;
+  return conflict(
+    "Documents can't be opened right now, so this application can't be approved. You can still reject it or ask for changes.",
+    "DOCUMENTS_UNAVAILABLE",
+  );
 }

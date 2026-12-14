@@ -3,7 +3,10 @@ import { Request, Response } from "express";
 import RoleRequestService, { retiredRoleError } from "./role-request.service";
 import FileSvc from "../file/file.service";
 import ProviderSpecialtySvc from "../users/provider-specialty.service";
-import { signPrivateFiles } from "../../utils/private-files";
+import {
+  documentsUnavailableForApproval,
+  signPrivateFiles,
+} from "../../utils/private-files";
 import {
   compactTin,
   DEFAULT_TIN_COUNTRY,
@@ -21,6 +24,7 @@ import {
 } from "../../utils/years-of-experience";
 import {
   isPrismaError,
+  sendAppError,
   sendFailure,
   sendServerError,
   sendClientError,
@@ -744,6 +748,11 @@ export default class RoleRequestController {
           success: false,
           message: 'experienceDecision must be "base" or "claimed"',
         });
+      }
+
+      if (status === RequestStatus.approved) {
+        const blocked = documentsUnavailableForApproval();
+        if (blocked) return sendAppError(res, blocked, { success: true });
       }
 
       const updatedRequest = await RoleRequestService.reviewApplication(
