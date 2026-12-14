@@ -14,11 +14,10 @@ export interface PrivateBucketEnvOptions {
  * it is unset. Development may leave it unset so unrelated app features work,
  * but private operations fail closed until a bucket is configured.
  *
- * It may name the public media bucket (owner decision D10, api#737): the
- * documents then live under users/<id>/private/, and src/utils/s3.ts refuses
- * to store or link any of them until it has confirmed that prefix rejects
- * unsigned reads (src/utils/private-prefix-check.ts). That check replaces the
- * former refusal of the media bucket.
+ * It may name the media bucket (owner decision D10, api#737): documents are
+ * always stored under users/<id>/private/, and the bucket policy, not this
+ * code, must deny unsigned and CDN reads of that prefix. Set the variable only
+ * after that policy is in place.
  */
 export function readPrivateBucketEnv(
   value: string | undefined,

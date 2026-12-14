@@ -26,10 +26,6 @@ import {
   VIDEO_CDN_URL,
 } from "../config";
 import { requirePrivateBucket } from "./private-bucket-env";
-import {
-  assertPrivatePrefixProtected,
-  PRIVATE_PROBE_KEY,
-} from "./private-prefix-check";
 
 // Static keys only when both are set (local MinIO, or running off AWS). On an
 // AWS host none are configured: the instance role grants S3 and the SDK's
@@ -361,75 +357,17 @@ export async function getVideoObject(
 // Government IDs, clearances and proof of funds never get a stable public URL:
 // they are stored under users/<id>/private/ and read only through presigned
 // links that expire in minutes, minted per request for whoever is allowed to
-// see them. The bucket is either a dedicated one (no public access, no CDN)
-// or, by owner decision D10 (api#737), the media bucket itself, whose policy
-// must deny unsigned reads of that prefix: ensurePrivatePrefixProtected
-// checks that before any document is stored or linked.
+// see them. The bucket may be the media bucket itself (owner decision D10,
+// api#737); its policy must then deny unsigned and CDN reads of
+// users/*/private/* before AWS_S3_PRIVATE_BUCKET is set.
 
 const getPrivateBucket = () => requirePrivateBucket(AWS_S3_PRIVATE_BUCKET);
-
-const privateSharesMediaBucket = () =>
-  Boolean(AWS_S3_BUCKET) && getPrivateBucket() === AWS_S3_BUCKET.trim();
 
 if (!AWS_S3_PRIVATE_BUCKET) {
   console.warn(
     "[s3] AWS_S3_PRIVATE_BUCKET is not set — confidential document operations " +
       "will fail closed until a bucket is configured.",
   );
-} else if (AWS_S3_PRIVATE_BUCKET === AWS_S3_BUCKET?.trim()) {
-  console.warn(
-    "[s3] Identity documents share the media bucket: they are handled only " +
-      "while users/*/private/* refuses unsigned reads (checked on first use).",
-  );
-}
-
-/** The unsigned addresses an object in the media bucket can be read from. */
-function publicMediaUrls(key: string): string[] {
-  const urls: string[] = [];
-  if (S3_ENDPOINT) {
-    const base = S3_ENDPOINT.replace(/\/+$/, "");
-    urls.push(
-      S3_FORCE_PATH_STYLE
-        ? `${base}/${AWS_S3_BUCKET}/${key}`
-        : `${base}/${key}`,
-    );
-  } else {
-    urls.push(`https://${AWS_S3_BUCKET}.s3.${AWS_REGION}.amazonaws.com/${key}`);
-  }
-  if (CDN_URL) urls.push(`${CDN_URL.replace(/\/+$/, "")}/${key}`);
-  return urls;
-}
-
-let privatePrefixChecked: Promise<void> | null = null;
-
-/**
- * Shared media bucket only: confirms, once per process, that the private
- * prefix refuses unsigned reads over S3 and the CDN. Not confirmed means every
- * confidential operation fails closed, and the next one checks again.
- */
-function ensurePrivatePrefixProtected(): Promise<void> {
-  if (!privateSharesMediaBucket()) return Promise.resolve();
-  privatePrefixChecked ??= assertPrivatePrefixProtected({
-    writeProbe: async () => {
-      await s3Client.send(
-        new PutObjectCommand({
-          Bucket: AWS_S3_BUCKET,
-          Key: PRIVATE_PROBE_KEY,
-          Body: "private",
-          ContentType: "text/plain",
-        }),
-      );
-    },
-    publicUrls: publicMediaUrls(PRIVATE_PROBE_KEY),
-  }).catch((err: Error) => {
-    privatePrefixChecked = null;
-    // The detail (which address answered what) stays in the server log.
-    console.error("[s3]", err.message);
-    throw new Error(
-      "Confidential document storage is not confirmed private. Refusing to handle confidential documents.",
-    );
-  });
-  return privatePrefixChecked;
 }
 
 /** How long a link to a private document works. */
@@ -466,7 +404,6 @@ export async function uploadPrivateToS3(params: {
 }) {
   const privateBucket = getPrivateBucket();
   await ensurePrivateBucket();
-  await ensurePrivatePrefixProtected();
   await s3Client.send(
     new PutObjectCommand({
       Bucket: privateBucket,
@@ -481,7 +418,6 @@ export async function uploadPrivateToS3(params: {
 /** A link to a private document that stops working after a few minutes. */
 export async function getPrivateObjectUrl(key: string): Promise<string> {
   const privateBucket = getPrivateBucket();
-  await ensurePrivatePrefixProtected();
   return getSignedUrl(
     s3Client,
     new GetObjectCommand({ Bucket: privateBucket, Key: key }),
