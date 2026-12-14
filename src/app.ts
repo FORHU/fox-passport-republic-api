@@ -10,6 +10,7 @@ import cors from "cors";
 import setup from "./setup";
 import { toNodeHandler } from "better-auth/node";
 import { auth } from "./infrastructure/auth/better-auth";
+import mobileSocialRouter from "./modules/auth/mobile-social";
 import {
   loginRateLimit,
   registerRateLimit,
@@ -121,6 +122,13 @@ app.post(
     ...both("/email-otp/check-verification-otp"),
   ],
   otpVerifyRateLimit,
+);
+
+// Google and Facebook sign-in for the mobile app, in the phone's browser
+// (api#766). Before Better Auth's catch-all, which would answer these paths.
+app.use(
+  ["/api/auth/mobile-social", "/api/v1/auth/mobile-social"],
+  mobileSocialRouter,
 );
 
 app.all("/api/auth/*", toNodeHandler(auth));

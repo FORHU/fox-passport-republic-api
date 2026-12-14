@@ -29,6 +29,14 @@ export const CORS_ORIGINS = (
   .split(",")
   .map((o) => o.trim())
   .filter(Boolean);
+// Where the mobile app's browser sign-in may send the browser back to
+// (api#766): comma-separated app URL origins, the first is the default.
+export const MOBILE_REDIRECT_ORIGINS = (
+  process.env.MOBILE_REDIRECT_ORIGINS || "foxpassport://app"
+)
+  .split(",")
+  .map((o) => o.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
 export const SECRET_KEY = process.env.SECRET_KEY as string;
 export const isDev = process.env.NODE_ENV !== "production";
 /**
