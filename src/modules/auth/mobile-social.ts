@@ -3,7 +3,7 @@ import express, { Request, Response } from "express";
 import { fromNodeHeaders } from "better-auth/node";
 import { auth } from "../../infrastructure/auth/better-auth";
 import { prisma } from "../../utils/prisma";
-import { MOBILE_REDIRECT_ORIGINS } from "../../config";
+import { MOBILE_REDIRECT_ORIGINS, isDev } from "../../config";
 
 /**
  * Google and Facebook sign-in for the mobile app, in the phone's browser
@@ -19,24 +19,31 @@ const BASE = "/api/v1/auth/mobile-social";
 
 const sha = (s: string) => crypto.createHash("sha256").update(s).digest("hex");
 
-/** The app's redirect origin if allowed, else the first allowed one. */
+/**
+ * The app's redirect origin if allowed, else the first allowed one. While
+ * developing, the Flutter web app on localhost (any port) is allowed too.
+ */
 export function appOrigin(asked: unknown): string {
   const wanted = typeof asked === "string" ? asked.replace(/\/+$/, "") : "";
-  return MOBILE_REDIRECT_ORIGINS.includes(wanted)
-    ? wanted
-    : MOBILE_REDIRECT_ORIGINS[0];
+  if (MOBILE_REDIRECT_ORIGINS.includes(wanted)) return wanted;
+  if (isDev && /^http:\/\/(localhost|127\.0\.0\.1):\d{2,5}$/.test(wanted)) {
+    return wanted;
+  }
+  return MOBILE_REDIRECT_ORIGINS[0];
 }
 
+// A web page returns to the app's own `auth.html`; a phone, to its URL scheme.
 const backToApp = (
   res: Response,
   origin: string,
   provider: string,
   params: Record<string, string>,
-) =>
-  res.redirect(
-    302,
-    `${origin}/auth/${provider}/callback?${new URLSearchParams(params)}`,
-  );
+) => {
+  const path = origin.startsWith("http")
+    ? "/auth.html"
+    : `/auth/${provider}/callback`;
+  return res.redirect(302, `${origin}${path}?${new URLSearchParams(params)}`);
+};
 
 const router = express.Router();
 

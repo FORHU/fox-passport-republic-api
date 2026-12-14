@@ -80,6 +80,21 @@ describe("mobile browser social sign-in", () => {
     );
   });
 
+  it("sends the browser back to the Flutter web app's auth page on localhost, but not to other sites", async () => {
+    const web = await request(app).get(
+      "/api/v1/auth/mobile-social/complete?p=google&error=access_denied&r=http%3A%2F%2Flocalhost%3A5000",
+    );
+    expect(web.headers.location).toBe(
+      "http://localhost:5000/auth.html?error=access_denied",
+    );
+    const other = await request(app).get(
+      "/api/v1/auth/mobile-social/complete?p=google&error=access_denied&r=http%3A%2F%2Fevil.example%3A5000",
+    );
+    expect(other.headers.location).toBe(
+      "foxpassport://app/auth/google/callback?error=access_denied",
+    );
+  });
+
   it("with no session, sends the browser back with an error and no code", async () => {
     const res = await request(app).get(
       "/api/v1/auth/mobile-social/complete?p=google",
