@@ -3,6 +3,7 @@ import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { Prisma, PaymentStatus, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import PaymentRepo from "../payment/payment.repository";
+import PayoutSvc from "../payout/payout.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
 import { bookingLink, invoiceRefundLink } from "../../utils/notification-links";
@@ -389,6 +390,7 @@ export default class RefundSvc {
     if (refund.payment) {
       await PaymentRepo.markRefundStatusFromRefunds(refund.payment.id);
     }
+    await PayoutSvc.reconcileItemRefund(refund);
 
     return updated;
   }
@@ -529,6 +531,7 @@ export default class RefundSvc {
     if (existing.payment) {
       await PaymentRepo.markRefundStatusFromRefunds(existing.payment.id);
     }
+    await PayoutSvc.reconcileItemRefund(existing);
 
     const recipient = this.resolveRefundRecipient(existing);
     if (!recipient) return;
