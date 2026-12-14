@@ -126,7 +126,7 @@ describe("booking guest list (HTTP)", () => {
       const first = await add(owner, person("A"));
       expect(first.status).toBe(201);
       expect(first.body.data.ticketCode).toBeNull();
-      expect((await reload(first.body.data.id)).ticketCode).toMatch(/^TKT-/);
+      expect((await reload(first.body.data.id)).ticketCode).toBeNull();
       const res = await addMany(owner, [person("B"), person("C")]);
       expect(res.status).toBe(200);
       expect(res.body.data).toHaveLength(2);
@@ -140,17 +140,15 @@ describe("booking guest list (HTTP)", () => {
       );
     });
 
-    it("activates guest ticket codes for a confirmed zero-cost booking", async () => {
+    it("gives guests on a confirmed zero-cost booking no ticket code", async () => {
       await prisma.booking.update({
         where: { id: bookingId },
         data: { status: "confirmed", totalAmount: 0 },
       });
       const res = await add(owner, person("Free guest"));
       expect(res.status).toBe(201);
-      expect(res.body.data.ticketCode).toMatch(/^TKT-/);
-      expect((await reload(res.body.data.id)).ticketCode).toBe(
-        res.body.data.ticketCode,
-      );
+      expect(res.body.data.ticketCode).toBeNull();
+      expect((await reload(res.body.data.id)).ticketCode).toBeNull();
     });
 
     it("refuses anyone else, the host included", async () => {

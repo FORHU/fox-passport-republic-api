@@ -272,9 +272,11 @@ describe("door check-in by personal code (HTTP)", () => {
 
   it("says the booker is already in after their booking code was scanned", async () => {
     const { bookingId } = await makeEvent({ by: stranger });
-    const { ticketCode } = await prisma.booking.findUniqueOrThrow({
+    // Bookings made before api#632 still carry a code that checks in.
+    const ticketCode = `BKG-OLD${bookingId.slice(0, 6).toUpperCase()}`;
+    await prisma.booking.update({
       where: { id: bookingId },
-      select: { ticketCode: true },
+      data: { ticketCode },
     });
     const old = await request(app)
       .patch("/api/v1/bookings/check-in")
