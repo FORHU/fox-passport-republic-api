@@ -48,7 +48,6 @@ import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { tellGuestsCancelled } from "./booking-guest-notice";
-import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import { prisma } from "../../utils/prisma";
 import {
   BOOKING_NOT_OPEN,
@@ -2681,55 +2680,6 @@ export default class BookingSvc {
         );
     }
 
-    // Send booking confirmation email (fire-and-forget)
-    try {
-      const userEmail = viewer.email || booking.user?.email;
-      const eventName = booking.event?.name ?? "Your Booking";
-      const venueName =
-        booking.venueTransactions?.find((vt) => vt.included)?.venue?.name ??
-        booking.venueTransactions?.[0]?.venue?.name ??
-        booking.event?.name ??
-        "Venue";
-      if (userEmail) {
-        sendBookingConfirmationEmail({
-          to: userEmail,
-          eventName,
-          bookingId,
-          // Already an ISO string: this read is cached, so its dates have been
-          // through JSON. The cancellation path above is not cached and still
-          // converts.
-          startDate: booking.startAt ?? "N/A",
-          totalPaid: formatCurrency(input.amount),
-          venueName,
-        });
-      }
-
-      // In-app notification (guest + host), mirroring the confirmation email
-      const guestId = viewer.userId;
-      const hostId = booking.event?.host?.id as string | undefined;
-      NotificationService.create({
-        userId: guestId,
-        type: "BOOKING_CONFIRMED",
-        title: "Booking confirmed",
-        message: `Your booking for ${eventName} is confirmed.`,
-        metadata: { link: bookingLink(bookingId) },
-      }).catch((e) => console.error("Failed to create guest notification", e));
-
-      if (hostId && hostId !== guestId) {
-        NotificationService.create({
-          userId: hostId,
-          type: "BOOKING_CONFIRMED",
-          title: "New booking",
-          message: `You have a new confirmed booking for ${eventName}.`,
-          metadata: { link: bookingLink(bookingId) },
-        }).catch((e) => console.error("Failed to create host notification", e));
-      }
-    } catch (emailErr) {
-      console.error("Failed to send booking confirmation email:", emailErr);
-    }
-
-    // Outside the try above on purpose: a mail provider having a bad minute
-    // must not also cost the guest and host their invalidation.
     const eventHostId = booking.event?.host?.id as string | undefined;
     announceToUser(viewer.userId, "bookings");
     if (eventHostId && eventHostId !== viewer.userId)

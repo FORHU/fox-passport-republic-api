@@ -3,6 +3,10 @@ import { stampAgreedPolicies } from "../cancellation-policy/agreed-policy";
 import PaymentRepo, { PENDING_PAYMENT_TTL_MS } from "./payment.repository";
 import { tellGuestsCancelled } from "../booking/booking-guest-notice";
 import BookingRepo from "../booking/booking.repository";
+import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
+import { bookingLink } from "../../utils/notification-links";
+import { formatCurrency } from "../../utils/pricing";
+import NotificationService from "../notifications/user-notification.service";
 import EventRequestSvc from "../event-request/event-request.service";
 import { recordChangeBy } from "../audit/audit.service";
 import AppointmentAccess from "../appointment/appointment.access";
@@ -705,6 +709,14 @@ export default class PaymentSvc {
       // "unpaid" is how someone pays twice.
       confirmed = await BookingRepo.markConfirmed(bookingId);
       if (confirmed) {
+        // Only the pending -> confirmed winner sends, whether it was the
+        // client, a PaymentIntent, or hosted Checkout (api#707).
+        await this.notifyBookingConfirmed(
+          bookingId,
+          booking.userId,
+          booking.event?.organizerId,
+          payable.paid,
+        );
         await this.awardFirstBookingBadge(bookingId);
         await this.sendGuestInvitations(bookingId);
         announceToUser(booking.userId, "bookings");
@@ -714,6 +726,57 @@ export default class PaymentSvc {
     }
     await this.approveBookingTransactions(bookingId);
     return confirmed;
+  }
+
+  private static async notifyBookingConfirmed(
+    bookingId: string,
+    guestId: string,
+    hostId: string | undefined,
+    totalPaid: number,
+  ) {
+    try {
+      const details = await BookingRepo.findConfirmationDetails(bookingId);
+      if (!details) return;
+      const eventName = details.event?.name ?? "Your Booking";
+      const venues = details.venueTransactions;
+      const venueName =
+        venues.find((line) => line.included)?.venue?.name ??
+        venues[0]?.venue?.name ??
+        details.event?.name ??
+        "Venue";
+      if (details.user?.email) {
+        void sendBookingConfirmationEmail({
+          to: details.user.email,
+          eventName,
+          bookingId,
+          startDate: details.startAt?.toISOString() ?? "N/A",
+          totalPaid: formatCurrency(totalPaid),
+          venueName,
+        }).catch((e) => console.error("Booking confirmation email failed", e));
+      }
+      const notify = (userId: string, title: string, message: string) =>
+        NotificationService.create({
+          userId,
+          type: "BOOKING_CONFIRMED",
+          title,
+          message,
+          metadata: { link: bookingLink(bookingId) },
+        }).catch((e) => console.error("Booking notification failed", e));
+      void notify(
+        guestId,
+        "Booking confirmed",
+        `Your booking for ${eventName} is confirmed.`,
+      );
+      if (hostId && hostId !== guestId) {
+        void notify(
+          hostId,
+          "New booking",
+          `You have a new confirmed booking for ${eventName}.`,
+        );
+      }
+    } catch (error) {
+      console.error("Failed to prepare booking confirmation", error);
+    }
   }
 
   /**
