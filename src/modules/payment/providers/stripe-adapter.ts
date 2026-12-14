@@ -106,6 +106,41 @@ export class StripeAdapter implements PaymentProvider {
     return { providerSessionId: session.id, url: session.url };
   }
 
+  /**
+   * A PaymentIntent for the phone's payment sheet (test-mode build only, see
+   * `VOICE_IN_APP_CARD_ENABLED`). Like the Checkout Session it pays no
+   * invoice: the webhook finds the purchase by its metadata.
+   */
+  async createWalletIntent(purchase: {
+    id: string;
+    name: string;
+    pricePhp: number;
+  }): Promise<{ paymentIntentId: string; clientSecret: string }> {
+    const intent = await stripe.paymentIntents.create(
+      {
+        amount: toStripeCents(purchase.pricePhp),
+        currency: "php",
+        automatic_payment_methods: { enabled: true },
+        description: purchase.name,
+        metadata: { walletPurchaseId: purchase.id },
+      },
+      { idempotencyKey: `wallet-intent:${purchase.id}` },
+    );
+    if (!intent.client_secret) {
+      throw new Error("Stripe returned no client secret");
+    }
+    return { paymentIntentId: intent.id, clientSecret: intent.client_secret };
+  }
+
+  /** The secret of an intent made earlier, for a retried request. */
+  async walletIntentSecret(paymentIntentId: string): Promise<string> {
+    const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
+    if (!intent.client_secret) {
+      throw new Error("Stripe returned no client secret");
+    }
+    return intent.client_secret;
+  }
+
   async getPaymentStatus(
     providerSessionId: string,
   ): Promise<PaymentStatusData> {

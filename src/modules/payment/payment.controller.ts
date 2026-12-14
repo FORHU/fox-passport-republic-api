@@ -29,6 +29,18 @@ function walletCheckout(event: Stripe.Event) {
   return session.metadata?.walletPurchaseId ? session : null;
 }
 
+/** The PaymentIntent of a payment-sheet purchase, if it is one. */
+function walletIntent(event: Stripe.Event) {
+  if (
+    event.type !== "payment_intent.succeeded" &&
+    event.type !== "payment_intent.canceled"
+  ) {
+    return null;
+  }
+  const intent = event.data.object as Stripe.PaymentIntent;
+  return intent.metadata?.walletPurchaseId ? intent : null;
+}
+
 export default class PaymentController {
   // GET ALL PAYMENTS
   static async getAllPayments(req: Request, res: Response) {
@@ -297,7 +309,19 @@ export default class PaymentController {
     // Tokens and voice packages pay no invoice, so they are settled apart
     // (api#659). Delayed methods report success in a second event.
     const wallet = walletCheckout(event);
-    if (wallet) {
+    const walletPaid = walletIntent(event);
+    if (walletPaid) {
+      await WebhookSvc.processEventWithIdempotency(
+        "stripe",
+        event.id,
+        event.type,
+        event.data.object as unknown as Prisma.InputJsonValue,
+        () =>
+          event.type === "payment_intent.canceled"
+            ? VoiceShopService.cancelIntent(walletPaid)
+            : VoiceShopService.completeIntent(walletPaid),
+      );
+    } else if (wallet) {
       await WebhookSvc.processEventWithIdempotency(
         "stripe",
         event.id,
