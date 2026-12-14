@@ -19,6 +19,7 @@
     "seed:door-guests": "pnpm exec tsx prisma/seeder/door-guests-scenario.seeder.ts",
     "seed:public-events": "pnpm exec tsx prisma/seeder/public-events-scenario.seeder.ts",
     "seed:republic": "pnpm exec tsx prisma/seeder/republic-posting-scenario.seeder.ts",
+    "seed:voice-chats": "pnpm exec tsx prisma/seeder/voice-chats-scenario.seeder.ts",
     "seed:declines": "pnpm exec tsx prisma/seeder/decline-scenario.seeder.ts",
     "seed:reels": "pnpm exec tsx prisma/seeder/reels.seeder.ts",
     "seed:reels:remote": "pnpm exec tsx prisma/seeder/reels-remote.seeder.ts",
