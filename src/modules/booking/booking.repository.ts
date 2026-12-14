@@ -9,6 +9,7 @@ import { BookingWithRelations } from "../../types/prisma.d";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { notFound } from "../../utils/errors";
 import { ON_LIST } from "./attendee.where";
+import { closedWeekdays } from "../availability/blocked-days";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import {
   ARRIVABLE_STATUSES,
@@ -312,10 +313,16 @@ export default class BookingRepo {
   static async findVenueTakenByTemplate(templateId: string) {
     const templateVenues = await prisma.eventTemplateVenue.findMany({
       where: { templateId, isOptional: false, venueId: { not: null } },
-      select: { venue: { select: { id: true, blockedDates: true } } },
+      select: {
+        venue: {
+          select: { id: true, blockedDates: true, operatingHours: true },
+        },
+      },
     });
     const venues = templateVenues.flatMap((tv) => (tv.venue ? [tv.venue] : []));
-    if (venues.length === 0) return { ranges: [], blockedDates: [] };
+    if (venues.length === 0) {
+      return { ranges: [], blockedDates: [], closedWeekdays: [] as number[] };
+    }
 
     const now = new Date();
     const taken = await prisma.eventVenueTransaction.findMany({
@@ -330,6 +337,12 @@ export default class BookingRepo {
     return {
       ranges: taken.map((t) => t.event),
       blockedDates: venues.flatMap((v) => v.blockedDates),
+      // Weekdays any of them is closed, from its weekly hours (api#549).
+      closedWeekdays: [
+        ...new Set(
+          venues.flatMap((v) => [...closedWeekdays(v.operatingHours)]),
+        ),
+      ],
     };
   }
 

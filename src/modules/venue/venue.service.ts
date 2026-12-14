@@ -1,5 +1,6 @@
 import { AppError, notFound } from "../../utils/errors";
 import VenueRepo from "./venue.repository";
+import { closedDayKeys, closedWeekdays } from "../availability/blocked-days";
 import AppointmentAccess from "../appointment/appointment.access";
 import { venueCache } from "../../utils/cache-namespaces";
 import { fingerprint } from "../../utils/cache.util";
@@ -810,11 +811,8 @@ export default class VenueSvc {
     start: Date,
     end: Date,
   ): Promise<{ dates: string[]; blockedDates: string[] }> {
-    const { blockedDates, bookedRanges } = await VenueRepo.getUnavailability(
-      venueId,
-      start,
-      end,
-    );
+    const { blockedDates, bookedRanges, operatingHours } =
+      await VenueRepo.getUnavailability(venueId, start, end);
 
     const days = new Set<string>();
     const blockedDays = new Set<string>();
@@ -825,6 +823,15 @@ export default class VenueSvc {
     for (const d of blockedDates) {
       addDay(d, days);
       addDay(d, blockedDays);
+    }
+    // Days of the week the venue is closed (api#549): unavailable, but not
+    // something the Mayor blocked by hand, so not in `blockedDates`.
+    for (const key of closedDayKeys(
+      closedWeekdays(operatingHours),
+      start,
+      end,
+    )) {
+      days.add(key);
     }
     for (const range of bookedRanges) {
       const cursor = new Date(Math.max(range.start.getTime(), start.getTime()));
