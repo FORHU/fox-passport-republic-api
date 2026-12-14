@@ -6,6 +6,11 @@ import PayoutSvc from "./payout.service";
 import PayoutHoldSvc from "./payout-hold.service";
 import PaymentDisputeSvc from "../payment/payment-dispute.service";
 
+const myPayoutsSchema = Joi.object({
+  page: Joi.number().integer().min(1).default(1),
+  limit: Joi.number().integer().min(1).max(100).default(20),
+});
+
 const adminListSchema = Joi.object({
   status: Joi.string()
     .valid(...Object.values(PayoutStatus))
@@ -40,8 +45,11 @@ export default class PayoutCtrl {
   static async getMyPayouts(req: Request, res: Response) {
     try {
       const providerId = req.user!.userId;
-      const page = Number(req.query.page) || 1;
-      const limit = Number(req.query.limit) || 20;
+      const { error, value } = myPayoutsSchema.validate(req.query, {
+        stripUnknown: true,
+      });
+      if (error) return sendClientError(res, error, 400, { success: true });
+      const { page, limit } = value;
 
       const result = await PayoutSvc.getPayoutsForProvider(
         providerId,
