@@ -21,10 +21,12 @@ import {
 } from "../../utils/years-of-experience";
 import {
   isPrismaError,
+  sendAppError,
   sendFailure,
   sendServerError,
   sendClientError,
 } from "../../utils/errors";
+import { documentUploadsUnavailable } from "../../utils/document-uploads";
 import { sendValidationError, VALIDATE_ALL } from "../../utils/validation";
 import Joi from "joi";
 import {
@@ -418,6 +420,8 @@ export default class RoleRequestController {
         return res
           .status(401)
           .json({ success: false, message: "Unauthorized" });
+      const uploadsOff = documentUploadsUnavailable("role application");
+      if (uploadsOff) return sendAppError(res, uploadsOff, { success: true });
       const { roleType } = req.body;
 
       // `data` is sent as a JSON string in multipart form-data

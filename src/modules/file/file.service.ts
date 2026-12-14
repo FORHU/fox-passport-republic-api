@@ -1,5 +1,6 @@
 import FileRepo from "./file.repository";
 import S3Svc from "../s3/s3.service";
+import { documentUploadsUnavailable } from "../../utils/document-uploads";
 import type { PrivateUploadPurpose } from "../../utils/file-signature";
 
 export default class FileSvc {
@@ -52,6 +53,8 @@ export default class FileSvc {
     },
     purpose: PrivateUploadPurpose = "document",
   ) {
+    const uploadsOff = documentUploadsUnavailable("storePrivateDocument");
+    if (uploadsOff) throw uploadsOff;
     const { key, contentType } = await S3Svc.uploadPrivateFile(
       userId,
       file,

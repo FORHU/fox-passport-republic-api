@@ -2,7 +2,13 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import FileSvc from "./file.service";
 import S3Svc from "../s3/s3.service";
-import { AppError, sendServerError, sendClientError } from "../../utils/errors";
+import {
+  AppError,
+  sendAppError,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
+import { documentUploadsUnavailable } from "../../utils/document-uploads";
 import { isPrivateUploadPurpose } from "../../utils/file-signature";
 
 export default class FileCtrl {
@@ -77,6 +83,8 @@ export default class FileCtrl {
     const file = req.file;
     const userId = req.user?.userId;
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    const uploadsOff = documentUploadsUnavailable("private file upload");
+    if (uploadsOff) return sendAppError(res, uploadsOff, { success: true });
     if (!file) return res.status(400).json({ message: "No file uploaded" });
     const purpose = req.body?.purpose ?? "document";
     if (!isPrivateUploadPurpose(purpose)) {

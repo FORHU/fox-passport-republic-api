@@ -1,6 +1,11 @@
 import { Request, Response } from "express";
 import { RequestStatus } from "@prisma/client";
-import { sendServerError, sendClientError } from "../../utils/errors";
+import {
+  sendAppError,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
+import { documentUploadsUnavailable } from "../../utils/document-uploads";
 import FileSvc from "../file/file.service";
 import { signPrivateFiles } from "../../utils/private-files";
 import {
@@ -34,6 +39,8 @@ export default class IdentityVerificationCtrl {
   // POST /identity-verification — multipart: idType, idFile, selfieFile?
   static async submit(req: Request, res: Response) {
     const userId = req.user!.userId;
+    const uploadsOff = documentUploadsUnavailable("identity verification");
+    if (uploadsOff) return sendAppError(res, uploadsOff, { success: true });
     const files = req.files as
       Record<string, Express.Multer.File[]> | undefined;
     const idFile = files?.idFile?.[0];
