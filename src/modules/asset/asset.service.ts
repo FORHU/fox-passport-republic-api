@@ -14,6 +14,7 @@ import {
   assertListingImages,
   assertListingPrice,
 } from "../../utils/listing-images";
+import { assertOwnerAssetMove, ownerCreateAssetStatus } from "./asset-status";
 
 /** Five minutes, matching venues: listings are browsed far more than edited. */
 const ASSET_TTL = 300;
@@ -47,7 +48,8 @@ export default class AssetSvc {
       // Charged in the listing country's currency, so that is the default
       // (api#668, audit INT-04): USD made a web-built listing unpayable.
       currency: data.currency ?? currencyForCountry(data.country),
-      status: data.status ?? AssetStatus.draft,
+      // Never live before admin review (api#745): see asset-status.ts.
+      status: ownerCreateAssetStatus(data.status),
       billingRate: data.billingRate ?? BillingRate.daily,
     };
 
@@ -157,6 +159,7 @@ export default class AssetSvc {
     if (existing.ownerId !== ownerId) {
       throw new Error("Unauthorized");
     }
+    if (data.status) assertOwnerAssetMove(existing.status, data.status);
     // Checked when the status changes, i.e. on publish, so an older listing
     // that predates the image rule can still be edited in place.
     if (data.status && data.status !== existing.status) {
