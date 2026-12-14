@@ -8,9 +8,8 @@ import { prisma } from "../src/utils/prisma";
  */
 
 const sent = vi.hoisted(() => {
-  // Both buckets configured, so a document is removed from each.
+  // Documents live in the media bucket (one bucket, api#737).
   process.env.AWS_S3_BUCKET = "test-public-media";
-  process.env.AWS_S3_PRIVATE_BUCKET = "test-private-documents";
   return [] as { Bucket?: string; Key?: string }[];
 });
 vi.mock("@aws-sdk/client-s3", async (orig) => {
@@ -201,10 +200,7 @@ describe("AccountDeletionSvc.anonymize (api#684)", () => {
     const removed = sent.filter(
       (c) => c.Key === `private/${runId}/id-card.jpg`,
     );
-    expect(removed.map((c) => c.Bucket).sort()).toEqual([
-      "test-private-documents",
-      "test-public-media",
-    ]);
+    expect(removed.map((c) => c.Bucket)).toEqual(["test-public-media"]);
   });
 
   it("drops follows and favourites and archives their listings", async () => {

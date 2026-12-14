@@ -11,7 +11,7 @@ import { AppError } from "../../utils/errors";
 import VenueSvc from "../venue/venue.service";
 import PlaceSvc from "../place/place.service";
 import { s3ClientConfig } from "../../utils/s3";
-import { AWS_S3_BUCKET, AWS_S3_PRIVATE_BUCKET } from "../../config";
+import { AWS_S3_BUCKET } from "../../config";
 import { userCache } from "../../utils/cache-namespaces";
 
 /** What `anonymize` did, for the audit log and the caller. */
@@ -306,14 +306,12 @@ export default class AccountDeletionSvc {
     };
   }
 
-  /** Deletes each key from the private bucket and the public one. */
+  /** Deletes each key from the media bucket, where documents are kept. */
   private static async removeStoredDocuments(
     userId: string,
     keys: string[],
   ): Promise<number> {
-    const buckets = [
-      ...new Set([AWS_S3_PRIVATE_BUCKET, AWS_S3_BUCKET].filter(Boolean)),
-    ] as string[];
+    const buckets = [AWS_S3_BUCKET].filter(Boolean) as string[];
     if (keys.length > 0 && buckets.length === 0) {
       console.error(
         "[ACCOUNT-DELETION-ATTENTION] no storage bucket configured: private documents not removed",
