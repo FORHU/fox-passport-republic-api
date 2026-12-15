@@ -87,7 +87,7 @@ describe("role and identity review audit events", () => {
     expect(await audit(idvIds[0])).toHaveLength(0);
   });
 
-  it("records role application approval and rejection without the reason", async () => {
+  it("records role application approval, and rejection with its reason (D6)", async () => {
     const ok = await request(app)
       .patch(`/api/v1/role-requests/review/${roleIds[0]}`)
       .set("Authorization", auth(admin, "admin"))
@@ -114,10 +114,10 @@ describe("role and identity review audit events", () => {
     });
     const [rejected] = await audit(roleIds[1]);
     expect(rejected.action).toBe("moderation.roleRequest.rejected");
-    expect(JSON.stringify(rejected.metadata)).not.toContain("secret-reason");
+    expect(rejected.metadata).toMatchObject({ reason: "secret-reason-text" });
   });
 
-  it("records identity verification approval and rejection without the reason", async () => {
+  it("records identity verification approval, and rejection with its reason (D6)", async () => {
     const ok = await request(app)
       .patch(`/api/v1/identity-verification/${idvIds[0]}/review`)
       .set("Authorization", auth(admin, "admin"))
@@ -141,6 +141,6 @@ describe("role and identity review audit events", () => {
     });
     const [rejected] = await audit(idvIds[1]);
     expect(rejected.action).toBe("moderation.identityVerification.rejected");
-    expect(JSON.stringify(rejected.metadata)).not.toContain("secret-reason");
+    expect(rejected.metadata).toMatchObject({ reason: "secret-reason-text" });
   });
 });

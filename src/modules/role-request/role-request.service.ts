@@ -22,6 +22,7 @@ import {
   BASE_MAX_YEARS_OF_EXPERIENCE,
   EXPERIENCE_CV_PDF_MESSAGE,
 } from "../../utils/years-of-experience";
+import { requireRejectionReason } from "../../utils/rejection-reason";
 
 /** How a closed request reads in "This application was already …". */
 const DECIDED_LABEL: Partial<Record<RequestStatus, string>> = {
@@ -337,6 +338,11 @@ export default class RoleRequestService {
     revisionNote?: string,
     experienceDecision?: ExperienceDecision,
   ) {
+    // D6: a rejection says why, before anything is read or written.
+    const reason =
+      status === RequestStatus.rejected
+        ? requireRejectionReason(rejectionReason)
+        : undefined;
     const result = await prisma.$transaction(async (tx) => {
       // 1. Fetch request
       const request = await RoleRequestRepo.findRequestById(requestId);
@@ -387,8 +393,7 @@ export default class RoleRequestService {
           status,
           reviewedBy: adminId,
           reviewedAt: new Date(),
-          rejectionReason:
-            status === RequestStatus.rejected ? rejectionReason : undefined,
+          rejectionReason: reason,
           flaggedDocuments:
             status === RequestStatus.revision_requested
               ? (flaggedDocuments ?? [])
@@ -473,8 +478,8 @@ export default class RoleRequestService {
       };
     });
 
-    // Who granted or refused the role (api#744). No reason or document
-    // contents: those stay on the request itself.
+    // Who granted or refused the role (api#744), and a rejection's reason
+    // (D6). No document contents: those stay on the request itself.
     await recordChangeBy(
       adminId,
       `moderation.roleRequest.${status}`,
@@ -486,6 +491,7 @@ export default class RoleRequestService {
         applicantId: result.userId,
         previousStatus: RequestStatus.pending,
         newStatus: status,
+        ...(reason ? { reason } : {}),
       },
     );
 
@@ -500,7 +506,7 @@ export default class RoleRequestService {
       [RequestStatus.rejected]: {
         type: "role_request_rejected",
         title: "Application rejected",
-        message: `Your ${result.roleType} application was rejected.${rejectionReason ? ` Reason: ${rejectionReason}` : ""}`,
+        message: `Your ${result.roleType} application was rejected.${reason ? ` Reason: ${reason}` : ""}`,
       },
       [RequestStatus.revision_requested]: {
         type: "role_request_revision_requested",

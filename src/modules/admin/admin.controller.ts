@@ -15,7 +15,13 @@ import AssetSvc from "../asset/asset.service";
 import ServiceSvc from "../service/service.service";
 import RefundSvc from "../refund/refund.service";
 import Joi from "joi";
-import { AppError, sendServerError, sendClientError } from "../../utils/errors";
+import {
+  AppError,
+  sendAppError,
+  sendFailure,
+  sendServerError,
+  sendClientError,
+} from "../../utils/errors";
 import RoleAssignmentSvc, {
   RoleAssignmentError,
 } from "./role-assignment.service";
@@ -483,8 +489,8 @@ export default class AdminCtrl {
       );
       return res.status(200).json({ success: true, data: venue });
     } catch (e: unknown) {
-      const error = e as Error;
-      return sendClientError(res, error, 404, { success: true });
+      // A missing or invalid reason is a 400 (D6); the rest as before.
+      return sendFailure(res, e, 404, { success: true });
     }
   }
 
@@ -526,8 +532,8 @@ export default class AdminCtrl {
       );
       return res.status(200).json({ success: true, data: asset });
     } catch (e: unknown) {
-      const error = e as Error;
-      return sendClientError(res, error, 404, { success: true });
+      // A missing or invalid reason is a 400 (D6); the rest as before.
+      return sendFailure(res, e, 404, { success: true });
     }
   }
 
@@ -579,8 +585,8 @@ export default class AdminCtrl {
       );
       return res.status(200).json({ success: true, data: service });
     } catch (e: unknown) {
-      const error = e as Error;
-      return sendClientError(res, error, 404, { success: true });
+      // A missing or invalid reason is a 400 (D6); the rest as before.
+      return sendFailure(res, e, 404, { success: true });
     }
   }
 
@@ -670,15 +676,11 @@ export default class AdminCtrl {
 
   static async rejectEventTemplate(req: Request, res: Response) {
     try {
-      const { reason } = req.body;
-      if (!reason) {
-        return res
-          .status(400)
-          .json({ success: false, message: "Rejection reason is required" });
-      }
+      // The reason is checked by the service (D6): a 400 AppError, which
+      // sendServerError below answers with its own status.
       const template = await AdminSvc.rejectEventTemplate(
         req.params.id,
-        reason,
+        req.body?.reason,
         { userId: req.user!.userId, email: req.user!.email },
         req.user!.systemRole,
       );
@@ -787,8 +789,8 @@ export default class AdminCtrl {
       );
       return res.status(200).json({ success: true, data: event });
     } catch (e: unknown) {
-      const error = e as Error;
-      return sendClientError(res, error, 404, { success: true });
+      // A missing or invalid reason is a 400 (D6); the rest as before.
+      return sendFailure(res, e, 404, { success: true });
     }
   }
 
