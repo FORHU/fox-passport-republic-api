@@ -3,6 +3,7 @@ import { PrismaClient, type Prisma } from "@prisma/client";
 import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
+import { passwordPolicyError } from "../../src/utils/password-policy";
 import {
   COORDINATOR_APPROVAL_SELECT,
   COORDINATOR_SPECIALTY_SELECT,
@@ -29,20 +30,25 @@ import {
  * Never: an existing password replaced, an existing role changed, another
  * account touched, the full seed run. Running it again changes nothing.
  *
- * The password is never in the code: `SEED_FIX_PASSWORD` gives it at run time
- * (12 characters at least), and only a new credential uses it.
+ * No password is in the code. Each account gets its own, given at run time
+ * (`SEED_FIX_PARTNER_PASSWORD`, `SEED_FIX_COORDINATOR_PASSWORD`; the full
+ * password policy, and never the same for both), and only a new credential
+ * uses it. Set them from a prompt, not on the command line, so they stay out
+ * of shell history (bash: `read -rs SEED_FIX_PARTNER_PASSWORD; export ...`).
  *
- *   pnpm seed:fix-logins                                  # dry run, read-only
- *   SEED_FIX_APPLY=<database name> SEED_FIX_PASSWORD=... pnpm seed:fix-logins
- *   SEED_FIX_UPLOAD_CLEARANCE=1                           # also store the
- *                                                         # synthetic clearance
+ *   pnpm seed:fix-logins                       # dry run, read-only
+ *   SEED_FIX_APPLY=<database name> pnpm seed:fix-logins
+ *   SEED_FIX_UPLOAD_CLEARANCE=1                # also store the synthetic
+ *                                              # clearance; run again with it
+ *                                              # to retry a failed upload
  *
  * A dry run reads inside a READ ONLY transaction: it cannot write. It runs only
- * against a database on this machine or one named in ALLOWED_DATABASES.
+ * against a database on this machine or one named in ALLOWED_DATABASES,
+ * checked on the connection itself, not only on the URL.
  */
 
 export const PARTNER_EMAIL = "partner@example.com";
-const ADMIN_EMAIL = "admin@example.com";
+const ACTOR = "script:fix-seed-logins";
 
 /** Shared databases this may touch: the dev database only. */
 export const ALLOWED_DATABASES = ["foxpassport_dev"];
@@ -60,9 +66,14 @@ export interface Step {
 
 interface Options {
   apply: boolean;
-  /** Needed only when a credential is created. */
-  password?: string;
+  /** Each account's own password; needed only when its credential is made. */
+  passwords?: { partner?: string; coordinator?: string };
 }
+
+const PASSWORD_VARS = {
+  partner: "SEED_FIX_PARTNER_PASSWORD",
+  coordinator: "SEED_FIX_COORDINATOR_PASSWORD",
+} as const;
 
 const credentialOf = (db: Prisma.TransactionClient, userId: string) =>
   db.account.findFirst({
@@ -74,8 +85,11 @@ async function createCredential(
   db: Prisma.TransactionClient,
   userId: string,
   password: string | undefined,
+  variable: string,
 ) {
-  if (!password) throw new Error("SEED_FIX_PASSWORD is needed to apply this");
+  if (!password) throw new Error(`${variable} is needed to apply this`);
+  const problem = passwordPolicyError(password);
+  if (problem) throw new Error(`${variable}: ${problem}`);
   await db.account.create({
     data: {
       userId,
@@ -95,11 +109,19 @@ async function repairLogin(
   account: string,
   user: { id: string; isEmailVerified: boolean },
   opts: Options,
+  who: keyof typeof PASSWORD_VARS,
 ): Promise<Step> {
   const writes: string[] = [];
   if (!(await credentialOf(db, user.id))) {
     writes.push("accounts: 1 insert (credential login)");
-    if (opts.apply) await createCredential(db, user.id, opts.password);
+    if (opts.apply) {
+      await createCredential(
+        db,
+        user.id,
+        opts.passwords?.[who],
+        PASSWORD_VARS[who],
+      );
+    }
   }
   if (!user.isEmailVerified) {
     writes.push("users: 1 update (isEmailVerified = true)");
@@ -140,7 +162,7 @@ export async function fixSeedLogins(
       writes: [],
     });
   } else {
-    steps.push(await repairLogin(db, PARTNER_EMAIL, partner, opts));
+    steps.push(await repairLogin(db, PARTNER_EMAIL, partner, opts, "partner"));
   }
 
   const coordinator = await db.user.findUnique({
@@ -166,6 +188,7 @@ export async function fixSeedLogins(
       SEED_COORDINATOR_EMAIL,
       coordinator,
       opts,
+      "coordinator",
     );
     if (!isEventCoordinator(coordinator)) {
       // Granting it now would change an existing account's roles.
@@ -173,10 +196,6 @@ export async function fixSeedLogins(
     }
     steps.push(step);
   } else {
-    const admin = await db.user.findUnique({
-      where: { email: ADMIN_EMAIL },
-      select: { id: true },
-    });
     const usernameTaken = await db.user.findFirst({
       where: { username: "foxer_coordinator" },
       select: { id: true },
@@ -189,15 +208,17 @@ export async function fixSeedLogins(
         "users: 1 insert (providerFoxer, isSeed, email verified)",
         "accounts: 1 insert (credential login)",
         "files: 1 insert (synthetic clearance record, private)",
-        "role_requests: 1 insert (approved Provider application" +
-          (admin ? ", reviewed by admin@example.com)" : ", no reviewer)"),
+        // No reviewer: nobody reviewed it. The audit record says who made it.
+        "role_requests: 1 insert (approved Provider application, no reviewer)",
         "provider_foxer_applications: 1 insert (event_coordinators)",
         "foxer_specializations: 1 insert (event_coordinators)",
+        "audit_logs: 1 insert (made by this script)",
       ],
     });
     if (opts.apply) {
-      if (!opts.password) {
-        throw new Error("SEED_FIX_PASSWORD is needed to apply this");
+      const password = opts.passwords?.coordinator;
+      if (!password) {
+        throw new Error(`${PASSWORD_VARS.coordinator} is needed to apply this`);
       }
       const user = await db.user.create({
         data: {
@@ -214,14 +235,25 @@ export async function fixSeedLogins(
         },
         select: { id: true },
       });
-      await createCredential(db, user.id, opts.password);
+      await createCredential(db, user.id, password, PASSWORD_VARS.coordinator);
       steps[steps.length - 1].createdUserId = user.id;
       // Only model methods are used, which a transaction client has.
       await makeApprovedCoordinator(
         db as unknown as PrismaClient,
         user.id,
-        admin?.id ?? null,
+        null,
       );
+      await db.auditLog.create({
+        data: {
+          actorId: ACTOR,
+          actorEmail: ACTOR,
+          action: "seed.coordinator.created",
+          targetId: user.id,
+          targetEmail: SEED_COORDINATOR_EMAIL,
+          metadata: { approval: "seeded Event Coordinator, no reviewer" },
+          outcome: "allowed",
+        },
+      });
     }
   }
   return steps;
@@ -257,9 +289,37 @@ export function syntheticClearancePdf(): Buffer {
 
 class DryRun extends Error {}
 
+/** coordinator@'s id when its synthetic clearance record exists, else null. */
+async function seededClearanceOwner(url: string): Promise<string | null> {
+  const prisma = new PrismaClient({
+    adapter: new PrismaPg(new Pool({ connectionString: url })),
+  });
+  try {
+    const user = await prisma.user.findUnique({
+      where: { email: SEED_COORDINATOR_EMAIL },
+      select: { id: true },
+    });
+    if (!user) return null;
+    const file = await prisma.file.findFirst({
+      where: { uploadedBy: user.id, storageKey: clearanceKeyFor(user.id) },
+      select: { id: true },
+    });
+    return file ? user.id : null;
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
 /** Where this may run: a local database, or the dev database by name. */
 export function assertAllowedDatabase(url: string) {
-  const { hostname, pathname } = new URL(url);
+  const parsed = new URL(url);
+  // pg connects to a `host` or `hostaddr` in the query string instead.
+  if (parsed.searchParams.has("host") || parsed.searchParams.has("hostaddr")) {
+    throw new Error(
+      "Refusing a DATABASE_URL that names its host in the query string.",
+    );
+  }
+  const { hostname, pathname } = parsed;
   const database = pathname.replace(/^\//, "");
   if (
     !LOCAL_HOSTS.includes(hostname) &&
@@ -282,9 +342,25 @@ async function main() {
       `SEED_FIX_APPLY is "${asked}", but DATABASE_URL is "${database}".`,
     );
   }
-  const password = process.env.SEED_FIX_PASSWORD;
-  if (asked && (!password || password.length < 12)) {
-    throw new Error("Set SEED_FIX_PASSWORD (12 characters at least).");
+  const passwords = {
+    partner: process.env[PASSWORD_VARS.partner] || undefined,
+    coordinator: process.env[PASSWORD_VARS.coordinator] || undefined,
+  };
+  for (const [who, value] of Object.entries(passwords)) {
+    const problem = value ? passwordPolicyError(value) : null;
+    if (problem) {
+      throw new Error(
+        `${PASSWORD_VARS[who as keyof typeof passwords]}: ${problem}`,
+      );
+    }
+  }
+  if (passwords.partner && passwords.partner === passwords.coordinator) {
+    throw new Error("Give each account its own password.");
+  }
+  const upload = process.env.SEED_FIX_UPLOAD_CLEARANCE === "1";
+  if (asked && upload && !process.env.AWS_S3_BUCKET) {
+    // Checked before anything is written, not after the commit.
+    throw new Error("SEED_FIX_UPLOAD_CLEARANCE needs AWS_S3_BUCKET.");
   }
   console.log(
     `${asked ? "Applying to" : "Dry run (read-only) on"} "${database}" at ${hostname}`,
@@ -298,7 +374,13 @@ async function main() {
     await prisma.$transaction(
       async (tx) => {
         if (!asked) await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");
-        steps = await fixSeedLogins(tx, { apply: Boolean(asked), password });
+        // The database actually connected to, not the one the URL claims.
+        const [{ db }] = await tx.$queryRaw<{ db: string }[]>`
+          SELECT current_database() AS db`;
+        if (db !== database) {
+          throw new Error(`Connected to "${db}", not "${database}"`);
+        }
+        steps = await fixSeedLogins(tx, { apply: Boolean(asked), passwords });
         if (!asked) throw new DryRun();
       },
       { maxWait: 10_000, timeout: 120_000 },
@@ -320,16 +402,26 @@ async function main() {
     (s) =>
       s.account === SEED_COORDINATOR_EMAIL && s.action.startsWith("missing"),
   );
-  if (coordinatorStep && process.env.SEED_FIX_UPLOAD_CLEARANCE === "1") {
-    if (asked && coordinatorStep.createdUserId) {
-      const key = clearanceKeyFor(coordinatorStep.createdUserId);
+  // A retry: the coordinator exists, with this script's clearance record.
+  const retryId =
+    upload && !coordinatorStep ? await seededClearanceOwner(url) : null;
+  if (upload && retryId) {
+    console.log(
+      "  coordinator@ has its clearance record: storing the file again",
+    );
+  }
+  if ((coordinatorStep || retryId) && upload) {
+    const uploadFor = coordinatorStep?.createdUserId ?? retryId;
+    if (asked && uploadFor) {
+      const key = clearanceKeyFor(uploadFor);
       const { uploadPrivateToS3 } = await import("../../src/utils/s3");
       await uploadPrivateToS3({
         key,
         body: syntheticClearancePdf(),
         contentType: "application/pdf",
       });
-      console.log(`  stored the synthetic clearance at ${key}`);
+      // The key holds the account id: printed only as stored, not the path.
+      console.log("  stored the synthetic clearance (private documents)");
     } else {
       console.log(
         `  would store a synthetic clearance PDF at ${clearanceKeyFor("<new id>")}`,
