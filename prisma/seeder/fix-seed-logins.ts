@@ -1,0 +1,347 @@
+import "dotenv/config";
+import { PrismaClient, type Prisma } from "@prisma/client";
+import { Pool } from "pg";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { hashPassword } from "../../src/utils/password";
+import {
+  COORDINATOR_APPROVAL_SELECT,
+  COORDINATOR_SPECIALTY_SELECT,
+  isEventCoordinator,
+} from "../../src/utils/partner-role-rules";
+import {
+  clearanceKeyFor,
+  makeApprovedCoordinator,
+  SEED_COORDINATOR_EMAIL,
+} from "./coordinator.seeder";
+
+/**
+ * Repairs two test logins on a database that was seeded before they worked,
+ * without running the seed again (owner decision D10, 2026-12-15):
+ *
+ * - `partner@example.com` was seeded with no Better Auth credential and an
+ *   unverified email, so it can't sign in. It gets the credential and the
+ *   verified email. Nothing else on it changes: not its roles, not its data.
+ * - `coordinator@example.com` (api#608) came after the database was seeded.
+ *   If it is missing it is made the way the seed makes it: an approved
+ *   Event Coordinator, through `makeApprovedCoordinator`, with the same
+ *   clearance requirements as anyone else.
+ *
+ * Never: an existing password replaced, an existing role changed, another
+ * account touched, the full seed run. Running it again changes nothing.
+ *
+ * The password is never in the code: `SEED_FIX_PASSWORD` gives it at run time
+ * (12 characters at least), and only a new credential uses it.
+ *
+ *   pnpm seed:fix-logins                                  # dry run, read-only
+ *   SEED_FIX_APPLY=<database name> SEED_FIX_PASSWORD=... pnpm seed:fix-logins
+ *   SEED_FIX_UPLOAD_CLEARANCE=1                           # also store the
+ *                                                         # synthetic clearance
+ *
+ * A dry run reads inside a READ ONLY transaction: it cannot write. It runs only
+ * against a database on this machine or one named in ALLOWED_DATABASES.
+ */
+
+export const PARTNER_EMAIL = "partner@example.com";
+const ADMIN_EMAIL = "admin@example.com";
+
+/** Shared databases this may touch: the dev database only. */
+export const ALLOWED_DATABASES = ["foxpassport_dev"];
+const LOCAL_HOSTS = ["localhost", "127.0.0.1", "::1", "postgres"];
+
+export interface Step {
+  account: string;
+  /** What is done, or why nothing is. */
+  action: string;
+  /** The rows it writes, in plain words; empty when nothing is written. */
+  writes: string[];
+  /** An account this run created (apply only). */
+  createdUserId?: string;
+}
+
+interface Options {
+  apply: boolean;
+  /** Needed only when a credential is created. */
+  password?: string;
+}
+
+const credentialOf = (db: Prisma.TransactionClient, userId: string) =>
+  db.account.findFirst({
+    where: { userId, providerId: "credential" },
+    select: { id: true },
+  });
+
+async function createCredential(
+  db: Prisma.TransactionClient,
+  userId: string,
+  password: string | undefined,
+) {
+  if (!password) throw new Error("SEED_FIX_PASSWORD is needed to apply this");
+  await db.account.create({
+    data: {
+      userId,
+      accountId: userId,
+      providerId: "credential",
+      password: await hashPassword(password),
+    },
+  });
+}
+
+/**
+ * An existing account: a missing credential and an unverified email are
+ * fixed, nothing else. Shared by both accounts.
+ */
+async function repairLogin(
+  db: Prisma.TransactionClient,
+  account: string,
+  user: { id: string; isEmailVerified: boolean },
+  opts: Options,
+): Promise<Step> {
+  const writes: string[] = [];
+  if (!(await credentialOf(db, user.id))) {
+    writes.push("accounts: 1 insert (credential login)");
+    if (opts.apply) await createCredential(db, user.id, opts.password);
+  }
+  if (!user.isEmailVerified) {
+    writes.push("users: 1 update (isEmailVerified = true)");
+    if (opts.apply) {
+      await db.user.update({
+        where: { id: user.id },
+        data: { isEmailVerified: true },
+      });
+    }
+  }
+  return {
+    account,
+    action: writes.length ? "repair its login" : "nothing to do",
+    writes,
+  };
+}
+
+export async function fixSeedLogins(
+  db: Prisma.TransactionClient,
+  opts: Options,
+): Promise<Step[]> {
+  const steps: Step[] = [];
+
+  const partner = await db.user.findUnique({
+    where: { email: PARTNER_EMAIL },
+    select: { id: true, isEmailVerified: true, deletedAt: true },
+  });
+  if (!partner) {
+    steps.push({
+      account: PARTNER_EMAIL,
+      action: "missing: left alone (only a full seed makes it, with its data)",
+      writes: [],
+    });
+  } else if (partner.deletedAt) {
+    steps.push({
+      account: PARTNER_EMAIL,
+      action: "deleted account: left alone",
+      writes: [],
+    });
+  } else {
+    steps.push(await repairLogin(db, PARTNER_EMAIL, partner, opts));
+  }
+
+  const coordinator = await db.user.findUnique({
+    where: { email: SEED_COORDINATOR_EMAIL },
+    select: {
+      id: true,
+      isEmailVerified: true,
+      deletedAt: true,
+      roleType: true,
+      foxerSpecializations: COORDINATOR_SPECIALTY_SELECT,
+      roleRequests: COORDINATOR_APPROVAL_SELECT,
+    },
+  });
+  if (coordinator?.deletedAt) {
+    steps.push({
+      account: SEED_COORDINATOR_EMAIL,
+      action: "deleted account: left alone",
+      writes: [],
+    });
+  } else if (coordinator) {
+    const step = await repairLogin(
+      db,
+      SEED_COORDINATOR_EMAIL,
+      coordinator,
+      opts,
+    );
+    if (!isEventCoordinator(coordinator)) {
+      // Granting it now would change an existing account's roles.
+      step.action += "; not an approved Event Coordinator: roles left alone";
+    }
+    steps.push(step);
+  } else {
+    const admin = await db.user.findUnique({
+      where: { email: ADMIN_EMAIL },
+      select: { id: true },
+    });
+    const usernameTaken = await db.user.findFirst({
+      where: { username: "foxer_coordinator" },
+      select: { id: true },
+    });
+    steps.push({
+      account: SEED_COORDINATOR_EMAIL,
+      action:
+        "missing: create it as the seed does (approved Event Coordinator)",
+      writes: [
+        "users: 1 insert (providerFoxer, isSeed, email verified)",
+        "accounts: 1 insert (credential login)",
+        "files: 1 insert (synthetic clearance record, private)",
+        "role_requests: 1 insert (approved Provider application" +
+          (admin ? ", reviewed by admin@example.com)" : ", no reviewer)"),
+        "provider_foxer_applications: 1 insert (event_coordinators)",
+        "foxer_specializations: 1 insert (event_coordinators)",
+      ],
+    });
+    if (opts.apply) {
+      if (!opts.password) {
+        throw new Error("SEED_FIX_PASSWORD is needed to apply this");
+      }
+      const user = await db.user.create({
+        data: {
+          email: SEED_COORDINATOR_EMAIL,
+          name: "Coco Coordinator",
+          username: usernameTaken ? null : "foxer_coordinator",
+          systemRole: "user",
+          roleType: ["providerFoxer"],
+          city: "Davao City",
+          state: "Davao del Sur",
+          country: "Philippines",
+          isEmailVerified: true,
+          isSeed: true,
+        },
+        select: { id: true },
+      });
+      await createCredential(db, user.id, opts.password);
+      steps[steps.length - 1].createdUserId = user.id;
+      // Only model methods are used, which a transaction client has.
+      await makeApprovedCoordinator(
+        db as unknown as PrismaClient,
+        user.id,
+        admin?.id ?? null,
+      );
+    }
+  }
+  return steps;
+}
+
+/**
+ * A one-page PDF that says what it is: the coordinator's clearance is a test
+ * document, never a real person's.
+ */
+export function syntheticClearancePdf(): Buffer {
+  const text =
+    "SYNTHETIC TEST DOCUMENT - not a real background clearance (coordinator@example.com)";
+  const stream = `BT /F1 12 Tf 40 760 Td (${text}) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  objects.forEach((body, i) => {
+    offsets.push(pdf.length);
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const o of offsets) pdf += `${String(o).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
+
+class DryRun extends Error {}
+
+/** Where this may run: a local database, or the dev database by name. */
+export function assertAllowedDatabase(url: string) {
+  const { hostname, pathname } = new URL(url);
+  const database = pathname.replace(/^\//, "");
+  if (
+    !LOCAL_HOSTS.includes(hostname) &&
+    !ALLOWED_DATABASES.includes(database)
+  ) {
+    throw new Error(
+      `Refusing "${database}" at ${hostname}: only a local database or ${ALLOWED_DATABASES.join(", ")}.`,
+    );
+  }
+  return { hostname, database };
+}
+
+async function main() {
+  const url = process.env.DATABASE_URL;
+  if (!url) throw new Error("DATABASE_URL is not set");
+  const { hostname, database } = assertAllowedDatabase(url);
+  const asked = process.env.SEED_FIX_APPLY;
+  if (asked && asked !== database) {
+    throw new Error(
+      `SEED_FIX_APPLY is "${asked}", but DATABASE_URL is "${database}".`,
+    );
+  }
+  const password = process.env.SEED_FIX_PASSWORD;
+  if (asked && (!password || password.length < 12)) {
+    throw new Error("Set SEED_FIX_PASSWORD (12 characters at least).");
+  }
+  console.log(
+    `${asked ? "Applying to" : "Dry run (read-only) on"} "${database}" at ${hostname}`,
+  );
+
+  const prisma = new PrismaClient({
+    adapter: new PrismaPg(new Pool({ connectionString: url })),
+  });
+  let steps: Step[] = [];
+  try {
+    await prisma.$transaction(
+      async (tx) => {
+        if (!asked) await tx.$executeRawUnsafe("SET TRANSACTION READ ONLY");
+        steps = await fixSeedLogins(tx, { apply: Boolean(asked), password });
+        if (!asked) throw new DryRun();
+      },
+      { maxWait: 10_000, timeout: 120_000 },
+    );
+  } catch (e) {
+    if (!(e instanceof DryRun)) throw e;
+  } finally {
+    await prisma.$disconnect();
+  }
+
+  for (const s of steps) {
+    console.log(`\n${s.account}: ${s.action}`);
+    for (const w of s.writes)
+      console.log(`  ${asked ? "wrote" : "would write"} ${w}`);
+  }
+  // The synthetic clearance goes under the new account's private documents,
+  // where the bucket policy keeps it private, after the rows are committed.
+  const coordinatorStep = steps.find(
+    (s) =>
+      s.account === SEED_COORDINATOR_EMAIL && s.action.startsWith("missing"),
+  );
+  if (coordinatorStep && process.env.SEED_FIX_UPLOAD_CLEARANCE === "1") {
+    if (asked && coordinatorStep.createdUserId) {
+      const key = clearanceKeyFor(coordinatorStep.createdUserId);
+      const { uploadPrivateToS3 } = await import("../../src/utils/s3");
+      await uploadPrivateToS3({
+        key,
+        body: syntheticClearancePdf(),
+        contentType: "application/pdf",
+      });
+      console.log(`  stored the synthetic clearance at ${key}`);
+    } else {
+      console.log(
+        `  would store a synthetic clearance PDF at ${clearanceKeyFor("<new id>")}`,
+      );
+    }
+  }
+  console.log(asked ? "\nApplied." : "\nDry run: nothing was written.");
+}
+
+if (require.main === module) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
