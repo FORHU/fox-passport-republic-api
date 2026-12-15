@@ -264,7 +264,11 @@ describe("Venue publish price enforcement (api#662)", () => {
       expect(rejected).toEqual(
         expect.objectContaining({ id: "v1", status: "archived" }),
       );
-      expect(adminRepo.setVenueStatus).toHaveBeenCalledWith("v1", "archived");
+      expect(adminRepo.setVenueStatus).toHaveBeenCalledWith(
+        "v1",
+        "archived",
+        "Missing pricing",
+      );
     });
 
     it("allows off-market updates on an archived or rejected ₱0 venue", async () => {

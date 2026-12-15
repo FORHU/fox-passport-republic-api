@@ -12,7 +12,8 @@ const router = express.Router();
 router.use("/:venueId/appointments", appointmentTeamRoutes);
 
 // Public routes
-router.get("/", VenueCtrl.getVenues);
+// optionalAuth: the Mayor (or an admin) also gets rejection reasons (D6).
+router.get("/", optionalAuth, VenueCtrl.getVenues);
 router.get("/catalog", VenueCtrl.getCatalog);
 router.get("/near", VenueCtrl.getVenuesNear);
 router.get("/boundaries", VenueCtrl.getBoundaries);

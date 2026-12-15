@@ -766,7 +766,8 @@ export default class RoleRequestController {
     } catch (e: unknown) {
       const error = e as Error;
       console.error("Review error:", error);
-      return sendClientError(res, error, 400, { success: true });
+      // Still a 400, now with the reason rule's code when that is the cause (D6).
+      return sendFailure(res, error, 400, { success: true });
     }
   }
 

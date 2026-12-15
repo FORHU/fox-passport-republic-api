@@ -392,10 +392,15 @@ export default class AdminRepo {
 
   // Venues. The approval selects narrowly because the badge check needs only
   // the mayor; the rejection returns the row, as the controller had it.
-  static async setVenueStatus(id: string, status: VenueStatus) {
+  /** A rejection passes its reason, which the Mayor then sees (D6). */
+  static async setVenueStatus(
+    id: string,
+    status: VenueStatus,
+    rejectionReason?: string,
+  ) {
     const venue = await prisma.venue.update({
       where: { id },
-      data: { status },
+      data: { status, ...(rejectionReason ? { rejectionReason } : {}) },
     });
     // The mayor is refreshing to see whether their venue went live, so this is
     // the write that must not wait for a TTL. `VenueRepo` retires the same
@@ -407,7 +412,8 @@ export default class AdminRepo {
   static async approveVenue(id: string) {
     const venue = await prisma.venue.update({
       where: { id },
-      data: { status: VenueStatus.available },
+      // An earlier rejection's reason goes once it is live and public (D6).
+      data: { status: VenueStatus.available, rejectionReason: null },
       select: { id: true, mayorId: true },
     });
     await venueCache.invalidateAll();
@@ -423,7 +429,8 @@ export default class AdminRepo {
   static async approveAsset(id: string) {
     const row = await prisma.asset.update({
       where: { id },
-      data: { status: AssetStatus.available },
+      // An earlier rejection's reason goes once it is live and public (D6).
+      data: { status: AssetStatus.available, rejectionReason: null },
       select: { id: true, ownerId: true },
     });
     // The owner is watching the page for the approval.
@@ -431,8 +438,16 @@ export default class AdminRepo {
     return row;
   }
 
-  static async setAssetStatus(id: string, status: AssetStatus) {
-    const row = await prisma.asset.update({ where: { id }, data: { status } });
+  /** A rejection passes its reason, which the owner then sees (D6). */
+  static async setAssetStatus(
+    id: string,
+    status: AssetStatus,
+    rejectionReason?: string,
+  ) {
+    const row = await prisma.asset.update({
+      where: { id },
+      data: { status, ...(rejectionReason ? { rejectionReason } : {}) },
+    });
     await assetCache.invalidateAll();
     return row;
   }
@@ -440,17 +455,23 @@ export default class AdminRepo {
   static async approveService(id: string) {
     const row = await prisma.service.update({
       where: { id },
-      data: { status: ServiceStatus.available },
+      // An earlier rejection's reason goes once it is live and public (D6).
+      data: { status: ServiceStatus.available, rejectionReason: null },
       select: { id: true, ownerId: true, category: true },
     });
     await serviceCache.invalidateAll();
     return row;
   }
 
-  static async setServiceStatus(id: string, status: ServiceStatus) {
+  /** A rejection passes its reason, which the owner then sees (D6). */
+  static async setServiceStatus(
+    id: string,
+    status: ServiceStatus,
+    rejectionReason?: string,
+  ) {
     const row = await prisma.service.update({
       where: { id },
-      data: { status },
+      data: { status, ...(rejectionReason ? { rejectionReason } : {}) },
     });
     await serviceCache.invalidateAll();
     return row;

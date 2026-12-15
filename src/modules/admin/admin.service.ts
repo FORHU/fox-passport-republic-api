@@ -23,6 +23,7 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents } from "../../utils/pricing";
 import IdempotencySvc from "../idempotency/idempotency.service";
 import { AppError } from "../../utils/errors";
+import { requireRejectionReason } from "../../utils/rejection-reason";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import AppointmentService from "../appointment/appointment.service";
 import AccountDeletionSvc from "../account-deletion/account-deletion.service";
@@ -39,6 +40,7 @@ async function recordModerationDecision(
   decision: "approve" | "reject",
   previousStatus: string | null,
   newStatus: string,
+  reason?: string,
 ) {
   if (!actor) return;
   await recordAudit({
@@ -53,6 +55,8 @@ async function recordModerationDecision(
       previousStatus,
       newStatus,
       actorRole: actorRole ?? null,
+      // D6: a rejection's reason is part of its audit record.
+      ...(reason ? { reason } : {}),
     },
   });
 }
@@ -982,14 +986,19 @@ export default class AdminSvc {
 
   static async rejectVenue(
     id: string,
-    reason?: string,
+    rawReason: unknown,
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("venue", id)
       : null;
-    const venue = await AdminRepo.setVenueStatus(id, VenueStatus.archived);
+    const venue = await AdminRepo.setVenueStatus(
+      id,
+      VenueStatus.archived,
+      reason,
+    );
     await recordModerationDecision(
       actor,
       actorRole,
@@ -998,6 +1007,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       VenueStatus.archived,
+      reason,
     );
 
     await this.settled({
@@ -1046,14 +1056,19 @@ export default class AdminSvc {
 
   static async rejectAsset(
     id: string,
-    reason?: string,
+    rawReason: unknown,
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("asset", id)
       : null;
-    const asset = await AdminRepo.setAssetStatus(id, AssetStatus.rejected);
+    const asset = await AdminRepo.setAssetStatus(
+      id,
+      AssetStatus.rejected,
+      reason,
+    );
     await recordModerationDecision(
       actor,
       actorRole,
@@ -1062,6 +1077,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       AssetStatus.rejected,
+      reason,
     );
 
     await this.settled({
@@ -1108,16 +1124,18 @@ export default class AdminSvc {
 
   static async rejectService(
     id: string,
-    reason?: string,
+    rawReason: unknown,
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("service", id)
       : null;
     const service = await AdminRepo.setServiceStatus(
       id,
       ServiceStatus.rejected,
+      reason,
     );
     await recordModerationDecision(
       actor,
@@ -1127,6 +1145,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       ServiceStatus.rejected,
+      reason,
     );
 
     await this.settled({
@@ -1200,10 +1219,11 @@ export default class AdminSvc {
 
   static async rejectEventTemplate(
     id: string,
-    reason: string,
+    rawReason: unknown,
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("eventTemplate", id)
       : null;
@@ -1216,6 +1236,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       EventTemplateStatus.rejected,
+      reason,
     );
 
     await this.settled({
@@ -1279,11 +1300,12 @@ export default class AdminSvc {
 
   static async rejectEvent(
     id: string,
-    reason: string | undefined,
+    rawReason: unknown,
     adminId: string,
     systemRole: string,
     actor?: AuditActor,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("event", id)
       : null;
@@ -1301,6 +1323,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       "rejected",
+      reason,
     );
 
     // Hide the template if no other approved events remain for it (skip for

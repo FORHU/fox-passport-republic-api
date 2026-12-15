@@ -66,6 +66,12 @@ const ITEM_PROVIDER = {
   owner: { select: { id: true, name: true, username: true } },
 } as const;
 
+/**
+ * A listing's rejection reason is for its own Supplier and admins (D6), never
+ * for whoever reads a package that holds the listing.
+ */
+const NO_REJECTION_REASON = { rejectionReason: true } as const;
+
 export default class EventTemplateRepo {
   /**
    * Retires the cached template reads.
@@ -415,11 +421,19 @@ export default class EventTemplateRepo {
             identityVerifiedAt: true,
           },
         },
-        templateAssets: { include: { asset: { include: ITEM_PROVIDER } } },
-        templateServices: {
-          include: { service: { include: ITEM_PROVIDER } },
+        templateAssets: {
+          include: {
+            asset: { include: ITEM_PROVIDER, omit: NO_REJECTION_REASON },
+          },
         },
-        templateVenues: { include: { venue: true } },
+        templateServices: {
+          include: {
+            service: { include: ITEM_PROVIDER, omit: NO_REJECTION_REASON },
+          },
+        },
+        templateVenues: {
+          include: { venue: { omit: NO_REJECTION_REASON } },
+        },
         place: { select: PUBLIC_PLACE_SELECT },
         images: true,
       },
@@ -451,11 +465,19 @@ export default class EventTemplateRepo {
           // (EventTemplateSvc.withBreakdown) needs every item and the owner's
           // commissionPct, or the response after an update would be priced
           // without them.
-          templateAssets: { include: { asset: { include: ITEM_PROVIDER } } },
-          templateServices: {
-            include: { service: { include: ITEM_PROVIDER } },
+          templateAssets: {
+            include: {
+              asset: { include: ITEM_PROVIDER, omit: NO_REJECTION_REASON },
+            },
           },
-          templateVenues: { include: { venue: true } },
+          templateServices: {
+            include: {
+              service: { include: ITEM_PROVIDER, omit: NO_REJECTION_REASON },
+            },
+          },
+          templateVenues: {
+            include: { venue: { omit: NO_REJECTION_REASON } },
+          },
           place: { select: PUBLIC_PLACE_SELECT },
           images: true,
         },
@@ -511,7 +533,7 @@ export default class EventTemplateRepo {
           isOptional: isOptional ?? false,
           ...(matchData || {}),
         },
-        include: { asset: true },
+        include: { asset: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
@@ -524,7 +546,7 @@ export default class EventTemplateRepo {
       prisma.eventTemplateAsset.update({
         where: { id },
         data,
-        include: { asset: true },
+        include: { asset: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
@@ -610,7 +632,7 @@ export default class EventTemplateRepo {
           isOptional: isOptional ?? false,
           ...(matchData || {}),
         },
-        include: { service: true },
+        include: { service: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
@@ -623,7 +645,7 @@ export default class EventTemplateRepo {
       prisma.eventTemplateService.update({
         where: { id },
         data,
-        include: { service: true },
+        include: { service: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
@@ -685,7 +707,7 @@ export default class EventTemplateRepo {
           isOptional: isOptional ?? false,
           ...(matchData || {}),
         },
-        include: { venue: true },
+        include: { venue: { omit: NO_REJECTION_REASON } },
       });
 
     if (tx) return create(tx);
@@ -700,7 +722,7 @@ export default class EventTemplateRepo {
       prisma.eventTemplateVenue.update({
         where: { id },
         data,
-        include: { venue: true },
+        include: { venue: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
