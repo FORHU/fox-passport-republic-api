@@ -322,12 +322,13 @@ export default class AccountDeletionSvc {
         };
       });
 
+    // Caches first: the public profile and passport must stop answering now,
+    // not after the storage removal below, which can be slow or fail.
+    await userCache.invalidateAll();
+    await passportCache.invalidateAll();
     // Storage is not part of the database transaction: an object that could
     // not be removed is logged for a person, never left silently.
     const left = await this.removeStoredDocuments(userId, keys);
-    await userCache.invalidateAll();
-    // The public passport is cached per user; it must stop answering now.
-    await passportCache.invalidateAll();
 
     return {
       sessionsRevoked,

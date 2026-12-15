@@ -50,6 +50,20 @@ describe("deleted accounts are not publicly reachable (D3)", () => {
     });
     await prisma.passport.create({ data: { userId: ids.leaver } });
 
+    // A public post of theirs: it stays (others replied to it), but its
+    // author card must stop carrying their passport.
+    ids.post = (
+      await prisma.post.create({
+        data: {
+          authorId: ids.leaver,
+          type: "citizen_experience",
+          tab: "community",
+          content: "D3 public post",
+          visibility: "public",
+        },
+      })
+    ).id;
+
     // A referral made before the deletion: history that must survive.
     referralCode = await ReferralSvc.getOrCreateCode(ids.leaver);
     await ReferralSvc.apply(ids.friend, referralCode);
@@ -87,6 +101,7 @@ describe("deleted accounts are not publicly reachable (D3)", () => {
 
   afterAll(async () => {
     const users = Object.values(ids).filter(Boolean);
+    await prisma.post.deleteMany({ where: { id: ids.post } });
     await prisma.booking.deleteMany({ where: { id: ids.booking } });
     await prisma.event.deleteMany({ where: { id: ids.event } });
     await prisma.referral.deleteMany({
@@ -112,6 +127,10 @@ describe("deleted accounts are not publicly reachable (D3)", () => {
     expect(pub.status).toBe(200);
     expect(passport.status).toBe(200);
     expect(code.status).toBe(200);
+
+    const post = await request(app).get(`/api/v1/feed/${ids.post}`);
+    expect(post.status).toBe(200);
+    expect(post.body.data.author.passport).not.toBeNull();
   });
 
   describe("after the deletion", () => {
@@ -135,6 +154,24 @@ describe("deleted accounts are not publicly reachable (D3)", () => {
       const res = await request(app).get(`/api/v1/passport/${ids.leaver}`);
       expect(res.status).toBe(404);
       expect(res.body.data).toBeUndefined();
+    });
+
+    it("keeps its public posts but shows no passport on them", async () => {
+      const res = await request(app).get(`/api/v1/feed/${ids.post}`);
+      expect(res.status).toBe(200);
+      expect(res.body.data.author.name).toBe(DELETED_USER_NAME);
+      expect(res.body.data.author.passport).toBeNull();
+      expect(res.body.data.author).not.toHaveProperty("deletedAt");
+
+      const list = await request(app).get(
+        `/api/v1/feed?authorId=${ids.leaver}`,
+      );
+      expect(list.status).toBe(200);
+      const mine = list.body.data.filter(
+        (p: { id: string }) => p.id === ids.post,
+      );
+      expect(mine).toHaveLength(1);
+      expect(mine[0].author.passport).toBeNull();
     });
 
     it("no longer resolves its personal QR code, old or current", async () => {
