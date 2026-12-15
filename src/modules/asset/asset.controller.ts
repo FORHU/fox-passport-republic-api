@@ -11,6 +11,7 @@ import { totalPages } from "../../utils/pagination";
 import { searchQuery } from "../../utils/search-terms";
 import AssetSvc from "./asset.service";
 import { can } from "../../types/permissions";
+import { withoutRejectionReason } from "../../utils/rejection-reason";
 import {
   AssetCondition,
   AssetStatus,
@@ -130,7 +131,15 @@ export default class AssetCtrl {
         limit: limit ? Math.min(Number(limit), 50) : undefined,
       });
 
-      return res.status(200).json({ assets, total });
+      // The owner and the admins see why a listing was rejected (D6).
+      const ownerView =
+        !!ownerId &&
+        (req.user?.userId === String(ownerId) ||
+          (!!req.user && can(req.user, "queue:read")));
+      return res.status(200).json({
+        assets: ownerView ? assets : withoutRejectionReason(assets),
+        total,
+      });
     } catch (e: unknown) {
       const error = e as Error;
       return sendServerError(res, error);

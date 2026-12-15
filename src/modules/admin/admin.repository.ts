@@ -412,7 +412,8 @@ export default class AdminRepo {
   static async approveVenue(id: string) {
     const venue = await prisma.venue.update({
       where: { id },
-      data: { status: VenueStatus.available },
+      // An earlier rejection's reason goes once it is live and public (D6).
+      data: { status: VenueStatus.available, rejectionReason: null },
       select: { id: true, mayorId: true },
     });
     await venueCache.invalidateAll();
@@ -428,7 +429,8 @@ export default class AdminRepo {
   static async approveAsset(id: string) {
     const row = await prisma.asset.update({
       where: { id },
-      data: { status: AssetStatus.available },
+      // An earlier rejection's reason goes once it is live and public (D6).
+      data: { status: AssetStatus.available, rejectionReason: null },
       select: { id: true, ownerId: true },
     });
     // The owner is watching the page for the approval.
@@ -453,7 +455,8 @@ export default class AdminRepo {
   static async approveService(id: string) {
     const row = await prisma.service.update({
       where: { id },
-      data: { status: ServiceStatus.available },
+      // An earlier rejection's reason goes once it is live and public (D6).
+      data: { status: ServiceStatus.available, rejectionReason: null },
       select: { id: true, ownerId: true, category: true },
     });
     await serviceCache.invalidateAll();

@@ -367,6 +367,79 @@ describe("a rejection needs a reason (D6)", () => {
     });
   }
 
+  it("shows a listing's reason in its owner's lists only to the owner and admins", async () => {
+    const assetId = await cases[1].make();
+    const serviceId = await cases[2].make();
+    const venueId = await cases[0].make();
+    for (const path of [
+      `/api/v1/admin/assets/${assetId}/reject`,
+      `/api/v1/admin/services/${serviceId}/reject`,
+      `/api/v1/admin/venues/${venueId}/reject`,
+    ]) {
+      const res = await request(app)
+        .patch(path)
+        .set("Authorization", auth(admin, "admin"))
+        .send({ reason: VALID });
+      expect(res.status, path).toBe(200);
+    }
+
+    const lists = [
+      { path: `/api/v1/asset?ownerId=${owner.id}`, key: "assets", id: assetId },
+      {
+        path: `/api/v1/service?ownerId=${owner.id}`,
+        key: "services",
+        id: serviceId,
+      },
+      { path: `/api/v1/venues?mayorId=${owner.id}`, key: "venues", id: venueId },
+    ];
+    for (const { path, key, id } of lists) {
+      const find = (body: Record<string, { id: string }[]>) =>
+        (body[key] ?? []).find((r) => r.id === id) as
+          | (Record<string, unknown> & { id: string })
+          | undefined;
+
+      for (const viewer of [owner, admin]) {
+        const res = await request(app)
+          .get(path)
+          .set(
+            "Authorization",
+            auth(viewer, viewer === admin ? "admin" : "user"),
+          );
+        expect(res.status, path).toBe(200);
+        expect(find(res.body)?.rejectionReason, path).toBe(VALID.trim());
+      }
+
+      for (const res of [
+        await request(app).get(path),
+        await request(app)
+          .get(path)
+          .set("Authorization", auth(ordinary, "user")),
+      ]) {
+        expect(res.status, path).toBe(200);
+        for (const row of res.body[key] ?? []) {
+          expect(row, path).not.toHaveProperty("rejectionReason");
+        }
+      }
+    }
+  });
+
+  it("drops an earlier rejection's reason once the listing is approved", async () => {
+    for (const c of cases.slice(0, 3)) {
+      const id = await c.make();
+      const base = c.reject(id).replace(/\/reject$/, "");
+      const rejected = await request(app)
+        .patch(`${base}/reject`)
+        .set("Authorization", auth(admin, "admin"))
+        .send({ reason: VALID });
+      expect(rejected.status, c.name).toBe(200);
+      const approved = await request(app)
+        .patch(`${base}/approve`)
+        .set("Authorization", auth(admin, "admin"));
+      expect(approved.status, c.name).toBe(200);
+      expect((await c.read(id)).rejectionReason, c.name).toBeNull();
+    }
+  });
+
   it("leaves approvals as they were: no reason needed", async () => {
     const venueId = await cases[0].make();
     const assetId = await cases[1].make();

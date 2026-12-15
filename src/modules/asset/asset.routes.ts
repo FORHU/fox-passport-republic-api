@@ -9,7 +9,8 @@ import {
 const router = express.Router();
 
 // Public routes
-router.get("/", AssetCtrl.getAssets);
+// optionalAuth: the owner (or an admin) also gets rejection reasons (D6).
+router.get("/", optionalAuth, AssetCtrl.getAssets);
 router.get("/browse", AssetCtrl.browseAssets);
 // Public, but a listing that is deleted or not live is shown only to its owner
 // or an admin, so signing in is optional here (api#683).

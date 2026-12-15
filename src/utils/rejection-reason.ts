@@ -26,3 +26,16 @@ export function requireRejectionReason(raw: unknown): string {
   }
   return reason;
 }
+
+/**
+ * A listing's rejection reason is for its owner and the admins. A list read
+ * by anyone else leaves it out (D6): the owner lists answer without sign-in.
+ */
+export function withoutRejectionReason<T extends object>(rows: T[]): T[] {
+  return rows.map((row) => {
+    const { rejectionReason: _hidden, ...rest } = row as T & {
+      rejectionReason?: unknown;
+    };
+    return rest as T;
+  });
+}

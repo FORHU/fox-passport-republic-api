@@ -8,6 +8,8 @@ import {
 import { Request, Response } from "express";
 import Joi from "joi";
 import VenueSvc from "./venue.service";
+import { can } from "../../types/permissions";
+import { withoutRejectionReason } from "../../utils/rejection-reason";
 import CancellationPolicySvc from "../cancellation-policy/cancellation-policy.service";
 import {
   VenueStatus,
@@ -335,7 +337,15 @@ export default class VenueCtrl {
         ...(search && typeof search === "string" && { search }),
         lightweight: isLightweight,
       });
-      return res.status(200).json({ venues, total });
+      // The Mayor and the admins see why a venue was rejected (D6).
+      const ownerView =
+        !!mayorId &&
+        (req.user?.userId === mayorId ||
+          (!!req.user && can(req.user, "queue:read")));
+      return res.status(200).json({
+        venues: ownerView ? venues : withoutRejectionReason(venues),
+        total,
+      });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;
