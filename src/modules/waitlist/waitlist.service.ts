@@ -5,6 +5,10 @@ import { sendWaitlistSpotAvailableEmail } from "../../utils/emails/waitlist";
 import { notFound } from "../../utils/errors";
 
 export default class WaitlistSvc {
+  static async getActiveEntriesForUser(userId: string) {
+    return WaitlistRepo.findActiveByUser(userId);
+  }
+
   static async getCurrentAttendees(templateId: string): Promise<number> {
     const events = await prisma.event.findMany({
       where: { templateId },

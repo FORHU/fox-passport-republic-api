@@ -1,6 +1,45 @@
 import { prisma } from "../../utils/prisma";
 
 export default class WaitlistRepo {
+  static async findActiveByUser(userId: string) {
+    return prisma.waitlist.findMany({
+      where: { userId },
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        templateId: true,
+        createdAt: true,
+        template: {
+          select: {
+            id: true,
+            name: true,
+            description: true,
+            category: true,
+            targetCity: true,
+            targetState: true,
+            targetCountry: true,
+            images: {
+              where: { isPrivate: false, deletedAt: null },
+              orderBy: { createdAt: "asc" },
+              take: 1,
+              select: { id: true, url: true, name: true, type: true },
+            },
+            place: {
+              select: {
+                id: true,
+                name: true,
+                city: true,
+                state: true,
+                country: true,
+                archivedAt: true,
+              },
+            },
+          },
+        },
+      },
+    });
+  }
+
   static async create(templateId: string, userId: string) {
     return prisma.waitlist.create({
       data: { templateId, userId },

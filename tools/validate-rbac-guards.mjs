@@ -68,6 +68,9 @@ const MAX_UNGUARDED_ROUTES = 173;
 const ALLOW_LIST = new Set([
   // "users.routes.ts GET /:id/profile — self-service, no separate permission needed",
 
+  // The waitlist dashboard reads only the signed-in Citizen's own entries.
+  "waitlist.routes.ts GET /me",
+
   // A citizen's own personal code (api#605): read it or replace it. Both act
   // only on the signed-in caller's own code; every account is a Citizen, so no
   // capability permission applies. No admin route changes a code.

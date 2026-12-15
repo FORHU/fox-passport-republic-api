@@ -1,10 +1,26 @@
-import { sendClientError, sendFailure } from "../../utils/errors";
+import {
+  sendClientError,
+  sendFailure,
+  sendServerError,
+} from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import WaitlistSvc from "./waitlist.service";
 import { announceToUser } from "../../infrastructure/socket/invalidate";
 
 export default class WaitlistCtrl {
+  // GET /waitlist/me
+  static async getMine(req: Request, res: Response) {
+    try {
+      const result = await WaitlistSvc.getActiveEntriesForUser(
+        req.user!.userId,
+      );
+      return res.status(200).json({ success: true, data: result });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   // POST /waitlist
   static async join(req: Request, res: Response) {
     try {
