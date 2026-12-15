@@ -185,6 +185,24 @@ describe("POST /api/v1/waitlist", () => {
     expect(res.status).toBe(401);
   });
 
+  it("should not accept a different Citizen id from the request body", async () => {
+    const otherEmail = `spoofed-waiter-${Date.now()}@test.com`;
+    const other = await seedTestUser(otherEmail);
+    extraUserIds.push(other.id);
+
+    const res = await request(app)
+      .post("/api/v1/waitlist")
+      .set("Authorization", `Bearer ${token}`)
+      .send({ templateId, userId: other.id });
+
+    expect(res.status).toBe(400);
+    expect(
+      await prisma.waitlist.findUnique({
+        where: { templateId_userId: { templateId, userId: other.id } },
+      }),
+    ).toBeNull();
+  });
+
   it("should reject join when template has no maxAttendees", async () => {
     const user2 = await seedTestUser(`no-limit-${Date.now()}@test.com`);
     extraUserIds.push(user2.id);
@@ -315,6 +333,22 @@ describe("DELETE /api/v1/waitlist/:id", () => {
     entryId = joinRes.body.data.entry.id;
   });
 
+  it("should not let another Citizen remove the entry", async () => {
+    const otherEmail = `foreign-leaver-${Date.now()}@test.com`;
+    const other = await seedTestUser(otherEmail);
+    extraUserIds.push(other.id);
+    const otherToken = createTestToken(other.id, otherEmail);
+
+    const res = await request(app)
+      .delete(`/api/v1/waitlist/${entryId}`)
+      .set("Authorization", `Bearer ${otherToken}`);
+
+    expect(res.status).toBe(404);
+    expect(
+      await prisma.waitlist.findUnique({ where: { id: entryId } }),
+    ).not.toBeNull();
+  });
+
   it("should leave the waitlist", async () => {
     const res = await request(app)
       .delete(`/api/v1/waitlist/${entryId}`)
@@ -331,22 +365,33 @@ describe("DELETE /api/v1/waitlist/:id", () => {
     expect(statusRes.body.data.isOnWaitlist).toBe(false);
   });
 
+  it("should treat leaving the same entry twice as harmless", async () => {
+    const res = await request(app)
+      .delete(`/api/v1/waitlist/${entryId}`)
+      .set("Authorization", `Bearer ${waiterToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+  });
+
   it("should return 401 without auth", async () => {
     const res = await request(app).delete(`/api/v1/waitlist/some-id`);
     expect(res.status).toBe(401);
   });
 
-  it("should return 400 for non-existent entry", async () => {
+  it("should treat a non-existent entry as already removed", async () => {
     const res = await request(app)
       .delete("/api/v1/waitlist/non-existent-id")
       .set("Authorization", `Bearer ${waiterToken}`);
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(200);
   });
 });
 
 describe("Duplicate join prevention", () => {
   let dupeUserId: string;
   let dupeToken: string;
+  let concurrentUserId: string;
+  let concurrentToken: string;
 
   beforeAll(async () => {
     await seedTestBooking(eventId, userId, 1);
@@ -363,15 +408,52 @@ describe("Duplicate join prevention", () => {
       .post("/api/v1/waitlist")
       .set("Authorization", `Bearer ${dupeToken}`)
       .send({ templateId });
+
+    const concurrentEmail = `concurrent-${Date.now()}@test.com`;
+    const concurrentUser = await seedTestUser(concurrentEmail);
+    concurrentUserId = concurrentUser.id;
+    extraUserIds.push(concurrentUserId);
+    concurrentToken = createTestToken(concurrentUserId, concurrentEmail);
   });
 
-  it("should reject a second join attempt", async () => {
+  it("should return the existing entry for a repeated join", async () => {
+    const first = await prisma.waitlist.findUnique({
+      where: { templateId_userId: { templateId, userId: dupeUserId } },
+    });
     const res = await request(app)
       .post("/api/v1/waitlist")
       .set("Authorization", `Bearer ${dupeToken}`)
       .send({ templateId });
 
-    expect(res.status).toBe(400);
-    expect(res.body.message).toContain("already on the waitlist");
+    expect(res.status).toBe(201);
+    expect(res.body.data.entry.id).toBe(first?.id);
+    expect(
+      await prisma.waitlist.count({
+        where: { templateId, userId: dupeUserId },
+      }),
+    ).toBe(1);
+  });
+
+  it("should keep concurrent joins to one owned entry", async () => {
+    const [first, second] = await Promise.all([
+      request(app)
+        .post("/api/v1/waitlist")
+        .set("Authorization", `Bearer ${concurrentToken}`)
+        .send({ templateId }),
+      request(app)
+        .post("/api/v1/waitlist")
+        .set("Authorization", `Bearer ${concurrentToken}`)
+        .send({ templateId }),
+    ]);
+
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+    expect(first.body.data.entry.id).toBe(second.body.data.entry.id);
+    expect(first.body.data.entry.userId).toBe(concurrentUserId);
+    expect(
+      await prisma.waitlist.count({
+        where: { templateId, userId: concurrentUserId },
+      }),
+    ).toBe(1);
   });
 });

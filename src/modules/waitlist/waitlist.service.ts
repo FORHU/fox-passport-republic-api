@@ -2,6 +2,7 @@ import WaitlistRepo from "./waitlist.repository";
 import { prisma } from "../../utils/prisma";
 import NotificationService from "../notifications/user-notification.service";
 import { sendWaitlistSpotAvailableEmail } from "../../utils/emails/waitlist";
+import { notFound } from "../../utils/errors";
 
 export default class WaitlistSvc {
   static async getActiveEntriesForUser(userId: string) {
@@ -38,15 +39,27 @@ export default class WaitlistSvc {
     }
 
     const existing = await WaitlistRepo.findEntry(templateId, userId);
-    if (existing)
-      throw new Error("You are already on the waitlist for this event");
+    if (existing) {
+      const position = await WaitlistRepo.getPosition(templateId, userId);
+      const totalWaiting = await WaitlistRepo.countByTemplate(templateId);
+      return { entry: existing, position, totalWaiting };
+    }
 
     const currentAttendees = await this.getCurrentAttendees(templateId);
     if (currentAttendees < template.maxAttendees) {
       throw new Error("This event is not at capacity — book directly instead");
     }
 
-    const entry = await WaitlistRepo.create(templateId, userId);
+    let entry: NonNullable<Awaited<ReturnType<typeof WaitlistRepo.findEntry>>>;
+    try {
+      entry = await WaitlistRepo.create(templateId, userId);
+    } catch (err) {
+      // The database unique key is the final guard when two joins race.
+      if ((err as { code?: string } | null)?.code !== "P2002") throw err;
+      const racedEntry = await WaitlistRepo.findEntry(templateId, userId);
+      if (!racedEntry) throw err;
+      entry = racedEntry;
+    }
     const position = await WaitlistRepo.getPosition(templateId, userId);
     const totalWaiting = await WaitlistRepo.countByTemplate(templateId);
 
@@ -55,10 +68,14 @@ export default class WaitlistSvc {
 
   static async leaveWaitlist(entryId: string, userId: string) {
     const entry = await prisma.waitlist.findUnique({ where: { id: entryId } });
-    if (!entry) throw new Error("Waitlist entry not found");
-    if (entry.userId !== userId) throw new Error("Unauthorized");
+    // DELETE is idempotent for a missing or already removed entry.
+    if (!entry) return;
+    // Keep foreign entries indistinguishable from missing ones.
+    if (entry.userId !== userId) throw notFound("Waitlist entry");
 
-    await WaitlistRepo.remove(entryId);
+    // Include the owner in the delete so a concurrent ownership change can
+    // never turn this into an unscoped delete. A concurrent repeat is harmless.
+    await WaitlistRepo.remove(entryId, userId);
   }
 
   static async getWaitlistStatus(templateId: string, userId?: string) {

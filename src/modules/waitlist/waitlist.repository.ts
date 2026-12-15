@@ -50,8 +50,8 @@ export default class WaitlistRepo {
     });
   }
 
-  static async remove(id: string) {
-    return prisma.waitlist.delete({ where: { id } });
+  static async remove(id: string, userId: string) {
+    return prisma.waitlist.deleteMany({ where: { id, userId } });
   }
 
   static async findByTemplate(templateId: string) {
@@ -67,6 +67,10 @@ export default class WaitlistRepo {
   static async findEntry(templateId: string, userId: string) {
     return prisma.waitlist.findUnique({
       where: { templateId_userId: { templateId, userId } },
+      include: {
+        user: { select: { id: true, name: true, email: true } },
+        template: { select: { id: true, name: true } },
+      },
     });
   }
 

@@ -1,4 +1,8 @@
-import { sendClientError, sendServerError } from "../../utils/errors";
+import {
+  sendClientError,
+  sendFailure,
+  sendServerError,
+} from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import WaitlistSvc from "./waitlist.service";
@@ -35,7 +39,7 @@ export default class WaitlistCtrl {
       return res.status(201).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendClientError(res, err, 400, { success: true });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -56,7 +60,7 @@ export default class WaitlistCtrl {
         .json({ success: true, message: "Removed from waitlist" });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendClientError(res, err, 400, { success: true });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
