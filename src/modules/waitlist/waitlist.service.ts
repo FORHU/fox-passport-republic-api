@@ -4,6 +4,10 @@ import NotificationService from "../notifications/user-notification.service";
 import { sendWaitlistSpotAvailableEmail } from "../../utils/emails/waitlist";
 
 export default class WaitlistSvc {
+  static async getActiveEntriesForUser(userId: string) {
+    return WaitlistRepo.findActiveByUser(userId);
+  }
+
   static async getCurrentAttendees(templateId: string): Promise<number> {
     const events = await prisma.event.findMany({
       where: { templateId },

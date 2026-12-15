@@ -66,6 +66,117 @@ describe("GET /api/v1/waitlist", () => {
   });
 });
 
+describe("GET /api/v1/waitlist/me", () => {
+  let listedUserId: string;
+  let listedToken: string;
+  let otherUserId: string;
+  let emptyToken: string;
+  let removedUserId: string;
+  let removedToken: string;
+  let listTemplateId: string;
+  let listedEntryId: string;
+  let otherEntryId: string;
+  let removedEntryId: string;
+
+  beforeAll(async () => {
+    const listedEmail = `listed-${Date.now()}@test.com`;
+    const listedUser = await seedTestUser(listedEmail);
+    listedUserId = listedUser.id;
+    listedToken = createTestToken(listedUserId, listedEmail);
+    listTemplateId = (await seedTestTemplate(listedUserId)).id;
+
+    const otherEmail = `listed-other-${Date.now()}@test.com`;
+    const otherUser = await seedTestUser(otherEmail);
+    otherUserId = otherUser.id;
+
+    const emptyEmail = `listed-empty-${Date.now()}@test.com`;
+    const emptyUser = await seedTestUser(emptyEmail);
+    emptyToken = createTestToken(emptyUser.id, emptyEmail);
+
+    const removedEmail = `listed-removed-${Date.now()}@test.com`;
+    const removedUser = await seedTestUser(removedEmail);
+    removedUserId = removedUser.id;
+    removedToken = createTestToken(removedUserId, removedEmail);
+
+    extraUserIds.push(listedUserId, otherUserId, emptyUser.id, removedUserId);
+
+    listedEntryId = (
+      await prisma.waitlist.create({
+        data: { templateId: listTemplateId, userId: listedUserId },
+      })
+    ).id;
+    otherEntryId = (
+      await prisma.waitlist.create({
+        data: { templateId: listTemplateId, userId: otherUserId },
+      })
+    ).id;
+    removedEntryId = (
+      await prisma.waitlist.create({
+        data: { templateId: listTemplateId, userId: removedUserId },
+      })
+    ).id;
+  });
+
+  afterAll(async () => {
+    if (listTemplateId) {
+      await prisma.eventTemplate.deleteMany({ where: { id: listTemplateId } });
+    }
+  });
+
+  it("should require authentication", async () => {
+    const res = await request(app).get("/api/v1/waitlist/me");
+    expect(res.status).toBe(401);
+  });
+
+  it("should return an empty list for a Citizen with no entries", async () => {
+    const res = await request(app)
+      .get("/api/v1/waitlist/me")
+      .set("Authorization", `Bearer ${emptyToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ success: true, data: [] });
+  });
+
+  it("should return only the authenticated Citizen's entries", async () => {
+    const res = await request(app)
+      .get(`/api/v1/waitlist/me?userId=${otherUserId}`)
+      .set("Authorization", `Bearer ${listedToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(1);
+    expect(res.body.data[0]).toMatchObject({
+      id: listedEntryId,
+      templateId: listTemplateId,
+      template: {
+        id: listTemplateId,
+        name: "Waitlist Test Event",
+        description: "A test event for waitlist tests",
+        category: "social",
+        images: [],
+        place: null,
+      },
+    });
+    expect(
+      res.body.data.map((entry: { id: string }) => entry.id),
+    ).not.toContain(otherEntryId);
+    expect(res.body.data[0]).not.toHaveProperty("userId");
+  });
+
+  it("should not include entries after they are removed", async () => {
+    const deleted = await request(app)
+      .delete(`/api/v1/waitlist/${removedEntryId}`)
+      .set("Authorization", `Bearer ${removedToken}`);
+    expect(deleted.status).toBe(200);
+
+    const res = await request(app)
+      .get("/api/v1/waitlist/me")
+      .set("Authorization", `Bearer ${removedToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ success: true, data: [] });
+  });
+});
+
 describe("POST /api/v1/waitlist", () => {
   it("should return 401 without auth token", async () => {
     const res = await request(app)
