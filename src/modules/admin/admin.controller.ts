@@ -17,7 +17,6 @@ import RefundSvc from "../refund/refund.service";
 import Joi from "joi";
 import {
   AppError,
-  sendAppError,
   sendFailure,
   sendServerError,
   sendClientError,
