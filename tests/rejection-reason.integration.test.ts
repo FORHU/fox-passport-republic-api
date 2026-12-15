@@ -302,6 +302,22 @@ describe("a rejection needs a reason (D6)", () => {
       reason: "x".repeat(1001),
       code: "REJECTION_REASON_TOO_LONG",
     },
+    // Not text at all: never coerced into a reason.
+    {
+      label: "a number",
+      reason: 12345678901,
+      code: "REJECTION_REASON_REQUIRED",
+    },
+    {
+      label: "an array",
+      reason: ["a long enough reason"],
+      code: "REJECTION_REASON_REQUIRED",
+    },
+    {
+      label: "an object",
+      reason: { text: "a long enough reason" },
+      code: "REJECTION_REASON_REQUIRED",
+    },
   ];
 
   for (const c of cases) {
@@ -390,13 +406,16 @@ describe("a rejection needs a reason (D6)", () => {
         key: "services",
         id: serviceId,
       },
-      { path: `/api/v1/venues?mayorId=${owner.id}`, key: "venues", id: venueId },
+      {
+        path: `/api/v1/venues?mayorId=${owner.id}`,
+        key: "venues",
+        id: venueId,
+      },
     ];
     for (const { path, key, id } of lists) {
       const find = (body: Record<string, { id: string }[]>) =>
         (body[key] ?? []).find((r) => r.id === id) as
-          | (Record<string, unknown> & { id: string })
-          | undefined;
+          (Record<string, unknown> & { id: string }) | undefined;
 
       for (const viewer of [owner, admin]) {
         const res = await request(app)
@@ -456,5 +475,54 @@ describe("a rejection needs a reason (D6)", () => {
       expect(res.status, path).toBe(200);
     }
     expect((await cases[1].read(assetId)).rejectionReason).toBeNull();
+  });
+
+  it("never shows a listing's reason through a public package that holds it", async () => {
+    const venueId = await cases[0].make();
+    const assetId = await cases[1].make();
+    const templateId = keep(
+      "template",
+      (
+        await prisma.eventTemplate.create({
+          data: {
+            ownerId: owner.id,
+            name: `D6 public package ${run}`,
+            description: "d6 fixture",
+            category: "corporate",
+            status: "published",
+            isPublic: true,
+          },
+        })
+      ).id,
+    );
+    await prisma.eventTemplateVenue.create({ data: { templateId, venueId } });
+    await prisma.eventTemplateAsset.create({ data: { templateId, assetId } });
+    try {
+      // An admin takes down listings that a live package still holds.
+      for (const path of [
+        `/api/v1/admin/venues/${venueId}/reject`,
+        `/api/v1/admin/assets/${assetId}/reject`,
+      ]) {
+        const res = await request(app)
+          .patch(path)
+          .set("Authorization", auth(admin, "admin"))
+          .send({ reason: VALID });
+        expect(res.status, path).toBe(200);
+      }
+
+      const res = await request(app).get(
+        `/api/v1/event-templates/browse/${templateId}`,
+      );
+      expect(res.status).toBe(200);
+      const { templateVenues, templateAssets } = res.body.data;
+      expect(templateVenues[0].venue.id).toBe(venueId);
+      expect(templateVenues[0].venue).not.toHaveProperty("rejectionReason");
+      expect(templateAssets[0].asset.id).toBe(assetId);
+      expect(templateAssets[0].asset).not.toHaveProperty("rejectionReason");
+      expect(JSON.stringify(res.body)).not.toContain(VALID.trim());
+    } finally {
+      await prisma.eventTemplateVenue.deleteMany({ where: { templateId } });
+      await prisma.eventTemplateAsset.deleteMany({ where: { templateId } });
+    }
   });
 });
