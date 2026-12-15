@@ -66,7 +66,9 @@ const identityLookups = () =>
   );
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
-    $transaction: (fn: (tx: unknown) => unknown) => fn({}),
+    // The re-read of the lines a booking commits (D5): no Supplier has left.
+    $transaction: (fn: (tx: unknown) => unknown) =>
+      fn({ $queryRaw: async () => [] }),
     foxerUnavailability: { findMany: async () => [] },
     user: { findUnique: userLookup },
   },

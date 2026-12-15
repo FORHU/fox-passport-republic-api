@@ -68,6 +68,7 @@ import {
   ItemBookingStatus,
   EventCategory,
   InviteStatus,
+  type MatchRequestStatus,
   PaymentStatus,
   Prisma,
   RefundStatus,
@@ -87,7 +88,12 @@ import {
   announceToAdmins,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
-import { hasAgreed } from "../event-template/template-partners";
+import {
+  countWithdrawnLocked,
+  hasAgreed,
+  hasWithdrawn,
+  PACKAGE_SUPPLIER_LEFT,
+} from "../event-template/template-partners";
 import InvitationSvc from "../invitation/invitation.service";
 
 /*
@@ -1651,16 +1657,43 @@ export default class BookingSvc {
     excludedServiceIds?: string[];
     excludedVenueIds?: string[];
   }) {
-    const excludedAssetIds = input.excludedAssetIds ?? [];
-    const excludedServiceIds = input.excludedServiceIds ?? [];
-    const excludedVenueIds = input.excludedVenueIds ?? [];
-
     const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
       input.templateId,
     );
     if (!template) {
       throw new BookingError("Template not found or not approved", 404);
     }
+    // D5 (DEC-006): a line whose Supplier left takes no new booking. A
+    // required one means the package can't be booked as advertised; an
+    // optional one is left out, of the booking and of its price.
+    if (
+      [
+        ...template.templateAssets,
+        ...template.templateServices,
+        ...template.templateVenues,
+      ].some((line) => !line.isOptional && hasWithdrawn(line))
+    ) {
+      throw new BookingError(
+        "A Supplier left this package. It can be booked again once the Event Foxer replaces them.",
+        409,
+        PACKAGE_SUPPLIER_LEFT,
+      );
+    }
+    const withdrawnIds = (
+      lines: { id: string; matchRequestStatus: MatchRequestStatus }[],
+    ) => lines.filter(hasWithdrawn).map((line) => line.id);
+    const excludedAssetIds = [
+      ...(input.excludedAssetIds ?? []),
+      ...withdrawnIds(template.templateAssets),
+    ];
+    const excludedServiceIds = [
+      ...(input.excludedServiceIds ?? []),
+      ...withdrawnIds(template.templateServices),
+    ];
+    const excludedVenueIds = [
+      ...(input.excludedVenueIds ?? []),
+      ...withdrawnIds(template.templateVenues),
+    ];
     // Before anything is created or reserved (api#675): a booking refused
     // for its window leaves no Event, reservation or payment behind.
     await this.assertBookingWindow(input.userId, template);
@@ -1754,6 +1787,24 @@ export default class BookingSvc {
     };
     try {
       made = await prisma.$transaction(async (tx) => {
+        // The package may have been read before a Supplier left it (the
+        // read above is cached): read the lines this booking commits again,
+        // and hold them, so it never books someone who has just left.
+        const stillIn = <T extends { id: string }>(rows: T[], out: string[]) =>
+          rows.filter((row) => !out.includes(row.id)).map((row) => row.id);
+        if (
+          (await countWithdrawnLocked(tx, {
+            assets: stillIn(template.templateAssets, excludedAssetIds),
+            services: stillIn(template.templateServices, excludedServiceIds),
+            venues: stillIn(template.templateVenues, excludedVenueIds),
+          })) > 0
+        ) {
+          throw new BookingError(
+            "A Supplier has just left this package. Look at it again, then book.",
+            409,
+            PACKAGE_SUPPLIER_LEFT,
+          );
+        }
         const event = await EventRepo.createFromTemplate(
           {
             templateId: template.id,
@@ -1842,8 +1893,12 @@ export default class BookingSvc {
         // One escrow row per package line; all are inserted before this tx
         // commits, along with the reservation checks that protect their dates.
         const escrowRows = {
+          // A line its Supplier left gets no row at all (D5): not even an
+          // excluded one, which would still name them on this booking.
           assets: template.templateAssets
-            .filter((ta) => ta.assetId && ta.asset?.ownerId)
+            .filter(
+              (ta) => ta.assetId && ta.asset?.ownerId && !hasWithdrawn(ta),
+            )
             .map((ta) => ({
               eventId: event.id,
               bookingId: booking.id,
@@ -1857,7 +1912,9 @@ export default class BookingSvc {
                 : { status: "pending" as const }),
             })),
           services: template.templateServices
-            .filter((ts) => ts.serviceId && ts.service?.ownerId)
+            .filter(
+              (ts) => ts.serviceId && ts.service?.ownerId && !hasWithdrawn(ts),
+            )
             .map((ts) => ({
               eventId: event.id,
               bookingId: booking.id,
@@ -1870,7 +1927,9 @@ export default class BookingSvc {
                 : { status: "pending" as const }),
             })),
           venues: template.templateVenues
-            .filter((tv) => tv.venueId && tv.venue?.mayorId)
+            .filter(
+              (tv) => tv.venueId && tv.venue?.mayorId && !hasWithdrawn(tv),
+            )
             .map((tv) => ({
               eventId: event.id,
               bookingId: booking.id,
