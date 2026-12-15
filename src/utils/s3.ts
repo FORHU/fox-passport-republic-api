@@ -14,7 +14,6 @@ import {
   AWS_SECRET_ACCESS_KEY,
   AWS_REGION,
   AWS_S3_BUCKET,
-  AWS_S3_PRIVATE_BUCKET,
   CLOUD_FRONT_DOMAIN,
   S3_CDN_URL,
   S3_ENDPOINT,
@@ -25,7 +24,6 @@ import {
   AWS_VIDEO_SECRET_ACCESS_KEY,
   VIDEO_CDN_URL,
 } from "../config";
-import { requirePrivateBucket } from "./private-bucket-env";
 
 // Static keys only when both are set (local MinIO, or running off AWS). On an
 // AWS host none are configured: the instance role grants S3 and the SDK's
@@ -357,18 +355,15 @@ export async function getVideoObject(
 // Government IDs, clearances and proof of funds never get a stable public URL:
 // they are stored under users/<id>/private/ and read only through presigned
 // links that expire in minutes, minted per request for whoever is allowed to
-// see them. The bucket may be the media bucket itself (owner decision D10,
-// api#737); its policy must then deny unsigned and CDN reads of
-// users/*/private/* before AWS_S3_PRIVATE_BUCKET is set.
+// see them. They live in the media bucket (owner decision D10, api#737); the
+// bucket policy must deny unsigned and CDN reads of users/*/private/*.
 
-const getPrivateBucket = () => requirePrivateBucket(AWS_S3_PRIVATE_BUCKET);
-
-if (!AWS_S3_PRIVATE_BUCKET) {
-  console.warn(
-    "[s3] AWS_S3_PRIVATE_BUCKET is not set — confidential document operations " +
-      "will fail closed until a bucket is configured.",
-  );
-}
+const getPrivateBucket = () => {
+  if (!AWS_S3_BUCKET) {
+    throw new Error("No storage bucket configured for confidential documents.");
+  }
+  return AWS_S3_BUCKET;
+};
 
 /** How long a link to a private document works. */
 export const PRIVATE_LINK_TTL_SECONDS = 5 * 60;
@@ -376,10 +371,8 @@ export const PRIVATE_LINK_TTL_SECONDS = 5 * 60;
 let privateBucketReady: Promise<void> | null = null;
 
 /**
- * Local MinIO only: create the private bucket on first use, so a dev setup
- * needs nothing beyond the env var. A new MinIO bucket has no anonymous
- * policy, so it is private by default. Real AWS buckets are provisioned by
- * infrastructure, never from here.
+ * Local MinIO only: create the bucket on first use if missing. Real AWS
+ * buckets are provisioned by infrastructure, never from here.
  */
 function ensurePrivateBucket(): Promise<void> {
   const privateBucket = getPrivateBucket();

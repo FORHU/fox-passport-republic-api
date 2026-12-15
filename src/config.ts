@@ -3,7 +3,6 @@ import crypto from "crypto";
 import { requireSecret } from "./utils/require-secret";
 import { readPercentEnv } from "./utils/percent-env";
 import { readStripeEnv } from "./utils/stripe-env";
-import { readPrivateBucketEnv } from "./utils/private-bucket-env";
 dotenv.config();
 
 export const DATABASE_URL = process.env.DATABASE_URL as string;
@@ -118,19 +117,6 @@ export const VIDEO_TRANSCODE_TIMEOUT_MS =
 // The ffmpeg tools; found on the PATH unless these say where they are.
 export const FFMPEG_PATH = process.env.FFMPEG_PATH || "ffmpeg";
 export const FFPROBE_PATH = process.env.FFPROBE_PATH || "ffprobe";
-// A bucket with no public access and no CDN in front of it, for identity
-// documents (government IDs, clearances, proof of funds). Read only through
-// short-lived presigned links. Production refuses to start unless configured;
-// it may name AWS_S3_BUCKET (D10, api#737),, and the bucket policy must
-// then deny unsigned and CDN reads of users/*/private/*. Local operations fail
-// closed if absent.
-export const AWS_S3_PRIVATE_BUCKET = readPrivateBucketEnv(
-  process.env.AWS_S3_PRIVATE_BUCKET,
-  {
-    isDev,
-    allowMissing: process.env.ALLOW_MISSING_PRIVATE_BUCKET === "true",
-  },
-);
 
 // Amazon SQS Queues (replaces RabbitMQ for async event/job processing)
 export const AWS_SQS_PAYMENT_QUEUE_URL = process.env
