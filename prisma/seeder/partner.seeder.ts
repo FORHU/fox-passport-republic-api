@@ -9,8 +9,8 @@ import {
 } from "@prisma/client";
 import { getVenueCoords } from "./city-coords";
 import { hashPassword } from "../../src/utils/password";
+import { seedPassword } from "./seed-safety";
 
-const SEED_PASSWORD = "Password123!";
 const PARTNER_BIO =
   "Fox Partner hosts curated venues across Luzon, from Tagaytay hillside villas to Makati rooftops.";
 
@@ -18,7 +18,7 @@ export async function seedPartners(prisma: PrismaClient) {
   try {
     console.log("Starting partner seed...");
 
-    const hashedPassword = await hashPassword(SEED_PASSWORD);
+    const hashedPassword = await hashPassword(seedPassword());
 
     // ── Partner User (all four foxer roles) ──────────────────────────────────
     const partner = await prisma.user.upsert({

@@ -1,4 +1,5 @@
 import { PrismaClient } from "@prisma/client";
+import { seedPassword } from "./seed-safety";
 import { hashPassword } from "../../src/utils/password";
 
 // ── Name pools for bulk foxer generation ─────────────────────────────────────
@@ -78,9 +79,13 @@ const CITIES: { city: string; state: string }[] = [
   { city: "Davao City", state: "Davao del Sur" },
 ];
 
-const SEED_PASSWORD = "Password123!";
 
-function generateBulkFoxers(prefix: string, roleType: string[], count: number) {
+function generateBulkFoxers(
+  prefix: string,
+  roleType: string[],
+  count: number,
+  password: string,
+) {
   return Array.from({ length: count }, (_, i) => {
     const idx = i + 1;
     const loc = CITIES[idx % CITIES.length];
@@ -88,7 +93,7 @@ function generateBulkFoxers(prefix: string, roleType: string[], count: number) {
     const last = LAST_NAMES[idx % LAST_NAMES.length];
     return {
       email: `${prefix}-${String(idx).padStart(2, "0")}@foxers.ph`,
-      password: SEED_PASSWORD,
+      password,
       name: `${first} ${last}`,
       username: `${prefix}_${String(idx).padStart(2, "0")}`,
       systemRole: "user",
@@ -101,6 +106,8 @@ function generateBulkFoxers(prefix: string, roleType: string[], count: number) {
 }
 
 export async function seedUsers(prisma: PrismaClient) {
+  // The environment's password, never one written here (seed-safety.ts).
+  const SEED_PASSWORD = seedPassword();
   try {
     console.log("Starting user seed...");
 
@@ -261,9 +268,9 @@ export async function seedUsers(prisma: PrismaClient) {
         country: "Philippines",
       },
       // ── Bulk foxers for search/pagination testing ─────────────────────────
-      ...generateBulkFoxers("ef", ["eventFoxer"], 16),
-      ...generateBulkFoxers("gf", ["providerFoxer"], 60),
-      ...generateBulkFoxers("sf", ["providerFoxer"], 60),
+      ...generateBulkFoxers("ef", ["eventFoxer"], 16, SEED_PASSWORD),
+      ...generateBulkFoxers("gf", ["providerFoxer"], 60, SEED_PASSWORD),
+      ...generateBulkFoxers("sf", ["providerFoxer"], 60, SEED_PASSWORD),
     ];
 
     const seededUsers = [];
