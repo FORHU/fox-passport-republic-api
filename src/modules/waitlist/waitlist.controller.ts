@@ -1,10 +1,26 @@
-import { sendClientError } from "../../utils/errors";
+import {
+  sendClientError,
+  sendFailure,
+  sendServerError,
+} from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import WaitlistSvc from "./waitlist.service";
 import { announceToUser } from "../../infrastructure/socket/invalidate";
 
 export default class WaitlistCtrl {
+  // GET /waitlist/me
+  static async getMine(req: Request, res: Response) {
+    try {
+      const result = await WaitlistSvc.getActiveEntriesForUser(
+        req.user!.userId,
+      );
+      return res.status(200).json({ success: true, data: result });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   // POST /waitlist
   static async join(req: Request, res: Response) {
     try {
@@ -23,7 +39,7 @@ export default class WaitlistCtrl {
       return res.status(201).json({ success: true, data: result });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendClientError(res, err, 400, { success: true });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 
@@ -44,7 +60,7 @@ export default class WaitlistCtrl {
         .json({ success: true, message: "Removed from waitlist" });
     } catch (e: unknown) {
       const err = e as Error;
-      return sendClientError(res, err, 400, { success: true });
+      return sendFailure(res, err, 400, { success: true });
     }
   }
 

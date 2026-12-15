@@ -4,6 +4,9 @@ import { authenticate, optionalAuth } from "../../middleware/auth.middleware";
 
 const router = express.Router();
 
+// GET /waitlist/me — list this authenticated Citizen's active entries
+router.get("/me", authenticate, WaitlistCtrl.getMine);
+
 // GET /waitlist?templateId=X — check status (works with or without auth)
 router.get("/", optionalAuth, WaitlistCtrl.getStatus);
 
