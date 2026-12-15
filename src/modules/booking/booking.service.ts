@@ -1666,15 +1666,16 @@ export default class BookingSvc {
     // D5 (DEC-006): a line whose Supplier left takes no new booking. A
     // required one means the package can't be booked as advertised; an
     // optional one is left out, of the booking and of its price.
+    // A venue is never optional (api#481), whatever an old row says.
     if (
       [
-        ...template.templateAssets,
-        ...template.templateServices,
+        ...template.templateAssets.filter((line) => !line.isOptional),
+        ...template.templateServices.filter((line) => !line.isOptional),
         ...template.templateVenues,
-      ].some((line) => !line.isOptional && hasWithdrawn(line))
+      ].some(hasWithdrawn)
     ) {
       throw new BookingError(
-        "A Supplier left this package. It can be booked again once the Event Foxer replaces them.",
+        "This package is missing a Supplier it needs. It can be booked again once the Event Foxer replaces them.",
         409,
         PACKAGE_SUPPLIER_LEFT,
       );
