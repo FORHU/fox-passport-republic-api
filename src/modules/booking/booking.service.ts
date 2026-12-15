@@ -48,7 +48,6 @@ import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { tellGuestsCancelled } from "./booking-guest-notice";
-import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import { prisma } from "../../utils/prisma";
 import {
   BOOKING_NOT_OPEN,
@@ -64,7 +63,6 @@ import {
 } from "../availability/availability.types";
 import IdempotencySvc from "../idempotency/idempotency.service";
 import { recordChangeBy } from "../audit/audit.service";
-import crypto from "crypto";
 import {
   BookingStatus,
   ItemBookingStatus,
@@ -83,6 +81,7 @@ import {
   blockedDayKeys,
 } from "../availability/foxer-unavailability";
 import { fingerprint } from "../../utils/cache.util";
+import { closedDayKeys } from "../availability/blocked-days";
 import {
   announceAdminQueueChanged,
   announceToAdmins,
@@ -715,7 +714,6 @@ export default class BookingSvc {
             startAt,
             endAt,
             expiresAt,
-            ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
             event: { connect: { id: event.id } },
             user: { connect: { id: userId } },
           },
@@ -805,7 +803,6 @@ export default class BookingSvc {
       ...a,
       invitedById: userId,
       isDraft: true,
-      ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
     }));
 
     const expiresAt = new Date();
@@ -832,7 +829,6 @@ export default class BookingSvc {
       startAt: event.startAt,
       endAt: event.endAt,
       expiresAt,
-      ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
       // Always `pending`: only its payment confirms a booking. The
       // `priority_access` perk used to confirm it unpaid, which let a door
       // check-in pay its Suppliers out of platform funds (api#672, SEC-01).
@@ -896,9 +892,6 @@ export default class BookingSvc {
     const userId = str(query.userId);
     if (userId) where.userId = userId;
 
-    const ticketCode = str(query.ticketCode);
-    if (ticketCode) where.ticketCode = ticketCode;
-
     if (query.checkedIn === "true") where.checkedIn = true;
     if (query.checkedIn === "false") where.checkedIn = false;
 
@@ -930,9 +923,6 @@ export default class BookingSvc {
     await PaymentSvc.sweepExpiredPayments();
 
     const requested = this.buildFilters(query);
-    // Asking by ticket code answers only about one's own bookings, as the code
-    // is in no one else's answer (api#552).
-    const ownOnly = requested.ticketCode ? { userId: viewer?.userId } : {};
     // Asking for bookings on "my" events means every Event the viewer runs —
     // the ones they own and the ones they organise — not only `organizerId`,
     // which holds the Owner alone and would show an Organizer nothing.
@@ -949,7 +939,6 @@ export default class BookingSvc {
       where = {
         AND: [
           requested,
-          ownOnly,
           {
             OR: [
               { userId: viewer.userId },
@@ -1030,6 +1019,11 @@ export default class BookingSvc {
         const venueDays = [
           ...venueTaken.ranges.flatMap((r) => daysCovered(r.startAt, r.endAt)),
           ...venueTaken.blockedDates.map(dayKey),
+          ...closedDayKeys(
+            new Set(venueTaken.closedWeekdays),
+            new Date(),
+            new Date(now.getFullYear() + 3, 0, 1),
+          ),
         ].filter((d) => d >= today);
 
         return {
@@ -1218,7 +1212,6 @@ export default class BookingSvc {
         userId: a.userId,
         invitedById: inviterId,
         isDraft: true,
-        ticketCode: `TKT-${crypto.randomBytes(4).toString("hex").toUpperCase()}`,
       })),
       (booking) => {
         ticketActive =
@@ -1842,7 +1835,6 @@ export default class BookingSvc {
             startAt: input.startAt,
             endAt: input.endAt,
             expiresAt,
-            ticketCode: `BKG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`,
           },
           tx,
         );
@@ -2681,55 +2673,6 @@ export default class BookingSvc {
         );
     }
 
-    // Send booking confirmation email (fire-and-forget)
-    try {
-      const userEmail = viewer.email || booking.user?.email;
-      const eventName = booking.event?.name ?? "Your Booking";
-      const venueName =
-        booking.venueTransactions?.find((vt) => vt.included)?.venue?.name ??
-        booking.venueTransactions?.[0]?.venue?.name ??
-        booking.event?.name ??
-        "Venue";
-      if (userEmail) {
-        sendBookingConfirmationEmail({
-          to: userEmail,
-          eventName,
-          bookingId,
-          // Already an ISO string: this read is cached, so its dates have been
-          // through JSON. The cancellation path above is not cached and still
-          // converts.
-          startDate: booking.startAt ?? "N/A",
-          totalPaid: formatCurrency(input.amount),
-          venueName,
-        });
-      }
-
-      // In-app notification (guest + host), mirroring the confirmation email
-      const guestId = viewer.userId;
-      const hostId = booking.event?.host?.id as string | undefined;
-      NotificationService.create({
-        userId: guestId,
-        type: "BOOKING_CONFIRMED",
-        title: "Booking confirmed",
-        message: `Your booking for ${eventName} is confirmed.`,
-        metadata: { link: bookingLink(bookingId) },
-      }).catch((e) => console.error("Failed to create guest notification", e));
-
-      if (hostId && hostId !== guestId) {
-        NotificationService.create({
-          userId: hostId,
-          type: "BOOKING_CONFIRMED",
-          title: "New booking",
-          message: `You have a new confirmed booking for ${eventName}.`,
-          metadata: { link: bookingLink(bookingId) },
-        }).catch((e) => console.error("Failed to create host notification", e));
-      }
-    } catch (emailErr) {
-      console.error("Failed to send booking confirmation email:", emailErr);
-    }
-
-    // Outside the try above on purpose: a mail provider having a bad minute
-    // must not also cost the guest and host their invalidation.
     const eventHostId = booking.event?.host?.id as string | undefined;
     announceToUser(viewer.userId, "bookings");
     if (eventHostId && eventHostId !== viewer.userId)

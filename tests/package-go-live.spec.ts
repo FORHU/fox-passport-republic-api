@@ -96,12 +96,15 @@ describe("sending a package for review", () => {
       { status: "expired", name: "DJ Kai" },
     ]);
 
-    await expect(
-      EventTemplateSvc.submitTemplate("tpl-1", EF),
-    ).rejects.toMatchObject({
-      status: 409,
-      message: expect.stringContaining("Feast Co., DJ Kai"),
-    });
+    const error = await EventTemplateSvc.submitTemplate("tpl-1", EF).catch(
+      (e: unknown) => e,
+    );
+    // An expired line is named as such, not as waiting (api#748).
+    expect(error).toMatchObject({ status: 409 });
+    expect((error as Error).message).toContain(
+      "DJ Kai didn't answer in time: remove or replace it.",
+    );
+    expect((error as Error).message).toContain("Waiting on Feast Co.");
     expect(repo.submitTemplate).not.toHaveBeenCalled();
   });
 

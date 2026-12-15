@@ -110,6 +110,10 @@ const ALLOW_LIST = new Set([
   "voice.routes.ts GET /shop",
   "voice.routes.ts POST /packages/:id/buy",
   "voice.routes.ts POST /token-packs/:id/buy",
+  // The same, paid with the phone's payment sheet (off unless
+  // VOICE_IN_APP_CARD_ENABLED=1): the caller's own wallet only.
+  "voice.routes.ts POST /packages/:id/pay",
+  "voice.routes.ts POST /token-packs/:id/pay",
   "voice.routes.ts GET /purchases",
 
   // Guest list (api#550). Only the citizen who booked reopens their own list
@@ -122,6 +126,8 @@ const ALLOW_LIST = new Set([
   // InvitationSvc checks the session user is that guest. Ownership, not a
   // capability.
   "booking.routes.ts GET /attendees/:id/invitation",
+  // The guest's letter, checked in InvitationSvc (api#573).
+  "booking.routes.ts GET /attendees/:id/invitation/letter",
 
   // Account setup (api#419). A Google account sets the username and password
   // it lacks. Both act only on the session user: the availability check

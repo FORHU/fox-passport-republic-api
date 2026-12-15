@@ -383,7 +383,7 @@ export default class VenueRepo {
     const [venue, transactions] = await Promise.all([
       prisma.venue.findUnique({
         where: { id: venueId },
-        select: { blockedDates: true },
+        select: { blockedDates: true, operatingHours: true },
       }),
       prisma.eventVenueTransaction.findMany({
         where: {
@@ -396,6 +396,7 @@ export default class VenueRepo {
     ]);
     return {
       blockedDates: venue?.blockedDates ?? [],
+      operatingHours: venue?.operatingHours ?? null,
       bookedRanges: transactions.map((t) => ({
         start: t.event.startAt,
         end: t.event.endAt,

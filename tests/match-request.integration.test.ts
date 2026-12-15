@@ -544,10 +544,14 @@ describe("a match request", () => {
         });
         expect(payments.map((p) => p.status)).toEqual(["pending"]);
 
-        // The Citizen's door ticket exists from the start (api#634), but an
-        // unpaid booking can't be scanned in with it.
-        const ticketCode = event!.bookings[0].ticketCode;
-        expect(ticketCode).toMatch(/^BKG-[0-9A-F]{10}$/);
+        // New bookings get no ticket code (api#632); give this one an old
+        // code, which still checks in, but not while the booking is unpaid.
+        expect(event!.bookings[0].ticketCode).toBeNull();
+        const ticketCode = `BKG-OLD${run.toUpperCase()}`;
+        await prisma.booking.update({
+          where: { id: first.bookingId },
+          data: { ticketCode },
+        });
         const scan = (userId: string, roles: RoleType[] = []) =>
           request(app)
             .patch("/api/v1/bookings/check-in")

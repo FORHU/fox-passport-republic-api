@@ -39,11 +39,16 @@ export default class FavoriteRepo {
       entityType: String(type),
     };
 
-    const row = await prisma.favorite.upsert({
-      where: { userId_entityType_entityId: key },
-      create: key,
-      update: {},
-    });
+    const where = { userId_entityType_entityId: key };
+    let row: Favorite;
+    try {
+      row = await prisma.favorite.upsert({ where, create: key, update: {} });
+    } catch (e) {
+      // Prisma runs this upsert as a read then an insert, so an add racing
+      // this one can insert first (api#759): its row is the one to return.
+      if ((e as { code?: string } | null)?.code !== "P2002") throw e;
+      row = await prisma.favorite.findUniqueOrThrow({ where });
+    }
     const [favorite] = await FavoriteRepo.hydrate([row]);
     return { added: true, favorite };
   }

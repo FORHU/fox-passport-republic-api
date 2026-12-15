@@ -65,6 +65,13 @@ export default class VoiceShopRepo {
     });
   }
 
+  static setIntent(id: string, paymentIntentId: string) {
+    return prisma.walletPurchase.update({
+      where: { id },
+      data: { paymentIntentId },
+    });
+  }
+
   static removePending(id: string) {
     return prisma.walletPurchase.deleteMany({
       where: { id, status: "pending" },

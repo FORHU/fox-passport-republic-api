@@ -355,16 +355,18 @@ export async function getVideoObject(
 // --- Private documents -------------------------------------------------------
 //
 // Government IDs, clearances and proof of funds never get a stable public URL:
-// they live in their own bucket (no public access, no CDN) and are read only
-// through presigned links that expire in minutes, minted per request for
-// whoever is allowed to see them.
+// they are stored under users/<id>/private/ and read only through presigned
+// links that expire in minutes, minted per request for whoever is allowed to
+// see them. The bucket may be the media bucket itself (owner decision D10,
+// api#737); its policy must then deny unsigned and CDN reads of
+// users/*/private/* before AWS_S3_PRIVATE_BUCKET is set.
 
 const getPrivateBucket = () => requirePrivateBucket(AWS_S3_PRIVATE_BUCKET);
 
 if (!AWS_S3_PRIVATE_BUCKET) {
   console.warn(
     "[s3] AWS_S3_PRIVATE_BUCKET is not set — confidential document operations " +
-      "will fail closed until a dedicated bucket is configured.",
+      "will fail closed until a bucket is configured.",
   );
 }
 

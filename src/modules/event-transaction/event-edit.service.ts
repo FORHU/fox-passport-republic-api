@@ -74,6 +74,28 @@ export interface ReplacementCandidate {
    * first, and booked without asking the Supplier to confirm.
    */
   partner: boolean;
+  /** Where the listing is, when its owner saved a location (api#653). */
+  lat?: number | null;
+  lng?: number | null;
+  /** Straight-line km from the event's venue; null when either is unknown. */
+  distanceKm?: number | null;
+}
+
+/** The radius suggestions are limited to, unless the host asks wider. */
+export const DEFAULT_REPLACEMENT_RADIUS_KM = 10;
+
+/** Straight-line distance in km between two coordinates. */
+export function distanceKm(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number },
+): number {
+  const rad = (d: number) => (d * Math.PI) / 180;
+  const h =
+    Math.sin(rad(b.lat - a.lat) / 2) ** 2 +
+    Math.cos(rad(a.lat)) *
+      Math.cos(rad(b.lat)) *
+      Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+  return 6371 * 2 * Math.asin(Math.sqrt(h));
 }
 
 /** Partners first, then cheapest first. */
@@ -268,22 +290,83 @@ export default class EventEditSvc {
     hostId: string,
     kind: ConflictKind,
     transactionId: string,
-  ): Promise<ReplacementCandidate[]> {
+    /** Km around the event's venue; null = no limit (the wider search). */
+    radiusKm: number | null = DEFAULT_REPLACEMENT_RADIUS_KM,
+  ): Promise<{
+    candidates: ReplacementCandidate[];
+    radiusKm: number | null;
+    /** How many free listings were left out for being beyond the radius. */
+    outsideRadius: number;
+  }> {
     const row = await this.line(kind, transactionId, hostId);
-    const candidates = await this.listingsLike(kind, row, hostId);
-    const free: ReplacementCandidate[] = [];
+    const venue = await this.eventLocation(row);
+    // Look further than 20, as the radius drops some of them.
+    const candidates = await this.listingsLike(kind, row, hostId, 100);
+    const kept: ReplacementCandidate[] = [];
+    let outsideRadius = 0;
     for (const c of candidates) {
-      if (await this.isFree(kind, c.itemId, row)) free.push(c);
+      if (!(await this.isFree(kind, c.itemId, row))) continue;
+      const hasPlace = c.lat != null && c.lng != null;
+      const km =
+        venue && hasPlace
+          ? distanceKm(venue, { lat: c.lat!, lng: c.lng! })
+          : null;
+      const { lat: _lat, lng: _lng, ...rest } = c;
+      const out =
+        !c.partner && km !== null && radiusKm !== null && km > radiusKm;
+      if (out) {
+        outsideRadius++;
+        continue;
+      }
+      kept.push({
+        ...rest,
+        distanceKm: km === null ? null : Math.round(km * 10) / 10,
+      });
     }
-    return free;
+    // Partners first; then the nearer ones, those with no saved location
+    // last (api#653), each group cheapest first.
+    kept.sort((x, y) => {
+      if (x.partner !== y.partner) return x.partner ? -1 : 1;
+      const xn = x.distanceKm == null;
+      const yn = y.distanceKm == null;
+      if (xn !== yn) return xn ? 1 : -1;
+      if (!xn && x.distanceKm !== y.distanceKm) {
+        return x.distanceKm! - y.distanceKm!;
+      }
+      return x.price.comparedTo(y.price);
+    });
+    return { candidates: kept.slice(0, 20), radiusKm, outsideRadius };
+  }
+
+  /** Where the event is held: its Place, else a venue it books. */
+  private static async eventLocation(
+    row: LineRow,
+  ): Promise<{ lat: number; lng: number } | null> {
+    const event = await prisma.event.findUnique({
+      where: { id: row.eventId },
+      select: {
+        place: { select: { lat: true, lng: true } },
+        venueTransactions: {
+          where: { status: { notIn: ["cancelled", "rejected"] } },
+          select: { venue: { select: { lat: true, lng: true } } },
+        },
+      },
+    });
+    if (event?.place) return event.place;
+    for (const t of event?.venueTransactions ?? []) {
+      if (t.venue.lat != null && t.venue.lng != null) {
+        return { lat: t.venue.lat, lng: t.venue.lng };
+      }
+    }
+    return null;
   }
 
   private static async listingsLike(
     kind: ConflictKind,
     row: LineRow,
     hostId: string,
+    take = 20,
   ): Promise<ReplacementCandidate[]> {
-    const take = 20;
     if (kind === "asset") {
       const rows = await prisma.asset.findMany({
         where: {
@@ -299,6 +382,8 @@ export default class EventEditSvc {
           name: true,
           category: true,
           price: true,
+          lat: true,
+          lng: true,
           owner: { select: { name: true } },
         },
       });
@@ -315,6 +400,8 @@ export default class EventEditSvc {
           category: r.category,
           price: r.price.mul(row.quantity || 1),
           partner: matched.has(r.id),
+          lat: r.lat,
+          lng: r.lng,
         }))
         .sort(partnersFirst);
     }
@@ -333,6 +420,8 @@ export default class EventEditSvc {
           name: true,
           category: true,
           price: true,
+          lat: true,
+          lng: true,
           owner: { select: { name: true } },
         },
       });
@@ -349,6 +438,8 @@ export default class EventEditSvc {
           category: r.category,
           price: r.price,
           partner: matched.has(r.id),
+          lat: r.lat,
+          lng: r.lng,
         }))
         .sort(partnersFirst);
     }
@@ -365,6 +456,8 @@ export default class EventEditSvc {
         name: true,
         category: true,
         price: true,
+        lat: true,
+        lng: true,
         mayor: { select: { name: true } },
       },
     });
@@ -385,6 +478,8 @@ export default class EventEditSvc {
           // listing price, as it does when a template is priced.
           price: deal && deal.gte(0) ? deal : r.price,
           partner: deal !== undefined || matched.has(r.id),
+          lat: r.lat,
+          lng: r.lng,
         };
       })
       .sort(partnersFirst);

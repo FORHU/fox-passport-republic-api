@@ -73,6 +73,7 @@ import {
 } from "../pricing/event-breakdown";
 import { eventTemplateCache } from "../../utils/cache-namespaces";
 import { fingerprint } from "../../utils/cache.util";
+import { suppliersNotReadyMessage } from "./suppliers-not-ready";
 
 /**
  * Two minutes.
@@ -344,7 +345,10 @@ export default class EventTemplateSvc {
       const { waitingOn } = template;
       if (waitingOn.length > 0) {
         throw conflict(
-          `Waiting on ${waitingOn.map((l) => l.name ?? "a Supplier").join(", ")}. Every required Supplier must accept before review.`,
+          suppliersNotReadyMessage(
+            waitingOn,
+            "Every required Supplier must accept before review.",
+          ),
           "SUPPLIERS_NOT_READY",
         );
       }

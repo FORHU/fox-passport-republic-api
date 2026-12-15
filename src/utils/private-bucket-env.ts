@@ -10,31 +10,26 @@ export interface PrivateBucketEnvOptions {
 }
 
 /**
- * Confidential uploads must never use the public media bucket. Production
- * fails at startup when the dedicated bucket is missing. Development may
- * leave it unset so unrelated app features work, but private operations fail
- * closed until a bucket is configured.
+ * Where confidential documents are stored. Production fails at startup when
+ * it is unset. Development may leave it unset so unrelated app features work,
+ * but private operations fail closed until a bucket is configured.
+ *
+ * It may name the media bucket (owner decision D10, api#737): documents are
+ * always stored under users/<id>/private/, and the bucket policy, not this
+ * code, must deny unsigned and CDN reads of that prefix. Set the variable only
+ * after that policy is in place.
  */
 export function readPrivateBucketEnv(
   value: string | undefined,
-  mediaBucket: string | undefined,
   { isDev, allowMissing = false }: PrivateBucketEnvOptions,
 ): string {
   const privateBucket = value?.trim() ?? "";
-  const publicBucket = mediaBucket?.trim() ?? "";
 
   if (!isDev && !allowMissing && !privateBucket) {
     throw new Error(
       "AWS_S3_PRIVATE_BUCKET is not set. Refusing to start in production.",
     );
   }
-  if (privateBucket && privateBucket === publicBucket) {
-    throw new Error(
-      "AWS_S3_PRIVATE_BUCKET must be separate from AWS_S3_BUCKET. " +
-        "Refusing to expose confidential documents.",
-    );
-  }
-
   return privateBucket;
 }
 

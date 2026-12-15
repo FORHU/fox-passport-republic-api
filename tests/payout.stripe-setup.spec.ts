@@ -171,6 +171,90 @@ describe("Stripe payout setup (api#363)", () => {
     stripeMock.transfersList.mockResolvedValue({ data: [] });
   });
 
+  it.each(["pending", "paid"] as const)(
+    "reconciles repeated item refunds against a %s payout without reversing transfers",
+    async (status) => {
+      const pi = `pi_item_${runId}_${status}`;
+      const asset = await prisma.asset.create({
+        data: {
+          ownerId: paidRecipient,
+          category: "lighting",
+          name: "Lights",
+          description: "Lights for a stage",
+          price: 1000,
+          billingRate: "daily",
+        },
+      });
+      const booking = await prisma.assetBooking.create({
+        data: {
+          assetId: asset.id,
+          userId: waitingRecipient,
+          startDate: new Date(),
+          endDate: new Date(Date.now() + 3600000),
+          status: "completed",
+          paymentStatus: "paid",
+          paymentTransactionId: pi,
+          totalAmount: 1000,
+        },
+      });
+      try {
+        await prisma.payment.create({
+          data: {
+            assetBookingId: booking.id,
+            providerReference: pi,
+            method: "card",
+            amount: 1000,
+            status: "paid",
+          },
+        });
+        const payout = await prisma.payout.create({
+          data: {
+            sourceId: booking.id,
+            sourceType: "event_asset_transaction",
+            providerId: paidRecipient,
+            allocationAmount: 1000,
+            payoutAmount: 900,
+            platformFeeAmount: 100,
+            status,
+            providerReference: status === "paid" ? "tr_item" : null,
+          },
+        });
+        const where = { id: payout.id };
+        for (const [index, cents] of [25000, 100000, 100000, 25000].entries()) {
+          const result = await postWebhook({
+            id: `evt_${pi}_${index}`,
+            type: "charge.refunded",
+            data: {
+              object: {
+                id: `ch_${pi}`,
+                payment_intent: pi,
+                amount_refunded: cents,
+                refunded: cents === 100000,
+                currency: "php",
+              },
+            },
+          });
+          expect(result.status).toBe(200);
+          const row = await prisma.payout.findUniqueOrThrow({ where });
+          expect(row.itemRefundAmount?.toNumber()).toBe(index ? 900 : 250);
+          expect(row.providerReference).toBe(payout.providerReference);
+          expect(row.status).toBe(status === "paid" ? "paid" : "failed");
+          if (status === "pending")
+            expect(row.failureReason).toBe("source_refunded");
+        }
+        await PayoutSvc.fireTransfer(payout.id);
+        expect(stripeMock.transfersCreate).not.toHaveBeenCalled();
+        expect(stripeMock.transfersCreateReversal).not.toHaveBeenCalled();
+      } finally {
+        await prisma.payment.deleteMany({
+          where: { assetBookingId: booking.id },
+        });
+        await prisma.assetBooking.delete({ where: { id: booking.id } });
+        await prisma.asset.delete({ where: { id: asset.id } });
+      }
+    },
+  );
+
   it("funds the transfer from the client's charge, tagged and idempotent", async () => {
     stripeMock.paymentIntentsRetrieve.mockResolvedValue({
       latest_charge: "ch_client_1",

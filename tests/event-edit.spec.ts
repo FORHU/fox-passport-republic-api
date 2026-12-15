@@ -18,6 +18,7 @@ const db = vi.hoisted(() => ({
   rescheduleAccept: vi.fn(),
   reserve: vi.fn(),
   eventDetail: vi.fn(),
+  eventFind: vi.fn(),
   breakdown: vi.fn(),
   notify: vi.fn(),
   startInbox: vi.fn(),
@@ -67,7 +68,7 @@ vi.mock("../src/utils/prisma", () => {
     },
     eventTemplateAsset: { findMany: db.templateAssetMatches },
     booking: { findUnique: db.bookingFind, update: db.bookingUpdate },
-    event: { update: db.eventUpdate },
+    event: { update: db.eventUpdate, findUnique: db.eventFind },
     refund: { create: db.refundCreate, findMany: db.refundFindMany },
     eventEditProposal: {
       create: db.proposalCreate,
@@ -180,6 +181,7 @@ beforeEach(() => {
   Object.values(db).forEach((f) => f.mockReset());
   db.assetTxFind.mockResolvedValue(line());
   db.assetFindMany.mockResolvedValue([candidate]);
+  db.eventFind.mockResolvedValue({ place: null, venueTransactions: [] });
   db.templateAssetMatches.mockResolvedValue([]);
   db.bookingFind.mockResolvedValue({
     id: "b1",
@@ -228,7 +230,7 @@ describe("EventEditSvc.replacements", () => {
       deletedAt: null,
       id: { not: "asset-old" },
     });
-    expect(out).toEqual([
+    expect(out.candidates).toEqual([
       expect.objectContaining({
         itemId: "asset-new",
         supplierName: "Ana Audio",
@@ -239,9 +241,9 @@ describe("EventEditSvc.replacements", () => {
   it("leaves out a listing that is taken on the event's dates", async () => {
     db.reserve.mockRejectedValue(new AvailabilityConflictError([]));
 
-    expect(await EventEditSvc.replacements("host1", "asset", "old")).toEqual(
-      [],
-    );
+    expect(
+      (await EventEditSvc.replacements("host1", "asset", "old")).candidates,
+    ).toEqual([]);
   });
 
   it("marks a Supplier who accepted the host's template match as a partner, listed first", async () => {
@@ -259,10 +261,72 @@ describe("EventEditSvc.replacements", () => {
       matchRequestStatus: { in: ["accepted", "secured"] },
       assetId: { in: ["cheap", "asset-new"] },
     });
-    expect(out.map((c) => [c.itemId, c.partner])).toEqual([
+    expect(out.candidates.map((c) => [c.itemId, c.partner])).toEqual([
       ["asset-new", true],
       ["cheap", false],
     ]);
+  });
+});
+
+describe("EventEditSvc.replacements near the venue (api#653)", () => {
+  // The event is at a place in Makati; listings sit at different distances.
+  const makati = { lat: 14.55, lng: 121.02 };
+  const at = (
+    id: string,
+    lat: number | null,
+    lng: number | null,
+    price = 1200,
+  ) => ({
+    ...candidate,
+    id,
+    price: D(price),
+    lat,
+    lng,
+  });
+  beforeEach(() => {
+    db.eventFind.mockResolvedValue({ place: makati, venueTransactions: [] });
+  });
+
+  it("limits non-partners to 10 km, shows distance, lists nearer first and unknown last", async () => {
+    db.assetFindMany.mockResolvedValue([
+      at("near", 14.56, 121.02, 2000), // ~1.1 km
+      at("far", 14.9, 121.02), // ~39 km
+      at("nowhere", null, null, 100),
+      at("nearer", 14.552, 121.02, 3000), // ~0.2 km
+    ]);
+
+    const out = await EventEditSvc.replacements("host1", "asset", "old");
+
+    expect(out.radiusKm).toBe(10);
+    expect(out.outsideRadius).toBe(1);
+    expect(out.candidates.map((c) => c.itemId)).toEqual([
+      "nearer",
+      "near",
+      "nowhere",
+    ]);
+    expect(out.candidates[0].distanceKm).toBeCloseTo(0.2, 1);
+    expect(out.candidates[2].distanceKm).toBeNull();
+  });
+
+  it("keeps partners first and not limited by the radius", async () => {
+    db.assetFindMany.mockResolvedValue([
+      at("near", 14.551, 121.02),
+      at("far", 14.9, 121.02),
+    ]);
+    db.templateAssetMatches.mockResolvedValue([{ assetId: "far" }]);
+
+    const out = await EventEditSvc.replacements("host1", "asset", "old");
+
+    expect(out.candidates.map((c) => c.itemId)).toEqual(["far", "near"]);
+  });
+
+  it("searches wider when asked, with no limit", async () => {
+    db.assetFindMany.mockResolvedValue([at("far", 14.9, 121.02)]);
+
+    const out = await EventEditSvc.replacements("host1", "asset", "old", null);
+
+    expect(out.outsideRadius).toBe(0);
+    expect(out.candidates.map((c) => c.itemId)).toEqual(["far"]);
   });
 });
 

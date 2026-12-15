@@ -56,4 +56,41 @@ export default class InvitationCtrl {
       return sendFailure(res, e, 400, { success: true });
     }
   }
+
+  private static sendPdf(
+    res: Response,
+    letter: { pdf: Buffer; filename: string },
+  ) {
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="${letter.filename}"`,
+    );
+    res.setHeader("Cache-Control", "private, no-store");
+    return res.status(200).send(letter.pdf);
+  }
+
+  /** GET /v1/invitations/:token/letter — public; the link is the invitation. */
+  static async letter(req: Request, res: Response) {
+    try {
+      return InvitationCtrl.sendPdf(
+        res,
+        await InvitationSvc.letterByToken(req.params.token),
+      );
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
+  /** GET /v1/bookings/attendees/:id/invitation/letter — the guest or booker. */
+  static async letterAsAccount(req: Request, res: Response) {
+    try {
+      return InvitationCtrl.sendPdf(
+        res,
+        await InvitationSvc.letterAsAccount(req.params.id, req.user?.userId),
+      );
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
 }

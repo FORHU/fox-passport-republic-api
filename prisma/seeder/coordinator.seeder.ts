@@ -33,6 +33,23 @@ export async function seedApprovedCoordinator(
     return;
   }
 
+  await makeApprovedCoordinator(prisma, coordinator.id, admin.id);
+  console.log(`  ✓ ${SEED_COORDINATOR_EMAIL} — approved Event Coordinator`);
+}
+
+/**
+ * Makes [userId] an approved Event Coordinator the way an admin's approval
+ * does: clearance file, approved Provider application naming the specialty,
+ * the specialty itself. The caller grants `providerFoxer`. [adminId] is the
+ * reviewer, or null when no admin is seeded. Safe to run again.
+ */
+export async function makeApprovedCoordinator(
+  prisma: PrismaClient,
+  userId: string,
+  adminId: string | null,
+) {
+  const coordinator = { id: userId };
+  const admin = { id: adminId };
   const existingFile = await prisma.file.findFirst({
     where: { uploadedBy: coordinator.id, storageKey: CLEARANCE_KEY },
     select: { id: true },
@@ -109,6 +126,4 @@ export async function seedApprovedCoordinator(
       source: "declared",
     },
   });
-
-  console.log(`  ✓ ${SEED_COORDINATOR_EMAIL} — approved Event Coordinator`);
 }
