@@ -74,6 +74,8 @@ const AUTHOR_SELECT = {
     imgId: true,
     roleType: true,
     systemRole: true,
+    // Read only to hide a deleted author's passport; never sent.
+    deletedAt: true,
     passport: {
       select: {
         id: true,
@@ -218,6 +220,21 @@ const ENTITY_INCLUDE = {
   },
 } as const;
 
+/**
+ * A deleted account's public posts stay, under "Deleted User" (D3), but the
+ * author card stops carrying their passport: no stamps or badges of someone
+ * who left. `deletedAt` itself is dropped from the response.
+ */
+function hideDeletedAuthor<
+  T extends { author: { deletedAt: Date | null; passport: unknown } },
+>(post: T) {
+  const { deletedAt, ...author } = post.author;
+  return {
+    ...post,
+    author: { ...author, passport: deletedAt ? null : author.passport },
+  };
+}
+
 export interface FeedFilters {
   tab?: FeedTab;
   type?: PostType;
@@ -327,6 +344,7 @@ export default class FeedRepo {
     T extends {
       id: string;
       authorId: string;
+      author: { deletedAt: Date | null; passport: unknown };
       likes?: { type: ReactionType }[];
       shares?: { userId: string }[];
     },
@@ -340,7 +358,7 @@ export default class FeedRepo {
       const myReaction = viewerId ? p.likes?.[0] : undefined;
       const { likes: _likes, shares, ...rest } = p;
       return {
-        ...rest,
+        ...hideDeletedAuthor(rest),
         isLikedByMe: !!myReaction,
         isSharedByMe: (shares?.length ?? 0) > 0,
         myReaction: myReaction?.type ?? null,
@@ -668,7 +686,7 @@ export default class FeedRepo {
       FeedRepo.findLocations([post.id]),
     ]);
     return {
-      ...rest,
+      ...hideDeletedAuthor(rest),
       location: locations.get(post.id) ?? null,
       isLikedByMe: !!myReaction,
       isSharedByMe: (shares?.length ?? 0) > 0,
@@ -746,15 +764,17 @@ export default class FeedRepo {
         });
       }
 
-      return tx.post.findUniqueOrThrow({
-        where: { id: post.id },
-        include: {
-          author: AUTHOR_SELECT,
-          ...ENTITY_INCLUDE,
-          originalPost: REPOST_SELECT,
-          mediaTags: MEDIA_TAG_INCLUDE,
-        },
-      });
+      return tx.post
+        .findUniqueOrThrow({
+          where: { id: post.id },
+          include: {
+            author: AUTHOR_SELECT,
+            ...ENTITY_INCLUDE,
+            originalPost: REPOST_SELECT,
+            mediaTags: MEDIA_TAG_INCLUDE,
+          },
+        })
+        .then(hideDeletedAuthor);
     });
   }
 
@@ -835,16 +855,18 @@ export default class FeedRepo {
       visibility?: PostVisibility;
     },
   ) {
-    return prisma.post.update({
-      where: { id },
-      data: { ...data, editedAt: new Date() },
-      include: {
-        author: AUTHOR_SELECT,
-        ...ENTITY_INCLUDE,
-        originalPost: REPOST_SELECT,
-        mediaTags: MEDIA_TAG_INCLUDE,
-      },
-    });
+    return prisma.post
+      .update({
+        where: { id },
+        data: { ...data, editedAt: new Date() },
+        include: {
+          author: AUTHOR_SELECT,
+          ...ENTITY_INCLUDE,
+          originalPost: REPOST_SELECT,
+          mediaTags: MEDIA_TAG_INCLUDE,
+        },
+      })
+      .then(hideDeletedAuthor);
   }
 
   /**
@@ -1076,7 +1098,7 @@ export default class FeedRepo {
       const { likes, shares, ...rest } = post;
       const myReaction = likes[0];
       return {
-        ...rest,
+        ...hideDeletedAuthor(rest),
         isLikedByMe: !!myReaction,
         isSharedByMe: (shares?.length ?? 0) > 0,
         myReaction: myReaction?.type ?? null,

@@ -69,12 +69,22 @@ describe("FeedRepo.findSavedPosts reactionCounts", () => {
       {
         postId: "a",
         userId: "viewer",
-        post: { id: "a", likesCount: 2, likes: [] },
+        post: {
+          id: "a",
+          likesCount: 2,
+          likes: [],
+          author: { deletedAt: null, passport: null },
+        },
       },
       {
         postId: "b",
         userId: "viewer",
-        post: { id: "b", likesCount: 0, likes: [] },
+        post: {
+          id: "b",
+          likesCount: 0,
+          likes: [],
+          author: { deletedAt: null, passport: null },
+        },
       },
     ]);
     prisma.postLike.groupBy.mockResolvedValue([

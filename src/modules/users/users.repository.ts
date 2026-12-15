@@ -840,6 +840,8 @@ export default class UsersRepo {
     const user = await prisma.user.findFirst({
       where: {
         OR: [{ id: idOrUsername }, { username: idOrUsername }],
+        // A deleted account has no public profile, by id either (D3).
+        deletedAt: null,
       },
       select: {
         id: true,

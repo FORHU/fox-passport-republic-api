@@ -162,7 +162,7 @@ describe("AccountDeletionSvc.anonymize (api#684)", () => {
       omit: { password: false },
     });
     expect(user.email).toBe(deletedEmail(ids.user));
-    expect(user.name).toBe("Deleted user");
+    expect(user.name).toBe("Deleted User");
     expect(user.username).toBeNull();
     expect(user.phone).toBeNull();
     expect(user.bio).toBeNull();

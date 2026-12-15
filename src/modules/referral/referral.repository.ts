@@ -34,10 +34,13 @@ export class ReferralRepo {
     return count === 1;
   }
 
-  /** Whose code this is, or null. */
+  /**
+   * Whose code this is, or null. A deleted account's code takes no new
+   * referrals (D3); referrals made before keep their record and rewards.
+   */
   static async findOwnerOfCode(code: string): Promise<{ id: string } | null> {
     return prisma.user.findUnique({
-      where: { referralCode: code },
+      where: { referralCode: code, deletedAt: null },
       select: { id: true },
     });
   }

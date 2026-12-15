@@ -83,6 +83,17 @@ export default class PassportRepo {
     });
   }
 
+  /**
+   * The passport others may look up: none for a deleted account, whose
+   * stamps and badges are no longer public (D3). Its rows stay, for history.
+   */
+  static async findPublicByUserId(userId: string) {
+    return prisma.passport.findFirst({
+      where: { userId, user: { deletedAt: null } },
+      include: fullPassport,
+    });
+  }
+
   /** Just the perk keys — what every listing page reads, once per owner. */
   static async findPerksByUserId(userId: string) {
     return prisma.passport.findUnique({
