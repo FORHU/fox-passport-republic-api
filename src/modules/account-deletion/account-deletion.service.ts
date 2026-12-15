@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { DeleteObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import {
   AssetStatus,
@@ -12,7 +13,7 @@ import VenueSvc from "../venue/venue.service";
 import PlaceSvc from "../place/place.service";
 import { s3ClientConfig } from "../../utils/s3";
 import { AWS_S3_BUCKET } from "../../config";
-import { userCache } from "../../utils/cache-namespaces";
+import { passportCache, userCache } from "../../utils/cache-namespaces";
 
 /** What `anonymize` did, for the audit log and the caller. */
 export interface AnonymizeResult {
@@ -25,6 +26,9 @@ export interface AnonymizeResult {
 /** The address a deleted account is left with: unique, and never deliverable. */
 export const deletedEmail = (userId: string) =>
   `deleted-${userId}@deleted.foxpassport.invalid`;
+
+/** The name a deleted account shows wherever its history appears (D3). */
+export const DELETED_USER_NAME = "Deleted User";
 
 const s3 = new S3Client(s3ClientConfig);
 
@@ -42,8 +46,15 @@ const s3 = new S3Client(s3ClientConfig);
  * - every sign-in: sessions, credential and social accounts, pending
  *   verification codes. The password and Google id on the user go too, so
  *   the account cannot sign in again.
- * - personal data on the user: name, username, address, phone, photo, bio,
- *   links. The email becomes an undeliverable placeholder.
+ * - personal data on the user and its profile: name, username, address,
+ *   phone, photo, bio, links. The email becomes an undeliverable
+ *   placeholder; the name becomes "Deleted User", and with no photo the
+ *   apps show their default avatar.
+ * - the codes others could reach the person by (D3, 2026-12-15): the
+ *   personal QR code is replaced by an unknown one, so a printed or saved
+ *   code no longer resolves, and the referral code is cleared, so nobody
+ *   new can use it. Referrals already made keep their own copy of the code
+ *   and their rewards.
  * - private documents (IDs, selfies, clearances, proof of funds): the
  *   stored objects, from both buckets (a document uploaded before the
  *   private bucket existed may sit in the public one), and the rows'
@@ -258,11 +269,29 @@ export default class AccountDeletionSvc {
           }),
         ]);
 
+        // The profile row carries its own photo, phone and address, which
+        // public views fall back to when the user row has none.
+        await tx.userProfile.updateMany({
+          where: { userId },
+          data: {
+            phone: null,
+            imgId: null,
+            address: null,
+            city: null,
+            state: null,
+            country: null,
+            isPrivate: true,
+          },
+        });
+
         await tx.user.update({
           where: { id: userId },
           data: {
             email: deletedEmail(userId),
-            name: "Deleted user",
+            name: DELETED_USER_NAME,
+            // Same shape as the column's default: 32 hex characters.
+            personalCode: randomUUID().replace(/-/g, ""),
+            referralCode: null,
             username: null,
             password: null,
             passwordHash: null,
@@ -297,6 +326,8 @@ export default class AccountDeletionSvc {
     // not be removed is logged for a person, never left silently.
     const left = await this.removeStoredDocuments(userId, keys);
     await userCache.invalidateAll();
+    // The public passport is cached per user; it must stop answering now.
+    await passportCache.invalidateAll();
 
     return {
       sessionsRevoked,

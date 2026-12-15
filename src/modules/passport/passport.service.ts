@@ -175,9 +175,10 @@ export default class PassportSvc {
     };
   }
 
+  /** The public `GET /passport/:userId` read; null for a deleted account. */
   static async getByUserId(userId: string) {
     return passportCache.cached(`byUser:${userId}`, PASSPORT_TTL, () =>
-      PassportRepo.findByUserId(userId),
+      PassportRepo.findPublicByUserId(userId),
     );
   }
 

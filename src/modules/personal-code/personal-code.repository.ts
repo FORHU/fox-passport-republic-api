@@ -19,10 +19,14 @@ export default class PersonalCodeRepo {
     return user.personalCode;
   }
 
-  /** What the public page may show: an id (to check blocks), a name, a photo. */
+  /**
+   * What the public page may show: an id (to check blocks), a name, a photo.
+   * A deleted account's code resolves to nobody, for the public page and the
+   * door check-in alike (D3); its code is also replaced on deletion.
+   */
   static async findPublicByCode(personalCode: string) {
     return prisma.user.findUnique({
-      where: { personalCode },
+      where: { personalCode, deletedAt: null },
       select: {
         id: true,
         name: true,
