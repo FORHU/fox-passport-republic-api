@@ -118,6 +118,8 @@ export function linkForNotification(
     // Sent to the Suppliers; the guest's copy stores the booking link.
     case "BOOKING_HOST_DECLINED":
     case "EVENT_ITEM_REQUEST":
+    // A Supplier who left a package: the bookings they still owe (D5).
+    case "PACKAGE_SUPPLIER_OBLIGATIONS":
       return providerRequestsLink();
     // A guest answered the booker's invitation (api#570): the booking page,
     // where the guest list shows each answer. The guest's own "You're invited"

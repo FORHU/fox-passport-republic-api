@@ -33,6 +33,7 @@ export async function seedPartners(prisma: PrismaClient) {
         state: "Metro Manila",
         country: "Philippines",
         bio: PARTNER_BIO,
+        isEmailVerified: true,
       },
       create: {
         email: "partner@example.com",
@@ -45,8 +46,32 @@ export async function seedPartners(prisma: PrismaClient) {
         state: "Metro Manila",
         country: "Philippines",
         bio: PARTNER_BIO,
+        isEmailVerified: true,
+        isSeed: true,
       },
     });
+
+    // Better Auth signs in from the credential Account, not users.password:
+    // without it this account could never log in (found on dev 2026-12-15).
+    const credential = await prisma.account.findFirst({
+      where: { userId: partner.id, providerId: "credential" },
+      select: { id: true },
+    });
+    if (credential) {
+      await prisma.account.update({
+        where: { id: credential.id },
+        data: { password: hashedPassword },
+      });
+    } else {
+      await prisma.account.create({
+        data: {
+          userId: partner.id,
+          accountId: partner.id,
+          providerId: "credential",
+          password: hashedPassword,
+        },
+      });
+    }
     console.log(
       `✓ Partner user: ${partner.email} — roles: [venueFoxer, eventFoxer, providerFoxer]`,
     );

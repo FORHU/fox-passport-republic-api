@@ -18,7 +18,13 @@ import { PrismaClient } from "@prisma/client";
  */
 export const SEED_COORDINATOR_EMAIL = "coordinator@example.com";
 
-const CLEARANCE_KEY = "seed/coordinator-background-clearance.pdf";
+/**
+ * Where the seeded clearance is stored: under the person's private documents
+ * (users/<id>/private/), the only place the bucket policy keeps private
+ * (api#737, D10), like any applicant's upload.
+ */
+export const clearanceKeyFor = (userId: string) =>
+  `users/${userId}/private/seed-background-clearance.pdf`;
 
 export async function seedApprovedCoordinator(
   prisma: PrismaClient,
@@ -50,8 +56,9 @@ export async function makeApprovedCoordinator(
 ) {
   const coordinator = { id: userId };
   const admin = { id: adminId };
+  const storageKey = clearanceKeyFor(userId);
   const existingFile = await prisma.file.findFirst({
-    where: { uploadedBy: coordinator.id, storageKey: CLEARANCE_KEY },
+    where: { uploadedBy: coordinator.id, storageKey },
     select: { id: true },
   });
   const clearance = existingFile
@@ -65,7 +72,7 @@ export async function makeApprovedCoordinator(
           // Private documents keep `url` empty and are read by storage key.
           url: "",
           isPrivate: true,
-          storageKey: CLEARANCE_KEY,
+          storageKey,
           name: "background-clearance.pdf",
           type: "application/pdf",
           uploadedBy: coordinator.id,
