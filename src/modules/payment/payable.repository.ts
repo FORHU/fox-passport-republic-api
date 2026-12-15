@@ -1,11 +1,13 @@
 import {
   BookingStatus,
   InvoiceSourceType,
+  InvoiceStatus,
   ItemBookingStatus,
   PaymentStatus,
   Prisma,
 } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { currencyForCountry, DEFAULT_CURRENCY } from "../../utils/currency";
 
 /**
  * A booking of any kind as its payment needs it (api#559): who made it,
@@ -219,6 +221,60 @@ export default class PayableRepo {
       if (line?.bookingId) return line.bookingId;
     }
     return null;
+  }
+
+  /**
+   * The currency the client was charged in for what a payout pays out
+   * (api#785): `sourceId` is a booking of any kind, an Event line or a
+   * sponsorship. A paid invoice for the lines (event checkout, sponsorship)
+   * says it itself. Otherwise it is the currency of the country where it
+   * happens, the one a booking payment must be made in (api#559). A booking's
+   * own invoice is not asked: it carries what the app sent when booking.
+   */
+  static async chargedCurrency(sourceId: string): Promise<string> {
+    const paidInvoice = {
+      status: {
+        in: [
+          InvoiceStatus.paid,
+          InvoiceStatus.partially_refunded,
+          InvoiceStatus.refunded,
+        ],
+      },
+    };
+    const select = { invoice: { select: { currency: true } } };
+    const billed = await prisma.invoiceItem.findFirst({
+      where: {
+        sourceId,
+        sourceType: { not: InvoiceSourceType.booking },
+        invoice: paidInvoice,
+      },
+      select,
+    });
+    if (billed) return billed.invoice.currency.toUpperCase();
+
+    const where = { where: { id: sourceId }, select: { bookingId: true } };
+    const lines = await Promise.all([
+      prisma.eventVenueTransaction.findUnique(where),
+      prisma.eventAssetTransaction.findUnique(where),
+      prisma.eventServiceTransaction.findUnique(where),
+    ]);
+    const bookingId = lines.find((l) => l?.bookingId)?.bookingId ?? sourceId;
+
+    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId);
+    if (invoiceIds.length) {
+      const lineInvoice = await prisma.invoiceItem.findFirst({
+        where: {
+          invoiceId: { in: invoiceIds },
+          sourceType: { not: InvoiceSourceType.booking },
+          invoice: paidInvoice,
+        },
+        select,
+      });
+      if (lineInvoice) return lineInvoice.invoice.currency.toUpperCase();
+    }
+
+    const payable = await PayableRepo.find(bookingId);
+    return payable ? currencyForCountry(payable.country) : DEFAULT_CURRENCY;
   }
 
   /**
