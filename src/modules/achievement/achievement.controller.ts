@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { assertActiveAccount } from "../../utils/active-account";
 import { sendServerError } from "../../utils/errors";
 import { AchievementSvc } from "./achievement.service";
 
@@ -25,6 +26,7 @@ export class AchievementCtrl {
   static async getPublicAchievements(req: Request, res: Response) {
     try {
       const { userId } = req.params;
+      await assertActiveAccount(userId);
       const data = await AchievementSvc.getUserAchievements(userId);
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {

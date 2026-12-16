@@ -1449,6 +1449,7 @@ export default class AdminSvc {
         documentsRemoved: deletion.documentsRemoved,
         documentsLeftInStorage: deletion.documentsLeftInStorage,
         listingsArchived: deletion.listingsArchived,
+        referralsVoided: deletion.referralsVoided,
         ...(reason ? { reason } : {}),
       },
     });

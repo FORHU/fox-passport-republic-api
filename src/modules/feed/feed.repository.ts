@@ -41,6 +41,8 @@ const COMMENT_AUTHOR_SELECT = {
     username: true,
     imgId: true,
     roleType: true,
+    // Sent as `isDeleted` (userCard), never as the date.
+    deletedAt: true,
   },
 } as const;
 
@@ -52,7 +54,13 @@ const REPOST_SELECT = {
     type: true,
     createdAt: true,
     author: {
-      select: { id: true, name: true, username: true, imgId: true },
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        imgId: true,
+        deletedAt: true,
+      },
     },
   },
 } as const;
@@ -60,7 +68,13 @@ const REPOST_SELECT = {
 const MEDIA_TAG_INCLUDE = {
   include: {
     user: {
-      select: { id: true, name: true, username: true, imgId: true },
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        imgId: true,
+        deletedAt: true,
+      },
     },
   },
   orderBy: { createdAt: "asc" as const },
@@ -229,10 +243,51 @@ function hideDeletedAuthor<
   T extends { author: { deletedAt: Date | null; passport: unknown } },
 >(post: T) {
   const { deletedAt, ...author } = post.author;
+  const linked = post as unknown as {
+    originalPost?: { author: { deletedAt: Date | null } } | null;
+    mediaTags?: { user: { deletedAt: Date | null } }[];
+  };
   return {
     ...post,
-    author: { ...author, passport: deletedAt ? null : author.passport },
+    author: {
+      ...author,
+      passport: deletedAt ? null : author.passport,
+      isDeleted: deletedAt !== null,
+    },
+    ...(linked.originalPost
+      ? {
+          originalPost: {
+            ...linked.originalPost,
+            author: userCard(linked.originalPost.author),
+          },
+        }
+      : {}),
+    ...(linked.mediaTags
+      ? {
+          mediaTags: linked.mediaTags.map((tag) => ({
+            ...tag,
+            user: userCard(tag.user),
+          })),
+        }
+      : {}),
   };
+}
+
+/**
+ * A person shown on a post, comment or tag, with `isDeleted` in place of
+ * the date their account was deleted (api#794): clients stop linking to a
+ * profile that no longer exists, and the date itself is never sent.
+ */
+function userCard<U extends { deletedAt: Date | null }>(user: U) {
+  const { deletedAt, ...rest } = user;
+  return { ...rest, isDeleted: deletedAt !== null };
+}
+
+/** A comment with its author as a `userCard`. */
+function withAuthorCard<T extends { author: { deletedAt: Date | null } }>(
+  comment: T,
+) {
+  return { ...comment, author: userCard(comment.author) };
 }
 
 export interface FeedFilters {
@@ -1164,8 +1219,8 @@ export default class FeedRepo {
     }
 
     return comments.map((c) => ({
-      ...withLikeFlag(c),
-      replies: c.replies.map(withLikeFlag),
+      ...withAuthorCard(withLikeFlag(c)),
+      replies: c.replies.map((r) => withAuthorCard(withLikeFlag(r))),
     }));
   }
 
@@ -1186,7 +1241,7 @@ export default class FeedRepo {
         data: { commentsCount: { increment: 1 } },
       });
 
-      return comment;
+      return withAuthorCard(comment);
     });
   }
 
@@ -1206,11 +1261,13 @@ export default class FeedRepo {
   }
 
   static async updateComment(id: string, content: string) {
-    return prisma.postComment.update({
-      where: { id },
-      data: { content },
-      include: { author: COMMENT_AUTHOR_SELECT },
-    });
+    return prisma.postComment
+      .update({
+        where: { id },
+        data: { content },
+        include: { author: COMMENT_AUTHOR_SELECT },
+      })
+      .then(withAuthorCard);
   }
 
   static async deleteComment(id: string) {
@@ -1331,10 +1388,12 @@ export default class FeedRepo {
     postId: string,
     data: { mediaUrl: string; userId: string; x: number; y: number },
   ) {
-    return prisma.postMediaTag.create({
-      data: { postId, ...data },
-      include: MEDIA_TAG_INCLUDE.include,
-    });
+    return prisma.postMediaTag
+      .create({
+        data: { postId, ...data },
+        include: MEDIA_TAG_INCLUDE.include,
+      })
+      .then((tag) => ({ ...tag, user: userCard(tag.user) }));
   }
 
   static async findMediaTagById(id: string) {
