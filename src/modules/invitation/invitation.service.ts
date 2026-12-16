@@ -30,12 +30,26 @@ type Answer = "accepted" | "declined";
 const notFound = () =>
   new AppError("This invitation was not found.", 404, "INVITATION_NOT_FOUND");
 
-const closed = () =>
-  new AppError(
-    "This event has started, so its invitation can no longer be answered.",
-    409,
-    "INVITATION_CLOSED",
-  );
+const CLOSED_MESSAGE =
+  "This event has started, so its invitation can no longer be answered.";
+
+const closed = () => new AppError(CLOSED_MESSAGE, 409, "INVITATION_CLOSED");
+
+/**
+ * The same refusal while the event is on, carrying who runs the door: that is
+ * when a guest is standing in front of someone with a phone (api#802).
+ */
+export class InvitationClosedError extends AppError {
+  constructor(
+    public readonly doorTeam: {
+      name: string;
+      photo: string | null;
+      role: string;
+    }[],
+  ) {
+    super(CLOSED_MESSAGE, 409, "INVITATION_CLOSED");
+  }
+}
 
 export const hashToken = (token: string) =>
   crypto.createHash("sha256").update(token).digest("hex");
@@ -211,7 +225,8 @@ export default class InvitationSvc {
 
   /** What the invitation page shows, to whoever holds the link. */
   static async view(token: string) {
-    const guest = await this.findLive(token);
+    const guest = await this.findHeld(token);
+    if (guest.booking.startAt <= new Date()) throw await this.closedFor(guest);
     return this.toView(guest, await this.doorTeamOf(guest));
   }
 
@@ -342,7 +357,7 @@ export default class InvitationSvc {
    */
   static async viewAsAccount(attendeeId: string, userId?: string) {
     const { guest } = await this.findForAccount(attendeeId, userId);
-    if (guest.booking.startAt <= new Date()) throw closed();
+    if (guest.booking.startAt <= new Date()) throw await this.closedFor(guest);
     // The reader has an account: no sign-up hint.
     return this.toView(
       { ...guest, userId: guest.userId ?? userId ?? null },
@@ -514,13 +529,28 @@ export default class InvitationSvc {
    * its links until the new start.
    */
   private static async findLive(token: string) {
+    const guest = await this.findHeld(token);
+    if (guest.booking.startAt <= new Date()) throw closed();
+    return guest;
+  }
+
+  /** The guest a link belongs to, whether or not their event has started. */
+  private static async findHeld(token: string) {
     if (!token || token.length > 128) throw notFound();
     const guest = await InvitationRepo.findByTokenHash(hashToken(token));
     if (!guest || guest.inviteStatus === InviteStatus.cancelled) {
       throw notFound();
     }
-    if (guest.booking.startAt <= new Date()) throw closed();
     return guest;
+  }
+
+  /** How a started invitation is refused: with the door team until it ends. */
+  private static async closedFor(guest: InvitationRow) {
+    const { status, endAt } = guest.booking;
+    if (status === BookingStatus.cancelled || endAt <= new Date()) {
+      return closed();
+    }
+    return new InvitationClosedError(await this.doorTeamOf(guest));
   }
 
   /** The booker's email about an answer (api#570). */
