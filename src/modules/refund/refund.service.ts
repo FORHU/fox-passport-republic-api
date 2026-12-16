@@ -360,18 +360,35 @@ export default class RefundSvc {
         },
       );
     } catch (e: unknown) {
-      // Stripe refused: the refund goes back to failed so it can be retried.
-      await prisma.refund.updateMany({
-        where: { id: refundId, status: RefundStatus.pending },
-        data: { status: RefundStatus.failed },
-      });
-      // No `failureReason`/`failureCode` columns any more — the refund stays
-      // `failed` and this is the only surviving record of why.
-      const err = e as Error & { code?: string };
+      const err = e as Error & { code?: string; statusCode?: number | null };
+      // A transport timeout, 408, 409, or 5xx can happen after Stripe has
+      // accepted the refund. Keep the claim pending so a new attempt cannot
+      // use a new key and pay twice; it needs reconciliation against Stripe.
+      const statusCode = err.statusCode;
+      const outcomeIsUnknown =
+        typeof statusCode !== "number" ||
+        statusCode === 408 ||
+        statusCode === 409 ||
+        statusCode >= 500;
+
+      if (!outcomeIsUnknown) {
+        // A definite client-side rejection did not create a refund, so return
+        // to failed and allow a later admin retry with a new attempt key.
+        await prisma.refund.updateMany({
+          where: { id: refundId, status: RefundStatus.pending },
+          data: { status: RefundStatus.failed },
+        });
+      }
+
       console.error(
         `Refund retry failed for ${refundId}: ${err.message}`,
         err.code,
       );
+      if (outcomeIsUnknown) {
+        throw new Error(
+          `Retry outcome is unknown; refund remains pending for reconciliation: ${err.message}`,
+        );
+      }
       throw new Error(`Retry failed: ${err.message}`);
     }
 

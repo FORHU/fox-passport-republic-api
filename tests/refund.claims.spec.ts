@@ -378,6 +378,43 @@ describe("refund claims (api#786, #787, #788)", () => {
     expect(after.providerReference).toMatch(/^re_test_/);
   });
 
+  it("keeps an ambiguous Stripe timeout pending instead of risking a second refund", async () => {
+    const booking = await paidGearBooking("retry-ambiguous", 800);
+    const refund = await prisma.refund.create({
+      data: {
+        assetBookingId: booking.id,
+        amount: 800,
+        status: "failed",
+        reason: "Refund attempt failed: network",
+      },
+    });
+    const acceptedByStripe = new Set<string>();
+    stripeMock.refundsCreate.mockImplementationOnce(
+      async (
+        _args: { payment_intent: string; amount: number },
+        options: { idempotencyKey: string },
+      ) => {
+        // Stripe accepted the refund, but the response was lost in transit.
+        acceptedByStripe.add(options.idempotencyKey);
+        throw new Error("socket hang up");
+      },
+    );
+
+    await expect(RefundSvc.retryRefund(refund.id, ids.owner)).rejects.toThrow(
+      /outcome is unknown/,
+    );
+    expect(
+      (await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } }))
+        .status,
+    ).toBe("pending");
+
+    await expect(RefundSvc.retryRefund(refund.id, ids.owner)).rejects.toThrow(
+      /Only failed refunds can be retried/,
+    );
+    expect(acceptedByStripe.size).toBe(1);
+    expect(stripeMock.refundsCreate).toHaveBeenCalledTimes(1);
+  });
+
   it("puts a refund back to failed when Stripe refuses the retry, so it can be tried again (api#788)", async () => {
     const booking = await paidGearBooking("retry-refused", 500);
     const refund = await prisma.refund.create({
@@ -388,10 +425,15 @@ describe("refund claims (api#786, #787, #788)", () => {
         reason: "Refund attempt failed: network",
       },
     });
-    stripeMock.refundsCreate.mockRejectedValueOnce(new Error("api_down"));
+    stripeMock.refundsCreate.mockRejectedValueOnce(
+      Object.assign(new Error("card_declined"), {
+        statusCode: 400,
+        code: "card_declined",
+      }),
+    );
 
     await expect(RefundSvc.retryRefund(refund.id, ids.owner)).rejects.toThrow(
-      /Retry failed: api_down/,
+      /Retry failed: card_declined/,
     );
     expect(
       (await prisma.refund.findUniqueOrThrow({ where: { id: refund.id } }))
