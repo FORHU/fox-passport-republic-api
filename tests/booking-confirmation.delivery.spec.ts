@@ -39,7 +39,7 @@ describe("booking confirmation delivery", () => {
     await expect(sendBookingConfirmationEmail(confirmation)).resolves.toBe(
       true,
     );
-    expect(transport.resend).toHaveBeenCalled();
+    expect(transport.resend).toHaveBeenCalledOnce();
     expect(transport.smtp).toHaveBeenCalledOnce();
     expect(transport.smtp).toHaveBeenCalledWith(
       expect.objectContaining({ to: confirmation.to }),
@@ -62,7 +62,41 @@ describe("booking confirmation delivery", () => {
       return { response: "250 OK" };
     });
 
-    await sendBookingConfirmationEmail(confirmation);
+    await expect(sendBookingConfirmationEmail(confirmation)).resolves.toBe(
+      true,
+    );
     expect(deliveries).toEqual([confirmation.to]);
+    expect(transport.smtp).not.toHaveBeenCalled();
+  });
+
+  it("delivers once via Resend retry when attempt 1 timed out before reaching the provider", async () => {
+    const deliveries: string[] = [];
+    const seenKeys: string[] = [];
+    transport.resend.mockImplementation(async (mail, options) => {
+      if (options?.idempotencyKey) seenKeys.push(options.idempotencyKey);
+      if (transport.resend.mock.calls.length === 1) {
+        throw new Error("Connect timed out");
+      }
+      deliveries.push(mail.to);
+      return { data: { id: "msg-retry-ok" }, error: null };
+    });
+
+    await expect(sendBookingConfirmationEmail(confirmation)).resolves.toBe(
+      true,
+    );
+    expect(deliveries).toEqual([confirmation.to]);
+    expect(seenKeys).toHaveLength(2);
+    expect(seenKeys[0]).toBe(seenKeys[1]);
+    expect(transport.smtp).not.toHaveBeenCalled();
+  });
+
+  it("does not fall back to SMTP when all Resend attempts time out (ambiguous failure)", async () => {
+    transport.resend.mockRejectedValue(new Error("Socket hang up"));
+
+    await expect(sendBookingConfirmationEmail(confirmation)).resolves.toBe(
+      false,
+    );
+    expect(transport.resend).toHaveBeenCalledTimes(2);
+    expect(transport.smtp).not.toHaveBeenCalled();
   });
 });
