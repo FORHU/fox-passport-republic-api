@@ -47,7 +47,7 @@ describe("account deletion follow-ups (api#794)", () => {
   };
 
   /** A paid booking of `who`'s, attended (checked in) or not. */
-  const book = async (who: string, checkedIn: boolean) => {
+  const book = async (who: string, checkedIn: boolean, createdAt?: Date) => {
     const event = await prisma.event.create({
       data: {
         clientId: ids[who],
@@ -70,6 +70,7 @@ describe("account deletion follow-ups (api#794)", () => {
         totalAmount: 1000,
         status: "completed",
         checkedIn,
+        ...(createdAt ? { createdAt } : {}),
         startAt: new Date(Date.now() - 172_800_000),
         endAt: new Date(Date.now() - 86_400_000),
       },
@@ -92,8 +93,12 @@ describe("account deletion follow-ups (api#794)", () => {
     }
     // The leaver as referrer.
     await refer("unearned", "leaver", "unearned");
-    await refer("booked", "leaver", "booked"); // booked, never attended
-    await book("booked", false);
+    await refer("booked", "leaver", "booked");
+    const firstBookedAt = new Date(Date.now() - 10_000);
+    await book("booked", false, firstBookedAt);
+    // A later attended booking does not earn a referral whose first paid
+    // booking wasn't attended.
+    await book("booked", true, new Date(firstBookedAt.getTime() + 5_000));
     await refer("earned", "leaver", "earned"); // attended: earned
     await book("earned", true);
     await refer("rewarded", "leaver", "rewarded");
@@ -158,7 +163,7 @@ describe("account deletion follow-ups (api#794)", () => {
       voided = (await AccountDeletionSvc.anonymize(ids.leaver)).referralsVoided;
     });
 
-    it("voids the referrals that can no longer be earned, on either side", async () => {
+    it("voids referrals whose first paid booking was not attended", async () => {
       const status = async (tag: string) =>
         prisma.referral.findUniqueOrThrow({
           where: { id: referralIds[tag] },

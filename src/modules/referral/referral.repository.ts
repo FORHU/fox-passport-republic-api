@@ -107,17 +107,31 @@ export class ReferralRepo {
       select: { id: true, referredId: true },
     });
     if (pending.length === 0) return 0;
-    const attended = await tx.booking.findMany({
+    const firstPaidBookings = await tx.booking.findMany({
       where: {
         ...REAL_BOOKING,
         userId: { in: pending.map((r) => r.referredId) },
         status: { in: PAID_BOOKING_STATUSES },
-        OR: [{ checkedIn: true }, { stamps: { some: { forGuest: false } } }],
       },
-      select: { userId: true },
+      // Pick the first paid booking for each friend. A later attended booking
+      // does not earn a referral whose first paid booking was not attended.
+      orderBy: [{ userId: "asc" }, { createdAt: "asc" }, { id: "asc" }],
       distinct: ["userId"],
+      select: {
+        userId: true,
+        checkedIn: true,
+        stamps: {
+          where: { forGuest: false },
+          select: { id: true },
+          take: 1,
+        },
+      },
     });
-    const earned = new Set(attended.map((b) => b.userId));
+    const earned = new Set(
+      firstPaidBookings
+        .filter((booking) => booking.checkedIn || booking.stamps.length > 0)
+        .map((booking) => booking.userId),
+    );
     const ids = pending
       .filter((r) => !earned.has(r.referredId))
       .map((r) => r.id);
