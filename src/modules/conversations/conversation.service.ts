@@ -6,6 +6,7 @@ import { AppError, notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
 import BlockRepo from "../block/block.repository";
 import ConversationRepository from "./conversation.repository";
+import VoiceRequestRepo from "../voice-requests/voice-request.repository";
 import AppointmentAccess from "../appointment/appointment.access";
 import type { InboxCounterpart, RoleType, SystemRole } from "@prisma/client";
 import type { AppointmentPermission } from "../../types/permissions";
@@ -510,9 +511,17 @@ export default class ConversationService {
       (c, i) => !c.isGroup && rows[i].voiceOnly,
     );
     const states = paid.length ? await VoiceService.states(userId, paid) : null;
+    // Which of them began as a voice request (api#810).
+    const opened = paid.length
+      ? await VoiceRequestRepo.openedAmong(paid.map((c) => c.id))
+      : null;
     const formatted = rows.map((row) => {
       const voice = states?.get(row.id);
-      return voice ? { ...row, voice } : row;
+      return {
+        ...row,
+        ...(voice && { voice }),
+        ...(opened?.has(row.id) && { openedByVoiceRequest: true }),
+      };
     });
     // Pinned threads float to the top (most-recently-pinned first);
     // everything else keeps the query's lastMessageAt/createdAt order —

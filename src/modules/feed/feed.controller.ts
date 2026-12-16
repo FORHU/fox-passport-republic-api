@@ -2,6 +2,7 @@ import { sendServerError, sendClientError } from "../../utils/errors";
 import { AppError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
+import { parseWaveform } from "../../utils/waveform";
 import { postJoi } from "../../utils/limits";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
 import FeedService, { FeedMode } from "./feed.service";
@@ -403,7 +404,8 @@ export default class FeedController {
         cursor as string | undefined,
         req.user?.userId,
       );
-      return res.status(200).json({ success: true, data: comments });
+      const counts = await FeedService.commentCounts(id);
+      return res.status(200).json({ success: true, data: comments, counts });
     } catch (e: unknown) {
       const error = e as Error;
       return res
@@ -429,6 +431,39 @@ export default class FeedController {
         id,
         req.user!,
         value.content,
+        value.parentId,
+      );
+      return res.status(201).json({ success: true, data: comment });
+    } catch (e: unknown) {
+      const err = e as Error;
+      return res
+        .status(statusForError(err))
+        .json({ success: false, message: err.message });
+    }
+  }
+
+  static async addVoiceComment(req: Request, res: Response) {
+    const schema = Joi.object({
+      parentId: Joi.string().optional(),
+      waveform: Joi.string().max(4000).optional(),
+    }).unknown();
+
+    const { error, value } = schema.validate(req.body);
+    if (error) {
+      return sendClientError(res, error, 400, { success: true });
+    }
+    if (!req.file) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Record something first." });
+    }
+
+    try {
+      const comment = await FeedService.addVoiceComment(
+        req.params.id,
+        req.user!,
+        req.file.buffer,
+        parseWaveform(value.waveform),
         value.parentId,
       );
       return res.status(201).json({ success: true, data: comment });

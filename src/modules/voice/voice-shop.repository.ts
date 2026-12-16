@@ -175,6 +175,21 @@ export default class VoiceShopRepo {
     });
   }
 
+  /** Puts a hold back where it was taken from. */
+  static refundTokens(
+    db: Db,
+    userId: string,
+    { bought, earned }: { bought: number; earned: number },
+  ) {
+    return db.passport.update({
+      where: { userId },
+      data: {
+        coins: { increment: earned },
+        purchasedCoins: { increment: bought },
+      },
+    });
+  }
+
   static addBoughtTokens(db: Db, userId: string, tokens: number) {
     return db.passport.upsert({
       where: { userId },

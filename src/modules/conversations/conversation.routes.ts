@@ -1,35 +1,9 @@
-import { type RequestHandler, Router } from "express";
-import multer from "multer";
-import { VOICE_MAX_BYTES } from "../../utils/voice";
+import { Router } from "express";
+import { voiceUpload } from "../../middleware/voiceUpload";
 import ConversationController from "./conversation.controller";
 import { authenticate } from "../../middleware/auth.middleware";
-import {
-  MULTER_FIELD_ARRAY_INDEX_LIMIT,
-  safeMulter,
-} from "../../middleware/safeMulter";
 
 const router = Router();
-
-const recording = safeMulter({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: VOICE_MAX_BYTES,
-    files: 1,
-    fieldArrayIndexLimit: MULTER_FIELD_ARRAY_INDEX_LIMIT,
-  },
-}).single("file");
-
-/** Over the size limit answers 400 here, rather than as a server error. */
-const voiceUpload: RequestHandler = (req, res, next) =>
-  recording(req, res, (e: unknown) =>
-    e
-      ? res.status(400).json({
-          success: false,
-          message: "That recording is too large.",
-          code: "VOICE_TOO_LARGE",
-        })
-      : next(),
-  );
 
 router.get("/", authenticate, ConversationController.getConversations);
 router.get(

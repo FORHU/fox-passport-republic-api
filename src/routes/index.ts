@@ -43,6 +43,10 @@ import analyticsRoutes from "../modules/analytics/analytics.routes";
 import searchRoutes from "../modules/search/search.routes";
 import conversationRoutes from "../modules/conversations/conversation.routes";
 import voiceRoutes from "../modules/voice/voice.routes";
+import {
+  voiceRequestRoutes,
+  voiceUserRoutes,
+} from "../modules/voice-requests/voice-request.routes";
 import feedRoutes from "../modules/feed/feed.routes";
 import facebookRoutes from "../modules/facebook/facebook.routes";
 import investmentRoutes from "../modules/investment/investment.routes";
@@ -88,6 +92,7 @@ router.get("/v1", (req, res) => {
 
 // Core Routes
 router.use("/v1/auth", authRoutes);
+router.use("/v1/users", voiceUserRoutes);
 router.use("/v1/users", usersRoutes);
 router.use("/v1/profile", profileRoutes);
 router.use("/v1/role-requests", roleRequestRoutes);
@@ -104,6 +109,7 @@ router.use("/v1/payments", paymentRoutes);
 router.use("/v1/notifications", notificationRoutes);
 router.use("/v1/conversations", conversationRoutes);
 router.use("/v1/voice", voiceRoutes);
+router.use("/v1/voice-requests", voiceRequestRoutes);
 // Booking sub-routes must be registered BEFORE the generic /:id routes
 router.use("/v1/service/bookings", serviceBookingRoutes);
 router.use("/v1/asset/bookings", assetBookingRoutes);

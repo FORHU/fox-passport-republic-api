@@ -1174,10 +1174,15 @@ export default class FeedRepo {
     authorId: string,
     content: string,
     parentId?: string,
+    voice?: {
+      voiceUrl: string;
+      voiceDurationMs: number;
+      voiceWaveform: number[];
+    },
   ) {
     return prisma.$transaction(async (tx) => {
       const comment = await tx.postComment.create({
-        data: { postId, authorId, content, parentId },
+        data: { postId, authorId, content, parentId, ...voice },
         include: { author: COMMENT_AUTHOR_SELECT },
       });
 
@@ -1197,6 +1202,25 @@ export default class FeedRepo {
       where: { id: postId },
       select: { commentsCount: true, visibility: true },
     });
+  }
+
+  static async countComments(postId: string) {
+    const [all, voice] = await Promise.all([
+      prisma.postComment.count({ where: { postId } }),
+      prisma.postComment.count({
+        where: { postId, voiceUrl: { not: null } },
+      }),
+    ]);
+    return { all, voice, text: all - voice };
+  }
+
+  /** Which of these comments the post's author reacted to. */
+  static async commentsReactedBy(userId: string, commentIds: string[]) {
+    const rows = await prisma.commentLike.findMany({
+      where: { userId, commentId: { in: commentIds } },
+      select: { commentId: true },
+    });
+    return new Set(rows.map((r) => r.commentId));
   }
 
   static async findCommentById(id: string) {
