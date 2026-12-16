@@ -20,7 +20,10 @@ import {
  * and running it twice changes nothing.
  */
 describe("fixSeedLogins (D10)", () => {
-  const PASSWORD = "a-run-time-test-password";
+  const PASSWORDS = {
+    partner: "Partner-Test-2026!",
+    coordinator: "Coordinator-Test-2026!",
+  };
   const ROLES = ["venueFoxer", "eventFoxer", "providerFoxer"];
   let partnerId = "";
   let otherId = "";
@@ -43,6 +46,7 @@ describe("fixSeedLogins (D10)", () => {
     });
     await prisma.roleRequest.deleteMany({ where: { userId: { in: ids } } });
     await prisma.file.deleteMany({ where: { uploadedBy: { in: ids } } });
+    await prisma.auditLog.deleteMany({ where: { targetId: { in: ids } } });
     await prisma.account.deleteMany({ where: { userId: { in: ids } } });
     await prisma.user.deleteMany({ where: { id: { in: ids } } });
   };
@@ -120,7 +124,7 @@ describe("fixSeedLogins (D10)", () => {
   it("needs the run-time password to apply", async () => {
     await expect(
       tx((db) => fixSeedLogins(db, { apply: true })),
-    ).rejects.toThrow(/SEED_FIX_PASSWORD/);
+    ).rejects.toThrow(/SEED_FIX_PARTNER_PASSWORD/);
     expect(await prisma.account.count({ where: { userId: partnerId } })).toBe(
       0,
     );
@@ -130,7 +134,7 @@ describe("fixSeedLogins (D10)", () => {
     const otherBefore = await prisma.account.findFirstOrThrow({
       where: { userId: otherId },
     });
-    await tx((db) => fixSeedLogins(db, { apply: true, password: PASSWORD }));
+    await tx((db) => fixSeedLogins(db, { apply: true, passwords: PASSWORDS }));
 
     const partner = await prisma.user.findUniqueOrThrow({
       where: { id: partnerId },
@@ -143,7 +147,7 @@ describe("fixSeedLogins (D10)", () => {
       where: { userId: partnerId, providerId: "credential" },
     });
     expect(credential.password).toBeTruthy();
-    expect(credential.password).not.toContain(PASSWORD);
+    expect(credential.password).not.toContain(PASSWORDS.partner);
 
     const coordinator = await prisma.user.findUniqueOrThrow({
       where: { email: SEED_COORDINATOR_EMAIL },
@@ -160,6 +164,17 @@ describe("fixSeedLogins (D10)", () => {
     expect(coordinator.isEmailVerified).toBe(true);
     // The same rule as any applicant: specialty plus an approved clearance.
     expect(isEventCoordinator(coordinator)).toBe(true);
+    // Nobody reviewed it, so no reviewer is named; the audit record says who made it.
+    const approval = await prisma.roleRequest.findFirstOrThrow({
+      where: { userId: coordinator.id, roleType: "providerFoxer" },
+      select: { reviewedBy: true, status: true },
+    });
+    expect(approval).toEqual({ reviewedBy: null, status: "approved" });
+    expect(
+      await prisma.auditLog.count({
+        where: { targetId: coordinator.id, action: "seed.coordinator.created" },
+      }),
+    ).toBe(1);
     // Its clearance sits with its private documents, as an upload would.
     const clearance = await prisma.file.findFirstOrThrow({
       where: { uploadedBy: coordinator.id },
@@ -182,7 +197,13 @@ describe("fixSeedLogins (D10)", () => {
       orderBy: { id: "asc" },
     });
     const steps = await tx((db) =>
-      fixSeedLogins(db, { apply: true, password: "a-different-password" }),
+      fixSeedLogins(db, {
+        apply: true,
+        passwords: {
+          partner: "Other-Pass-2026!",
+          coordinator: "Other-Pass-2027!",
+        },
+      }),
     );
     expect(steps.map((s) => s.writes)).toEqual([[], []]);
     expect(steps.map((s) => s.action)).toEqual([
@@ -209,6 +230,12 @@ describe("fixSeedLogins (D10)", () => {
     expect(() =>
       assertAllowedDatabase("postgresql://u:p@13.0.0.1:5432/foxpassport_prod"),
     ).toThrow(/Refusing/);
+    // pg would connect to the host in the query string instead.
+    expect(() =>
+      assertAllowedDatabase(
+        "postgresql://u:p@localhost:5432/x?host=db.example.net",
+      ),
+    ).toThrow(/query string/);
   });
 
   it("makes a clearance that says it is synthetic", () => {
