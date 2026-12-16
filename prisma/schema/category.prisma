@@ -41,17 +41,18 @@ enum ProviderSpecialtySuggestionStatus {
 // `categories:manage`, creates the catalog row (`categoryId`) that the apply
 // form and the specialty checks read.
 model ProviderSpecialtySuggestion {
-  id            String                            @id @default(uuid())
-  name          String
-  slug          String
-  status        ProviderSpecialtySuggestionStatus @default(pending)
-  suggestedById String
-  suggestedBy   User                              @relation("SpecialtySuggester", fields: [suggestedById], references: [id], onDelete: Cascade)
-  reviewedById  String?
-  reviewedBy    User?                             @relation("SpecialtyReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
-  reviewedAt    DateTime?
-  categoryId    String?
-  category      Category?                         @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  id              String                            @id @default(uuid())
+  name            String
+  slug            String
+  status          ProviderSpecialtySuggestionStatus @default(pending)
+  rejectionReason String?
+  suggestedById   String
+  suggestedBy     User                              @relation("SpecialtySuggester", fields: [suggestedById], references: [id], onDelete: Cascade)
+  reviewedById    String?
+  reviewedBy      User?                             @relation("SpecialtyReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedAt      DateTime?
+  categoryId      String?
+  category        Category?                         @relation(fields: [categoryId], references: [id], onDelete: SetNull)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
