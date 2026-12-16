@@ -30,6 +30,7 @@ import {
 import { prisma } from "../../utils/prisma";
 import EventTemplateRepo from "./event-template.repository";
 import { listAuditForTarget, recordChangeBy } from "../audit/audit.service";
+import { providerRequestsLink } from "../../utils/notification-links";
 import {
   BOOKING_WINDOW_INVALID,
   bookingWindowProblem,
@@ -114,6 +115,16 @@ const UNPRICED = {
   breakdown: null,
 } as const;
 type Unpriced<T> = T & typeof UNPRICED;
+
+/**
+ * "2 bookings (Mon Jan 04 2027, Tue Jan 05 2027)": how many bookings a
+ * Supplier still owes and when, for the notices of a withdrawal (D5).
+ */
+const owedBookingsText = (bookings: { startAt: Date }[]) => {
+  const shown = bookings.slice(0, 5).map((b) => b.startAt.toDateString());
+  const more = bookings.length > shown.length ? ", and more" : "";
+  return `${bookings.length} booking${bookings.length === 1 ? "" : "s"} (${shown.join(", ")}${more})`;
+};
 
 export default class EventTemplateSvc {
   static async createTemplate(data: {
@@ -1604,7 +1615,13 @@ export default class EventTemplateSvc {
   /** Tells a package's Event Foxer something about it (api#462). */
   static async tellEventFoxer(
     templateId: string,
-    note: { title: string; message: string },
+    note: {
+      title: string;
+      message: string;
+      /** A sentence after the package's name. */
+      detail?: string;
+      metadata?: Record<string, unknown>;
+    },
   ) {
     const template = await prisma.eventTemplate.findUnique({
       where: { id: templateId },
@@ -1615,16 +1632,24 @@ export default class EventTemplateSvc {
       userId: template.ownerId,
       type: "PACKAGE_ANSWER",
       title: note.title,
-      message: `${note.message} ${template.name}`.trim(),
-      metadata: { templateId },
+      message: [`${note.message} ${template.name}`.trim(), note.detail]
+        .filter(Boolean)
+        .join(". "),
+      metadata: { ...note.metadata, templateId },
     }).catch((e) => console.error("Failed to notify an Event Foxer", e));
   }
 
   /**
    * A Supplier leaves a package they joined (api#461), with a reason. The
    * line becomes declined; if the package is live and the line was required,
-   * it goes back to open (not public) for future bookings. Bookings already
-   * made are untouched: ADR 0010's replacement rules cover them.
+   * it goes back to open (not public) for future bookings, and an optional
+   * line is left out of future bookings (`bookFromTemplate`).
+   *
+   * Bookings already made are untouched (DEC-006, D5): leaving releases
+   * nothing. The Supplier is told which bookings they still owe, the Event
+   * Foxer which bookings are affected, and the withdrawal is audited on the
+   * package. No Citizen is told: their booking hasn't changed. If the
+   * Supplier later declines one, ADR 0010's decline tells them then.
    */
   static async leaveMatch(params: {
     matchId: string;
@@ -1695,13 +1720,89 @@ export default class EventTemplateSvc {
       reopened = back > 0;
     }
     await eventTemplateCache.invalidateAll();
+
+    const itemId =
+      "assetId" in found
+        ? found.assetId
+        : "serviceId" in found
+          ? found.serviceId
+          : found.venueId;
+    const openBookings = itemId
+      ? await EventTemplateRepo.findOpenBookingsForLine({
+          templateId: found.templateId,
+          providerId: params.supplierId,
+          type: params.type,
+          itemId,
+        })
+      : [];
+    const bookingIds = openBookings.map((b) => b.bookingId);
+    const owed = owedBookingsText(openBookings);
+
     await this.tellEventFoxer(found.templateId, {
       title: "A Supplier left",
       message: reopened
         ? "A Supplier left, so this package is open again until you find someone:"
         : "A Supplier left your package:",
+      detail: openBookings.length
+        ? `They still owe ${owed}. Nothing was cancelled; if they decline one, you'll be asked to replace them`
+        : undefined,
+      metadata: openBookings.length ? { bookingIds } : undefined,
     });
-    return { id: params.matchId, type: params.type, reopened, ...data };
+    if (openBookings.length) {
+      await this.tellSupplierWhatTheyOwe(
+        params.supplierId,
+        found.templateId,
+        owed,
+        bookingIds,
+      );
+    }
+    await recordChangeBy(
+      params.supplierId,
+      "package.supplier.left",
+      found.templateId,
+      {
+        lineId: params.matchId,
+        type: params.type,
+        itemId,
+        reason: params.reason,
+        note,
+        reopened,
+        openBookings: openBookings.length,
+        bookingIds,
+      },
+    );
+    return {
+      id: params.matchId,
+      type: params.type,
+      reopened,
+      ...data,
+      openBookings,
+    };
+  }
+
+  /**
+   * Tells a Supplier who left a package the bookings they still owe on it
+   * (D5): dates and booking references only, never a Citizen's details.
+   */
+  private static async tellSupplierWhatTheyOwe(
+    supplierId: string,
+    templateId: string,
+    owed: string,
+    bookingIds: string[],
+  ) {
+    const template = await prisma.eventTemplate.findUnique({
+      where: { id: templateId },
+      select: { name: true },
+    });
+    await NotificationService.create({
+      userId: supplierId,
+      type: "PACKAGE_SUPPLIER_OBLIGATIONS",
+      title: "You still have bookings to honour",
+      message: `You left ${template?.name ?? "a package"}, but you still owe ${owed}. Leaving doesn't cancel them: an unpaid one can still be declined, a paid one only through cancellation.`,
+      metadata: { templateId, bookingIds, link: providerRequestsLink() },
+    }).catch((e) =>
+      console.error("Failed to tell a Supplier what they owe", e),
+    );
   }
 
   /**

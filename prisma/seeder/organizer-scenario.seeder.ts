@@ -9,6 +9,7 @@ import {
 } from "../../src/types/permissions";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { seedPassword } from "./seed-safety";
 import { makeApprovedCoordinator } from "./coordinator.seeder";
 
 /**
@@ -22,10 +23,9 @@ import { makeApprovedCoordinator } from "./coordinator.seeder";
  *
  *   pnpm seed:organizers
  *
- * Every account's password is SEED_PASSWORD below, like the main seed.
+ * Every account's password is the SEED_PASSWORD environment variable, like the main seed.
  */
 
-const SEED_PASSWORD = "Password123!";
 // example.com, like the main seed: login validates emails with Joi's
 // `.email()`, which rejects reserved endings such as `.test` before the
 // password is ever checked.
@@ -98,7 +98,7 @@ type CastKey = keyof typeof CAST;
 const emailOf = (key: CastKey) => `org.${key}@${DOMAIN}`;
 
 async function seedCast() {
-  const password = await hashPassword(SEED_PASSWORD);
+  const password = await hashPassword(seedPassword());
   const ids = {} as Record<CastKey, string>;
   for (const key of Object.keys(CAST) as CastKey[]) {
     const { name, roleType } = CAST[key];
@@ -225,6 +225,8 @@ async function upsertEvent(
 }
 
 async function main() {
+  // Stops here, before anything is written, without a SEED_PASSWORD.
+  seedPassword();
   await assertSchemaIsMigrated(pool);
   console.log("Seeding the Organizer scenario…");
 
@@ -441,7 +443,7 @@ async function main() {
   });
 
   console.log(`
-✅ Organizer scenario ready. Every password: ${SEED_PASSWORD}
+✅ Organizer scenario ready. Every password: SEED_PASSWORD (from your environment)
 
   org.maria@${DOMAIN}  Mayor of "Sky Hall (Organizer Test)"
   org.juan@${DOMAIN}   Owner of "Jazz Night (Organizer Test)" — happening now,

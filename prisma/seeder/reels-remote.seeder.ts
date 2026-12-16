@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { seedPasswordFor } from "./seed-safety";
 
 /**
  * Sample reels on a running environment (dev), through the API.
@@ -27,7 +28,6 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const MARKER = "#seedreel";
-const SEED_PASSWORD = "Password123!";
 const LIMIT_SECONDS = 30;
 
 type Reel = {
@@ -193,7 +193,7 @@ class Api {
     return this.call("/api/auth/sign-in/email", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password: SEED_PASSWORD }),
+      body: JSON.stringify({ email, password: seedPasswordFor(email) }),
     });
   }
 

@@ -11,6 +11,7 @@ import { FFMPEG_PATH } from "../../src/config";
 import S3Svc from "../../src/modules/s3/s3.service";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { seedPassword } from "./seed-safety";
 
 /**
  * The voice chat scenario (api#772).
@@ -34,10 +35,9 @@ import { withSeedMarker } from "./seed-marker";
  *
  *   pnpm seed:voice-chats
  *
- * Every account's password is SEED_PASSWORD below, like the main seed.
+ * Every account's password is the SEED_PASSWORD environment variable, like the main seed.
  */
 
-const SEED_PASSWORD = "Password123!";
 const DOMAIN = "example.com";
 const GROUP_NAME = "Voice Night (Voice Chat Test)";
 
@@ -98,7 +98,7 @@ type CastKey = keyof typeof CAST;
 const emailOf = (key: CastKey) => `voicechat.${key}@${DOMAIN}`;
 
 async function seedCast() {
-  const password = await hashPassword(SEED_PASSWORD);
+  const password = await hashPassword(seedPassword());
   const ids = {} as Record<CastKey, string>;
   for (const key of Object.keys(CAST) as CastKey[]) {
     const { name, roleType } = CAST[key];
@@ -349,6 +349,8 @@ async function seedEventGroup(ids: Record<CastKey, string>) {
 }
 
 async function main() {
+  // Stops here, before anything is written, without a SEED_PASSWORD.
+  seedPassword();
   await assertSchemaIsMigrated(pool);
   const ids = await seedCast();
   await reset(ids);
@@ -383,7 +385,7 @@ async function main() {
   }
 
   console.log(`
-✅ Voice chat scenario ready. Every password: ${SEED_PASSWORD}
+✅ Voice chat scenario ready. Every password: SEED_PASSWORD (from your environment)
 
   voicechat.ana@${DOMAIN}    Ana, citizen (sign in as her; 25 voice messages)
     Ben        accepted chat, voice both ways, 2 unheard from Ben

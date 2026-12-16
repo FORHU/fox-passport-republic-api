@@ -295,6 +295,9 @@ model Payout {
   platformFeeAmount Decimal          @default(0) @db.Decimal(12, 2)
   gatewayFeeAmount  Decimal          @default(0) @db.Decimal(12, 2)
   payoutAmount      Decimal          @db.Decimal(12, 2) // allocation - fees
+  // What the client was charged in; the amounts above are in it and the
+  // transfer is sent in it (api#785).
+  currency          String           @default("PHP")
   status            PayoutStatus     @default(pending)
   providerReference String? // e.g., Stripe Transfer ID
   paidAt            DateTime?

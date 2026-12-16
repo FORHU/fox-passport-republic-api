@@ -11,7 +11,8 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict, notFound } from "../../utils/errors";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import PayoutHoldRepo from "./payout-hold.repository";
-import { toStripeCents } from "../../utils/pricing";
+import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
+import PayableRepo from "../payment/payable.repository";
 import {
   eventBreakdownLines,
   type EventChargeLine,
@@ -117,6 +118,9 @@ export default class PayoutSvc {
   static async getPayoutsForProvider(providerId: string, page = 1, limit = 20) {
     const skip = (page - 1) * limit;
 
+    // Totals are of peso payouts only: amounts in different currencies can't
+    // be added. Each row says its own currency (api#785).
+    const currency = DEFAULT_CURRENCY;
     const [payouts, total, paidTotal, pendingTotal] = await Promise.all([
       prisma.payout.findMany({
         where: { providerId },
@@ -126,11 +130,11 @@ export default class PayoutSvc {
       }),
       prisma.payout.count({ where: { providerId } }),
       prisma.payout.aggregate({
-        where: { providerId, status: PayoutStatus.paid },
+        where: { providerId, currency, status: PayoutStatus.paid },
         _sum: { payoutAmount: true },
       }),
       prisma.payout.aggregate({
-        where: { providerId, status: PayoutStatus.pending },
+        where: { providerId, currency, status: PayoutStatus.pending },
         _sum: { payoutAmount: true },
       }),
     ]);
@@ -177,6 +181,7 @@ export default class PayoutSvc {
     sourceId: string;
     amount: number;
   }) {
+    const currency = await PayableRepo.chargedCurrency(data.sourceId);
     return prisma.payout.upsert({
       where: {
         sourceType_sourceId_providerId: {
@@ -191,6 +196,7 @@ export default class PayoutSvc {
         sourceId: data.sourceId,
         allocationAmount: data.amount,
         payoutAmount: data.amount,
+        currency,
       },
       update: {}, // already exists — no-op, this is the idempotency guard
     });
@@ -233,7 +239,10 @@ export default class PayoutSvc {
     });
     if (!payout) return;
     if (payout.status !== PayoutStatus.pending) return; // already paid or failed, don't retry blindly
-    if (!this.isPayable(payout.payoutAmount)) {
+    // Read again at each send: a row from before payouts had a currency says
+    // PHP whatever its client paid in (api#785).
+    const currency = await PayableRepo.chargedCurrency(payout.sourceId);
+    if (!this.isPayable(payout.payoutAmount, currency)) {
       // Stripe refuses a ₱0 transfer. New ₱0 payouts aren't created
       // (createAndFire); this covers rows created before that, which stay as
       // they are rather than being marked paid with no transfer.
@@ -298,7 +307,7 @@ export default class PayoutSvc {
         status: PayoutStatus.pending,
         transferAttempts: payout.transferAttempts,
       },
-      data: { transferAttempts: attempt },
+      data: { transferAttempts: attempt, currency },
     });
     if (claimed.count === 0) return; // another attempt is running
 
@@ -318,7 +327,11 @@ export default class PayoutSvc {
 
     let transferId: string;
     try {
-      transferId = await this.createTransfer(payout, stripeAccountId, attempt);
+      transferId = await this.createTransfer(
+        { ...payout, currency },
+        stripeAccountId,
+        attempt,
+      );
     } catch (e: unknown) {
       const message = (e as Error).message ?? "unknown error";
       await prisma.payout.updateMany({
@@ -345,14 +358,15 @@ export default class PayoutSvc {
       id: string;
       sourceId: string;
       payoutAmount: Prisma.Decimal;
+      currency: string;
       sourceChargeId: string | null;
     },
     destination: string,
     attempt: number,
   ): Promise<string> {
     const params: Stripe.TransferCreateParams = {
-      amount: toStripeCents(payout.payoutAmount.toNumber()),
-      currency: "php",
+      amount: toStripeAmount(payout.payoutAmount.toNumber(), payout.currency),
+      currency: payout.currency.toLowerCase(),
       destination,
       transfer_group: payout.sourceId,
       metadata: { payoutId: payout.id },
@@ -479,10 +493,13 @@ export default class PayoutSvc {
     });
   }
 
-  /** Whether an amount is at least one centavo, the least Stripe transfers. */
-  private static isPayable(amount: Prisma.Decimal | number): boolean {
+  /** Whether an amount is at least the smallest unit Stripe transfers. */
+  private static isPayable(
+    amount: Prisma.Decimal | number,
+    currency = DEFAULT_CURRENCY,
+  ): boolean {
     const value = amount instanceof Prisma.Decimal ? amount.toNumber() : amount;
-    return toStripeCents(value) > 0;
+    return toStripeAmount(value, currency) > 0;
   }
 
   /**
@@ -559,7 +576,7 @@ export default class PayoutSvc {
         "PAYOUT_ON_HOLD",
       );
     }
-    if (!this.isPayable(payout.payoutAmount)) {
+    if (!this.isPayable(payout.payoutAmount, payout.currency)) {
       await audit("refused", "zero_amount");
       throw conflict(
         "This payout is ₱0, so there is nothing to send",
@@ -727,7 +744,7 @@ export default class PayoutSvc {
       );
       try {
         await stripe.transfers.createReversal(payout.providerReference, {
-          amount: toStripeCents(reverseAmount),
+          amount: toStripeAmount(reverseAmount, payout.currency),
         });
       } catch (e: unknown) {
         const err = e as Error;

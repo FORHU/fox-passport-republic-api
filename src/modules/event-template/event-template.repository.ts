@@ -11,6 +11,8 @@ import {
   AssetStatus,
   ServiceStatus,
   VenueStatus,
+  BookingStatus,
+  TransactionStatus,
 } from "@prisma/client";
 import { toEnum } from "../../utils/enums";
 import { cityNeedle, eventCategoriesMatching } from "../../utils/search-terms";
@@ -404,6 +406,78 @@ export default class EventTemplateRepo {
       users: toMap(users),
       items: toMap([...assets, ...services, ...venues]),
     };
+  }
+
+  /**
+   * The bookings a Supplier still owes on one package line (D5): their
+   * included, live row for that listing on an event booked from this
+   * package, on a booking not cancelled, completed or disputed. Unpaid and
+   * paid alike; earliest first, one entry per booking.
+   */
+  static async findOpenBookingsForLine(line: {
+    templateId: string;
+    providerId: string;
+    type: "asset" | "service" | "venue";
+    itemId: string;
+  }) {
+    const where = {
+      providerId: line.providerId,
+      included: true,
+      status: {
+        in: [
+          TransactionStatus.pending,
+          TransactionStatus.pending_provider_confirmation,
+          TransactionStatus.approved,
+        ],
+      },
+      event: { templateId: line.templateId },
+      booking: {
+        status: {
+          in: [
+            BookingStatus.pending,
+            BookingStatus.confirmed,
+            BookingStatus.active,
+          ],
+        },
+      },
+    };
+    const select = {
+      bookingId: true,
+      eventId: true,
+      event: { select: { startAt: true } },
+      booking: { select: { status: true } },
+    } as const;
+    const rows =
+      line.type === "asset"
+        ? await prisma.eventAssetTransaction.findMany({
+            where: { ...where, assetId: line.itemId },
+            select,
+          })
+        : line.type === "service"
+          ? await prisma.eventServiceTransaction.findMany({
+              where: { ...where, serviceId: line.itemId },
+              select,
+            })
+          : await prisma.eventVenueTransaction.findMany({
+              where: { ...where, venueId: line.itemId },
+              select,
+            });
+    const byBooking = new Map<
+      string,
+      { bookingId: string; eventId: string; startAt: Date; paid: boolean }
+    >();
+    for (const r of rows) {
+      if (!r.bookingId || byBooking.has(r.bookingId)) continue;
+      byBooking.set(r.bookingId, {
+        bookingId: r.bookingId,
+        eventId: r.eventId,
+        startAt: r.event.startAt,
+        paid: r.booking?.status !== BookingStatus.pending,
+      });
+    }
+    return [...byBooking.values()].sort(
+      (a, b) => a.startAt.getTime() - b.startAt.getTime(),
+    );
   }
 
   // `tx`: inside a transaction that created this template, only that

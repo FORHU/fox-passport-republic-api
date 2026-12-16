@@ -26,74 +26,12 @@ import {
   seedFeed,
   seedPromotions,
 } from "./seeder";
+import { assertLocalSeedTarget, seedPassword } from "./seeder/seed-safety";
 
-/**
- * Hosts the seed is willing to write to.
- *
- * `NODE_ENV` alone is not enough of a guard. The realistic accident is not
- * "someone set NODE_ENV=production and seeded anyway" — it is a developer with
- * NODE_ENV unset whose DATABASE_URL points at staging. So the destination is
- * checked as well as the environment.
- *
- * `postgres` and `local_postgres` cover docker-compose, where the database is
- * reached by service/container name rather than by localhost.
- */
-const LOCAL_DB_HOSTS = new Set([
-  "localhost",
-  "127.0.0.1",
-  "::1",
-  "postgres",
-  "local_postgres",
-]);
-
-/**
- * This seed creates real, working accounts — including `admin@example.com` with
- * `systemRole: "admin"` — from passwords committed to this repository. Running
- * it against anything shared hands out a public administrator login.
- *
- * Set `ALLOW_SEED=1` to override, deliberately and per-invocation.
- */
-function assertSafeToSeed(): void {
-  if (process.env.ALLOW_SEED === "1") {
-    console.warn(
-      "⚠️  ALLOW_SEED=1 — running the seed against a non-local database on purpose.",
-    );
-    return;
-  }
-
-  const refuse = (why: string): never => {
-    console.error(
-      `\n❌ Refusing to seed: ${why}\n\n` +
-        "   This seed creates admin@example.com with a password committed to the\n" +
-        "   repository. Seeding a shared database would publish an admin login.\n\n" +
-        "   If you really mean it: ALLOW_SEED=1 pnpm prisma db seed\n",
-    );
-    process.exit(1);
-  };
-
-  const url = process.env.DATABASE_URL;
-  if (!url) refuse("DATABASE_URL is not set");
-
-  const env = process.env.NODE_ENV ?? "development";
-  if (env !== "development" && env !== "test") {
-    refuse(`NODE_ENV is "${env}", not development or test`);
-  }
-
-  let hostname: string;
-  try {
-    hostname = new URL(url as string).hostname;
-  } catch {
-    refuse("DATABASE_URL could not be parsed");
-  }
-
-  if (!LOCAL_DB_HOSTS.has(hostname!)) {
-    refuse(
-      `DATABASE_URL points at "${hostname!}", which is not a local database`,
-    );
-  }
-}
-
-assertSafeToSeed();
+// Local databases only, and a SEED_PASSWORD from the environment: the seed
+// creates working accounts, an administrator among them (seed-safety.ts).
+assertLocalSeedTarget("the seed");
+seedPassword();
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const adapter = new PrismaPg(pool);
@@ -101,7 +39,7 @@ const adapter = new PrismaPg(pool);
 const prisma = withSeedMarker(new PrismaClient({ adapter }));
 
 async function main() {
-  // Before anything is written. `assertSafeToSeed` above checks we are allowed
+  // Before anything is written. `assertLocalSeedTarget` above checks we are allowed
   // to write here; this checks the database can actually hold what we are about
   // to write. Both refuse rather than half-succeed.
   await assertSchemaIsMigrated(pool);

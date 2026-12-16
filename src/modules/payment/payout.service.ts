@@ -1,7 +1,7 @@
 import { prisma } from "../../utils/prisma";
 import { PayoutSourceType } from "@prisma/client";
 import PayoutSvc from "../payout/payout.service";
-import { toStripeCents } from "../../utils/pricing";
+import { toStripeAmount } from "../../utils/currency";
 
 /**
  * See docs/adr/0002-stripe-connect-payouts.md's "Addendum: why there are two
@@ -96,7 +96,7 @@ export default class PaymentPayoutSvc {
         if (item.sourceType !== PayoutSourceType.sponsorship) continue;
         // Fees can leave a tiny sponsorship with nothing to pay; Stripe
         // refuses a transfer under one centavo.
-        if (toStripeCents(payoutAmount) <= 0) continue;
+        if (toStripeAmount(payoutAmount, invoice.currency) <= 0) continue;
 
         const sponsorship = await tx.partnershipProposal.findUnique({
           where: { id: item.sourceId },
@@ -128,6 +128,7 @@ export default class PaymentPayoutSvc {
             platformFeeAmount: itemPlatformFee,
             gatewayFeeAmount: gatewayFee,
             payoutAmount: payoutAmount,
+            currency: invoice.currency,
           },
           update: {}, // already exists — no-op, this is the idempotency guard
         });
