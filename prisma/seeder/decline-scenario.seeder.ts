@@ -5,6 +5,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { seedPassword } from "./seed-safety";
 
 /**
  * The decline scenario (api#476, mobile#509, #511, #513).
@@ -24,10 +25,9 @@ import { withSeedMarker } from "./seed-marker";
  *
  *   pnpm seed:declines
  *
- * Every account's password is SEED_PASSWORD below, like the main seed.
+ * Every account's password is the SEED_PASSWORD environment variable, like the main seed.
  */
 
-const SEED_PASSWORD = "Password123!";
 // example.com, like the main seed: login validates emails with Joi's
 // `.email()`, which rejects reserved endings such as `.test`.
 const DOMAIN = "example.com";
@@ -92,7 +92,7 @@ type CastKey = keyof typeof CAST;
 const emailOf = (key: CastKey) => `decline.${key}@${DOMAIN}`;
 
 async function seedCast() {
-  const password = await hashPassword(SEED_PASSWORD);
+  const password = await hashPassword(seedPassword());
   const ids = {} as Record<CastKey, string>;
   for (const key of Object.keys(CAST) as CastKey[]) {
     const { name, roleType } = CAST[key];
@@ -329,6 +329,8 @@ async function seedPackage(
 }
 
 async function main() {
+  // Stops here, before anything is written, without a SEED_PASSWORD.
+  seedPassword();
   await assertSchemaIsMigrated(pool);
   console.log("Seeding the decline scenario…");
 
@@ -489,7 +491,7 @@ async function main() {
   });
 
   console.log(`
-✅ Decline scenario ready. Every password: ${SEED_PASSWORD}
+✅ Decline scenario ready. Every password: SEED_PASSWORD (from your environment)
 
   decline.erin@${DOMAIN}    Erin, Event Foxer
     Packages   "Erin's Wedding package": venue agreed, speakers deciding,

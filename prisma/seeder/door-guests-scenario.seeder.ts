@@ -6,6 +6,7 @@ import { hashPassword } from "../../src/utils/password";
 import { EVENT_ORGANIZER_PERMISSIONS } from "../../src/types/permissions";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { seedPassword } from "./seed-safety";
 
 /**
  * The Door Guests scenario: data for trying, by hand in the apps,
@@ -22,10 +23,9 @@ import { withSeedMarker } from "./seed-marker";
  *
  *   pnpm seed:door-guests
  *
- * Every account's password is SEED_PASSWORD below, like the main seed.
+ * Every account's password is the SEED_PASSWORD environment variable, like the main seed.
  */
 
-const SEED_PASSWORD = "Password123!";
 // example.com, like the main seed: login rejects reserved endings like .test.
 const DOMAIN = "example.com";
 
@@ -88,7 +88,7 @@ type CastKey = keyof typeof CAST;
 const emailOf = (key: CastKey) => `door.${key}@${DOMAIN}`;
 
 async function seedCast() {
-  const password = await hashPassword(SEED_PASSWORD);
+  const password = await hashPassword(seedPassword());
   const ids = {} as Record<CastKey, string>;
   for (const key of Object.keys(CAST) as CastKey[]) {
     const { name, roleType } = CAST[key];
@@ -368,6 +368,8 @@ async function pendingBooking(
 }
 
 async function main() {
+  // Stops here, before anything is written, without a SEED_PASSWORD.
+  seedPassword();
   await assertSchemaIsMigrated(pool);
   console.log("Seeding the Door Guests scenario…");
 
@@ -469,7 +471,7 @@ async function main() {
   });
 
   console.log(`
-✅ Door Guests scenario ready. Every password: ${SEED_PASSWORD}
+✅ Door Guests scenario ready. Every password: SEED_PASSWORD (from your environment)
 
 Lantern Night (Door Test) is on now, at Lantern Hall (Door Test).
 The door team, any of them: Space > Check-in.

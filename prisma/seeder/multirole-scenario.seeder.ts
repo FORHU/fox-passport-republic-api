@@ -9,6 +9,7 @@ import {
 } from "../../src/types/permissions";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { seedPassword } from "./seed-safety";
 
 /**
  * The multi-role scenario.
@@ -24,10 +25,9 @@ import { withSeedMarker } from "./seed-marker";
  *
  *   pnpm seed:multirole
  *
- * Every account's password is SEED_PASSWORD below, like the main seed.
+ * Every account's password is the SEED_PASSWORD environment variable, like the main seed.
  */
 
-const SEED_PASSWORD = "Password123!";
 // example.com, like the main seed: login validates emails with Joi's
 // `.email()`, which rejects reserved endings such as `.test`.
 const DOMAIN = "example.com";
@@ -96,7 +96,7 @@ type CastKey = keyof typeof CAST;
 const emailOf = (key: CastKey) => `multi.${key}@${DOMAIN}`;
 
 async function seedCast() {
-  const password = await hashPassword(SEED_PASSWORD);
+  const password = await hashPassword(seedPassword());
   const ids = {} as Record<CastKey, string>;
   for (const key of Object.keys(CAST) as CastKey[]) {
     const { name, roleType } = CAST[key];
@@ -336,6 +336,8 @@ async function seedHugoSlots(hostId: string, eventId: string, venueId: string) {
 }
 
 async function main() {
+  // Stops here, before anything is written, without a SEED_PASSWORD.
+  seedPassword();
   await assertSchemaIsMigrated(pool);
   console.log("Seeding the multi-role scenario…");
 
@@ -595,7 +597,7 @@ async function main() {
   });
 
   console.log(`
-✅ Multi-role scenario ready. Every password: ${SEED_PASSWORD}
+✅ Multi-role scenario ready. Every password: SEED_PASSWORD (from your environment)
 
   multi.multi@${DOMAIN}   Mika: Venue, Event, Gear, Talent and Performer Foxer,
                           and Organizer, in one account

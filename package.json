@@ -25,6 +25,7 @@
     "seed:reels:remote": "pnpm exec tsx prisma/seeder/reels-remote.seeder.ts",
     "seed:mark-users": "pnpm exec tsx prisma/seeder/mark-seed-users.ts",
     "seed:fix-logins": "pnpm exec tsx prisma/seeder/fix-seed-logins.ts",
+    "seed:rotate-logins": "pnpm exec tsx prisma/seeder/rotate-seed-logins.ts",
     "listings:backfill-currency": "pnpm exec tsx prisma/backfill/listing-currency.ts",
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "vitest run",
