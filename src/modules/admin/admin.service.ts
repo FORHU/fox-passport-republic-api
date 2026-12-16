@@ -367,8 +367,35 @@ export default class AdminSvc {
     return result;
   }
 
-  static async resolveManualRefund(id: string, adminId: string, notes: string) {
-    const result = await RefundSvc.resolveManual(id, adminId, notes);
+  static async resolveManualRefund(
+    id: string,
+    adminId: string,
+    notes: string,
+    adminEmail = "",
+  ) {
+    const audit = (
+      outcome: "allowed" | "refused",
+      metadata: Record<string, unknown> = {},
+    ) =>
+      recordAudit({
+        actorId: adminId,
+        actorEmail: adminEmail,
+        action: "refund.resolve_manual",
+        targetId: id,
+        outcome,
+        metadata: { notes, ...metadata },
+      });
+    let result;
+    try {
+      result = await RefundSvc.resolveManual(id, adminId, notes);
+    } catch (err) {
+      await audit("refused", { refusedBecause: (err as Error).message });
+      throw err;
+    }
+    await audit("allowed", {
+      bookingId: result.bookingId,
+      amount: result.amount.toString(),
+    });
     await this.announceRefundChanged(result.bookingId);
     return result;
   }

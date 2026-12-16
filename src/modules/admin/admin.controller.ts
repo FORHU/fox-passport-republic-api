@@ -840,6 +840,7 @@ export default class AdminCtrl {
         req.params.id,
         req.user!.userId,
         value.notes,
+        req.user!.email,
       );
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
