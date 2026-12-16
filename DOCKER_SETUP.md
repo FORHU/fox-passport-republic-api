@@ -146,9 +146,10 @@ pnpm exec prisma db seed
 
 The seed **refuses** to run unless `NODE_ENV` is development or test *and*
 `DATABASE_URL` points at a local host. It creates real accounts, including
-`admin@example.com` with a password committed to this repository, so pointing it
-at a shared database would publish an admin login. `ALLOW_SEED=1` overrides it
-deliberately.
+`admin@example.com`, so it also needs `SEED_PASSWORD` in your environment: the
+password every seeded account gets. There is no built-in one; it must meet the
+password policy, and the seed stops without it. `ALLOW_SEED=1` overrides the
+local-only check deliberately, never with `NODE_ENV=production`.
 
 ### A psql shell
 
@@ -436,9 +437,10 @@ pnpm exec prisma db seed
 
 The seed **refuses** to run unless `NODE_ENV` is development or test *and*
 `DATABASE_URL` points at a local host. It creates real accounts, including
-`admin@example.com` with a password committed to this repository, so pointing it
-at a shared database would publish an admin login. `ALLOW_SEED=1` overrides it
-deliberately.
+`admin@example.com`, so it also needs `SEED_PASSWORD` in your environment: the
+password every seeded account gets. There is no built-in one; it must meet the
+password policy, and the seed stops without it. `ALLOW_SEED=1` overrides the
+local-only check deliberately, never with `NODE_ENV=production`.
 
 ### A psql shell
 

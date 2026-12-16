@@ -392,6 +392,23 @@ describe("a Supplier leaving a package (D5)", () => {
     );
   });
 
+  it("treats a departed venue as required even on an old row marked optional", async () => {
+    const legacyTemplateId = (await mkTemplate("D5 legacy venue")).id;
+    extraTemplateIds.push(legacyTemplateId);
+    await prisma.eventTemplateVenue.create({
+      data: {
+        templateId: legacyTemplateId,
+        venueId,
+        isOptional: true,
+        matched: true,
+        matchRequestStatus: "declined",
+      },
+    });
+    await expect(
+      book(users.req, 66, [], legacyTemplateId),
+    ).rejects.toMatchObject({ status: 409, code: "PACKAGE_SUPPLIER_LEFT" });
+  });
+
   it("never books a Supplier who leaves at the same moment without counting it", async () => {
     // A booking and a withdrawal racing: either the booking holds the line
     // first (then it is among what the Supplier still owes) or the Supplier
