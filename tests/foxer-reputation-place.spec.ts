@@ -4,7 +4,13 @@ const state = vi.hoisted(() => ({
   place: null as null | { city: string | null; roleType: string[] },
   entries: [] as { userId: string; position: number }[],
   boardFails: false,
+  user: { deletedAt: null as Date | null } as { deletedAt: Date | null } | null,
 }));
+
+const prisma = vi.hoisted(() => ({
+  user: { findUnique: vi.fn() },
+}));
+vi.mock("../src/utils/prisma", () => ({ prisma }));
 
 vi.mock("../src/modules/foxer-score/foxer-score.repository", () => ({
   default: {
@@ -50,6 +56,8 @@ describe("a Foxer's place on the leaderboard", () => {
       { userId: "f1", position: 2 },
     ];
     state.boardFails = false;
+    state.user = { deletedAt: null };
+    prisma.user.findUnique.mockResolvedValue(state.user);
     getFoxerLeaderboard.mockReset();
     getFoxerLeaderboard.mockImplementation(async () => {
       if (state.boardFails) throw new Error("board down");
@@ -131,6 +139,14 @@ describe("a Foxer's place on the leaderboard", () => {
     const rep = await FoxerScoreService.getPublicReputation("f1");
 
     expect(rep.leaderboard).toBeNull();
+  });
+
+  it("does not return a deleted account's public reputation", async () => {
+    prisma.user.findUnique.mockResolvedValueOnce(null);
+
+    await expect(FoxerScoreService.getPublicReputation("f1")).rejects.toThrow(
+      "User not found",
+    );
   });
 
   it("never fails the reputation when the board cannot be read", async () => {
