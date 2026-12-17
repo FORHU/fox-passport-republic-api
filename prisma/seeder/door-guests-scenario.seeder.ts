@@ -6,7 +6,11 @@ import { hashPassword } from "../../src/utils/password";
 import { EVENT_ORGANIZER_PERMISSIONS } from "../../src/types/permissions";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
-import { seedPassword } from "./seed-safety";
+import {
+  assertNotProductionSeed,
+  assertSeedDatabaseTarget,
+  seedPassword,
+} from "./seed-safety";
 
 /**
  * The Door Guests scenario: data for trying, by hand in the apps,
@@ -40,6 +44,7 @@ const LOCAL_DB_HOSTS = new Set([
 ]);
 
 function assertSafeToSeed() {
+  assertNotProductionSeed("door guests scenario");
   if (process.env.ALLOW_SEED === "1") return;
   const url = process.env.DATABASE_URL;
   const env = process.env.NODE_ENV ?? "development";
@@ -368,6 +373,7 @@ async function pendingBooking(
 }
 
 async function main() {
+  await assertSeedDatabaseTarget(pool, "door guests scenario");
   // Stops here, before anything is written, without a SEED_PASSWORD.
   seedPassword();
   await assertSchemaIsMigrated(pool);

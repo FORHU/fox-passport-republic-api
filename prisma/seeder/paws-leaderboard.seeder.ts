@@ -5,7 +5,11 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
-import { seedPassword } from "./seed-safety";
+import {
+  assertNotProductionSeed,
+  assertSeedDatabaseTarget,
+  seedPassword,
+} from "./seed-safety";
 
 /**
  * The Paws leaderboard scenario.
@@ -41,6 +45,7 @@ const LOCAL_DB_HOSTS = new Set([
 ]);
 
 function assertSafeToSeed() {
+  assertNotProductionSeed("paws leaderboard");
   if (process.env.ALLOW_SEED === "1") return;
   const url = process.env.DATABASE_URL;
   const env = process.env.NODE_ENV ?? "development";
@@ -377,6 +382,7 @@ async function resetOwnRows() {
 }
 
 async function main() {
+  await assertSeedDatabaseTarget(pool, "paws leaderboard");
   // Stops here, before anything is written, without a SEED_PASSWORD.
   seedPassword();
   await assertSchemaIsMigrated(pool);

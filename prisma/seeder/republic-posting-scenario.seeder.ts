@@ -5,7 +5,11 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
-import { seedPassword } from "./seed-safety";
+import {
+  assertNotProductionSeed,
+  assertSeedDatabaseTarget,
+  seedPassword,
+} from "./seed-safety";
 
 /**
  * Who can post on Republic (api#644).
@@ -38,6 +42,7 @@ const LOCAL_DB_HOSTS = new Set([
 ]);
 
 function assertSafeToSeed() {
+  assertNotProductionSeed("republic posting scenario");
   if (process.env.ALLOW_SEED === "1") return;
   const url = process.env.DATABASE_URL;
   const env = process.env.NODE_ENV ?? "development";
@@ -140,6 +145,7 @@ const POSTS: { by: CastKey; content: string }[] = [
 ];
 
 async function main() {
+  await assertSeedDatabaseTarget(pool, "republic posting scenario");
   // Stops here, before anything is written, without a SEED_PASSWORD.
   seedPassword();
   await assertSchemaIsMigrated(pool);
@@ -160,7 +166,9 @@ async function main() {
     });
   }
 
-  console.log(`Done. Password for every account: SEED_PASSWORD (from your environment)`);
+  console.log(
+    `Done. Password for every account: SEED_PASSWORD (from your environment)`,
+  );
   for (const key of Object.keys(CAST) as CastKey[]) {
     console.log(`  ${emailOf(key).padEnd(32)} ${CAST[key].name}`);
   }

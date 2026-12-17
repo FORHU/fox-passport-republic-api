@@ -26,7 +26,11 @@ import {
   seedFeed,
   seedPromotions,
 } from "./seeder";
-import { assertLocalSeedTarget, seedPassword } from "./seeder/seed-safety";
+import {
+  assertLocalSeedTarget,
+  assertSeedDatabaseTarget,
+  seedPassword,
+} from "./seeder/seed-safety";
 
 // Local databases only, and a SEED_PASSWORD from the environment: the seed
 // creates working accounts, an administrator among them (seed-safety.ts).
@@ -39,6 +43,7 @@ const adapter = new PrismaPg(pool);
 const prisma = withSeedMarker(new PrismaClient({ adapter }));
 
 async function main() {
+  await assertSeedDatabaseTarget(pool, "the seed");
   // Before anything is written. `assertLocalSeedTarget` above checks we are allowed
   // to write here; this checks the database can actually hold what we are about
   // to write. Both refuse rather than half-succeed.

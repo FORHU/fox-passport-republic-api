@@ -11,7 +11,11 @@ import { FFMPEG_PATH } from "../../src/config";
 import S3Svc from "../../src/modules/s3/s3.service";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
-import { seedPassword } from "./seed-safety";
+import {
+  assertNotProductionSeed,
+  assertSeedDatabaseTarget,
+  seedPassword,
+} from "./seed-safety";
 
 /**
  * The voice chat scenario (api#772).
@@ -52,6 +56,7 @@ const LOCAL_DB_HOSTS = new Set([
 ]);
 
 function assertSafeToSeed() {
+  assertNotProductionSeed("voice chats scenario");
   if (process.env.ALLOW_SEED === "1") return;
   const url = process.env.DATABASE_URL;
   const env = process.env.NODE_ENV ?? "development";
@@ -349,6 +354,7 @@ async function seedEventGroup(ids: Record<CastKey, string>) {
 }
 
 async function main() {
+  await assertSeedDatabaseTarget(pool, "voice chats scenario");
   // Stops here, before anything is written, without a SEED_PASSWORD.
   seedPassword();
   await assertSchemaIsMigrated(pool);
