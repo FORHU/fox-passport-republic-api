@@ -28,6 +28,8 @@ vi.mock("../src/utils/helpers", async (importOriginal) => ({
 import app from "../src/app";
 import { prisma } from "../src/utils/prisma";
 import redisUtil from "../src/utils/redis.util";
+import { APIError } from "better-auth/api";
+import { auth } from "../src/infrastructure/auth/better-auth";
 import {
   SIGN_UP_ERRORS,
   SIGN_UP_OTP_ATTEMPTS,
@@ -67,6 +69,32 @@ const complete = (body: Record<string, unknown>) =>
       password: PASSWORD,
       ...body,
     });
+
+/**
+ * complete through Better Auth's own API, past the HTTP sign-up limit (10 an
+ * hour per IP). Without Redis, as in CI, that limit counts in memory and
+ * can't be cleared, so the refusals are checked here and HTTP is kept for
+ * the sign-ups that go through.
+ */
+async function completeDirect(body: Record<string, unknown>) {
+  try {
+    const res = await auth.api.signUpComplete({
+      body: {
+        firstName: "Juan",
+        middleName: "Santos",
+        lastName: "Cruz",
+        password: PASSWORD,
+        ...body,
+      },
+      asResponse: true,
+    });
+    return { status: res.status, body: await res.json() };
+  } catch (e) {
+    // A refusal from a before hook (the password policy) is thrown.
+    if (e instanceof APIError) return { status: e.statusCode, body: e.body };
+    throw e;
+  }
+}
 
 /** start and verify-email for a new email: its token. */
 async function tokenFor(email: string) {
@@ -258,10 +286,10 @@ describe("sign-up/complete", () => {
   it("refuses a wrong token and keeps the right one", async () => {
     const email = nextEmail();
     const token = await tokenFor(email);
-    const wrong = await complete({ email, token: "not-the-token" });
+    const wrong = await completeDirect({ email, token: "not-the-token" });
     expect(wrong.status).toBe(400);
     expect(wrong.body.message).toBe(SIGN_UP_ERRORS.SIGN_UP_EXPIRED);
-    expect((await complete({ email, token })).status).toBe(200);
+    expect((await completeDirect({ email, token })).status).toBe(200);
   });
 
   it("refuses an expired token", async () => {
@@ -271,7 +299,7 @@ describe("sign-up/complete", () => {
       where: { identifier: `sign-up-token-${email}` },
       data: { expiresAt: new Date(Date.now() - 1000) },
     });
-    const res = await complete({ email, token });
+    const res = await completeDirect({ email, token });
     expect(res.status).toBe(400);
     expect(await prisma.user.findUnique({ where: { email } })).toBeNull();
   });
@@ -279,10 +307,10 @@ describe("sign-up/complete", () => {
   it("refuses a weak password and keeps the token", async () => {
     const email = nextEmail();
     const token = await tokenFor(email);
-    const weak = await complete({ email, token, password: "short" });
+    const weak = await completeDirect({ email, token, password: "short" });
     expect(weak.status).toBe(400);
     expect(await prisma.user.findUnique({ where: { email } })).toBeNull();
-    expect((await complete({ email, token })).status).toBe(200);
+    expect((await completeDirect({ email, token })).status).toBe(200);
   });
 
   it.each([
@@ -291,7 +319,7 @@ describe("sign-up/complete", () => {
   ])("refuses a missing %s, naming it", async (field, names) => {
     const email = nextEmail();
     const token = await tokenFor(email);
-    const res = await complete({ email, token, ...names });
+    const res = await completeDirect({ email, token, ...names });
     expect(res.status).toBe(400);
     expect(res.body.field).toBe(field);
     expect(await prisma.user.findUnique({ where: { email } })).toBeNull();
