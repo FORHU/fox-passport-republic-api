@@ -243,7 +243,11 @@ export default class AdminCtrl {
     try {
       const schema = Joi.object({
         action: Joi.string().valid("approve", "reject").required(),
-        adminNotes: Joi.string().optional(),
+        reason: Joi.string().when("action", {
+          is: "reject",
+          then: Joi.string().trim().min(10).max(1000).required(),
+          otherwise: Joi.string().optional(),
+        }),
       });
       const { error, value } = schema.validate(req.body);
       if (error) return sendClientError(res, error, 400);
@@ -251,8 +255,8 @@ export default class AdminCtrl {
       const updated = await AdminSvc.resolveDispute(
         req.params.id,
         value.action,
-        req.user!.userId,
-        value.adminNotes,
+        { userId: req.user!.userId, email: req.user!.email },
+        value.reason,
       );
       return res.status(200).json({ success: true, data: updated });
     } catch (e: unknown) {
@@ -840,6 +844,7 @@ export default class AdminCtrl {
         req.params.id,
         req.user!.userId,
         value.notes,
+        req.user!.email,
       );
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {

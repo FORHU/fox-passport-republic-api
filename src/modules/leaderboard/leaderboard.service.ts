@@ -1,4 +1,4 @@
-import { cached } from "../../utils/cache.util";
+import { leaderboardCache } from "../../utils/cache-namespaces";
 import {
   FoxerLeaderboardTab,
   FoxerLeaderboardResponse,
@@ -45,90 +45,94 @@ export class LeaderboardService {
   ): Promise<FoxerLeaderboardResponse> {
     const cacheKey = `leaderboard:foxers:${tab}:${role || "all"}:${city || "all"}:${specialty || "all"}`;
 
-    const entries = await cached(cacheKey, LEADERBOARD_CACHE_TTL, async () => {
-      const [candidates, platformAvg, pawsPrior, minBookings] =
-        await Promise.all([
-          LeaderboardRepo.getFoxersForRanking(role, city, specialty),
-          FoxerScoreRepo.getPlatformAvgRating(),
-          RewardSettingsService.get("leaderboard.pawsPrior"),
-          RewardSettingsService.get("leaderboard.topRatedMinBookings"),
-        ]);
+    const entries = await leaderboardCache.cached(
+      cacheKey,
+      LEADERBOARD_CACHE_TTL,
+      async () => {
+        const [candidates, platformAvg, pawsPrior, minBookings] =
+          await Promise.all([
+            LeaderboardRepo.getFoxersForRanking(role, city, specialty),
+            FoxerScoreRepo.getPlatformAvgRating(),
+            RewardSettingsService.get("leaderboard.pawsPrior"),
+            RewardSettingsService.get("leaderboard.topRatedMinBookings"),
+          ]);
 
-      const scored = await Promise.all(
-        candidates.map(async (f) => {
-          const scoreResult = await FoxerScoreService.computeFoxerScore(f.id);
-          const m = scoreResult.operationalMetrics;
+        const scored = await Promise.all(
+          candidates.map(async (f) => {
+            const scoreResult = await FoxerScoreService.computeFoxerScore(f.id);
+            const m = scoreResult.operationalMetrics;
 
-          return {
-            userId: f.id,
-            name: f.name,
-            avatarUrl: f.image,
-            role: role || (f.roleType[0] ?? "Foxer"),
-            city: f.city,
-            paws: m.rawReviewCount < PAWS_MIN_REVIEWS ? null : m.starRating,
-            starRating: m.starRating,
-            reviewCount: m.rawReviewCount,
-            completedBookings: m.completedBookings,
-            foxerSince: (
-              f.roleRequests[0]?.reviewedAt ?? f.createdAt
-            ).toISOString(),
-            isVerified: m.isIdentityVerified,
-            pawsScore: pawsRankingScore(
-              m.rawReviewCount,
-              m.avgRating,
-              platformAvg,
-              pawsPrior,
-            ),
-            foxerScore: scoreResult.foxerScore,
-            createdAt: f.createdAt,
-          };
-        }),
-      );
-
-      let filtered = scored;
-
-      if (tab === "top_rated") {
-        // Ranked by Paws (Bayesian), ties on completed bookings; a minimum of
-        // completed bookings to appear (rewards spec section 7.2). A Foxer with
-        // too few reviews to show Paws ("New") comes after every Foxer who has
-        // them: their score is pulled toward the platform average, so on score
-        // alone they could rank above someone whose Paws are on show.
-        filtered = scored
-          .filter((f) => f.completedBookings >= minBookings)
-          .sort(
-            (a, b) =>
-              Number(b.paws !== null) - Number(a.paws !== null) ||
-              b.pawsScore - a.pawsScore ||
-              b.completedBookings - a.completedBookings,
-          );
-      } else if (tab === "most_booked") {
-        filtered = scored.sort(
-          (a, b) => b.completedBookings - a.completedBookings,
+            return {
+              userId: f.id,
+              name: f.name,
+              avatarUrl: f.image,
+              role: role || (f.roleType[0] ?? "Foxer"),
+              city: f.city,
+              paws: m.rawReviewCount < PAWS_MIN_REVIEWS ? null : m.starRating,
+              starRating: m.starRating,
+              reviewCount: m.rawReviewCount,
+              completedBookings: m.completedBookings,
+              foxerSince: (
+                f.roleRequests[0]?.reviewedAt ?? f.createdAt
+              ).toISOString(),
+              isVerified: m.isIdentityVerified,
+              pawsScore: pawsRankingScore(
+                m.rawReviewCount,
+                m.avgRating,
+                platformAvg,
+                pawsPrior,
+              ),
+              foxerScore: scoreResult.foxerScore,
+              createdAt: f.createdAt,
+            };
+          }),
         );
-      } else if (tab === "rising") {
-        // Accounts created within 6 months
-        const sixMonthsAgo = new Date();
-        sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-        filtered = scored
-          .filter((f) => f.createdAt >= sixMonthsAgo)
-          .sort((a, b) => b.foxerScore - a.foxerScore);
-      }
 
-      return filtered.slice(0, 50).map((f, idx) => ({
-        position: idx + 1,
-        userId: f.userId,
-        name: f.name,
-        avatarUrl: f.avatarUrl,
-        role: f.role,
-        city: f.city,
-        paws: f.paws,
-        starRating: f.starRating,
-        reviewCount: f.reviewCount,
-        completedBookings: f.completedBookings,
-        foxerSince: f.foxerSince,
-        isVerified: f.isVerified,
-      }));
-    });
+        let filtered = scored;
+
+        if (tab === "top_rated") {
+          // Ranked by Paws (Bayesian), ties on completed bookings; a minimum of
+          // completed bookings to appear (rewards spec section 7.2). A Foxer with
+          // too few reviews to show Paws ("New") comes after every Foxer who has
+          // them: their score is pulled toward the platform average, so on score
+          // alone they could rank above someone whose Paws are on show.
+          filtered = scored
+            .filter((f) => f.completedBookings >= minBookings)
+            .sort(
+              (a, b) =>
+                Number(b.paws !== null) - Number(a.paws !== null) ||
+                b.pawsScore - a.pawsScore ||
+                b.completedBookings - a.completedBookings,
+            );
+        } else if (tab === "most_booked") {
+          filtered = scored.sort(
+            (a, b) => b.completedBookings - a.completedBookings,
+          );
+        } else if (tab === "rising") {
+          // Accounts created within 6 months
+          const sixMonthsAgo = new Date();
+          sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
+          filtered = scored
+            .filter((f) => f.createdAt >= sixMonthsAgo)
+            .sort((a, b) => b.foxerScore - a.foxerScore);
+        }
+
+        return filtered.slice(0, 50).map((f, idx) => ({
+          position: idx + 1,
+          userId: f.userId,
+          name: f.name,
+          avatarUrl: f.avatarUrl,
+          role: f.role,
+          city: f.city,
+          paws: f.paws,
+          starRating: f.starRating,
+          reviewCount: f.reviewCount,
+          completedBookings: f.completedBookings,
+          foxerSince: f.foxerSince,
+          isVerified: f.isVerified,
+        }));
+      },
+    );
 
     let userPosition: FoxerLeaderboardEntry | null = null;
     if (userId) {

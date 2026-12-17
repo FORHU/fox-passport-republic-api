@@ -1,5 +1,6 @@
 import { Router } from "express";
 import FeedController from "./feed.controller";
+import { voiceUpload } from "../../middleware/voiceUpload";
 import { authenticate, optionalAuth } from "../../middleware/auth.middleware";
 import { recordViewsLimiter, shareTrackLimiter } from "./feed.rateLimit";
 
@@ -47,6 +48,12 @@ router.delete(
 // Comments
 router.get("/:id/comments", optionalAuth, FeedController.getComments);
 router.post("/:id/comments", authenticate, FeedController.addComment);
+router.post(
+  "/:id/comments/voice",
+  authenticate,
+  voiceUpload,
+  FeedController.addVoiceComment,
+);
 router.patch(
   "/:id/comments/:commentId",
   authenticate,

@@ -97,6 +97,7 @@ vi.mock("../src/modules/account-deletion/account-deletion.service", () => ({
         documentsRemoved: 0,
         documentsLeftInStorage: 0,
         listingsArchived: 0,
+        referralsVoided: 0,
       };
     }),
   },

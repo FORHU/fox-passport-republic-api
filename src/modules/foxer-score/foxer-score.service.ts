@@ -1,4 +1,5 @@
 import FoxerScoreRepo from "./foxer-score.repository";
+import { assertActiveAccount } from "../../utils/active-account";
 import LeaderboardRepo from "../leaderboard/leaderboard.repository";
 
 export interface FoxerScoreBreakdown {
@@ -213,6 +214,8 @@ export default class FoxerScoreService {
   static async getPublicReputation(
     userId: string,
   ): Promise<PublicFoxerProfileReputation> {
+    // A deleted account has no public reputation (api#794).
+    await assertActiveAccount(userId);
     const result = await this.computeFoxerScore(userId);
     const { operationalMetrics, foxerScore } = result;
 

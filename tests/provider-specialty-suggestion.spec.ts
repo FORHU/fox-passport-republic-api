@@ -12,6 +12,10 @@ import { signTestSession } from "./helpers/test-session";
 
 const audit = vi.hoisted(() => ({ recordChange: vi.fn(async () => {}) }));
 vi.mock("../src/modules/audit/audit.service", () => audit);
+const notifications = vi.hoisted(() => ({ create: vi.fn(async () => ({})) }));
+vi.mock("../src/modules/notifications/user-notification.service", () => ({
+  default: notifications,
+}));
 
 const LISTING_ROOT = "00000000-0000-4000-8000-000000000002";
 const SUGGESTION = "00000000-0000-4000-8000-000000000020";
@@ -52,7 +56,13 @@ const repo = vi.hoisted(() => ({
     name: input.name,
     parentCategoryId: input.listingRootId,
   })),
-  reject: vi.fn(async (id: string) => ({ id, status: "rejected" })),
+  reject: vi.fn(
+    async (id: string, _reviewerId: string, rejectionReason: string) => ({
+      id,
+      status: "rejected",
+      rejectionReason,
+    }),
+  ),
 }));
 vi.mock("../src/modules/category/specialty-suggestion.repository", () => ({
   default: repo,
@@ -294,7 +304,8 @@ describe("reviewing suggestions", () => {
     repo.findById.mockResolvedValueOnce(null);
     const missing = await request(app)
       .post(`${BASE}/${SUGGESTION}/reject`)
-      .set("Authorization", bearer("admin"));
+      .set("Authorization", bearer("admin"))
+      .send({ reason: "This does not match the review criteria." });
     expect(missing.status).toBe(404);
 
     expect(repo.approve).not.toHaveBeenCalled();
@@ -304,16 +315,60 @@ describe("reviewing suggestions", () => {
   it("rejects a pending suggestion and audits it", async () => {
     const res = await request(app)
       .post(`${BASE}/${SUGGESTION}/reject`)
-      .set("Authorization", bearer("admin"));
+      .set("Authorization", bearer("admin"))
+      .send({ reason: "This specialty is already covered by Photography." });
 
     expect(res.status).toBe(200);
-    expect(repo.reject).toHaveBeenCalledWith(SUGGESTION, "sugg-admin");
+    expect(repo.reject).toHaveBeenCalledWith(
+      SUGGESTION,
+      "sugg-admin",
+      "This specialty is already covered by Photography.",
+    );
     expect(audit.recordChange).toHaveBeenCalledWith(
       expect.objectContaining({ userId: "sugg-admin" }),
       "specialty_suggestion.reject",
       SUGGESTION,
-      expect.anything(),
+      expect.objectContaining({
+        reason: "This specialty is already covered by Photography.",
+      }),
     );
+    expect(notifications.create).toHaveBeenCalledWith({
+      userId: "sugg-user",
+      type: "provider_specialty_suggestion_rejected",
+      title: "Specialty suggestion rejected",
+      message:
+        "Your suggestion for Drone Photography was rejected. Reason: This specialty is already covered by Photography.",
+      metadata: { suggestionId: SUGGESTION },
+    });
     expect(categoryRepo.invalidateAll).not.toHaveBeenCalled();
+  });
+
+  it("requires a trimmed 10 to 1,000 character reason to reject", async () => {
+    for (const reason of [
+      undefined,
+      "too short",
+      " aaaaaaaa ",
+      "a".repeat(1001),
+    ]) {
+      const res = await request(app)
+        .post(`${BASE}/${SUGGESTION}/reject`)
+        .set("Authorization", bearer("admin"))
+        .send(reason === undefined ? {} : { reason });
+      expect(res.status).toBe(400);
+    }
+
+    expect(repo.reject).not.toHaveBeenCalled();
+    expect(audit.recordChange).not.toHaveBeenCalled();
+    expect(notifications.create).not.toHaveBeenCalled();
+  });
+
+  it("accepts reasons at both trimmed length boundaries", async () => {
+    for (const reason of [" 1234567890 ", "a".repeat(1000)]) {
+      const res = await request(app)
+        .post(`${BASE}/${SUGGESTION}/reject`)
+        .set("Authorization", bearer("admin"))
+        .send({ reason });
+      expect(res.status).toBe(200);
+    }
   });
 });

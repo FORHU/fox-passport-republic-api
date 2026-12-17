@@ -68,5 +68,6 @@ export async function sendBookingConfirmationEmail({
     to,
     subject: `Booking Confirmed — ${eventName}`,
     html: wrapEmail(inner, false),
+    idempotencyKey: `booking-confirmation:${bookingId}`,
   });
 }

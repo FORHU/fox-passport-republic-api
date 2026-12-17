@@ -115,3 +115,9 @@ export const passportCache = versionedCache("passport");
 
 /** One minute. Short because XP moves; the invalidation does the real work. */
 export const PASSPORT_TTL = 60;
+
+/**
+ * Foxer leaderboards. Retired when an account is deleted (api#794), so a
+ * deleted Foxer leaves the boards now, not when the cache runs out.
+ */
+export const leaderboardCache = versionedCache("leaderboard");

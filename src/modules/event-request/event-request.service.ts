@@ -10,7 +10,6 @@ import { can } from "../../types/permissions";
 import { notFound } from "../../utils/errors";
 import { hasLocation, venueRequired } from "../event-template/package-venue";
 import { sendApprovedEmail } from "../../utils/emails/approved";
-import { sendRejectedEmail } from "../../utils/emails/rejected";
 import AppointmentAccess from "../appointment/appointment.access";
 import NotificationService from "../notifications/user-notification.service";
 import { announceAdminQueueChanged } from "../../infrastructure/socket/invalidate";
@@ -151,21 +150,6 @@ export default class EventRequestSvc {
       throw new Error("Unauthorized: Only admins can reject requests");
 
     const updated = await EventRequestRepo.rejectRequest(id, reason);
-
-    // Only with a reason, as the controller had it: a rejection email with no
-    // reason in it is worse than none.
-    if (request.host?.email && reason) {
-      try {
-        sendRejectedEmail({
-          to: request.host.email,
-          entityName: request.name,
-          entityType: "Event",
-          reason,
-        });
-      } catch (emailErr) {
-        console.error("Failed to send rejection email:", emailErr);
-      }
-    }
 
     return updated;
   }

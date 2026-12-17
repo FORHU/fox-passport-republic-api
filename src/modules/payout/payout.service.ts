@@ -131,10 +131,22 @@ export default class PayoutSvc {
       prisma.payout.count({ where: { providerId } }),
       prisma.payout.aggregate({
         where: { providerId, currency, status: PayoutStatus.paid },
-        _sum: { payoutAmount: true },
+        _sum: { payoutAmount: true, reversedAmount: true },
       }),
       prisma.payout.aggregate({
-        where: { providerId, currency, status: PayoutStatus.pending },
+        // A payout waiting for its recipient's Stripe setup is stored as
+        // failed until it can be sent, but it is still owed (api#807).
+        where: {
+          providerId,
+          currency,
+          OR: [
+            { status: PayoutStatus.pending },
+            {
+              status: PayoutStatus.failed,
+              failureReason: PayoutFailureReason.not_onboarded,
+            },
+          ],
+        },
         _sum: { payoutAmount: true },
       }),
     ]);
@@ -148,7 +160,7 @@ export default class PayoutSvc {
     const heldPayouts = new Set(holds.map((h) => h.payoutId));
 
     return {
-      payouts: payouts.map((p) => ({
+      payouts: payouts.map(({ reversalError: _adminOnly, ...p }) => ({
         ...p,
         onHold:
           p.status !== PayoutStatus.paid &&
@@ -161,7 +173,10 @@ export default class PayoutSvc {
         totalPages: Math.max(1, Math.ceil(total / limit)),
       },
       totals: {
-        paid: paidTotal._sum.payoutAmount?.toNumber() ?? 0,
+        paid:
+          paidTotal._sum.payoutAmount
+            ?.sub(paidTotal._sum.reversedAmount ?? 0)
+            .toNumber() ?? 0,
         pending: pendingTotal._sum.payoutAmount?.toNumber() ?? 0,
       },
     };
@@ -647,10 +662,22 @@ export default class PayoutSvc {
     page: number;
     limit: number;
   }) {
-    const where: Prisma.PayoutWhereInput = {
-      status: params.status ?? PayoutStatus.failed,
-      ...(params.failureReason ? { failureReason: params.failureReason } : {}),
-    };
+    // With no filter: everything that needs an admin, which includes a paid
+    // payout whose reversal Stripe refused.
+    const where: Prisma.PayoutWhereInput =
+      params.status || params.failureReason
+        ? {
+            status: params.status ?? PayoutStatus.failed,
+            ...(params.failureReason
+              ? { failureReason: params.failureReason }
+              : {}),
+          }
+        : {
+            OR: [
+              { status: PayoutStatus.failed },
+              { reversalError: { not: null } },
+            ],
+          };
     const [payouts, total] = await Promise.all([
       prisma.payout.findMany({
         where,
@@ -740,18 +767,26 @@ export default class PayoutSvc {
       if (!payout.providerReference) return; // paid with no transfer id shouldn't happen, but nothing to reverse against
       const reverseAmount = Math.min(
         refundedNum,
-        payout.payoutAmount.toNumber(),
+        payout.payoutAmount.sub(payout.reversedAmount).toNumber(),
       );
+      if (reverseAmount <= 0) return;
       try {
         await stripe.transfers.createReversal(payout.providerReference, {
           amount: toStripeAmount(reverseAmount, payout.currency),
         });
       } catch (e: unknown) {
-        const err = e as Error;
+        const message = (e as Error).message ?? "unknown error";
         console.error(
-          `Payout reversal failed for ${payout.id} (transfer ${payout.providerReference}): ${err.message ?? "unknown error"}`,
+          `Payout reversal failed for ${payout.id} (transfer ${payout.providerReference}): ${message}`,
         );
+        await this.recordReversal(payout.id, {
+          reversalError: `Reversing ${reverseAmount} ${payout.currency} of transfer ${payout.providerReference} failed, reconcile it in Stripe: ${message}`,
+        });
+        return;
       }
+      await this.recordReversal(payout.id, {
+        reversedAmount: { increment: reverseAmount },
+      });
       return;
     }
 
@@ -774,6 +809,20 @@ export default class PayoutSvc {
     // (the row stayed pending). Find it by its payout id and pull it back.
     if (voided.count > 0 && payout.transferAttempts > 0) {
       await this.reverseUnrecordedTransfer(payout);
+    }
+  }
+
+  /** Writes a reversal's outcome on its payout. Never throws. */
+  private static async recordReversal(
+    payoutId: string,
+    data: Prisma.PayoutUpdateInput,
+  ) {
+    try {
+      await prisma.payout.update({ where: { id: payoutId }, data });
+    } catch (e: unknown) {
+      console.error(
+        `Payout ${payoutId}: couldn't record a reversal (${JSON.stringify(data)}): ${(e as Error).message ?? "unknown error"}`,
+      );
     }
   }
 

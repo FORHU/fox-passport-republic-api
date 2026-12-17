@@ -230,3 +230,47 @@ enum InboxCounterpart {
   guest
   supplier
 }
+
+enum VoiceRequestStatus {
+  pending
+  accepted
+  declined
+  expired
+}
+
+enum VoiceRequestAudience {
+  everyone
+  following
+  nobody
+}
+
+// A citizen asking another for a private voice chat (api#810). The Tokens are
+// held when it is sent, charged on accept and returned otherwise. One pending
+// request per pair (partial unique index in the migration). `toId` has no
+// foreign key: if the recipient's account is deleted the row stays, and the
+// expiry job returns the sender's Tokens.
+model VoiceRequest {
+  id              String             @id @default(uuid())
+  fromId          String
+  toId            String
+  contextPostId   String?
+  helloUrl        String
+  helloDurationMs Int
+  helloWaveform   Float[]            @default([])
+  // The hold, split by where the Tokens came from so a refund matches.
+  holdBought      Int
+  holdEarned      Int
+  status          VoiceRequestStatus @default(pending)
+  expiresAt       DateTime
+  answeredAt      DateTime?
+  conversationId  String?
+  createdAt       DateTime           @default(now())
+
+  from User @relation("VoiceRequestFrom", fields: [fromId], references: [id], onDelete: Cascade)
+
+  @@index([toId, status])
+  @@index([fromId, createdAt])
+  @@index([status, expiresAt])
+  @@index([conversationId])
+  @@map("voice_requests")
+}

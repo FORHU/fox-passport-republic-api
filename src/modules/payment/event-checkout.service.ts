@@ -1090,6 +1090,17 @@ export default class EventCheckoutSvc {
       );
     }
 
+    // The cancellation wins before any money moves: a second request at the
+    // same moment loses here and refunds nothing (api#786, as api#670 does for
+    // a booking). Everything that can refuse the cancellation is above.
+    const claimed = await prisma.event.updateMany({
+      where: { id: eventId, eventStatus: { not: "cancelled" } },
+      data: { eventStatus: "cancelled" },
+    });
+    if (claimed.count === 0) {
+      throw new AppError("Event is already cancelled", 409);
+    }
+
     const refunds = [];
     // Issued or pending: a wallet refund (GCash, Maya) often comes back
     // `pending`, and it's still money on its way back to the client.
@@ -1166,10 +1177,15 @@ export default class EventCheckoutSvc {
 
       if (refundAmount.toNumber() > 0) {
         try {
-          const stripeRefund = await stripe.refunds.create({
-            payment_intent: payment.providerReference!,
-            amount: toStripeCents(refundAmount.toNumber()),
-          });
+          // One cancellation refunds a line once, even if it is retried
+          // (api#786).
+          const stripeRefund = await stripe.refunds.create(
+            {
+              payment_intent: payment.providerReference!,
+              amount: toStripeCents(refundAmount.toNumber()),
+            },
+            { idempotencyKey: `event-cancel-${eventId}-${invoiceItem.id}` },
+          );
           status =
             stripeRefund.status === "succeeded"
               ? RefundStatus.succeeded
