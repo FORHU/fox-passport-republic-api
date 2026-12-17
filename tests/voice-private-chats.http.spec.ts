@@ -166,6 +166,27 @@ describe("private chats between citizens (HTTP)", () => {
     });
   });
 
+  it.runIf(hasFfmpeg)(
+    "keeps the length and the bars with a voice message",
+    async () => {
+      const id = await start(ana, ben);
+      const sent = await request(app)
+        .post(`/api/v1/conversations/${id}/voice`)
+        .set("Authorization", auth(ana))
+        .field("waveform", "[0.1,0.9,2,-1]")
+        .attach("file", clip, "clip.webm");
+      expect(sent.status).toBe(200);
+      expect(sent.body.data.voiceWaveform).toEqual([0.1, 0.9, 1, 0]);
+      expect(sent.body.data.voiceDurationMs).toBeGreaterThan(800);
+      expect(sent.body.data.voiceDurationMs).toBeLessThan(1500);
+
+      // No bars sent: still saved, with the length measured here.
+      const plain = await speak(ben, id, clip);
+      expect(plain.body.data.voiceWaveform).toEqual([]);
+      expect(plain.body.data.voiceDurationMs).toBeGreaterThan(0);
+    },
+  );
+
   it("keeps an old typed message readable but not editable", async () => {
     const id = await start(ana, ben);
     const old = await prisma.message.create({

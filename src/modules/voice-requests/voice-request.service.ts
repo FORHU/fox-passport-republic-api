@@ -307,6 +307,8 @@ export default class VoiceRequestService {
           senderId: request.fromId,
           content: "",
           attachmentUrls: [request.helloUrl],
+          voiceDurationMs: request.helloDurationMs,
+          voiceWaveform: request.helloWaveform,
         },
         tx,
       );

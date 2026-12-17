@@ -137,6 +137,12 @@ describe.skipIf(!hasFfmpeg)("voice requests (HTTP)", () => {
     const accepted = await answer(ben, id, "accept");
     const { conversationId } = accepted.body.data;
     expect(await prisma.message.count({ where: { conversationId } })).toBe(1);
+    // The hello is the first note, with its length and bars.
+    const first = await prisma.message.findFirstOrThrow({
+      where: { conversationId },
+    });
+    expect(first.voiceWaveform).toEqual([0.2, 0.8]);
+    expect(first.voiceDurationMs).toBeGreaterThan(0);
     expect((await answer(ben, id, "decline")).status).toBe(409);
     expect(await tokens(ana)).toEqual([40, 30]);
     expect((await card(ana, ben)).body.data.conversationId).toBe(

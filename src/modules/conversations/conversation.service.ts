@@ -985,6 +985,8 @@ export default class ConversationService {
     recording: Buffer,
     // The client's Idempotency-Key, so a retry isn't saved or charged twice.
     clientKey?: string,
+    // The bars the recorder drew, 0 to 1; the length is measured here.
+    waveform: number[] = [],
   ) {
     const conversation = await ConversationService.assertParticipant(
       conversationId,
@@ -1028,8 +1030,12 @@ export default class ConversationService {
       });
     }
 
-    const { audio } = await convertVoice(recording);
+    const { audio, durationSec } = await convertVoice(recording);
     const url = await S3Svc.uploadVoice(senderId, audio);
+    const heard = {
+      voiceDurationMs: Math.round(durationSec * 1000),
+      voiceWaveform: waveform,
+    };
     // Once the message is saved the recording is in use, whatever fails next.
     let stored = false;
     try {
@@ -1038,14 +1044,15 @@ export default class ConversationService {
         {
           voice: true,
           save: async (data) => {
+            const withVoice = { ...data, ...heard };
             const message = charged
               ? await VoiceService.sendCharged(
                   conversationId,
                   senderId,
                   clientKey,
-                  (tx) => ConversationRepository.createMessage(data, tx),
+                  (tx) => ConversationRepository.createMessage(withVoice, tx),
                 )
-              : await ConversationRepository.createMessage(data);
+              : await ConversationRepository.createMessage(withVoice);
             stored = true;
             return message;
           },

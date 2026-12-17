@@ -360,6 +360,8 @@ export default class ConversationRepository {
       attachmentUrls?: string[];
       replyToId?: string;
       isForwarded?: boolean;
+      voiceDurationMs?: number;
+      voiceWaveform?: number[];
     },
     db: AppTransactionClient = prisma,
   ) {
