@@ -315,55 +315,105 @@ export default class RefundSvc {
   static async retryRefund(refundId: string, _adminId: string) {
     const refund = await prisma.refund.findUnique({
       where: { id: refundId },
-      include: { payment: true },
+      include: {
+        payment: true,
+        assetBooking: { select: { paymentTransactionId: true } },
+        serviceBooking: { select: { paymentTransactionId: true } },
+      },
     });
     if (!refund) throw new Error("Refund not found");
     if (refund.status !== "failed")
       throw new Error("Only failed refunds can be retried");
 
-    const providerReference = refund.payment?.providerReference;
+    // A gear or service booking is paid on the booking itself, so it has no
+    // Payment row (api#788).
+    const providerReference =
+      refund.payment?.providerReference ??
+      refund.assetBooking?.paymentTransactionId ??
+      refund.serviceBooking?.paymentTransactionId;
     if (!providerReference?.startsWith("pi_")) {
       throw new Error("No Stripe PaymentIntent to refund");
     }
 
+    // The retry wins before any money moves: a second one at the same moment
+    // finds the refund no longer failed and refunds nothing (api#788).
+    const claimed = await prisma.refund.updateMany({
+      where: { id: refundId, status: RefundStatus.failed },
+      data: { status: RefundStatus.pending },
+    });
+    if (claimed.count === 0) {
+      throw new Error("Only failed refunds can be retried");
+    }
+
+    let sr: Stripe.Response<Stripe.Refund>;
     try {
-      const sr = await stripe.refunds.create({
-        payment_intent: providerReference,
-        amount: toStripeCents(refund.amount.toNumber()),
-      });
-
-      const newRefundStatus =
-        sr.status === "succeeded"
-          ? RefundStatus.succeeded
-          : sr.status === "failed"
-            ? RefundStatus.failed
-            : RefundStatus.pending;
-
-      const updated = await prisma.refund.update({
-        where: { id: refundId },
-        data: {
-          status: newRefundStatus,
-          providerReference: sr.id,
+      // Keyed by the failure being retried, so a second request for the same
+      // one gets the same Stripe refund while a later retry of a new failure
+      // is a new call.
+      sr = await stripe.refunds.create(
+        {
+          payment_intent: providerReference,
+          amount: toStripeCents(refund.amount.toNumber()),
         },
-      });
+        {
+          idempotencyKey: `refund-retry-${refundId}-${refund.updatedAt.getTime()}`,
+        },
+      );
+    } catch (e: unknown) {
+      const err = e as Error & { code?: string; statusCode?: number | null };
+      // A transport timeout, 408, 409, or 5xx can happen after Stripe has
+      // accepted the refund. Keep the claim pending so a new attempt cannot
+      // use a new key and pay twice; it needs reconciliation against Stripe.
+      const statusCode = err.statusCode;
+      const outcomeIsUnknown =
+        typeof statusCode !== "number" ||
+        statusCode === 408 ||
+        statusCode === 409 ||
+        statusCode >= 500;
 
-      if (newRefundStatus === RefundStatus.succeeded && refund.payment) {
-        // Through the repository, which retires the cached booking: payments
-        // are part of it, and the citizen is watching this one.
-        await PaymentRepo.markRefundStatusFromRefunds(refund.payment.id);
+      if (!outcomeIsUnknown) {
+        // A definite client-side rejection did not create a refund, so return
+        // to failed and allow a later admin retry with a new attempt key.
+        await prisma.refund.updateMany({
+          where: { id: refundId, status: RefundStatus.pending },
+          data: { status: RefundStatus.failed },
+        });
       }
 
-      return updated;
-    } catch (e: unknown) {
-      // No `failureReason`/`failureCode` columns any more — the refund stays
-      // `failed` and this is the only surviving record of why.
-      const err = e as Error & { code?: string };
       console.error(
         `Refund retry failed for ${refundId}: ${err.message}`,
         err.code,
       );
+      if (outcomeIsUnknown) {
+        throw new Error(
+          `Retry outcome is unknown; refund remains pending for reconciliation: ${err.message}`,
+        );
+      }
       throw new Error(`Retry failed: ${err.message}`);
     }
+
+    const newRefundStatus =
+      sr.status === "succeeded"
+        ? RefundStatus.succeeded
+        : sr.status === "failed"
+          ? RefundStatus.failed
+          : RefundStatus.pending;
+
+    const updated = await prisma.refund.update({
+      where: { id: refundId },
+      data: {
+        status: newRefundStatus,
+        providerReference: sr.id,
+      },
+    });
+
+    if (newRefundStatus === RefundStatus.succeeded && refund.payment) {
+      // Through the repository, which retires the cached booking: payments
+      // are part of it, and the citizen is watching this one.
+      await PaymentRepo.markRefundStatusFromRefunds(refund.payment.id);
+    }
+
+    return updated;
   }
 
   static async resolveManual(refundId: string, adminId: string, notes: string) {
