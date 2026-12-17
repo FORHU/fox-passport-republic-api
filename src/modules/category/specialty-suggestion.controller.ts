@@ -27,6 +27,10 @@ const APPROVE_BODY = Joi.object({
     .optional(),
 });
 
+const REJECT_BODY = Joi.object({
+  reason: Joi.string().trim().min(10).max(1000).required(),
+});
+
 const actorOf = (req: Request) => ({
   userId: req.user!.userId,
   email: req.user!.email,
@@ -110,10 +114,15 @@ export default class SpecialtySuggestionController {
       if (params.error) {
         return sendValidationError(res, params.error, { success: false });
       }
+      const body = REJECT_BODY.validate(req.body ?? {}, VALIDATE_ALL);
+      if (body.error) {
+        return sendValidationError(res, body.error, { success: false });
+      }
 
       const suggestion = await SpecialtySuggestionSvc.reject(
         params.value.id,
         actorOf(req),
+        body.value.reason,
       );
       announceAdminQueueChanged();
       return res.status(200).json({

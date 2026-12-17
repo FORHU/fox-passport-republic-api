@@ -28,6 +28,7 @@ import { recordAudit, type AuditActor } from "../audit/audit.service";
 import AppointmentService from "../appointment/appointment.service";
 import AccountDeletionSvc from "../account-deletion/account-deletion.service";
 import { userCache } from "../../utils/cache-namespaces";
+import NotificationService from "../notifications/user-notification.service";
 
 type ModerationTarget =
   "venue" | "asset" | "service" | "eventTemplate" | "event";
@@ -346,16 +347,50 @@ export default class AdminSvc {
   static async resolveDispute(
     id: string,
     action: "approve" | "reject",
-    adminId: string,
-    adminNotes?: string,
+    actor: AuditActor,
+    rawReason?: string,
   ) {
+    const reason =
+      action === "reject" ? requireRejectionReason(rawReason) : undefined;
     const updated =
       action === "approve"
-        ? await RefundSvc.retryRefund(id, adminId)
+        ? await RefundSvc.retryRefund(id, actor.userId)
         : await AdminRepo.resolveRefund(id, {
-            resolvedBy: adminId,
-            adminNotes: adminNotes || "Rejected by admin",
+            resolvedBy: actor.userId,
+            reason: reason!,
           });
+
+    if (action === "reject" && reason) {
+      await recordAudit({
+        actorId: actor.userId,
+        actorEmail: actor.email,
+        action: "refund.dispute.reject",
+        targetId: id,
+        outcome: "allowed",
+        metadata: { reason },
+      });
+
+      try {
+        if (updated.bookingId) {
+          const bookingOwner = await AdminRepo.findBookingOwner(
+            updated.bookingId,
+          );
+          if (bookingOwner?.userId) {
+            await NotificationService.create({
+              userId: bookingOwner.userId,
+              type: "refund_dispute_rejected",
+              title: "Refund request rejected",
+              message: `Your failed refund dispute was rejected. Reason: ${reason}`,
+              metadata: { refundId: id, bookingId: updated.bookingId },
+            });
+          }
+        }
+      } catch (error) {
+        // The refund decision is committed; notification failure must not
+        // turn it into a 500 or invite a duplicate admin action.
+        console.error("Failed to notify refund dispute owner:", error);
+      }
+    }
 
     await this.announceRefundChanged(updated.bookingId);
     return updated;

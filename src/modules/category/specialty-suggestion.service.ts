@@ -4,6 +4,7 @@ import { badRequest, conflict, notFound } from "../../utils/errors";
 import { recordChange, type AuditActor } from "../audit/audit.service";
 import CategoryRepo from "./category.repository";
 import SpecialtySuggestionRepo from "./specialty-suggestion.repository";
+import NotificationService from "../notifications/user-notification.service";
 
 /** How many open requests one person may have at a time. */
 export const MAX_PENDING_PER_USER = 5;
@@ -129,12 +130,29 @@ export default class SpecialtySuggestionSvc {
     return category;
   }
 
-  static async reject(id: string, actor: AuditActor) {
-    await this.pending(id);
-    const rejected = await SpecialtySuggestionRepo.reject(id, actor.userId);
+  static async reject(id: string, actor: AuditActor, reason: string) {
+    const suggestion = await this.pending(id);
+    const rejected = await SpecialtySuggestionRepo.reject(
+      id,
+      actor.userId,
+      reason,
+    );
     await recordChange(actor, "specialty_suggestion.reject", id, {
       current: rejected,
+      reason,
     });
+    try {
+      await NotificationService.create({
+        userId: suggestion.suggestedById,
+        type: "provider_specialty_suggestion_rejected",
+        title: "Specialty suggestion rejected",
+        message: `Your suggestion for ${suggestion.name} was rejected. Reason: ${reason}`,
+        metadata: { suggestionId: id },
+      });
+    } catch (error) {
+      // Notification delivery must not turn a completed decision into a 500.
+      console.error("Failed to notify specialty suggestion author:", error);
+    }
     return rejected;
   }
 }

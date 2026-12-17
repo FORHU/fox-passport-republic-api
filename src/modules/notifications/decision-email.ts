@@ -93,6 +93,28 @@ async function findRecipient(
   }
 }
 
+/** A rejected Event belongs to both its client and its host. */
+async function findEventRejectionRecipients(id: string) {
+  const event = await prisma.event.findUnique({
+    where: { id },
+    select: {
+      name: true,
+      client: { select: { email: true } },
+      host: { select: { email: true } },
+    },
+  });
+  if (!event) return null;
+
+  const recipients = new Map<string, Recipient>();
+  for (const email of [event.client?.email, event.host?.email]) {
+    const key = email?.trim().toLowerCase();
+    if (key && !recipients.has(key)) {
+      recipients.set(key, { email: email!.trim(), entityName: event.name });
+    }
+  }
+  return [...recipients.values()];
+}
+
 export function sendDecisionEmail(input: {
   entity: DecisionEntity;
   id: string;
@@ -104,6 +126,26 @@ export function sendDecisionEmail(input: {
 
   void (async () => {
     try {
+      if (entity === "event" && !approved) {
+        const recipients = await findEventRejectionRecipients(id);
+        if (!recipients?.length) return;
+        const reason =
+          typeof input.reason === "string" && input.reason.trim().length > 0
+            ? input.reason.trim()
+            : "No reason given.";
+        await Promise.all(
+          recipients.map((recipient) =>
+            sendRejectedEmail({
+              to: recipient.email,
+              entityName: recipient.entityName,
+              entityType: ENTITY_LABEL.event,
+              reason,
+            }),
+          ),
+        );
+        return;
+      }
+
       const recipient = await findRecipient(entity, id);
       if (!recipient) return;
 

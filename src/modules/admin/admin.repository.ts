@@ -331,7 +331,7 @@ export default class AdminRepo {
    */
   static async resolveRefund(
     id: string,
-    data: { resolvedBy: string; adminNotes: string },
+    data: { resolvedBy: string; reason: string },
   ) {
     // No `resolved`/`resolvedBy`/`resolvedAt`/`adminNotes` columns any more —
     // moving status to `succeeded` is itself the resolution (see
@@ -341,7 +341,7 @@ export default class AdminRepo {
       where: { id },
       data: {
         status: "succeeded",
-        reason: data.adminNotes,
+        reason: data.reason,
       },
     });
   }
