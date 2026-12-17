@@ -597,6 +597,21 @@ export default class BookingSvc {
     ];
   }
 
+  /**
+   * Confirms a ₱0 booking immediately without creating a pending payment or
+   * calling Stripe (api#574). Uses `PaymentSvc.settleBooking` so the same
+   * confirmation side effects run (notifications, First Booking badge, held
+   * guest invitations, transaction approval, cache invalidation).
+   */
+  private static async confirmFreeBooking<
+    T extends { id: string; status: BookingStatus },
+  >(booking: T): Promise<T> {
+    const confirmed = await PaymentSvc.settleBooking(booking.id);
+    return confirmed
+      ? { ...booking, status: BookingStatus.confirmed }
+      : booking;
+  }
+
   static async createBooking(
     data: CreateBookingInput,
     { venueChecked = false } = {},
@@ -741,21 +756,45 @@ export default class BookingSvc {
           },
         });
 
-        await PaymentSvc.createPayment(
-          {
-            bookingId: createdBooking.id,
-            amount: Number(totalAmount),
-            currency: data.currency ?? "PHP",
-            method: "pending",
-            paymentType: "full",
-            expiresAt,
-          },
-          tx,
-        );
+        if (Number(totalAmount) > 0) {
+          await PaymentSvc.createPayment(
+            {
+              bookingId: createdBooking.id,
+              amount: Number(totalAmount),
+              currency: data.currency ?? "PHP",
+              method: "pending",
+              paymentType: "full",
+              expiresAt,
+            },
+            tx,
+          );
+        }
 
         return createdBooking;
       });
       await this.invalidateCaches();
+      const isFree = Number(totalAmount) <= 0;
+      const finalBooking =
+        isFree && !needsApproval
+          ? await this.confirmFreeBooking(booking)
+          : booking;
+      if (isFree && !needsApproval && voucherId && Number(discountAmount) > 0) {
+        prisma.voucherRedemption
+          .create({
+            data: {
+              voucherId,
+              userId,
+              eventId: booking.eventId,
+              discountAmount,
+            },
+          })
+          .catch((e) =>
+            console.error(
+              `Failed to record voucher redemption for free booking ${booking.id}`,
+              e,
+            ),
+          );
+      }
       // Award bookEvent reward via RewardService (idempotent, budget-capped)
       import("../reward/reward.service")
         .then(({ default: RewardService }) => {
@@ -763,14 +802,14 @@ export default class BookingSvc {
             userId,
             action: "book_event",
             refType: "booking",
-            refId: booking.id,
+            refId: finalBooking.id,
             bookingFeeAmount: Number(platformFeeAmount || 0),
           });
         })
         .catch(() => {});
 
       announceBookingCreated(userId);
-      return booking;
+      return finalBooking;
     }
 
     // ── Existing event-based booking path ────────────────────────────────
@@ -843,14 +882,20 @@ export default class BookingSvc {
       attendees: { create: attendeesWithTickets },
     });
 
-    await PaymentSvc.createPayment({
-      bookingId: booking.id,
-      amount: totalAmount,
-      currency: data.currency || "PHP",
-      method: "pending",
-      paymentType: "full",
-      expiresAt,
-    });
+    const isFree = totalAmount <= 0;
+    if (!isFree) {
+      await PaymentSvc.createPayment({
+        bookingId: booking.id,
+        amount: totalAmount,
+        currency: data.currency || "PHP",
+        method: "pending",
+        paymentType: "full",
+        expiresAt,
+      });
+    }
+    const finalBooking = isFree
+      ? await this.confirmFreeBooking(booking)
+      : booking;
 
     // Award bookEvent reward via RewardService (idempotent, budget-capped)
     import("../reward/reward.service")
@@ -859,14 +904,14 @@ export default class BookingSvc {
           userId,
           action: "book_event",
           refType: "booking",
-          refId: booking.id,
+          refId: finalBooking.id,
           bookingFeeAmount: Number(event.platformFeeAmount || 0),
         });
       })
       .catch(() => {});
 
     announceBookingCreated(userId);
-    return booking;
+    return finalBooking;
   }
 
   /**
@@ -1949,17 +1994,19 @@ export default class BookingSvc {
         };
         await EventRepo.createEscrowTransactions(tx, escrowRows);
 
-        await PaymentSvc.createPayment(
-          {
-            bookingId: booking.id,
-            amount: Number(totalAmount),
-            currency: "PHP",
-            method: "pending",
-            paymentType: "full",
-            expiresAt,
-          },
-          tx,
-        );
+        if (Number(totalAmount) > 0) {
+          await PaymentSvc.createPayment(
+            {
+              bookingId: booking.id,
+              amount: Number(totalAmount),
+              currency: "PHP",
+              method: "pending",
+              paymentType: "full",
+              expiresAt,
+            },
+            tx,
+          );
+        }
 
         return { booking, eventId: event.id };
       });
@@ -2020,8 +2067,17 @@ export default class BookingSvc {
       ),
     );
 
+    const finalBooking =
+      Number(totalAmount) <= 0 && asked.length === 0
+        ? await this.confirmFreeBooking(booking)
+        : booking;
+
     // How many Suppliers must answer before the citizen can pay.
-    return { booking, eventId, awaitingConfirmation: asked.length };
+    return {
+      booking: finalBooking,
+      eventId,
+      awaitingConfirmation: asked.length,
+    };
   }
 
   // Ad-hoc marketplace items always require provider confirmation (Design
