@@ -13,6 +13,9 @@ vi.mock("../src/modules/conversations/conversation.repository", () => ({
 vi.mock("../src/modules/voice/voice.service", () => ({
   default: { states: vi.fn(async () => new Map()) },
 }));
+vi.mock("../src/modules/voice-requests/voice-request.repository", () => ({
+  default: { openedAmong: vi.fn(async () => new Set()) },
+}));
 vi.mock("../src/utils/prisma", () => ({ prisma: {} }));
 vi.mock("../src/infrastructure/socket/socket.utils", () => ({
   emitToUser: vi.fn(),

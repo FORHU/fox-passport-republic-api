@@ -11,6 +11,8 @@ import {
   AssetStatus,
   ServiceStatus,
   VenueStatus,
+  BookingStatus,
+  TransactionStatus,
 } from "@prisma/client";
 import { toEnum } from "../../utils/enums";
 import { cityNeedle, eventCategoriesMatching } from "../../utils/search-terms";
@@ -65,6 +67,12 @@ type MatchData = Record<string, string | number | boolean | Date | null>;
 const ITEM_PROVIDER = {
   owner: { select: { id: true, name: true, username: true } },
 } as const;
+
+/**
+ * A listing's rejection reason is for its own Supplier and admins (D6), never
+ * for whoever reads a package that holds the listing.
+ */
+const NO_REJECTION_REASON = { rejectionReason: true } as const;
 
 export default class EventTemplateRepo {
   /**
@@ -400,6 +408,78 @@ export default class EventTemplateRepo {
     };
   }
 
+  /**
+   * The bookings a Supplier still owes on one package line (D5): their
+   * included, live row for that listing on an event booked from this
+   * package, on a booking not cancelled, completed or disputed. Unpaid and
+   * paid alike; earliest first, one entry per booking.
+   */
+  static async findOpenBookingsForLine(line: {
+    templateId: string;
+    providerId: string;
+    type: "asset" | "service" | "venue";
+    itemId: string;
+  }) {
+    const where = {
+      providerId: line.providerId,
+      included: true,
+      status: {
+        in: [
+          TransactionStatus.pending,
+          TransactionStatus.pending_provider_confirmation,
+          TransactionStatus.approved,
+        ],
+      },
+      event: { templateId: line.templateId },
+      booking: {
+        status: {
+          in: [
+            BookingStatus.pending,
+            BookingStatus.confirmed,
+            BookingStatus.active,
+          ],
+        },
+      },
+    };
+    const select = {
+      bookingId: true,
+      eventId: true,
+      event: { select: { startAt: true } },
+      booking: { select: { status: true } },
+    } as const;
+    const rows =
+      line.type === "asset"
+        ? await prisma.eventAssetTransaction.findMany({
+            where: { ...where, assetId: line.itemId },
+            select,
+          })
+        : line.type === "service"
+          ? await prisma.eventServiceTransaction.findMany({
+              where: { ...where, serviceId: line.itemId },
+              select,
+            })
+          : await prisma.eventVenueTransaction.findMany({
+              where: { ...where, venueId: line.itemId },
+              select,
+            });
+    const byBooking = new Map<
+      string,
+      { bookingId: string; eventId: string; startAt: Date; paid: boolean }
+    >();
+    for (const r of rows) {
+      if (!r.bookingId || byBooking.has(r.bookingId)) continue;
+      byBooking.set(r.bookingId, {
+        bookingId: r.bookingId,
+        eventId: r.eventId,
+        startAt: r.event.startAt,
+        paid: r.booking?.status !== BookingStatus.pending,
+      });
+    }
+    return [...byBooking.values()].sort(
+      (a, b) => a.startAt.getTime() - b.startAt.getTime(),
+    );
+  }
+
   // `tx`: inside a transaction that created this template, only that
   // transaction's client can see it (the match flow, api#465).
   static async findTemplateById(id: string, tx: AppTransactionClient = prisma) {
@@ -415,11 +495,19 @@ export default class EventTemplateRepo {
             identityVerifiedAt: true,
           },
         },
-        templateAssets: { include: { asset: { include: ITEM_PROVIDER } } },
-        templateServices: {
-          include: { service: { include: ITEM_PROVIDER } },
+        templateAssets: {
+          include: {
+            asset: { include: ITEM_PROVIDER, omit: NO_REJECTION_REASON },
+          },
         },
-        templateVenues: { include: { venue: true } },
+        templateServices: {
+          include: {
+            service: { include: ITEM_PROVIDER, omit: NO_REJECTION_REASON },
+          },
+        },
+        templateVenues: {
+          include: { venue: { omit: NO_REJECTION_REASON } },
+        },
         place: { select: PUBLIC_PLACE_SELECT },
         images: true,
       },
@@ -451,11 +539,19 @@ export default class EventTemplateRepo {
           // (EventTemplateSvc.withBreakdown) needs every item and the owner's
           // commissionPct, or the response after an update would be priced
           // without them.
-          templateAssets: { include: { asset: { include: ITEM_PROVIDER } } },
-          templateServices: {
-            include: { service: { include: ITEM_PROVIDER } },
+          templateAssets: {
+            include: {
+              asset: { include: ITEM_PROVIDER, omit: NO_REJECTION_REASON },
+            },
           },
-          templateVenues: { include: { venue: true } },
+          templateServices: {
+            include: {
+              service: { include: ITEM_PROVIDER, omit: NO_REJECTION_REASON },
+            },
+          },
+          templateVenues: {
+            include: { venue: { omit: NO_REJECTION_REASON } },
+          },
           place: { select: PUBLIC_PLACE_SELECT },
           images: true,
         },
@@ -511,7 +607,7 @@ export default class EventTemplateRepo {
           isOptional: isOptional ?? false,
           ...(matchData || {}),
         },
-        include: { asset: true },
+        include: { asset: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
@@ -524,7 +620,7 @@ export default class EventTemplateRepo {
       prisma.eventTemplateAsset.update({
         where: { id },
         data,
-        include: { asset: true },
+        include: { asset: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
@@ -610,7 +706,7 @@ export default class EventTemplateRepo {
           isOptional: isOptional ?? false,
           ...(matchData || {}),
         },
-        include: { service: true },
+        include: { service: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
@@ -623,7 +719,7 @@ export default class EventTemplateRepo {
       prisma.eventTemplateService.update({
         where: { id },
         data,
-        include: { service: true },
+        include: { service: { omit: NO_REJECTION_REASON } },
       }),
     );
   }
@@ -685,7 +781,7 @@ export default class EventTemplateRepo {
           isOptional: isOptional ?? false,
           ...(matchData || {}),
         },
-        include: { venue: true },
+        include: { venue: { omit: NO_REJECTION_REASON } },
       });
 
     if (tx) return create(tx);
@@ -700,7 +796,7 @@ export default class EventTemplateRepo {
       prisma.eventTemplateVenue.update({
         where: { id },
         data,
-        include: { venue: true },
+        include: { venue: { omit: NO_REJECTION_REASON } },
       }),
     );
   }

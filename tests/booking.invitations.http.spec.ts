@@ -67,6 +67,11 @@ describe("guest invitations (HTTP)", () => {
     if (u) req.set("Authorization", auth(u));
     return req.send({ status });
   };
+  const readAs = (id: string, u?: Person) => {
+    const req = request(app).get(`/api/v1/bookings/attendees/${id}/invitation`);
+    if (u) req.set("Authorization", auth(u));
+    return req;
+  };
   const lock = () =>
     request(app)
       .post(`/api/v1/bookings/${bookingId}/finalize`)
@@ -397,6 +402,46 @@ describe("guest invitations (HTTP)", () => {
       expect((await respond(token, "accepted")).status).toBe(409);
     });
 
+    it("says who runs the door while the event is on, and not after it ends or is cancelled", async () => {
+      const { row, token } = await invited({ userId: guest.id });
+      const { endAt } = await prisma.booking.findUniqueOrThrow({
+        where: { id: bookingId },
+      });
+      const set = (data: {
+        endAt?: Date;
+        status?: "confirmed" | "cancelled";
+      }) => prisma.booking.update({ where: { id: bookingId }, data });
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { startAt: new Date(Date.now() - 60_000) },
+      });
+      try {
+        for (const res of [await view(token), await readAs(row.id, guest)]) {
+          expect(res.status).toBe(409);
+          expect(res.body.code).toBe("INVITATION_CLOSED");
+          expect(res.body.data).toBeUndefined();
+          expect(res.body.doorTeam).toContainEqual({
+            name: "host Person",
+            photo: null,
+            role: "owner",
+          });
+        }
+        expect(
+          (await respond(token, "accepted")).body.doorTeam,
+        ).toBeUndefined();
+
+        await set({ status: "cancelled" });
+        expect((await view(token)).body.doorTeam).toBeUndefined();
+
+        await set({ status: "confirmed", endAt: new Date(Date.now() - 1_000) });
+        const over = await view(token);
+        expect(over.status).toBe(409);
+        expect(over.body.doorTeam).toBeUndefined();
+      } finally {
+        await set({ endAt });
+      }
+    });
+
     it("a booking moved to a later date keeps its links until the new start", async () => {
       const { token } = await invited();
       await prisma.booking.update({
@@ -408,14 +453,6 @@ describe("guest invitations (HTTP)", () => {
   });
 
   describe("reading by guest id (the app's notification)", () => {
-    const readAs = (id: string, u?: Person) => {
-      const req = request(app).get(
-        `/api/v1/bookings/attendees/${id}/invitation`,
-      );
-      if (u) req.set("Authorization", auth(u));
-      return req;
-    };
-
     it("shows the invited guest their invitation, always with the latest answer", async () => {
       const { row, token } = await invited({ userId: guest.id });
       const pending = await readAs(row.id, guest);

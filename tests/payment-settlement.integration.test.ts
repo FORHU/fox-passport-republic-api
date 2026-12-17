@@ -8,6 +8,7 @@ import {
   vi,
 } from "vitest";
 import { prisma } from "../src/utils/prisma";
+import PaymentRepo from "../src/modules/payment/payment.repository";
 
 /**
  * One outstanding balance per booking, whichever way it is paid (api#562,
@@ -454,6 +455,75 @@ describe("settled once, by every way of paying", () => {
     ).toBe(paid);
     expect(await PaymentSvc.settleBooking(bookingId)).toBe(false);
     expectOneConfirmation(bookingId);
+  });
+
+  it("sends no booking confirmations when Stripe declines the payment", async () => {
+    const { bookingId, lineId } = await book();
+    const { paymentIntentId } = await startIntent(bookingId);
+    await PaymentSvc.handleStripeEvent({
+      type: "payment_intent.payment_failed",
+      data: { object: fake.intents.get(paymentIntentId)! },
+    } as never);
+
+    expect(await PaymentRepo.getBookingPayments(bookingId)).toMatchObject([
+      { status: "failed", providerReference: paymentIntentId },
+    ]);
+    expect((await bookingOf(bookingId)).status).toBe("pending");
+    expect((await lineOf(lineId)).status).toBe("pending");
+    expect(notices.email).not.toHaveBeenCalled();
+    expect(notices.create).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "BOOKING_CONFIRMED" }),
+    );
+  });
+
+  it("keeps one settled payment and the host's notice after guest delivery fails and Stripe replays", async () => {
+    const { bookingId, lineId } = await book();
+    const { paymentIntentId } = await startIntent(bookingId);
+    const delivered: string[] = [];
+    notices.email.mockResolvedValueOnce(false);
+    await notices.create.withImplementation(
+      async (notice) => {
+        if (notice.type !== "BOOKING_CONFIRMED") return {};
+        if (notice.userId === client)
+          throw new Error("Guest notice unavailable");
+        delivered.push(notice.userId);
+        return {};
+      },
+      async () => {
+        await intentSucceeds(paymentIntentId);
+        const booking = await bookingOf(bookingId);
+        expect(booking.status).toBe("confirmed");
+        expect((await lineOf(lineId)).status).toBe("approved");
+        const payments = await PaymentRepo.getBookingPayments(bookingId);
+        expect(payments).toMatchObject([
+          { status: "paid", providerReference: paymentIntentId },
+        ]);
+        expect(payments[0].amount.toNumber()).toBe(TOTAL);
+        expect(delivered).toEqual([host]);
+
+        await intentSucceeds(paymentIntentId);
+        expect(await PaymentRepo.getBookingPayments(bookingId)).toEqual(
+          payments,
+        );
+        expect(await bookingOf(bookingId)).toEqual(booking);
+        expect((await lineOf(lineId)).status).toBe("approved");
+        expect(
+          [...fake.intents.values()].filter(
+            (i) => i.metadata.bookingId === bookingId,
+          ),
+        ).toHaveLength(1);
+        expect(delivered).toEqual([host]);
+        expect(notices.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            userId: client,
+            type: "BOOKING_CONFIRMED",
+          }),
+        );
+        expect(notices.email).toHaveBeenCalledWith(
+          expect.objectContaining({ bookingId }),
+        );
+      },
+    );
   });
 
   it("never changes a cancelled booking", async () => {

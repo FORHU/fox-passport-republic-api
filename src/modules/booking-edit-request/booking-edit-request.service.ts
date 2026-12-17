@@ -581,85 +581,126 @@ export default class BookingEditRequestSvc {
     // AvailabilitySvc.reserve for the venue), so there is nothing to
     // re-validate here that creation-time didn't already skip.
 
-    const priceDelta = request.priceDelta.toNumber();
+    // The approval wins before any money moves: a second approval at the same
+    // moment loses here and refunds or charges nothing (api#787). Everything
+    // that can refuse it is above.
+    const claimed = await prisma.bookingEditRequest.updateMany({
+      where: { id, status: BookingEditRequestStatus.pending },
+      data: {
+        status: BookingEditRequestStatus.approved,
+        respondedById,
+        respondedAt: new Date(),
+      },
+    });
+    if (claimed.count === 0)
+      throw new Error("This edit request is no longer pending");
 
-    if (priceDelta > 0) {
-      const paymentIntent = await stripe.paymentIntents.create({
-        amount: toStripeCents(priceDelta),
-        currency: "php",
-        metadata: { bookingEditRequestId: id },
-        description: "Booking change — price difference",
-        automatic_payment_methods: { enabled: true },
-      });
-      const updated = await BookingEditRequestRepo.updateStatus(
-        id,
-        BookingEditRequestStatus.approved,
-        {
-          respondedById,
-          respondedAt: new Date(),
-          deltaPaymentIntentId: paymentIntent.id,
-        },
-      );
-      this.notifyApproved(bookingKind, citizenId, request, true);
-      return { ...updated, deltaClientSecret: paymentIntent.client_secret };
-    }
+    try {
+      const priceDelta = request.priceDelta.toNumber();
 
-    if (priceDelta < 0) {
-      const paymentTransactionId =
-        bookingKind === "booking"
-          ? await this.getBookingPaymentIntentId(booking.id)
-          : (booking as { paymentTransactionId?: string | null })
-              .paymentTransactionId;
-      let refundId: string | null = null;
-      if (paymentTransactionId?.startsWith("pi_")) {
-        const sr = await stripe.refunds.create({
-          payment_intent: paymentTransactionId,
-          amount: toStripeCents(Math.abs(priceDelta)),
-        });
-        refundId = sr.id;
-        await prisma.refund.create({
-          data: {
-            ...(bookingKind === "asset"
-              ? { assetBookingId: booking.id }
-              : bookingKind === "service"
-                ? { serviceBookingId: booking.id }
-                : { bookingId: booking.id }),
-            amount: Math.abs(priceDelta),
-            providerReference: sr.id,
-            status:
-              sr.status === "succeeded"
-                ? RefundStatus.succeeded
-                : RefundStatus.pending,
-            reason: "Booking edit request — price decreased",
+      if (priceDelta > 0) {
+        const paymentIntent = await stripe.paymentIntents.create(
+          {
+            amount: toStripeCents(priceDelta),
+            currency: "php",
+            metadata: { bookingEditRequestId: id },
+            description: "Booking change — price difference",
+            automatic_payment_methods: { enabled: true },
           },
-        });
+          { idempotencyKey: `booking-edit-delta-${id}` },
+        );
+        const updated = await BookingEditRequestRepo.updateStatus(
+          id,
+          BookingEditRequestStatus.approved,
+          {
+            respondedById,
+            respondedAt: new Date(),
+            deltaPaymentIntentId: paymentIntent.id,
+          },
+        );
+        this.notifyApproved(bookingKind, citizenId, request, true);
+        return { ...updated, deltaClientSecret: paymentIntent.client_secret };
+      }
+
+      if (priceDelta < 0) {
+        const paymentTransactionId =
+          bookingKind === "booking"
+            ? await this.getBookingPaymentIntentId(booking.id)
+            : (booking as { paymentTransactionId?: string | null })
+                .paymentTransactionId;
+        let refundId: string | null = null;
+        if (paymentTransactionId?.startsWith("pi_")) {
+          const sr = await stripe.refunds.create(
+            {
+              payment_intent: paymentTransactionId,
+              amount: toStripeCents(Math.abs(priceDelta)),
+            },
+            { idempotencyKey: `booking-edit-refund-${id}` },
+          );
+          refundId = sr.id;
+          // A claim released after the refund went out is retried with the same
+          // Stripe refund: it gets one row.
+          const known = await prisma.refund.findFirst({
+            where: { providerReference: sr.id },
+            select: { id: true },
+          });
+          if (!known)
+            await prisma.refund.create({
+              data: {
+                ...(bookingKind === "asset"
+                  ? { assetBookingId: booking.id }
+                  : bookingKind === "service"
+                    ? { serviceBookingId: booking.id }
+                    : { bookingId: booking.id }),
+                amount: Math.abs(priceDelta),
+                providerReference: sr.id,
+                status:
+                  sr.status === "succeeded"
+                    ? RefundStatus.succeeded
+                    : RefundStatus.pending,
+                reason: "Booking edit request — price decreased",
+              },
+            });
+        }
+
+        await this.applyChange(bookingKind, request);
+        const updated = await BookingEditRequestRepo.updateStatus(
+          id,
+          BookingEditRequestStatus.approved,
+          {
+            respondedById,
+            respondedAt: new Date(),
+            appliedAt: new Date(),
+            deltaRefundId: refundId,
+          },
+        );
+        this.notifyApproved(bookingKind, citizenId, request, false);
+        announceToAdmins("bookings");
+        return updated;
       }
 
       await this.applyChange(bookingKind, request);
       const updated = await BookingEditRequestRepo.updateStatus(
         id,
         BookingEditRequestStatus.approved,
-        {
-          respondedById,
-          respondedAt: new Date(),
-          appliedAt: new Date(),
-          deltaRefundId: refundId,
-        },
+        { respondedById, respondedAt: new Date(), appliedAt: new Date() },
       );
       this.notifyApproved(bookingKind, citizenId, request, false);
       announceToAdmins("bookings");
       return updated;
+    } catch (e) {
+      // Nothing was applied: the provider can approve again. The Stripe calls
+      // above carry idempotency keys, so a second try reuses what went out.
+      await prisma.bookingEditRequest.updateMany({
+        where: { id, appliedAt: null, deltaPaymentIntentId: null },
+        data: {
+          status: BookingEditRequestStatus.pending,
+          respondedById: null,
+          respondedAt: null,
+        },
+      });
+      throw e;
     }
-
-    await this.applyChange(bookingKind, request);
-    const updated = await BookingEditRequestRepo.updateStatus(
-      id,
-      BookingEditRequestStatus.approved,
-      { respondedById, respondedAt: new Date(), appliedAt: new Date() },
-    );
-    this.notifyApproved(bookingKind, citizenId, request, false);
-    announceToAdmins("bookings");
-    return updated;
   }
 
   // A direct-venue Booking's citizen-facing page is /booking/:id — there's

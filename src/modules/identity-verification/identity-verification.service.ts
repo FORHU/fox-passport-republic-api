@@ -1,10 +1,11 @@
 import { Prisma, RequestStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
-import { badRequest, conflict, notFound } from "../../utils/errors";
+import { conflict, notFound } from "../../utils/errors";
 import { userCache } from "../../utils/cache-namespaces";
 import NotificationService from "../notifications/user-notification.service";
 import OnboardingSvc from "../onboarding/onboarding.service";
 import { recordChangeBy } from "../audit/audit.service";
+import { requireRejectionReason } from "../../utils/rejection-reason";
 
 /** The documents an admin can be shown. Text in the DB, closed here. */
 export const ID_TYPES = [
@@ -141,10 +142,9 @@ export default class IdentityVerificationSvc {
     decision: "approved" | "rejected",
     reason?: string,
   ) {
-    const rejectionReason = reason?.trim() || null;
-    if (decision === "rejected" && !rejectionReason) {
-      throw badRequest("Give a reason, so they know what to fix");
-    }
+    // D6: the same reason rule as every other rejection.
+    const rejectionReason =
+      decision === "rejected" ? requireRejectionReason(reason) : null;
 
     const reviewed = await prisma.$transaction(async (tx) => {
       const row = await tx.identityVerification.findUnique({
@@ -177,7 +177,7 @@ export default class IdentityVerificationSvc {
       return row;
     });
 
-    // Who decided (api#744). The rejection reason stays on the row.
+    // Who decided (api#744), and a rejection's reason (D6).
     await recordChangeBy(
       reviewerId,
       `moderation.identityVerification.${decision}`,
@@ -188,6 +188,7 @@ export default class IdentityVerificationSvc {
         applicantId: reviewed.userId,
         previousStatus: RequestStatus.pending,
         newStatus: decision,
+        ...(rejectionReason ? { reason: rejectionReason } : {}),
       },
     );
 

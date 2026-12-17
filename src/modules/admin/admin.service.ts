@@ -23,10 +23,12 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents } from "../../utils/pricing";
 import IdempotencySvc from "../idempotency/idempotency.service";
 import { AppError } from "../../utils/errors";
+import { requireRejectionReason } from "../../utils/rejection-reason";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import AppointmentService from "../appointment/appointment.service";
 import AccountDeletionSvc from "../account-deletion/account-deletion.service";
 import { userCache } from "../../utils/cache-namespaces";
+import NotificationService from "../notifications/user-notification.service";
 
 type ModerationTarget =
   "venue" | "asset" | "service" | "eventTemplate" | "event";
@@ -39,6 +41,7 @@ async function recordModerationDecision(
   decision: "approve" | "reject",
   previousStatus: string | null,
   newStatus: string,
+  reason?: string,
 ) {
   if (!actor) return;
   await recordAudit({
@@ -53,6 +56,8 @@ async function recordModerationDecision(
       previousStatus,
       newStatus,
       actorRole: actorRole ?? null,
+      // D6: a rejection's reason is part of its audit record.
+      ...(reason ? { reason } : {}),
     },
   });
 }
@@ -342,16 +347,50 @@ export default class AdminSvc {
   static async resolveDispute(
     id: string,
     action: "approve" | "reject",
-    adminId: string,
-    adminNotes?: string,
+    actor: AuditActor,
+    rawReason?: string,
   ) {
+    const reason =
+      action === "reject" ? requireRejectionReason(rawReason) : undefined;
     const updated =
       action === "approve"
-        ? await RefundSvc.retryRefund(id, adminId)
+        ? await RefundSvc.retryRefund(id, actor.userId)
         : await AdminRepo.resolveRefund(id, {
-            resolvedBy: adminId,
-            adminNotes: adminNotes || "Rejected by admin",
+            resolvedBy: actor.userId,
+            reason: reason!,
           });
+
+    if (action === "reject" && reason) {
+      await recordAudit({
+        actorId: actor.userId,
+        actorEmail: actor.email,
+        action: "refund.dispute.reject",
+        targetId: id,
+        outcome: "allowed",
+        metadata: { reason },
+      });
+
+      try {
+        if (updated.bookingId) {
+          const bookingOwner = await AdminRepo.findBookingOwner(
+            updated.bookingId,
+          );
+          if (bookingOwner?.userId) {
+            await NotificationService.create({
+              userId: bookingOwner.userId,
+              type: "refund_dispute_rejected",
+              title: "Refund request rejected",
+              message: `Your failed refund dispute was rejected. Reason: ${reason}`,
+              metadata: { refundId: id, bookingId: updated.bookingId },
+            });
+          }
+        }
+      } catch (error) {
+        // The refund decision is committed; notification failure must not
+        // turn it into a 500 or invite a duplicate admin action.
+        console.error("Failed to notify refund dispute owner:", error);
+      }
+    }
 
     await this.announceRefundChanged(updated.bookingId);
     return updated;
@@ -363,8 +402,35 @@ export default class AdminSvc {
     return result;
   }
 
-  static async resolveManualRefund(id: string, adminId: string, notes: string) {
-    const result = await RefundSvc.resolveManual(id, adminId, notes);
+  static async resolveManualRefund(
+    id: string,
+    adminId: string,
+    notes: string,
+    adminEmail = "",
+  ) {
+    const audit = (
+      outcome: "allowed" | "refused",
+      metadata: Record<string, unknown> = {},
+    ) =>
+      recordAudit({
+        actorId: adminId,
+        actorEmail: adminEmail,
+        action: "refund.resolve_manual",
+        targetId: id,
+        outcome,
+        metadata: { notes, ...metadata },
+      });
+    let result;
+    try {
+      result = await RefundSvc.resolveManual(id, adminId, notes);
+    } catch (err) {
+      await audit("refused", { refusedBecause: (err as Error).message });
+      throw err;
+    }
+    await audit("allowed", {
+      bookingId: result.bookingId,
+      amount: result.amount.toString(),
+    });
     await this.announceRefundChanged(result.bookingId);
     return result;
   }
@@ -982,14 +1048,19 @@ export default class AdminSvc {
 
   static async rejectVenue(
     id: string,
-    reason?: string,
+    rawReason: unknown,
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("venue", id)
       : null;
-    const venue = await AdminRepo.setVenueStatus(id, VenueStatus.archived);
+    const venue = await AdminRepo.setVenueStatus(
+      id,
+      VenueStatus.archived,
+      reason,
+    );
     await recordModerationDecision(
       actor,
       actorRole,
@@ -998,6 +1069,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       VenueStatus.archived,
+      reason,
     );
 
     await this.settled({
@@ -1046,14 +1118,19 @@ export default class AdminSvc {
 
   static async rejectAsset(
     id: string,
-    reason?: string,
+    rawReason: unknown,
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("asset", id)
       : null;
-    const asset = await AdminRepo.setAssetStatus(id, AssetStatus.rejected);
+    const asset = await AdminRepo.setAssetStatus(
+      id,
+      AssetStatus.rejected,
+      reason,
+    );
     await recordModerationDecision(
       actor,
       actorRole,
@@ -1062,6 +1139,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       AssetStatus.rejected,
+      reason,
     );
 
     await this.settled({
@@ -1108,16 +1186,18 @@ export default class AdminSvc {
 
   static async rejectService(
     id: string,
-    reason?: string,
+    rawReason: unknown,
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("service", id)
       : null;
     const service = await AdminRepo.setServiceStatus(
       id,
       ServiceStatus.rejected,
+      reason,
     );
     await recordModerationDecision(
       actor,
@@ -1127,6 +1207,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       ServiceStatus.rejected,
+      reason,
     );
 
     await this.settled({
@@ -1200,10 +1281,11 @@ export default class AdminSvc {
 
   static async rejectEventTemplate(
     id: string,
-    reason: string,
+    rawReason: unknown,
     actor?: AuditActor,
     actorRole?: string,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("eventTemplate", id)
       : null;
@@ -1216,6 +1298,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       EventTemplateStatus.rejected,
+      reason,
     );
 
     await this.settled({
@@ -1279,11 +1362,12 @@ export default class AdminSvc {
 
   static async rejectEvent(
     id: string,
-    reason: string | undefined,
+    rawReason: unknown,
     adminId: string,
     systemRole: string,
     actor?: AuditActor,
   ) {
+    const reason = requireRejectionReason(rawReason);
     const previousStatus = actor
       ? await AdminRepo.findModerationStatus("event", id)
       : null;
@@ -1301,6 +1385,7 @@ export default class AdminSvc {
       "reject",
       previousStatus,
       "rejected",
+      reason,
     );
 
     // Hide the template if no other approved events remain for it (skip for
@@ -1426,6 +1511,7 @@ export default class AdminSvc {
         documentsRemoved: deletion.documentsRemoved,
         documentsLeftInStorage: deletion.documentsLeftInStorage,
         listingsArchived: deletion.listingsArchived,
+        referralsVoided: deletion.referralsVoided,
         ...(reason ? { reason } : {}),
       },
     });

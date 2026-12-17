@@ -5,6 +5,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { seedPassword } from "./seed-safety";
 
 /**
  * Who can post on Republic (api#644).
@@ -20,10 +21,9 @@ import { withSeedMarker } from "./seed-marker";
  *
  *   pnpm seed:republic
  *
- * Every account's password is SEED_PASSWORD below, like the main seed.
+ * Every account's password is the SEED_PASSWORD environment variable, like the main seed.
  */
 
-const SEED_PASSWORD = "Password123!";
 const DOMAIN = "example.com";
 const TAG = "(Republic Test)";
 
@@ -80,7 +80,7 @@ type CastKey = keyof typeof CAST;
 const emailOf = (key: CastKey) => `republic.${key}@${DOMAIN}`;
 
 async function seedCast() {
-  const password = await hashPassword(SEED_PASSWORD);
+  const password = await hashPassword(seedPassword());
   const ids = {} as Record<CastKey, string>;
   for (const key of Object.keys(CAST) as CastKey[]) {
     const { name, roleType } = CAST[key];
@@ -140,6 +140,8 @@ const POSTS: { by: CastKey; content: string }[] = [
 ];
 
 async function main() {
+  // Stops here, before anything is written, without a SEED_PASSWORD.
+  seedPassword();
   await assertSchemaIsMigrated(pool);
   console.log("Seeding the Republic posting scenario…");
 
@@ -158,7 +160,7 @@ async function main() {
     });
   }
 
-  console.log(`Done. Password for every account: ${SEED_PASSWORD}`);
+  console.log(`Done. Password for every account: SEED_PASSWORD (from your environment)`);
   for (const key of Object.keys(CAST) as CastKey[]) {
     console.log(`  ${emailOf(key).padEnd(32)} ${CAST[key].name}`);
   }

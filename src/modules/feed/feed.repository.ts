@@ -41,6 +41,8 @@ const COMMENT_AUTHOR_SELECT = {
     username: true,
     imgId: true,
     roleType: true,
+    // Sent as `isDeleted` (userCard), never as the date.
+    deletedAt: true,
   },
 } as const;
 
@@ -52,7 +54,13 @@ const REPOST_SELECT = {
     type: true,
     createdAt: true,
     author: {
-      select: { id: true, name: true, username: true, imgId: true },
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        imgId: true,
+        deletedAt: true,
+      },
     },
   },
 } as const;
@@ -60,7 +68,13 @@ const REPOST_SELECT = {
 const MEDIA_TAG_INCLUDE = {
   include: {
     user: {
-      select: { id: true, name: true, username: true, imgId: true },
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        imgId: true,
+        deletedAt: true,
+      },
     },
   },
   orderBy: { createdAt: "asc" as const },
@@ -74,6 +88,8 @@ const AUTHOR_SELECT = {
     imgId: true,
     roleType: true,
     systemRole: true,
+    // Read only to hide a deleted author's passport; never sent.
+    deletedAt: true,
     passport: {
       select: {
         id: true,
@@ -218,6 +234,62 @@ const ENTITY_INCLUDE = {
   },
 } as const;
 
+/**
+ * A deleted account's public posts stay, under "Deleted User" (D3), but the
+ * author card stops carrying their passport: no stamps or badges of someone
+ * who left. `deletedAt` itself is dropped from the response.
+ */
+function hideDeletedAuthor<
+  T extends { author: { deletedAt: Date | null; passport: unknown } },
+>(post: T) {
+  const { deletedAt, ...author } = post.author;
+  const linked = post as unknown as {
+    originalPost?: { author: { deletedAt: Date | null } } | null;
+    mediaTags?: { user: { deletedAt: Date | null } }[];
+  };
+  return {
+    ...post,
+    author: {
+      ...author,
+      passport: deletedAt ? null : author.passport,
+      isDeleted: deletedAt !== null,
+    },
+    ...(linked.originalPost
+      ? {
+          originalPost: {
+            ...linked.originalPost,
+            author: userCard(linked.originalPost.author),
+          },
+        }
+      : {}),
+    ...(linked.mediaTags
+      ? {
+          mediaTags: linked.mediaTags.map((tag) => ({
+            ...tag,
+            user: userCard(tag.user),
+          })),
+        }
+      : {}),
+  };
+}
+
+/**
+ * A person shown on a post, comment or tag, with `isDeleted` in place of
+ * the date their account was deleted (api#794): clients stop linking to a
+ * profile that no longer exists, and the date itself is never sent.
+ */
+function userCard<U extends { deletedAt: Date | null }>(user: U) {
+  const { deletedAt, ...rest } = user;
+  return { ...rest, isDeleted: deletedAt !== null };
+}
+
+/** A comment with its author as a `userCard`. */
+function withAuthorCard<T extends { author: { deletedAt: Date | null } }>(
+  comment: T,
+) {
+  return { ...comment, author: userCard(comment.author) };
+}
+
 export interface FeedFilters {
   tab?: FeedTab;
   type?: PostType;
@@ -327,6 +399,7 @@ export default class FeedRepo {
     T extends {
       id: string;
       authorId: string;
+      author: { deletedAt: Date | null; passport: unknown };
       likes?: { type: ReactionType }[];
       shares?: { userId: string }[];
     },
@@ -340,7 +413,7 @@ export default class FeedRepo {
       const myReaction = viewerId ? p.likes?.[0] : undefined;
       const { likes: _likes, shares, ...rest } = p;
       return {
-        ...rest,
+        ...hideDeletedAuthor(rest),
         isLikedByMe: !!myReaction,
         isSharedByMe: (shares?.length ?? 0) > 0,
         myReaction: myReaction?.type ?? null,
@@ -668,7 +741,7 @@ export default class FeedRepo {
       FeedRepo.findLocations([post.id]),
     ]);
     return {
-      ...rest,
+      ...hideDeletedAuthor(rest),
       location: locations.get(post.id) ?? null,
       isLikedByMe: !!myReaction,
       isSharedByMe: (shares?.length ?? 0) > 0,
@@ -746,15 +819,17 @@ export default class FeedRepo {
         });
       }
 
-      return tx.post.findUniqueOrThrow({
-        where: { id: post.id },
-        include: {
-          author: AUTHOR_SELECT,
-          ...ENTITY_INCLUDE,
-          originalPost: REPOST_SELECT,
-          mediaTags: MEDIA_TAG_INCLUDE,
-        },
-      });
+      return tx.post
+        .findUniqueOrThrow({
+          where: { id: post.id },
+          include: {
+            author: AUTHOR_SELECT,
+            ...ENTITY_INCLUDE,
+            originalPost: REPOST_SELECT,
+            mediaTags: MEDIA_TAG_INCLUDE,
+          },
+        })
+        .then(hideDeletedAuthor);
     });
   }
 
@@ -835,16 +910,18 @@ export default class FeedRepo {
       visibility?: PostVisibility;
     },
   ) {
-    return prisma.post.update({
-      where: { id },
-      data: { ...data, editedAt: new Date() },
-      include: {
-        author: AUTHOR_SELECT,
-        ...ENTITY_INCLUDE,
-        originalPost: REPOST_SELECT,
-        mediaTags: MEDIA_TAG_INCLUDE,
-      },
-    });
+    return prisma.post
+      .update({
+        where: { id },
+        data: { ...data, editedAt: new Date() },
+        include: {
+          author: AUTHOR_SELECT,
+          ...ENTITY_INCLUDE,
+          originalPost: REPOST_SELECT,
+          mediaTags: MEDIA_TAG_INCLUDE,
+        },
+      })
+      .then(hideDeletedAuthor);
   }
 
   /**
@@ -1076,7 +1153,7 @@ export default class FeedRepo {
       const { likes, shares, ...rest } = post;
       const myReaction = likes[0];
       return {
-        ...rest,
+        ...hideDeletedAuthor(rest),
         isLikedByMe: !!myReaction,
         isSharedByMe: (shares?.length ?? 0) > 0,
         myReaction: myReaction?.type ?? null,
@@ -1142,8 +1219,8 @@ export default class FeedRepo {
     }
 
     return comments.map((c) => ({
-      ...withLikeFlag(c),
-      replies: c.replies.map(withLikeFlag),
+      ...withAuthorCard(withLikeFlag(c)),
+      replies: c.replies.map((r) => withAuthorCard(withLikeFlag(r))),
     }));
   }
 
@@ -1152,10 +1229,15 @@ export default class FeedRepo {
     authorId: string,
     content: string,
     parentId?: string,
+    voice?: {
+      voiceUrl: string;
+      voiceDurationMs: number;
+      voiceWaveform: number[];
+    },
   ) {
     return prisma.$transaction(async (tx) => {
       const comment = await tx.postComment.create({
-        data: { postId, authorId, content, parentId },
+        data: { postId, authorId, content, parentId, ...voice },
         include: { author: COMMENT_AUTHOR_SELECT },
       });
 
@@ -1164,7 +1246,7 @@ export default class FeedRepo {
         data: { commentsCount: { increment: 1 } },
       });
 
-      return comment;
+      return withAuthorCard(comment);
     });
   }
 
@@ -1177,6 +1259,25 @@ export default class FeedRepo {
     });
   }
 
+  static async countComments(postId: string) {
+    const [all, voice] = await Promise.all([
+      prisma.postComment.count({ where: { postId } }),
+      prisma.postComment.count({
+        where: { postId, voiceUrl: { not: null } },
+      }),
+    ]);
+    return { all, voice, text: all - voice };
+  }
+
+  /** Which of these comments the post's author reacted to. */
+  static async commentsReactedBy(userId: string, commentIds: string[]) {
+    const rows = await prisma.commentLike.findMany({
+      where: { userId, commentId: { in: commentIds } },
+      select: { commentId: true },
+    });
+    return new Set(rows.map((r) => r.commentId));
+  }
+
   static async findCommentById(id: string) {
     return prisma.postComment.findUnique({
       where: { id },
@@ -1184,11 +1285,13 @@ export default class FeedRepo {
   }
 
   static async updateComment(id: string, content: string) {
-    return prisma.postComment.update({
-      where: { id },
-      data: { content },
-      include: { author: COMMENT_AUTHOR_SELECT },
-    });
+    return prisma.postComment
+      .update({
+        where: { id },
+        data: { content },
+        include: { author: COMMENT_AUTHOR_SELECT },
+      })
+      .then(withAuthorCard);
   }
 
   static async deleteComment(id: string) {
@@ -1309,10 +1412,12 @@ export default class FeedRepo {
     postId: string,
     data: { mediaUrl: string; userId: string; x: number; y: number },
   ) {
-    return prisma.postMediaTag.create({
-      data: { postId, ...data },
-      include: MEDIA_TAG_INCLUDE.include,
-    });
+    return prisma.postMediaTag
+      .create({
+        data: { postId, ...data },
+        include: MEDIA_TAG_INCLUDE.include,
+      })
+      .then((tag) => ({ ...tag, user: userCard(tag.user) }));
   }
 
   static async findMediaTagById(id: string) {

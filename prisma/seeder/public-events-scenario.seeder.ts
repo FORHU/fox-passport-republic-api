@@ -5,6 +5,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { seedPassword } from "./seed-safety";
 
 /**
  * The Public Events scenario: data for trying public events by hand in the
@@ -23,10 +24,9 @@ import { withSeedMarker } from "./seed-marker";
  *
  *   pnpm seed:public-events
  *
- * Every account's password is SEED_PASSWORD below, like the main seed.
+ * Every account's password is the SEED_PASSWORD environment variable, like the main seed.
  */
 
-const SEED_PASSWORD = "Password123!";
 // example.com, like the main seed: login rejects reserved endings like .test.
 const DOMAIN = "example.com";
 
@@ -94,7 +94,7 @@ type CastKey = keyof typeof CAST;
 const emailOf = (key: CastKey) => `pub.${key}@${DOMAIN}`;
 
 async function seedCast() {
-  const password = await hashPassword(SEED_PASSWORD);
+  const password = await hashPassword(seedPassword());
   const ids = {} as Record<CastKey, string>;
   for (const key of Object.keys(CAST) as CastKey[]) {
     const { name, roleType } = CAST[key];
@@ -360,6 +360,8 @@ async function booking(
 }
 
 async function main() {
+  // Stops here, before anything is written, without a SEED_PASSWORD.
+  seedPassword();
   await assertSchemaIsMigrated(pool);
   console.log("Seeding the Public Events scenario…");
 
@@ -475,7 +477,7 @@ async function main() {
   });
 
   console.log(`
-✅ Public Events scenario ready. Every password: ${SEED_PASSWORD}
+✅ Public Events scenario ready. Every password: SEED_PASSWORD (from your environment)
    Needs PUBLIC_EVENTS=true in the API's .env and the app's .env.dev.
 
 Free events to join (Home > "Free events to join" > See all):

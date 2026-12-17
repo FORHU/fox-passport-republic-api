@@ -57,6 +57,7 @@ const INVITATION_SELECT = {
       userId: true,
       status: true,
       startAt: true,
+      endAt: true,
       user: { select: { name: true, email: true, imgId: true } },
       event: { select: EVENT_PLACE },
       venueTransactions: BOOKING_VENUE,

@@ -1,5 +1,5 @@
 import { MatchRequestStatus } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 
 /** A package line's kind: what it holds. */
 export type LineKind = "asset" | "service" | "venue";
@@ -20,6 +20,55 @@ export const hasAgreed = (line: {
   matched: boolean;
   matchRequestStatus: MatchRequestStatus;
 }): boolean => line.matched && ACCEPTED_MATCH.includes(line.matchRequestStatus);
+
+/**
+ * A Supplier's answer that closed a line without them in it: they left or
+ * turned it down (`declined`), or never answered (`expired`). No booking made
+ * from then on may commit them to it (D5, DEC-006).
+ */
+export const WITHDRAWN_MATCH: MatchRequestStatus[] = [
+  MatchRequestStatus.declined,
+  MatchRequestStatus.expired,
+];
+
+export const hasWithdrawn = (line: {
+  matchRequestStatus: MatchRequestStatus;
+}): boolean => WITHDRAWN_MATCH.includes(line.matchRequestStatus);
+
+/** The code a booking is refused with when a Supplier left its package. */
+export const PACKAGE_SUPPLIER_LEFT = "PACKAGE_SUPPLIER_LEFT";
+
+/**
+ * How many of these package lines a Supplier has since left, read inside a
+ * booking's transaction and held (FOR SHARE) until it ends. A Supplier
+ * leaving at the same moment then either waits for the booking, which counts
+ * among what they still owe, or has left first and the booking sees it.
+ */
+export async function countWithdrawnLocked(
+  tx: AppTransactionClient,
+  ids: { assets: string[]; services: string[]; venues: string[] },
+): Promise<number> {
+  const withdrawn = WITHDRAWN_MATCH as string[];
+  const read = async (rows: Promise<{ status: string }[]>) =>
+    (await rows).filter((r) => withdrawn.includes(r.status)).length;
+  return (
+    (ids.assets.length
+      ? await read(
+          tx.$queryRaw`SELECT "matchRequestStatus"::text AS status FROM "event_template_assets" WHERE id = ANY(${ids.assets}) FOR SHARE`,
+        )
+      : 0) +
+    (ids.services.length
+      ? await read(
+          tx.$queryRaw`SELECT "matchRequestStatus"::text AS status FROM "event_template_services" WHERE id = ANY(${ids.services}) FOR SHARE`,
+        )
+      : 0) +
+    (ids.venues.length
+      ? await read(
+          tx.$queryRaw`SELECT "matchRequestStatus"::text AS status FROM "event_template_venues" WHERE id = ANY(${ids.venues}) FOR SHARE`,
+        )
+      : 0)
+  );
+}
 
 /**
  * Of `itemIds`, the listings whose Supplier accepted one of this Event

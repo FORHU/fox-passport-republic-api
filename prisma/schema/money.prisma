@@ -295,6 +295,9 @@ model Payout {
   platformFeeAmount Decimal          @default(0) @db.Decimal(12, 2)
   gatewayFeeAmount  Decimal          @default(0) @db.Decimal(12, 2)
   payoutAmount      Decimal          @db.Decimal(12, 2) // allocation - fees
+  // What the client was charged in; the amounts above are in it and the
+  // transfer is sent in it (api#785).
+  currency          String           @default("PHP")
   status            PayoutStatus     @default(pending)
   providerReference String? // e.g., Stripe Transfer ID
   paidAt            DateTime?
@@ -320,6 +323,14 @@ model Payout {
   // owed back by the supplier for manual recovery. Otherwise it blocks
   // transfer. Cumulative, capped at the supplier's net payout.
   itemRefundAmount Decimal? @db.Decimal(12, 2)
+
+  // How much of a paid payout's transfer has been reversed in Stripe after a
+  // refund (api#806). The status stays `paid`; what the recipient kept is
+  // payoutAmount - reversedAmount.
+  reversedAmount Decimal @default(0) @db.Decimal(12, 2)
+  // The last reversal Stripe refused, for an admin to reconcile. Never shown
+  // to the recipient.
+  reversalError  String?
 
   providerUser User @relation(fields: [providerId], references: [id])
 

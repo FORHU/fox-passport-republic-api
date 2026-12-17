@@ -6,6 +6,7 @@ const PUBLIC_FIELDS = {
   name: true,
   slug: true,
   status: true,
+  rejectionReason: true,
   categoryId: true,
   reviewedAt: true,
   createdAt: true,
@@ -86,11 +87,12 @@ export default class SpecialtySuggestionRepo {
     });
   }
 
-  static async reject(id: string, reviewerId: string) {
+  static async reject(id: string, reviewerId: string, rejectionReason: string) {
     return prisma.providerSpecialtySuggestion.update({
       where: { id },
       data: {
         status: "rejected",
+        rejectionReason,
         reviewedById: reviewerId,
         reviewedAt: new Date(),
       },

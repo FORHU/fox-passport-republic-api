@@ -1,6 +1,7 @@
+import crypto from "crypto";
 import { Resend } from "resend";
 import { RESEND_API_KEY, FRONTEND_URL } from "../../config";
-import { sendEmail as sendViaMailer } from "../mailer";
+import { sendSmtpEmail } from "../mailer";
 
 // The logo every email shows: the web app's public `foxonlylogo.png`. Always a
 // URL, never an inline data URI, because Gmail blocks data-URI images
@@ -15,6 +16,8 @@ export interface EmailPayload {
   to: string;
   subject: string;
   html: string;
+  /** Stable key passed to Resend so ambiguous timeouts retry without duplicating. */
+  idempotencyKey?: string;
   /** A plain-text version, shown by inboxes that prefer it (outbox emails). */
   text?: string;
   /** Images sent inside the email, shown by `<img src="cid:<cid>">`. */
@@ -107,6 +110,7 @@ export async function sendResendEmail({
   to,
   subject,
   html,
+  idempotencyKey,
 }: EmailPayload): Promise<boolean> {
   console.log(`\n========== EMAIL TO: ${to} ==========`);
   console.log(`Subject: ${subject}`);
@@ -118,7 +122,7 @@ export async function sendResendEmail({
     // auth flow uses (Ethereal in dev), so these emails are still
     // inspectable instead of silently vanishing into a console log.
     try {
-      await sendViaMailer({ to, subject, html });
+      await sendSmtpEmail({ to, subject, html });
       console.log(`Email sent via SMTP fallback to ${to}: ${subject}`);
       return true;
     } catch (error) {
@@ -127,25 +131,54 @@ export async function sendResendEmail({
     }
   }
 
+  const key = idempotencyKey || crypto.randomUUID();
+  const payload = { from: FROM_ADDRESS, to, subject, html };
+
   try {
-    // Resend reports a refusal in `error` instead of throwing (api#332).
-    const { error } = await resend.emails.send({
-      from: FROM_ADDRESS,
-      to,
-      subject,
-      html,
+    // Resend reports an explicit API refusal in `error` instead of throwing
+    // (api#332). Only when Resend returns `{ error }` without throwing do we
+    // know it rejected the email, making an SMTP fallback safe.
+    const { error } = await resend.emails.send(payload, {
+      idempotencyKey: key,
     });
-    if (error) throw new Error(`${error.name}: ${error.message}`);
+    if (error) {
+      console.error(
+        `Resend refused email to ${to} (${error.name}: ${error.message}), trying SMTP:`,
+      );
+      try {
+        await sendSmtpEmail({ to, subject, html });
+        console.log(`Email sent via SMTP fallback to ${to}: ${subject}`);
+        return true;
+      } catch (smtpError) {
+        console.error(`SMTP fallback email failed to ${to}:`, smtpError);
+        return false;
+      }
+    }
     console.log(`Resend email sent to ${to}: ${subject}`);
     return true;
   } catch (error) {
-    console.error(`Resend email failed to ${to}, trying SMTP:`, error);
+    // A thrown exception (timeout / lost response) is ambiguous: Resend may
+    // have accepted and queued the email already. Never fall back to SMTP
+    // (which cannot share Resend's idempotencyKey and would duplicate); retry
+    // Resend once with the same idempotencyKey instead (api#707).
+    console.error(
+      `Resend delivery status unknown for ${to}, retrying with same idempotency key:`,
+      error,
+    );
     try {
-      await sendViaMailer({ to, subject, html });
-      console.log(`Email sent via SMTP fallback to ${to}: ${subject}`);
+      const { error: retryError } = await resend.emails.send(payload, {
+        idempotencyKey: key,
+      });
+      if (retryError) {
+        console.error(
+          `Resend retry refused email to ${to}: ${retryError.name}: ${retryError.message}`,
+        );
+        return false;
+      }
+      console.log(`Resend retry succeeded for ${to}: ${subject}`);
       return true;
-    } catch (smtpError) {
-      console.error(`SMTP fallback email failed to ${to}:`, smtpError);
+    } catch (retryException) {
+      console.error(`Resend retry failed to ${to}:`, retryException);
       return false;
     }
   }
@@ -164,7 +197,7 @@ export async function deliverEmail(
   idempotencyKey: string,
 ): Promise<string | null> {
   if (!resend) {
-    await sendViaMailer({ to, subject, html, text, attachments: inlineImages });
+    await sendSmtpEmail({ to, subject, html, text, attachments: inlineImages });
     return null;
   }
   const { data, error } = await resend.emails.send(

@@ -223,6 +223,10 @@ model PostComment {
   // parentId is always a top-level comment's id, never another reply's.
   parentId   String?
   likesCount Int      @default(0)
+  // Set on a voice comment only; its content is then a placeholder.
+  voiceUrl        String?
+  voiceDurationMs Int?
+  voiceWaveform   Float[] @default([])
 
   post    Post          @relation(fields: [postId], references: [id], onDelete: Cascade)
   author  User          @relation(fields: [authorId], references: [id], onDelete: Cascade)

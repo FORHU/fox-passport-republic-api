@@ -5,6 +5,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
+import { seedPassword } from "./seed-safety";
 
 /**
  * The Paws leaderboard scenario.
@@ -19,11 +20,10 @@ import { withSeedMarker } from "./seed-marker";
  *
  *   pnpm seed:paws
  *
- * Every account's password is SEED_PASSWORD below, like the other seeds.
+ * Every account's password is the SEED_PASSWORD environment variable, like the other seeds.
  * The board is cached for five minutes, so it can take that long to show.
  */
 
-const SEED_PASSWORD = "Password123!";
 // example.com, like the main seed: login validates emails with Joi's
 // `.email()`, which rejects reserved endings such as `.test`.
 const DOMAIN = "example.com";
@@ -226,7 +226,7 @@ async function seedUser(
   city: City,
   monthsOld: number,
 ) {
-  const password = await hashPassword(SEED_PASSWORD);
+  const password = await hashPassword(seedPassword());
   const createdAt = new Date(Date.now() - monthsOld * 30 * DAY);
   const user = await prisma.user.upsert({
     where: { email: emailOf(key) },
@@ -377,6 +377,8 @@ async function resetOwnRows() {
 }
 
 async function main() {
+  // Stops here, before anything is written, without a SEED_PASSWORD.
+  seedPassword();
   await assertSchemaIsMigrated(pool);
   console.log("Seeding the Paws leaderboard scenario…");
 
@@ -548,7 +550,7 @@ async function main() {
 
   console.log(`
 Paws leaderboard scenario ready: ${FOXERS.length} Foxers, ${bookingCount} completed bookings with a review each.
-Password for every account: ${SEED_PASSWORD}
+Password for every account: SEED_PASSWORD (from your environment)
 
   Venues     paws.glass@${DOMAIN} (Manila, 21 reviews)  paws.harbor@${DOMAIN}
              paws.mill@${DOMAIN}  paws.terrace@${DOMAIN} (4 reviews: "New")

@@ -28,6 +28,8 @@ import {
   weightedOrder,
 } from "../../utils/feed-ranking";
 import PassportSvc from "../passport/passport.service";
+import S3Svc from "../s3/s3.service";
+import { convertVoice } from "../../utils/voice";
 import NotificationService from "../notifications/user-notification.service";
 import { feedTargetMetadata } from "../notifications/feed-notification-target";
 import { prisma } from "../../utils/prisma";
@@ -227,6 +229,34 @@ function assertCanPost(user: AuthenticatedUser) {
   if (can(user, "feed:post-for-anyone")) return;
   if (user.roleType.some((r) => POSTING_ROLES.includes(r))) return;
   throw new AppError("Only Foxers can post on Republic.", 403, "FOXERS_ONLY");
+}
+
+const VOICE_COMMENT_MAX_SECONDS = 60;
+
+/** A comment as the apps read it: its recording gathered under `voice`. */
+function withVoice<
+  T extends {
+    id: string;
+    voiceUrl?: string | null;
+    voiceDurationMs?: number | null;
+    voiceWaveform?: number[] | null;
+  },
+>(comment: T, likedByCreator: Set<string>) {
+  const { voiceUrl, voiceDurationMs, voiceWaveform, ...rest } = comment;
+  return {
+    ...rest,
+    voice: voiceUrl
+      ? {
+          url: voiceUrl,
+          durationMs: voiceDurationMs ?? 0,
+          waveform: voiceWaveform ?? [],
+          transcript: null,
+        }
+      : null,
+    // There is no way to pin a comment yet.
+    pinned: false,
+    likedByCreator: likedByCreator.has(comment.id),
+  };
 }
 
 export default class FeedService {
@@ -948,7 +978,43 @@ export default class FeedService {
     if (!post) {
       throw notFound("Post");
     }
-    return FeedRepo.findComments(postId, limit, cursor, viewerId);
+    const comments = await FeedRepo.findComments(
+      postId,
+      limit,
+      cursor,
+      viewerId,
+    );
+    const liked = await FeedRepo.commentsReactedBy(
+      post.authorId,
+      comments.flatMap((c) => [c.id, ...c.replies.map((r) => r.id)]),
+    );
+    return comments.map((c) => ({
+      ...withVoice(c, liked),
+      replies: c.replies.map((r) => withVoice(r, liked)),
+    }));
+  }
+
+  /** Every comment on a post by kind, replies included. */
+  static commentCounts(postId: string) {
+    return FeedRepo.countComments(postId);
+  }
+
+  /** A recorded comment, up to a minute (api#810). */
+  static async addVoiceComment(
+    postId: string,
+    user: AuthenticatedUser,
+    recording: Buffer,
+    waveform: number[],
+    parentId?: string,
+  ) {
+    const comment = await FeedService.addComment(
+      postId,
+      user,
+      "Voice comment",
+      parentId,
+      { recording, waveform },
+    );
+    return withVoice(comment, new Set());
   }
 
   static async addComment(
@@ -956,6 +1022,7 @@ export default class FeedService {
     user: AuthenticatedUser,
     content: string,
     parentId?: string,
+    spoken?: { recording: Buffer; waveform: number[] },
   ) {
     const post = await FeedRepo.findPostById(postId, user.userId);
     if (!post) {
@@ -979,12 +1046,37 @@ export default class FeedService {
       parentAuthorId = parent.authorId;
     }
 
-    const comment = await FeedRepo.createComment(
-      postId,
-      user.userId,
-      trimmed,
-      parentId,
-    );
+    // Stored only once the post and the parent have been checked.
+    let voice;
+    if (spoken) {
+      const { audio, durationSec } = await convertVoice(spoken.recording);
+      if (durationSec > VOICE_COMMENT_MAX_SECONDS + 0.5) {
+        throw new AppError(
+          `A voice comment can be at most ${VOICE_COMMENT_MAX_SECONDS} seconds.`,
+          400,
+          "VOICE_TOO_LONG",
+        );
+      }
+      voice = {
+        voiceUrl: await S3Svc.uploadVoice(user.userId, audio),
+        voiceDurationMs: Math.round(durationSec * 1000),
+        voiceWaveform: spoken.waveform,
+      };
+    }
+
+    let comment;
+    try {
+      comment = await FeedRepo.createComment(
+        postId,
+        user.userId,
+        trimmed,
+        parentId,
+        voice,
+      );
+    } catch (e) {
+      if (voice) await S3Svc.deleteVoice(user.userId, voice.voiceUrl);
+      throw e;
+    }
 
     broadcastCommentsCount(postId);
 
@@ -1053,6 +1145,9 @@ export default class FeedService {
     if (comment.authorId !== user.userId) {
       throw new AppError("Unauthorized to edit this comment", 403);
     }
+    if (comment.voiceUrl) {
+      throw new AppError("A voice comment can't be edited", 400);
+    }
 
     const trimmed = content.trim();
     if (trimmed.length === 0) {
@@ -1080,6 +1175,11 @@ export default class FeedService {
     }
 
     const deleted = await FeedRepo.deleteComment(commentId);
+    // shortcut: recordings of replies removed with their parent stay stored;
+    // sweep them if storage cost ever shows.
+    if (deleted.voiceUrl) {
+      await S3Svc.deleteVoice(deleted.authorId, deleted.voiceUrl);
+    }
     broadcastCommentsCount(deleted.postId);
     return deleted;
   }

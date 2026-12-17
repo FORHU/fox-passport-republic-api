@@ -96,6 +96,9 @@ model User {
   // and it opens a package's priority booking window (api#675). Booking
   // itself needs only a verified email.
   identityVerifiedAt      DateTime?
+  // Who may send this citizen a private voice request (api#810).
+  voiceRequestsFrom       VoiceRequestAudience          @default(everyone)
+  voiceRequestsSent       VoiceRequest[]                @relation("VoiceRequestFrom")
   // Shared with friends to refer them (RR-7). Made the first time it is asked
   // for, so most accounts never have one.
   referralCode            String?                       @unique

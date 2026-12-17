@@ -72,7 +72,9 @@ vi.mock("../src/modules/availability/availability.service", () => ({
 
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
-    $transaction: (fn: (tx: unknown) => unknown) => fn({}),
+    // The re-read of the lines a booking commits (D5): no Supplier has left.
+    $transaction: (fn: (tx: unknown) => unknown) =>
+      fn({ $queryRaw: async () => [] }),
     // The Event Foxer has no days off.
     foxerUnavailability: { findMany: async () => [] },
   },
@@ -176,9 +178,22 @@ describe("booking only matched Suppliers automatically", () => {
     expect(services[0].confirmationDeadline).toBeUndefined();
   });
 
-  it("asks first a Supplier whose request is still waiting, or declined (api#459)", async () => {
+  it("asks first a Supplier whose request is still waiting (api#459)", async () => {
     const template = structuredClone(TEMPLATE);
     template.templateServices[0].matchRequestStatus = "pending";
+    templates.getPublicTemplateWithItemOwners.mockResolvedValue(template);
+
+    await book();
+
+    const { services } = rows();
+    expect(services[0].status).toBe("pending_provider_confirmation");
+  });
+
+  // Until D5 (2026-12-15) a declined line was asked again. A Supplier who
+  // declined or left is now never put on a new booking: a required line
+  // refuses it, an optional one is left out (supplier-withdrawal tests).
+  it("refuses a booking when a required line's Supplier declined (D5)", async () => {
+    const template = structuredClone(TEMPLATE);
     template.templateVenues[0] = {
       ...template.templateVenues[0],
       matched: true,
@@ -186,11 +201,10 @@ describe("booking only matched Suppliers automatically", () => {
     } as (typeof template.templateVenues)[number];
     templates.getPublicTemplateWithItemOwners.mockResolvedValue(template);
 
-    await book();
-
-    const { services, venues } = rows();
-    expect(services[0].status).toBe("pending_provider_confirmation");
-    expect(venues[0].status).toBe("pending_provider_confirmation");
+    await expect(book()).rejects.toMatchObject({
+      status: 409,
+      code: "PACKAGE_SUPPLIER_LEFT",
+    });
   });
 
   it("tells each Supplier asked first, and says how many must answer", async () => {

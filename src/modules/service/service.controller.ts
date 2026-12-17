@@ -8,6 +8,7 @@ import { BillingRate, ServiceStatus, ServiceCategory } from "@prisma/client";
 import { toEnum } from "../../utils/enums";
 import { announceAdminQueueChanged } from "../../infrastructure/socket/invalidate";
 import { can, isPerformerServiceCategory } from "../../types/permissions";
+import { withoutRejectionReason } from "../../utils/rejection-reason";
 import { MAX_LISTING_IMAGES } from "../../utils/listing-images";
 import { descriptionJoi, nameJoi, priceJoi } from "../../utils/limits";
 import {
@@ -166,7 +167,12 @@ export default class ServiceCtrl {
         limit: limit ? Math.min(Number(limit), 50) : undefined,
       });
 
-      return res.status(200).json({ services, total });
+      // The owner and the admins see why a listing was rejected (D6).
+      const ownerView = !!ownerId && !publicOnly;
+      return res.status(200).json({
+        services: ownerView ? services : withoutRejectionReason(services),
+        total,
+      });
     } catch (e: unknown) {
       return fail(res, e, 500);
     }

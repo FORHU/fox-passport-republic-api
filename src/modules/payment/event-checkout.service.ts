@@ -25,6 +25,7 @@ import NotificationService from "../notifications/user-notification.service";
 import AvailabilitySvc from "../availability/availability.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
+import { currencyForCountry, DEFAULT_CURRENCY } from "../../utils/currency";
 import {
   BookingStatus,
   InvoiceSourceType,
@@ -544,6 +545,10 @@ export default class EventCheckoutSvc {
           );
         }
 
+        if (event.bookings[0]) {
+          await this.assertPaidInPesos(event.bookings[0].id);
+        }
+
         // Lock the booking row itself — belt-and-suspenders alongside the
         // advisory lock above, and the mechanism that actually matches the
         // approved design's "lock booking" step in the checkout sequence.
@@ -750,6 +755,27 @@ export default class EventCheckoutSvc {
   }
 
   /**
+   * This checkout charges every line's number in pesos, so it refuses a
+   * booking that happens, or has a listing priced, in another currency
+   * (api#785), as the booking payment refuses a mismatch.
+   */
+  private static async assertPaidInPesos(bookingId: string) {
+    const payable = await PayableRepo.find(bookingId);
+    if (!payable) return;
+    const currencies = [
+      currencyForCountry(payable.country),
+      ...payable.listingCurrencies.map((c) => c.toUpperCase()),
+    ];
+    if (currencies.some((c) => c !== DEFAULT_CURRENCY)) {
+      throw new AppError(
+        "This booking isn't priced in pesos, so it can't be paid here.",
+        409,
+        "CURRENCY_MISMATCH",
+      );
+    }
+  }
+
+  /**
    * Read-only pricing preview for the event payment panel — subtotal,
    * discount, fee and total *before* the citizen commits to Pay Now.
    * Deliberately does not create an Invoice: doing that just to preview a
@@ -773,6 +799,7 @@ export default class EventCheckoutSvc {
     if (items.length === 0) {
       throw new AppError("No payable transactions found for this event.", 400);
     }
+    if (event.bookings[0]) await this.assertPaidInPesos(event.bookings[0].id);
 
     // Refused by `createEventCheckout` too, so the preview never shows a
     // discount Pay Now won't charge.
@@ -1063,6 +1090,17 @@ export default class EventCheckoutSvc {
       );
     }
 
+    // The cancellation wins before any money moves: a second request at the
+    // same moment loses here and refunds nothing (api#786, as api#670 does for
+    // a booking). Everything that can refuse the cancellation is above.
+    const claimed = await prisma.event.updateMany({
+      where: { id: eventId, eventStatus: { not: "cancelled" } },
+      data: { eventStatus: "cancelled" },
+    });
+    if (claimed.count === 0) {
+      throw new AppError("Event is already cancelled", 409);
+    }
+
     const refunds = [];
     // Issued or pending: a wallet refund (GCash, Maya) often comes back
     // `pending`, and it's still money on its way back to the client.
@@ -1139,10 +1177,15 @@ export default class EventCheckoutSvc {
 
       if (refundAmount.toNumber() > 0) {
         try {
-          const stripeRefund = await stripe.refunds.create({
-            payment_intent: payment.providerReference!,
-            amount: toStripeCents(refundAmount.toNumber()),
-          });
+          // One cancellation refunds a line once, even if it is retried
+          // (api#786).
+          const stripeRefund = await stripe.refunds.create(
+            {
+              payment_intent: payment.providerReference!,
+              amount: toStripeCents(refundAmount.toNumber()),
+            },
+            { idempotencyKey: `event-cancel-${eventId}-${invoiceItem.id}` },
+          );
           status =
             stripeRefund.status === "succeeded"
               ? RefundStatus.succeeded
