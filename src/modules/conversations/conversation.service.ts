@@ -19,7 +19,6 @@ import { io } from "../../infrastructure/socket/socket.server";
 import { emitToUser } from "../../infrastructure/socket/socket.utils";
 import { SOCKET_EVENTS } from "../../infrastructure/socket/socket.constants";
 import {
-  notifyMessageRequest,
   notifyMessageRequestAccepted,
   notifyGroupMention,
 } from "../notifications/message-notification";
@@ -298,33 +297,29 @@ export default class ConversationService {
     const existing = await ConversationRepository.findByPair(userAId, userBId);
     if (existing) return existing;
 
-    const hasRelationship = await ConversationService.hasMessagingRelationship(
-      requesterId,
-      otherUserId,
-    );
-    const status = hasRelationship ? "accepted" : "pending";
+    // Two citizens start a chat only through an accepted voice request; a
+    // chat with a Foxer is typed and opens at once.
+    const people = await prisma.user.findMany({
+      where: { id: { in: [requesterId, otherUserId] } },
+      select: { roleType: true, systemRole: true },
+    });
+    if (!people.some(isFoxer)) {
+      throw new AppError(
+        "Send a voice request first.",
+        403,
+        "VOICE_REQUEST_REQUIRED",
+      );
+    }
 
     const conversation = await ConversationRepository.create({
       userAId,
       userBId,
       initiatorId: requesterId,
-      status,
+      status: "accepted",
       contextType: input.contextType,
       contextId: input.contextId,
       contextLabel: input.contextLabel,
     });
-
-    if (status === "pending") {
-      const requester = await prisma.user.findUnique({
-        where: { id: requesterId },
-        select: { name: true },
-      });
-      notifyMessageRequest({
-        targetUserId: otherUserId,
-        requesterId,
-        requesterName: requester?.name ?? "Someone",
-      });
-    }
 
     return conversation;
   }

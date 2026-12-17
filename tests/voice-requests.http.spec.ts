@@ -15,7 +15,7 @@ import VoiceRequestService from "../src/modules/voice-requests/voice-request.ser
 
 const hasFfmpeg = spawnSync(FFMPEG_PATH, ["-version"]).status === 0;
 
-/** Voice comments and private voice requests with their Token hold (api#810). */
+/** Voice comments and private voice requests (api#810), free for now (api#814). */
 describe.skipIf(!hasFfmpeg)("voice requests (HTTP)", () => {
   const run = Math.random().toString(36).slice(2, 8);
   type Person = { id: string; email: string };
@@ -95,20 +95,34 @@ describe.skipIf(!hasFfmpeg)("voice requests (HTTP)", () => {
     vi.restoreAllMocks();
   }, 60_000);
 
-  it("holds bought Tokens first, and accept charges and opens the chat", async () => {
+  const startChat = (from: Person, to: Person) =>
+    request(app)
+      .post("/api/v1/conversations")
+      .set("Authorization", auth(from))
+      .send({ otherUserId: to.id });
+  const card = (viewer: Person, of: Person) =>
+    request(app)
+      .get(`/api/v1/users/${of.id}/voice-card`)
+      .set("Authorization", auth(viewer));
+
+  it("sends free, and accept moves no Tokens and opens the chat", async () => {
     const ana = await makeUser("ana", 40, 30);
     const ben = await makeUser("ben");
-    const sent = await send(ana, ben);
-    expect(sent.body.data).toMatchObject({
-      heldTokens: 50,
-      status: "pending",
+    const none = await startChat(ana, ben);
+    expect(none.status).toBe(403);
+    expect(none.body.code).toBe("VOICE_REQUEST_REQUIRED");
+    expect((await card(ana, ben)).body.data).toMatchObject({
+      canRequest: true,
+      conversationId: null,
     });
-    expect(await tokens(ana)).toEqual([20, 0]);
 
-    const card = await request(app)
-      .get(`/api/v1/users/${ben.id}/voice-card`)
-      .set("Authorization", auth(ana));
-    expect(card.body.data).toMatchObject({ canRequest: false, price: 50 });
+    const sent = await send(ana, ben);
+    expect(sent.body.data).toMatchObject({ heldTokens: 0, status: "pending" });
+    expect(await tokens(ana)).toEqual([40, 30]);
+    expect((await card(ana, ben)).body.data).toMatchObject({
+      canRequest: false,
+      price: 0,
+    });
 
     const inbox = await request(app)
       .get("/api/v1/voice-requests?box=in")
@@ -124,7 +138,11 @@ describe.skipIf(!hasFfmpeg)("voice requests (HTTP)", () => {
     const { conversationId } = accepted.body.data;
     expect(await prisma.message.count({ where: { conversationId } })).toBe(1);
     expect((await answer(ben, id, "decline")).status).toBe(409);
-    expect(await tokens(ana)).toEqual([20, 0]);
+    expect(await tokens(ana)).toEqual([40, 30]);
+    expect((await card(ana, ben)).body.data.conversationId).toBe(
+      conversationId,
+    );
+    expect((await startChat(ana, ben)).body.data.id).toBe(conversationId);
 
     const list = await request(app)
       .get("/api/v1/conversations")
@@ -135,7 +153,7 @@ describe.skipIf(!hasFfmpeg)("voice requests (HTTP)", () => {
     });
   });
 
-  it("returns the same Tokens once on decline, expiry and block", async () => {
+  it("moves no Tokens on decline, expiry and block", async () => {
     const cy = await makeUser("cy", 40, 30);
     const dee = await makeUser("dee");
 
@@ -157,11 +175,12 @@ describe.skipIf(!hasFfmpeg)("voice requests (HTTP)", () => {
     expect((await send(cy, dee)).body.code).toBe("VOICE_REQUESTS_CLOSED");
   });
 
-  it("refuses without Tokens, when closed, twice over and past ten a day", async () => {
-    const eve = await makeUser("eve", 49);
+  it("takes a request with no Tokens, and refuses when closed, twice over and past ten a day", async () => {
+    const eve = await makeUser("eve");
     const fay = await makeUser("fay");
-    expect((await send(eve, fay)).body.code).toBe("INSUFFICIENT_TOKENS");
-    expect(await tokens(eve)).toEqual([49, 0]);
+    expect((await send(eve, fay)).status).toBe(200);
+    expect(await tokens(eve)).toEqual([0, 0]);
+    await prisma.voiceRequest.deleteMany({ where: { fromId: eve.id } });
 
     await request(app)
       .put("/api/v1/users/me/voice-request-settings")
@@ -192,6 +211,19 @@ describe.skipIf(!hasFfmpeg)("voice requests (HTTP)", () => {
     });
     const hal = await makeUser("hal");
     expect((await send(gil, hal)).body.code).toBe("RATE_LIMITED");
+  });
+
+  it("opens a typed chat with a Foxer at once", async () => {
+    const mo = await makeUser("mo");
+    const pia = await makeUser("pia", 0, 0, ["venueFoxer"]);
+    const chat = await startChat(mo, pia);
+    expect(chat.status).toBe(200);
+    expect(chat.body.data).toMatchObject({ status: "accepted" });
+    const typed = await request(app)
+      .post(`/api/v1/conversations/${chat.body.data.id}/messages`)
+      .set("Authorization", auth(mo))
+      .send({ content: "hi" });
+    expect(typed.status).toBe(200);
   });
 
   it("still refunds when the recipient's account is deleted", async () => {

@@ -10,7 +10,9 @@ import S3Svc from "../s3/s3.service";
 import VoiceShopRepo from "../voice/voice-shop.repository";
 import VoiceRequestRepo, { type VoicePerson } from "./voice-request.repository";
 
-export const VOICE_REQUEST_PRICE = 50;
+// shortcut: requests are free while billing is set aside, bring the hold back
+// with api#658 (accept, refund and sweep already work on a stored hold).
+export const VOICE_REQUEST_PRICE = 0;
 export const VOICE_REQUESTS_PER_DAY = 10;
 export const VOICE_HELLO_MAX_SECONDS = 30;
 const TTL_MS = 48 * 60 * 60 * 1000;
@@ -118,12 +120,13 @@ export default class VoiceRequestService {
     if (await BlockRepo.isBlockedEitherWay(viewerId, userId)) {
       throw notFound("Citizen");
     }
-    const [event, friends, following, open, pending] = await Promise.all([
+    const [event, friends, following, open, pending, chat] = await Promise.all([
       VoiceRequestRepo.sharedEvent(viewerId, userId),
       VoiceRequestRepo.friendsInCommon(viewerId, userId),
       VoiceRequestRepo.follows(viewerId, userId),
       mayRequest(viewer, other),
       VoiceRequestRepo.hasPending(viewerId, userId),
+      ConversationRepository.findByPair(...canonicalPair(viewerId, userId)),
     ]);
     return {
       ...person(other),
@@ -144,6 +147,8 @@ export default class VoiceRequestService {
       acceptsFrom: other.voiceRequestsFrom,
       canRequest: open && !pending,
       price: VOICE_REQUEST_PRICE,
+      // The pair's chat, so the app opens it instead of offering a request.
+      conversationId: chat?.id ?? null,
       following,
     };
   }
@@ -194,19 +199,11 @@ export default class VoiceRequestService {
     let request: VoiceRequest;
     try {
       request = await VoiceRequestRepo.transaction(async (tx) => {
-        // Locks the sender's passport, so the daily count can't be raced.
-        const hold = await VoiceShopRepo.spendTokens(
-          tx,
-          fromId,
-          VOICE_REQUEST_PRICE,
-        );
-        if (!hold) {
-          throw new AppError(
-            `You need ${VOICE_REQUEST_PRICE} Tokens to send a request.`,
-            402,
-            "INSUFFICIENT_TOKENS",
-          );
-        }
+        // Locks the sender's row, so the daily count can't be raced.
+        await tx.user.update({
+          where: { id: fromId },
+          data: { updatedAt: new Date() },
+        });
         const sent = await VoiceRequestRepo.sentSince(
           tx,
           fromId,
@@ -226,8 +223,8 @@ export default class VoiceRequestService {
           helloUrl,
           helloDurationMs: Math.round(durationSec * 1000),
           helloWaveform: waveform,
-          holdBought: hold.bought,
-          holdEarned: hold.earned,
+          holdBought: 0,
+          holdEarned: 0,
           expiresAt: new Date(Date.now() + TTL_MS),
         });
       });

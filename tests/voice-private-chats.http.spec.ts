@@ -8,6 +8,7 @@ import type { RoleType, SystemRole } from "@prisma/client";
 import app from "../src/app";
 import { createTestToken } from "./setup";
 import { prisma } from "../src/utils/prisma";
+import ConversationRepository from "../src/modules/conversations/conversation.repository";
 import { FFMPEG_PATH } from "../src/config";
 import S3Svc from "../src/modules/s3/s3.service";
 
@@ -43,7 +44,18 @@ describe("private chats between citizens (HTTP)", () => {
       .post("/api/v1/conversations")
       .set("Authorization", auth(a))
       .send({ otherUserId: b.id });
-    return res.body.data.id as string;
+    if (res.body.code !== "VOICE_REQUEST_REQUIRED") {
+      return res.body.data.id as string;
+    }
+    // Two citizens start a chat from a voice request, which these tests skip.
+    const [userAId, userBId] = a.id < b.id ? [a.id, b.id] : [b.id, a.id];
+    const chat = await ConversationRepository.create({
+      userAId,
+      userBId,
+      initiatorId: a.id,
+      status: "pending",
+    });
+    return chat.id;
   };
   const type = (u: Person, id: string, body: Record<string, unknown>) =>
     request(app)
