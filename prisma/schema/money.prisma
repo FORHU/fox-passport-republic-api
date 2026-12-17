@@ -324,6 +324,14 @@ model Payout {
   // transfer. Cumulative, capped at the supplier's net payout.
   itemRefundAmount Decimal? @db.Decimal(12, 2)
 
+  // How much of a paid payout's transfer has been reversed in Stripe after a
+  // refund (api#806). The status stays `paid`; what the recipient kept is
+  // payoutAmount - reversedAmount.
+  reversedAmount Decimal @default(0) @db.Decimal(12, 2)
+  // The last reversal Stripe refused, for an admin to reconcile. Never shown
+  // to the recipient.
+  reversalError  String?
+
   providerUser User @relation(fields: [providerId], references: [id])
 
   // Admin pauses (api#609). A hold never changes this row; see PayoutHold.
