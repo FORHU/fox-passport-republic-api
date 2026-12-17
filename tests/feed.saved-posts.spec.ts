@@ -29,7 +29,7 @@ const savedRow = (
     likesCount: 3,
     commentsCount: 1,
     likes,
-    author: { deletedAt: null, passport: null },
+    author: { deletedAt: null, passport: null, isDeleted: false },
   },
 });
 
@@ -62,7 +62,7 @@ describe("FeedRepo.findSavedPosts", () => {
         id: "liked",
         likesCount: 3,
         commentsCount: 1,
-        author: { passport: null },
+        author: { passport: null, isDeleted: false },
         isLikedByMe: true,
         myReaction: "love",
         isSharedByMe: false,
@@ -73,7 +73,7 @@ describe("FeedRepo.findSavedPosts", () => {
         id: "not-liked",
         likesCount: 3,
         commentsCount: 1,
-        author: { passport: null },
+        author: { passport: null, isDeleted: false },
         isLikedByMe: false,
         myReaction: null,
         isSharedByMe: false,

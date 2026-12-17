@@ -13,7 +13,12 @@ import VenueSvc from "../venue/venue.service";
 import PlaceSvc from "../place/place.service";
 import { s3ClientConfig } from "../../utils/s3";
 import { AWS_S3_BUCKET } from "../../config";
-import { passportCache, userCache } from "../../utils/cache-namespaces";
+import {
+  leaderboardCache,
+  passportCache,
+  userCache,
+} from "../../utils/cache-namespaces";
+import ReferralRepo from "../referral/referral.repository";
 
 /** What `anonymize` did, for the audit log and the caller. */
 export interface AnonymizeResult {
@@ -21,6 +26,8 @@ export interface AnonymizeResult {
   documentsRemoved: number;
   documentsLeftInStorage: number;
   listingsArchived: number;
+  /** Pending referrals that could no longer be earned (api#794). */
+  referralsVoided: number;
 }
 
 /** The address a deleted account is left with: unique, and never deliverable. */
@@ -205,7 +212,7 @@ export default class AccountDeletionSvc {
     await this.assertDeletable(userId);
 
     const now = new Date();
-    const { sessionsRevoked, keys, listingsArchived } =
+    const { sessionsRevoked, keys, listingsArchived, referralsVoided } =
       await prisma.$transaction(async (tx) => {
         const files = await tx.file.findMany({
           where: { uploadedBy: userId, isPrivate: true, deletedAt: null },
@@ -269,6 +276,10 @@ export default class AccountDeletionSvc {
           }),
         ]);
 
+        // Unearned referrals, either side (api#794); earned ones stand.
+        const referralsVoided =
+          await ReferralRepo.voidUnearnedForDeletedAccount(tx, userId);
+
         // The profile row carries its own photo, phone and address, which
         // public views fall back to when the user row has none.
         await tx.userProfile.updateMany({
@@ -319,6 +330,7 @@ export default class AccountDeletionSvc {
             .map((f) => f.storageKey)
             .filter((k): k is string => Boolean(k)),
           listingsArchived: archived.reduce((n, r) => n + r.count, 0),
+          referralsVoided,
         };
       });
 
@@ -326,6 +338,7 @@ export default class AccountDeletionSvc {
     // not after the storage removal below, which can be slow or fail.
     await userCache.invalidateAll();
     await passportCache.invalidateAll();
+    await leaderboardCache.invalidateAll();
     // Storage is not part of the database transaction: an object that could
     // not be removed is logged for a person, never left silently.
     const left = await this.removeStoredDocuments(userId, keys);
@@ -335,6 +348,7 @@ export default class AccountDeletionSvc {
       documentsRemoved: keys.length - left,
       documentsLeftInStorage: left,
       listingsArchived,
+      referralsVoided,
     };
   }
 
