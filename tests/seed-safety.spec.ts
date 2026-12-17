@@ -229,7 +229,7 @@ describe("seed safety", () => {
         /prisma\/(?:seeder\/[^\s]+\.ts|seed\.ts)/,
       )?.[0];
       expect(target, name).toBeTruthy();
-      const file = join(process.cwd(), target!.replaceAll("/", "\\"));
+      const file = join(process.cwd(), ...target!.split("/"));
       const source = readFileSync(file, "utf8");
       if (name === "seed:reels:remote") {
         const targetGuard = source.indexOf("assertSafeTarget(");
