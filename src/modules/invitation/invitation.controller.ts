@@ -1,11 +1,24 @@
 import { Request, Response } from "express";
 import Joi from "joi";
-import InvitationSvc from "./invitation.service";
+import InvitationSvc, { InvitationClosedError } from "./invitation.service";
 import { sendFailure, sendClientError } from "../../utils/errors";
 
 const answerSchema = Joi.object({
   status: Joi.string().valid("accepted", "declined").required(),
 });
+
+/** A read's failure: a started event's refusal also says who runs the door. */
+function sendReadFailure(res: Response, e: unknown) {
+  if (e instanceof InvitationClosedError) {
+    return res.status(e.status).json({
+      success: true,
+      message: e.message,
+      code: e.code,
+      doorTeam: e.doorTeam,
+    });
+  }
+  return sendFailure(res, e, 400, { success: true });
+}
 
 export default class InvitationCtrl {
   /** GET /v1/invitations/:token — public; the link is the invitation. */
@@ -14,7 +27,7 @@ export default class InvitationCtrl {
       const data = await InvitationSvc.view(req.params.token);
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
-      return sendFailure(res, e, 400, { success: true });
+      return sendReadFailure(res, e);
     }
   }
 
@@ -43,7 +56,7 @@ export default class InvitationCtrl {
       );
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
-      return sendFailure(res, e, 400, { success: true });
+      return sendReadFailure(res, e);
     }
   }
 
