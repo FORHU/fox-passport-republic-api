@@ -212,4 +212,50 @@ describe("seed safety", () => {
       expect(firstDatabaseOperation, file).toBeGreaterThan(databaseGuard);
     }
   });
+
+  it("guards every package-exposed seed entry point before its first write", () => {
+    const manifest = JSON.parse(
+      readFileSync(join(process.cwd(), "package.json"), "utf8"),
+    ) as { scripts: Record<string, string>; prisma?: { seed?: string } };
+    const seedScripts = Object.entries(manifest.scripts).filter(
+      ([name]) => name === "seed" || name.startsWith("seed:"),
+    );
+    if (manifest.prisma?.seed)
+      seedScripts.push(["prisma.seed", manifest.prisma.seed]);
+
+    expect(seedScripts).toHaveLength(16);
+    for (const [name, command] of seedScripts) {
+      const target = command.match(
+        /prisma\/(?:seeder\/[^\s]+\.ts|seed\.ts)/,
+      )?.[0];
+      expect(target, name).toBeTruthy();
+      const file = join(process.cwd(), target!.replaceAll("/", "\\"));
+      const source = readFileSync(file, "utf8");
+      if (name === "seed:reels:remote") {
+        const targetGuard = source.indexOf("assertSafeTarget(");
+        const mainBody = source.slice(source.indexOf("async function main()"));
+        const firstExternalWrite = mainBody.indexOf("new Api(");
+        expect(targetGuard, name).toBeGreaterThanOrEqual(0);
+        expect(
+          mainBody.indexOf("assertSafeTarget("),
+          name,
+        ).toBeGreaterThanOrEqual(0);
+        expect(firstExternalWrite, name).toBeGreaterThan(
+          mainBody.indexOf("assertSafeTarget("),
+        );
+      } else {
+        const targetGuard = source.indexOf("assertSeedDatabaseTarget(");
+        const mainBody = source.slice(source.indexOf("async function main()"));
+        const firstSeedOperation = mainBody.search(
+          /await (?!assertSeedDatabaseTarget\(|assertSchemaIsMigrated\(|ffmpegExists\()[\w.$]+\(/,
+        );
+        expect(targetGuard, name).toBeGreaterThanOrEqual(0);
+        expect(firstSeedOperation, name).toBeGreaterThanOrEqual(0);
+        expect(
+          mainBody.indexOf("assertSeedDatabaseTarget("),
+          name,
+        ).toBeLessThan(firstSeedOperation);
+      }
+    }
+  });
 });

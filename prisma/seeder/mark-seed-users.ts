@@ -2,6 +2,7 @@ import "dotenv/config";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
+import { assertSeedDatabaseTarget } from "./seed-safety";
 
 /**
  * Marks the seeded accounts already in a database as `isSeed` (api#524).
@@ -112,12 +113,14 @@ async function main() {
       `SEED_USERS_APPLY is "${asked}", but DATABASE_URL is "${database}".`,
     );
   }
+  const pool = new Pool({ connectionString: url });
+  await assertSeedDatabaseTarget(pool, "mark seed users");
   console.log(
     `${asked ? "Applying to" : "Dry run on"} "${database}" at ${hostname}`,
   );
 
   const prisma = new PrismaClient({
-    adapter: new PrismaPg(new Pool({ connectionString: url })),
+    adapter: new PrismaPg(pool),
   });
   try {
     await prisma.$transaction(
