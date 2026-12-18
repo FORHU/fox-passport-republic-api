@@ -7,6 +7,7 @@ import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { passwordPolicyError } from "../../src/utils/password-policy";
+import { assertSeedDatabaseTarget } from "./seed-safety";
 
 /**
  * Replaces the password logins of seeded test accounts on a shared database,
@@ -283,6 +284,9 @@ async function main() {
   if (asked && asked !== database) {
     throw new Error(`SEED_ROTATE_APPLY is "${asked}", but DATABASE_URL is "${database}".`);
   }
+  const targetPool = new Pool({ connectionString: url });
+  await assertSeedDatabaseTarget(targetPool, "seed credential rotation");
+  await targetPool.end();
   const outPath =
     asked && plan.rotate.length
       ? process.env.SEED_ROTATE_PASSWORDS_OUT
