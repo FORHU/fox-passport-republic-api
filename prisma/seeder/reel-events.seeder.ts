@@ -16,7 +16,10 @@ import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { S3_ENDPOINT } from "../../src/config";
 import { getGetObjectPresignedUrl, uploadToS3 } from "../../src/utils/s3";
-import { assertLocalSeedTarget } from "./seed-safety";
+import {
+  assertLocalSeedTarget,
+  assertSeedDatabaseTarget,
+} from "./seed-safety";
 
 /**
  * Reels linked to events, with those events on the Home map (api#822), to
@@ -289,6 +292,7 @@ async function main() {
   }
 
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  await assertSeedDatabaseTarget(pool, "the reel events seed");
   const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
   const dir = await mkdtemp(join(tmpdir(), "seed-reel-events-"));
 
