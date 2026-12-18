@@ -50,7 +50,18 @@ describe.runIf(hasFfmpeg)("paid voice messages (HTTP)", () => {
       .post("/api/v1/conversations")
       .set("Authorization", auth(a))
       .send({ otherUserId: b.id });
-    return res.body.data.id as string;
+    if (res.body.code !== "VOICE_REQUEST_REQUIRED") {
+      return res.body.data.id as string;
+    }
+    // Two citizens start a chat from a voice request, which these tests skip.
+    const [userAId, userBId] = a.id < b.id ? [a.id, b.id] : [b.id, a.id];
+    const chat = await ConversationRepository.create({
+      userAId,
+      userBId,
+      initiatorId: a.id,
+      status: "pending",
+    });
+    return chat.id;
   };
   const speak = (u: Person, id: string, key?: string) => {
     const req = request(app)
