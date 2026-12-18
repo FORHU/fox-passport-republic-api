@@ -183,6 +183,8 @@ const ENTITY_INCLUDE = {
       guestCount: true,
       totalAmount: true,
       targetCity: true,
+      // Read only to send `templateId` (api#824), never sent as is.
+      template: { select: { id: true, isPublic: true, status: true } },
     },
   },
   review: {
@@ -241,7 +243,8 @@ const ENTITY_INCLUDE = {
  */
 function hideDeletedAuthor<
   T extends { author: { deletedAt: Date | null; passport: unknown } },
->(post: T) {
+>(raw: T) {
+  const post = withPackageId(raw);
   const { deletedAt, ...author } = post.author;
   const linked = post as unknown as {
     originalPost?: { author: { deletedAt: Date | null } } | null;
@@ -271,6 +274,26 @@ function hideDeletedAuthor<
         }
       : {}),
   };
+}
+
+/**
+ * A post's event carries the package it was made from as `templateId`
+ * (api#824), so a reel's I'm in can open the package and its dates. Only a
+ * public, published package is named: a private one stays null.
+ */
+function withPackageId<T>(post: T): T {
+  const linked = post as unknown as {
+    event?: {
+      template?: { id: string; isPublic: boolean; status: string } | null;
+    } | null;
+  };
+  if (!linked.event || !("template" in linked.event)) return post;
+  const { template, ...event } = linked.event;
+  const open = template?.isPublic === true && template.status === "published";
+  return {
+    ...post,
+    event: { ...event, templateId: open ? template.id : null },
+  } as T;
 }
 
 /**
