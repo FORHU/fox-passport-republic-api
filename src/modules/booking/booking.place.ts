@@ -9,11 +9,22 @@
 
 export type Spot = { lat: number | null; lng: number | null };
 
+/** A photo row as the reads select it; private files have an empty `url`. */
+type Photo = { url: string };
+
+/** The booked venue, as the two ticket reads select it. */
+type VenueSource = Spot & {
+  name?: string | null;
+  address?: string | null;
+  city?: string | null;
+  images?: Photo[];
+};
+
 /** What the two ticket reads load alongside the booking to work this out. */
 export type PlaceSource = {
   status: string;
-  event: object & { template?: Spot | null };
-  venueTransactions?: { venue: Spot }[];
+  event: object & { template?: (Spot & { images?: Photo[] }) | null };
+  venueTransactions?: { venue: VenueSource }[];
 };
 
 const NO_SPOT: Spot = { lat: null, lng: null };
@@ -33,13 +44,61 @@ export function placeOf(booking: PlaceSource): Spot {
   );
 }
 
+function firstUrl(images: Photo[] | undefined): string | null {
+  const url = images?.[0]?.url?.trim();
+  return url ? url : null;
+}
+
 /**
- * The booking as the app reads it: the event now carries `lat` and `lng`, and
- * the helper rows used to find them are not part of the answer.
+ * The ticket's photo: the booked venue's first, else the package's. A photo
+ * is public listing content, so it is shared whatever the status.
+ */
+export function photoOf(booking: PlaceSource): string | null {
+  return (
+    firstUrl(booking.venueTransactions?.[0]?.venue.images) ??
+    firstUrl(booking.event.template?.images)
+  );
+}
+
+/**
+ * The booked venue's name and "address, city". Like the spot, only once the
+ * booking is confirmed.
+ */
+export function venueOf(booking: PlaceSource): {
+  venueName: string | null;
+  venueAddress: string | null;
+} {
+  const venue = booking.venueTransactions?.[0]?.venue;
+  if (booking.status !== "confirmed" || !venue) {
+    return { venueName: null, venueAddress: null };
+  }
+  const address = [venue.address, venue.city]
+    .map((part) => part?.trim())
+    .filter((part): part is string => !!part)
+    .join(", ");
+  return {
+    venueName: venue.name?.trim() || null,
+    venueAddress: address || null,
+  };
+}
+
+/**
+ * The booking as the app reads it: the event now carries `lat`, `lng`,
+ * `imageUrl`, `venueName` and `venueAddress`, and the helper rows used to
+ * find them are not part of the answer.
  */
 export function withPlace<T extends PlaceSource>(booking: T) {
   const { venueTransactions: _venues, ...rest } = booking;
   const { template: _template, ...event } = booking.event;
   const spot = placeOf(booking);
-  return { ...rest, event: { ...event, lat: spot.lat, lng: spot.lng } };
+  return {
+    ...rest,
+    event: {
+      ...event,
+      lat: spot.lat,
+      lng: spot.lng,
+      imageUrl: photoOf(booking),
+      ...venueOf(booking),
+    },
+  };
 }
