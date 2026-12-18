@@ -189,10 +189,9 @@ describe("booking only matched Suppliers automatically", () => {
     expect(services[0].status).toBe("pending_provider_confirmation");
   });
 
-  // Until D5 (2026-12-15) a declined line was asked again. A Supplier who
-  // declined or left is now never put on a new booking: a required line
-  // refuses it, an optional one is left out (supplier-withdrawal tests).
-  it("refuses a booking when a required line's Supplier declined (D5)", async () => {
+  // A decline alone is not proof the Supplier left the package (D5 W1).
+  // It remains retryable; only supplierWithdrawnAt blocks a required line.
+  it("retries a declined but unmarked required Supplier", async () => {
     const template = structuredClone(TEMPLATE);
     template.templateVenues[0] = {
       ...template.templateVenues[0],
@@ -201,10 +200,9 @@ describe("booking only matched Suppliers automatically", () => {
     } as (typeof template.templateVenues)[number];
     templates.getPublicTemplateWithItemOwners.mockResolvedValue(template);
 
-    await expect(book()).rejects.toMatchObject({
-      status: 409,
-      code: "PACKAGE_SUPPLIER_LEFT",
-    });
+    const out = await book();
+    expect(out.awaitingConfirmation).toBe(2);
+    expect(rows().venues[0].status).toBe("pending_provider_confirmation");
   });
 
   it("tells each Supplier asked first, and says how many must answer", async () => {

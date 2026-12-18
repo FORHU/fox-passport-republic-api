@@ -35,6 +35,7 @@ vi.mock("../src/modules/notifications/user-notification.service", () => ({
 
 const repo = vi.hoisted(() => ({
   submitTemplate: vi.fn(async () => ({ id: "tpl-1", status: "pending" })),
+  findOpenBookingsForLine: vi.fn(async () => []),
 }));
 vi.mock("../src/modules/event-template/event-template.repository", () => ({
   default: repo,
@@ -144,7 +145,11 @@ describe("a Supplier leaving a package", () => {
     const out = await leave();
 
     expect(db.eventTemplateService.updateMany).toHaveBeenCalledWith({
-      where: { id: "line-1", matchRequestStatus: "accepted" },
+      where: {
+        id: "line-1",
+        matchRequestStatus: "accepted",
+        supplierWithdrawnAt: null,
+      },
       data: expect.objectContaining({
         matchRequestStatus: "declined",
         declineReason: "no_capacity",

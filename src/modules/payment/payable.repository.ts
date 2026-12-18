@@ -25,6 +25,7 @@ export type Payable = {
   country: string | null;
   /** Gear and services carry a price currency; venues have none. */
   listingCurrencies: string[];
+  priceReview: unknown | null;
 };
 
 const sum = (rows: { amount: { toNumber(): number } }[]) =>
@@ -39,6 +40,7 @@ export default class PayableRepo {
         userId: true,
         status: true,
         totalAmount: true,
+        supplierWithdrawalPriceReview: true,
         event: { select: { place: { select: { country: true } } } },
         venueTransactions: {
           where: { included: true },
@@ -70,6 +72,7 @@ export default class PayableRepo {
           ...booking.assetTransactions.map((t) => t.asset.currency),
           ...booking.serviceTransactions.map((t) => t.service.currency),
         ],
+        priceReview: booking.supplierWithdrawalPriceReview,
       };
     }
 
@@ -95,6 +98,7 @@ export default class PayableRepo {
         paid: sum(gear.payments),
         country: gear.asset.country,
         listingCurrencies: [gear.asset.currency],
+        priceReview: null,
       };
     }
 
@@ -119,6 +123,7 @@ export default class PayableRepo {
         paid: sum(service.payments),
         country: service.service.country,
         listingCurrencies: [service.service.currency],
+        priceReview: null,
       };
     }
     return null;
