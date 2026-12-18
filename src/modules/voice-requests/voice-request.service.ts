@@ -253,7 +253,19 @@ export default class VoiceRequestService {
         createdAt: { gte: new Date(Date.now() - DAY_MS) },
       }),
     });
-    if (box === "out") return rows.map(view);
+    if (box === "out") {
+      // The sender's own list: who each request went to, and when it closes.
+      return Promise.all(
+        rows.map(async (r) => {
+          const to = await VoiceRequestRepo.person(r.toId);
+          return {
+            ...view(r),
+            to: to ? person(to) : null,
+            expiresAt: r.expiresAt,
+          };
+        }),
+      );
+    }
     return Promise.all(rows.map((r) => VoiceRequestService.detail(r)));
   }
 
