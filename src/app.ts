@@ -15,6 +15,7 @@ import {
   registerRateLimit,
   verificationOtpSendRateLimit,
   resetOtpSendRateLimit,
+  signUpOtpSendRateLimit,
   otpVerifyRateLimit,
 } from "./middleware/rate-limit.middleware";
 
@@ -102,7 +103,11 @@ setup();
 // email they key on. See docs/BETTER-AUTH-CONSOLIDATION.md.
 const both = (path: string) => [`/api/auth${path}`, `/api/v1/auth${path}`];
 app.post(both("/sign-in/email"), loginRateLimit);
-app.post(both("/sign-up/email"), registerRateLimit);
+app.post(
+  [...both("/sign-up/email"), ...both("/sign-up/complete")],
+  registerRateLimit,
+);
+app.post(both("/sign-up/start"), signUpOtpSendRateLimit);
 app.post(
   both("/email-otp/send-verification-otp"),
   verificationOtpSendRateLimit,
@@ -119,6 +124,7 @@ app.post(
     ...both("/email-otp/verify-email"),
     ...both("/email-otp/reset-password"),
     ...both("/email-otp/check-verification-otp"),
+    ...both("/sign-up/verify-email"),
   ],
   otpVerifyRateLimit,
 );

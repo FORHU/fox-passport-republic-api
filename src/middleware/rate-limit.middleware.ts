@@ -208,6 +208,8 @@ function otpSendLimit(prefix: string) {
 export const verificationOtpSendRateLimit = otpSendLimit("otp-send:verify");
 /** request-password-reset and forget-password. */
 export const resetOtpSendRateLimit = otpSendLimit("otp-send:reset");
+/** sign-up/start: the code that comes before the password (api#817). */
+export const signUpOtpSendRateLimit = otpSendLimit("otp-send:sign-up");
 
 /**
  * Endpoints that check a one-time code - verify-email, reset-password.

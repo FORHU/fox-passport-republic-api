@@ -62,6 +62,9 @@ export default class ProfileRepo {
         email: true,
         username: true,
         name: true,
+        firstName: true,
+        middleName: true,
+        lastName: true,
         phone: true,
         imgId: true,
         country: true,
@@ -110,6 +113,9 @@ export default class ProfileRepo {
       email: user.email,
       username: user.username,
       name: user.name,
+      firstName: user.firstName,
+      middleName: user.middleName,
+      lastName: user.lastName,
       phone: user.profile?.phone ?? user.phone,
       imgId: user.profile?.imgId ?? user.imgId,
       city: user.profile?.city ?? user.city,
@@ -164,6 +170,14 @@ export default class ProfileRepo {
     return user ? credentialState(user) : null;
   }
 
+  /** The stored name parts (api#817), or null when there is no such user. */
+  static async findNameParts(userId: string) {
+    return prisma.user.findUnique({
+      where: { id: String(userId) },
+      select: { firstName: true, middleName: true, lastName: true },
+    });
+  }
+
   static async findByUsernameExcludingUserId(
     username: string,
     excludeUserId: string,
@@ -182,6 +196,9 @@ export default class ProfileRepo {
     userId: string,
     data: {
       name?: string;
+      firstName?: string;
+      middleName?: string | null;
+      lastName?: string;
       username?: string;
       phone?: string | null;
       imgId?: string;
@@ -201,6 +218,11 @@ export default class ProfileRepo {
           where: { id: String(userId) },
           data: {
             ...(data.name !== undefined && { name: data.name }),
+            ...(data.firstName !== undefined && { firstName: data.firstName }),
+            ...(data.middleName !== undefined && {
+              middleName: data.middleName,
+            }),
+            ...(data.lastName !== undefined && { lastName: data.lastName }),
             ...(data.username !== undefined && { username: data.username }),
             // Legacy dual-write
             ...(data.phone !== undefined && { phone: data.phone }),
@@ -223,6 +245,9 @@ export default class ProfileRepo {
             email: true,
             username: true,
             name: true,
+            firstName: true,
+            middleName: true,
+            lastName: true,
             systemRole: true,
             roleType: true,
             district: true,

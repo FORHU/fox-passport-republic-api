@@ -80,14 +80,26 @@ describe("needsCredentialSetup", () => {
       { username: "a.b", hasGoogle: true, hasPassword: true },
       false,
     ],
+    // Sign-up no longer asks for a username (api#817): every account
+    // without one chooses it at its first sign-in.
     [
       "email account without a username",
       { username: null, hasGoogle: false, hasPassword: true },
+      true,
+    ],
+    [
+      "email account with a username",
+      { username: "a.b", hasGoogle: false, hasPassword: true },
       false,
     ],
     [
-      "Facebook-only account",
+      "Facebook-only account without a username",
       { username: null, hasGoogle: false, hasPassword: false },
+      true,
+    ],
+    [
+      "Facebook-only account with a username: no password asked",
+      { username: "a.b", hasGoogle: false, hasPassword: false },
       false,
     ],
   ])("%s → %s", (_label, state, expected) => {
@@ -104,6 +116,17 @@ describe("GET /profile setup fields", () => {
       needsCredentialSetup: true,
     });
     expect(profile).not.toHaveProperty("credentials");
+  });
+
+  it("asks an email account without a username for the username only", async () => {
+    repo.findProfileById.mockResolvedValue(
+      profileRow({ username: null, hasGoogle: false, hasPassword: true }),
+    );
+    const profile = await ProfileSvc.getProfile("u1");
+    expect(profile).toMatchObject({
+      needsCredentialSetup: true,
+      needsPasswordSetup: false,
+    });
   });
 
   it("lets a Google account with both continue", async () => {
@@ -182,18 +205,36 @@ describe("ProfileSvc.setUpCredentials", () => {
     expect(repo.updateProfile).not.toHaveBeenCalled();
   });
 
-  it("refuses an account that isn't linked to Google", async () => {
+  it("lets an email account without a username set only that (api#817)", async () => {
+    repo.findCredentialState.mockResolvedValue({
+      username: null,
+      hasGoogle: false,
+      hasPassword: true,
+    });
+    await ProfileSvc.setUpCredentials("u1", { username: "a.b" }, headers);
+    expect(repo.updateProfile).toHaveBeenCalledWith("u1", { username: "a.b" });
+    expect(setPassword).not.toHaveBeenCalled();
+  });
+
+  it("asks a Facebook account without a username for no password", async () => {
     repo.findCredentialState.mockResolvedValue({
       username: null,
       hasGoogle: false,
       hasPassword: false,
     });
+    await ProfileSvc.setUpCredentials("u1", { username: "a.b" }, headers);
+    expect(repo.updateProfile).toHaveBeenCalledWith("u1", { username: "a.b" });
+    expect(setPassword).not.toHaveBeenCalled();
+  });
+
+  it("refuses an account outside Google that already has a username", async () => {
+    repo.findCredentialState.mockResolvedValue({
+      username: "a.b",
+      hasGoogle: false,
+      hasPassword: false,
+    });
     await expect(
-      ProfileSvc.setUpCredentials(
-        "u1",
-        { username: "a.b", password: GOOD_PASSWORD },
-        headers,
-      ),
+      ProfileSvc.setUpCredentials("u1", { password: GOOD_PASSWORD }, headers),
     ).rejects.toMatchObject({ status: 409 });
     expect(setPassword).not.toHaveBeenCalled();
   });
