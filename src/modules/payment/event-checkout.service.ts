@@ -162,7 +162,10 @@ export default class EventCheckoutSvc {
     const event = await tx.event.findUnique({
       where: { id: eventId },
       include: {
-        bookings: { select: { id: true }, take: 1 },
+        bookings: {
+          select: { id: true, supplierWithdrawalPriceReview: true },
+          take: 1,
+        },
         // `included: true`: an item the client left out of the package
         // (`included: false`) is never charged (#264 review).
         // A venue is payable like any other line: `pending`, or `approved`
@@ -568,8 +571,19 @@ export default class EventCheckoutSvc {
         await stampAgreedPolicies(booking.id, tx);
         const bookingRow = await tx.booking.findUniqueOrThrow({
           where: { id: booking.id },
-          select: { status: true, totalAmount: true },
+          select: {
+            status: true,
+            totalAmount: true,
+            supplierWithdrawalPriceReview: true,
+          },
         });
+        if (bookingRow.supplierWithdrawalPriceReview != null) {
+          throw new AppError(
+            "Review the updated package price before paying for this booking.",
+            409,
+            "PRICE_REVIEW_REQUIRED",
+          );
+        }
         // Paid, cancelled or completed: the same answer the normal payment gives.
         if (bookingRow.status !== BookingStatus.pending) {
           throw new AppError(
@@ -794,6 +808,13 @@ export default class EventCheckoutSvc {
       throw new AppError(
         "Unauthorized: only this event's client may view its payment summary",
         403,
+      );
+    }
+    if (event.bookings[0]?.supplierWithdrawalPriceReview != null) {
+      throw new AppError(
+        "Review the updated package price before paying for this booking.",
+        409,
+        "PRICE_REVIEW_REQUIRED",
       );
     }
     if (items.length === 0) {

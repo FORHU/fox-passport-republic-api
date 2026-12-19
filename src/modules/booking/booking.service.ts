@@ -68,7 +68,6 @@ import {
   ItemBookingStatus,
   EventCategory,
   InviteStatus,
-  type MatchRequestStatus,
   PaymentStatus,
   Prisma,
   RefundStatus,
@@ -1726,7 +1725,7 @@ export default class BookingSvc {
       );
     }
     const withdrawnIds = (
-      lines: { id: string; matchRequestStatus: MatchRequestStatus }[],
+      lines: { id: string; supplierWithdrawnAt?: Date | string | null }[],
     ) => lines.filter(hasWithdrawn).map((line) => line.id);
     const excludedAssetIds = [
       ...(input.excludedAssetIds ?? []),

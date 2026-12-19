@@ -100,6 +100,18 @@ router.get("/availability", BookingCtrl.getAvailability); // must be before /:id
 router.get("/", authenticate, BookingCtrl.getAllBookings);
 router.get("/upcoming", authenticate, BookingCtrl.getUpcomingBookings); // must be before /:id
 router.get("/user/:userId", authenticate, BookingCtrl.getUserBookings);
+// Price review is a Citizen self-service action; the service enforces booking
+// ownership and returns 404 for anyone else.
+router.get(
+  "/:id/supplier-withdrawal-price-review",
+  authenticate,
+  BookingCtrl.getSupplierWithdrawalPriceReview,
+);
+router.post(
+  "/:id/supplier-withdrawal-price-review/accept",
+  authenticate,
+  BookingCtrl.acceptSupplierWithdrawalPriceReview,
+);
 router.get("/:id", authenticate, BookingCtrl.getBookingById); // BookingSvc.getBookingForViewer decides who
 router.post("/create", authenticate, BookingCtrl.createBooking);
 router.post("/:id/confirm", authenticate, BookingCtrl.confirmBooking);

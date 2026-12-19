@@ -21,19 +21,10 @@ export const hasAgreed = (line: {
   matchRequestStatus: MatchRequestStatus;
 }): boolean => line.matched && ACCEPTED_MATCH.includes(line.matchRequestStatus);
 
-/**
- * A Supplier's answer that closed a line without them in it: they left or
- * turned it down (`declined`), or never answered (`expired`). No booking made
- * from then on may commit them to it (D5, DEC-006).
- */
-export const WITHDRAWN_MATCH: MatchRequestStatus[] = [
-  MatchRequestStatus.declined,
-  MatchRequestStatus.expired,
-];
-
+/** Only an explicit package departure is a withdrawal. A decline or expiry is retryable. */
 export const hasWithdrawn = (line: {
-  matchRequestStatus: MatchRequestStatus;
-}): boolean => WITHDRAWN_MATCH.includes(line.matchRequestStatus);
+  supplierWithdrawnAt?: Date | string | null;
+}): boolean => line.supplierWithdrawnAt != null;
 
 /** The code a booking is refused with when a Supplier left its package. */
 export const PACKAGE_SUPPLIER_LEFT = "PACKAGE_SUPPLIER_LEFT";
@@ -48,23 +39,21 @@ export async function countWithdrawnLocked(
   tx: AppTransactionClient,
   ids: { assets: string[]; services: string[]; venues: string[] },
 ): Promise<number> {
-  const withdrawn = WITHDRAWN_MATCH as string[];
-  const read = async (rows: Promise<{ status: string }[]>) =>
-    (await rows).filter((r) => withdrawn.includes(r.status)).length;
+  const count = async (rows: Promise<{ id: string }[]>) => (await rows).length;
   return (
     (ids.assets.length
-      ? await read(
-          tx.$queryRaw`SELECT "matchRequestStatus"::text AS status FROM "event_template_assets" WHERE id = ANY(${ids.assets}) FOR SHARE`,
+      ? await count(
+          tx.$queryRaw`SELECT id FROM "event_template_assets" WHERE id = ANY(${ids.assets}) AND "supplierWithdrawnAt" IS NOT NULL FOR SHARE`,
         )
       : 0) +
     (ids.services.length
-      ? await read(
-          tx.$queryRaw`SELECT "matchRequestStatus"::text AS status FROM "event_template_services" WHERE id = ANY(${ids.services}) FOR SHARE`,
+      ? await count(
+          tx.$queryRaw`SELECT id FROM "event_template_services" WHERE id = ANY(${ids.services}) AND "supplierWithdrawnAt" IS NOT NULL FOR SHARE`,
         )
       : 0) +
     (ids.venues.length
-      ? await read(
-          tx.$queryRaw`SELECT "matchRequestStatus"::text AS status FROM "event_template_venues" WHERE id = ANY(${ids.venues}) FOR SHARE`,
+      ? await count(
+          tx.$queryRaw`SELECT id FROM "event_template_venues" WHERE id = ANY(${ids.venues}) AND "supplierWithdrawnAt" IS NOT NULL FOR SHARE`,
         )
       : 0)
   );

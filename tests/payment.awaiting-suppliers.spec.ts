@@ -46,7 +46,12 @@ vi.mock("../src/modules/payment/payable.repository", () => ({
 }));
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
-    $transaction: async (run: (tx: unknown) => unknown) => run({}),
+    $transaction: async (run: (tx: unknown) => unknown) =>
+      run({
+        booking: {
+          findUnique: async () => ({ supplierWithdrawalPriceReview: null }),
+        },
+      }),
     eventVenueTransaction: { findFirst: m.venue },
     eventAssetTransaction: { findFirst: m.asset },
     eventServiceTransaction: { findFirst: m.service },
