@@ -9,17 +9,17 @@ import {
   EventCategory,
   EventTemplateStatus,
   FeedTab,
+  MatchRequestStatus,
   PostType,
   PrismaClient,
+  ServiceStatus,
+  VenueStatus,
 } from "@prisma/client";
 import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { S3_ENDPOINT } from "../../src/config";
 import { getGetObjectPresignedUrl, uploadToS3 } from "../../src/utils/s3";
-import {
-  assertLocalSeedTarget,
-  assertSeedDatabaseTarget,
-} from "./seed-safety";
+import { assertLocalSeedTarget, assertSeedDatabaseTarget } from "./seed-safety";
 
 /**
  * Reels linked to events, with those events on the Home map (api#822), to
@@ -27,7 +27,8 @@ import {
  *
  * For each city below it lays:
  *  - a published, public package (event template) with coordinates and a
- *    photo, so it pins on the Home map for that city;
+ *    photo, so it pins on the Home map for that city, holding a venue and
+ *    two services already agreed, so it has a price and can be booked;
  *  - an upcoming event made from that package;
  *  - a 9:16 video post (`event_announcement`) linked to the event, so the
  *    reel shows the event's name and "I'm in", which opens it.
@@ -278,6 +279,57 @@ function sixPm(days: number): Date {
   return new Date(day + 10 * HOUR);
 }
 
+/**
+ * What goes in a seeded package so it has a price and can be booked
+ * (api#829): an available venue in its city that fits the guests (any such
+ * venue when the city has none) and two available services, those in the
+ * city first. Found in the database, so it works on any seeded copy.
+ */
+async function packageParts(prisma: PrismaClient, e: ReelEvent) {
+  const town = e.city.replace(/ City$/, "");
+  const inTown = { contains: town, mode: "insensitive" as const };
+  const venueWhere = {
+    status: VenueStatus.available,
+    capacity: { gte: e.guests },
+    price: { gt: 0 },
+  };
+  const venue =
+    (await prisma.venue.findFirst({
+      where: { ...venueWhere, city: inTown },
+      orderBy: [{ price: "asc" }, { id: "asc" }],
+      select: { id: true },
+    })) ??
+    (await prisma.venue.findFirst({
+      where: venueWhere,
+      orderBy: [{ price: "asc" }, { id: "asc" }],
+      select: { id: true },
+    }));
+  const serviceWhere = {
+    status: ServiceStatus.available,
+    deletedAt: null,
+    price: { gt: 0 },
+  };
+  const local = await prisma.service.findMany({
+    where: { ...serviceWhere, city: inTown },
+    orderBy: [{ price: "asc" }, { id: "asc" }],
+    take: 2,
+    select: { id: true },
+  });
+  const others =
+    local.length < 2
+      ? await prisma.service.findMany({
+          where: { ...serviceWhere, id: { notIn: local.map((x) => x.id) } },
+          orderBy: [{ price: "asc" }, { id: "asc" }],
+          take: 2 - local.length,
+          select: { id: true },
+        })
+      : [];
+  return {
+    venueId: venue?.id,
+    serviceIds: [...local, ...others].map((x) => x.id),
+  };
+}
+
 async function main() {
   assertLocalSeedTarget("the reel events seed");
   if (!S3_ENDPOINT) {
@@ -362,6 +414,38 @@ async function main() {
         update: template,
         create: { id, ...template },
       });
+
+      // What is in it, agreed by its Suppliers, so it has a price (api#829).
+      // Fixed line ids, so a re-run updates them rather than adding more.
+      const parts = await packageParts(prisma, e);
+      if (!parts.venueId && parts.serviceIds.length === 0) {
+        throw new Error(
+          "No available venue or service to put in the packages. Run the main seed first (pnpm seed).",
+        );
+      }
+      const agreed = {
+        matched: true,
+        matchedAt: new Date(now),
+        matchRequestStatus: MatchRequestStatus.accepted,
+        respondedAt: new Date(now),
+      };
+      if (parts.venueId) {
+        const line = { templateId: id, venueId: parts.venueId, ...agreed };
+        await prisma.eventTemplateVenue.upsert({
+          where: { id: `${id}-venue` },
+          update: line,
+          create: { id: `${id}-venue`, ...line },
+        });
+      }
+      for (const [k, serviceId] of parts.serviceIds.entries()) {
+        const lineId = `${id}-service-${k + 1}`;
+        const line = { templateId: id, serviceId, ...agreed };
+        await prisma.eventTemplateService.upsert({
+          where: { id: lineId },
+          update: line,
+          create: { id: lineId, ...line },
+        });
+      }
       const image = {
         url: posterUrl,
         name: `${id}.jpg`,
