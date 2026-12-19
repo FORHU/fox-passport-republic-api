@@ -1,3 +1,4 @@
+import { clearRedisPattern } from "./helpers/redis-cleanup";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import app from "../src/app";
@@ -21,10 +22,7 @@ describe("Better Auth - Exhaustive Flow & Brute Security Tests", () => {
     await redisUtil.initialize().catch(() => {});
     const redis = redisUtil.getClient();
     if (redis) {
-      for await (const keys of redis.scanIterator({ MATCH: "rl:login:*" })) {
-        const batch = Array.isArray(keys) ? keys : [keys];
-        if (batch.length) await redis.del(batch);
-      }
+      await clearRedisPattern(redis, "rl:login:*");
     }
 
     // Clean up any lingering test records

@@ -1,4 +1,15 @@
 require('dotenv').config();
+// Use the same host policy as runtime and seeders, including query overrides.
+const { require: tsxRequire } = require('tsx/cjs/api');
+const { assertLocalDatabase } = tsxRequire('./src/utils/database-safety.ts', __filename);
+if (process.argv.some(arg => arg === 'migrate' || arg === 'db')) {
+  assertLocalDatabase('Prisma database command');
+  if (process.env.SHADOW_DATABASE_URL) {
+    assertLocalDatabase('Prisma shadow database', {
+      ...process.env, DATABASE_URL: process.env.SHADOW_DATABASE_URL,
+    });
+  }
+}
 
 module.exports = {
   // The schema is a folder, not a file: prisma/schema/*.prisma, split by domain.
