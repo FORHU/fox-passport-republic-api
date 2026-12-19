@@ -16,14 +16,15 @@ describe("seed:reels:remote target guard", () => {
     "https://foxpassport.com",
     "https://api.foxpassport.com",
     "https://staging.example.com",
-  ])("refuses %s without --force", (url) => {
-    expect(() => assertSafeTarget(url, false)).toThrow(/--force/);
+    "https://dev.attacker.example",
+  ])("refuses %s", (url) => {
+    expect(() => assertSafeTarget(url)).toThrow(
+      /approved local or development/,
+    );
   });
 
-  it("allows any host with --force", () => {
-    expect(assertSafeTarget("https://foxpassport.com", true).hostname).toBe(
-      "foxpassport.com",
-    );
+  it("does not allow an override to authorize a production host", () => {
+    expect(() => assertSafeTarget("https://foxpassport.com")).toThrow();
   });
 
   it("rejects a value that is not a URL", () => {

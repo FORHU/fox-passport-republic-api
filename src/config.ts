@@ -3,7 +3,9 @@ import crypto from "crypto";
 import { requireSecret } from "./utils/require-secret";
 import { readPercentEnv } from "./utils/percent-env";
 import { readStripeEnv } from "./utils/stripe-env";
+import { assertLocalDatabase } from "./utils/database-safety";
 dotenv.config();
+assertLocalDatabase("API startup");
 
 export const DATABASE_URL = process.env.DATABASE_URL as string;
 export const PORT = Number(process.env.PORT || 6002);

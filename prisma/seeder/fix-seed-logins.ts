@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { passwordPolicyError } from "../../src/utils/password-policy";
+import { assertSeedDatabaseTarget } from "./seed-safety";
 import {
   COORDINATOR_APPROVAL_SELECT,
   COORDINATOR_SPECIALTY_SELECT,
@@ -362,6 +363,9 @@ async function main() {
     // Checked before anything is written, not after the commit.
     throw new Error("SEED_FIX_UPLOAD_CLEARANCE needs AWS_S3_BUCKET.");
   }
+  const targetPool = new Pool({ connectionString: url });
+  await assertSeedDatabaseTarget(targetPool, "seed login repair");
+  await targetPool.end();
   console.log(
     `${asked ? "Applying to" : "Dry run (read-only) on"} "${database}" at ${hostname}`,
   );

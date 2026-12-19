@@ -19,7 +19,6 @@ import { io } from "../../infrastructure/socket/socket.server";
 import { emitToUser } from "../../infrastructure/socket/socket.utils";
 import { SOCKET_EVENTS } from "../../infrastructure/socket/socket.constants";
 import {
-  notifyMessageRequest,
   notifyMessageRequestAccepted,
   notifyGroupMention,
 } from "../notifications/message-notification";
@@ -298,33 +297,29 @@ export default class ConversationService {
     const existing = await ConversationRepository.findByPair(userAId, userBId);
     if (existing) return existing;
 
-    const hasRelationship = await ConversationService.hasMessagingRelationship(
-      requesterId,
-      otherUserId,
-    );
-    const status = hasRelationship ? "accepted" : "pending";
+    // Two citizens start a chat only through an accepted voice request; a
+    // chat with a Foxer is typed and opens at once.
+    const people = await prisma.user.findMany({
+      where: { id: { in: [requesterId, otherUserId] } },
+      select: { roleType: true, systemRole: true },
+    });
+    if (!people.some(isFoxer)) {
+      throw new AppError(
+        "Send a voice request first.",
+        403,
+        "VOICE_REQUEST_REQUIRED",
+      );
+    }
 
     const conversation = await ConversationRepository.create({
       userAId,
       userBId,
       initiatorId: requesterId,
-      status,
+      status: "accepted",
       contextType: input.contextType,
       contextId: input.contextId,
       contextLabel: input.contextLabel,
     });
-
-    if (status === "pending") {
-      const requester = await prisma.user.findUnique({
-        where: { id: requesterId },
-        select: { name: true },
-      });
-      notifyMessageRequest({
-        targetUserId: otherUserId,
-        requesterId,
-        requesterName: requester?.name ?? "Someone",
-      });
-    }
 
     return conversation;
   }
@@ -990,6 +985,8 @@ export default class ConversationService {
     recording: Buffer,
     // The client's Idempotency-Key, so a retry isn't saved or charged twice.
     clientKey?: string,
+    // The bars the recorder drew, 0 to 1; the length is measured here.
+    waveform: number[] = [],
   ) {
     const conversation = await ConversationService.assertParticipant(
       conversationId,
@@ -1033,8 +1030,12 @@ export default class ConversationService {
       });
     }
 
-    const { audio } = await convertVoice(recording);
+    const { audio, durationSec } = await convertVoice(recording);
     const url = await S3Svc.uploadVoice(senderId, audio);
+    const heard = {
+      voiceDurationMs: Math.round(durationSec * 1000),
+      voiceWaveform: waveform,
+    };
     // Once the message is saved the recording is in use, whatever fails next.
     let stored = false;
     try {
@@ -1043,14 +1044,15 @@ export default class ConversationService {
         {
           voice: true,
           save: async (data) => {
+            const withVoice = { ...data, ...heard };
             const message = charged
               ? await VoiceService.sendCharged(
                   conversationId,
                   senderId,
                   clientKey,
-                  (tx) => ConversationRepository.createMessage(data, tx),
+                  (tx) => ConversationRepository.createMessage(withVoice, tx),
                 )
-              : await ConversationRepository.createMessage(data);
+              : await ConversationRepository.createMessage(withVoice);
             stored = true;
             return message;
           },

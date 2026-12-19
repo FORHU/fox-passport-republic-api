@@ -20,11 +20,13 @@ import {
   FACEBOOK_APP_SECRET,
 } from "../../config";
 import bcrypt from "bcryptjs";
+import { signUpFirst } from "./sign-up-first.plugin";
 
 // Better Auth routes that set a password, and the body field holding it.
 // Its own config only checks length; the hook below adds the character rules.
 const PASSWORD_FIELD_BY_PATH: Record<string, string> = {
   "/sign-up/email": "password",
+  "/sign-up/complete": "password",
   "/reset-password": "newPassword",
   "/email-otp/reset-password": "password",
   "/change-password": "newPassword",
@@ -89,6 +91,12 @@ export const auth = betterAuth({
         type: "string",
         required: false,
       },
+      // The parts of the name (api#817), returned on the session user. Set
+      // by /sign-up/complete and PUT /profile, which keep `name` joined from
+      // them; never from /sign-up/email or /update-user, which would not.
+      firstName: { type: "string", required: false, input: false },
+      middleName: { type: "string", required: false, input: false },
+      lastName: { type: "string", required: false, input: false },
       // Never from the request: sign-up and /update-user pass extra body
       // fields through, so without `input: false` anyone could send
       // `systemRole: "admin"` and become one. Roles are granted by the admin
@@ -272,6 +280,16 @@ export const auth = betterAuth({
   },
   plugins: [
     bearer(),
+    // Sign-up that confirms the email before the password (api#817). Same
+    // code email as below.
+    signUpFirst({
+      sendOTP: ({ email, otp }) =>
+        sendTemplatedEmail({
+          subject: "Verify Your Email Address",
+          email_data: { email, OTP_CODE: otp },
+          template_name: "verification-email.html",
+        }),
+    }),
     // Same codes as the custom /auth/verify-email and /auth/reset-password:
     // six digits, five minutes, the same two email templates. See
     // docs/BETTER-AUTH-CONSOLIDATION.md.

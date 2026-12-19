@@ -368,14 +368,25 @@ export interface EventTemplateForBreakdown {
   templateAssets?:
     | {
         id?: string;
+        supplierWithdrawnAt?: Date | string | null;
         quantity?: number | null;
         asset?: (Listing & { ownerId?: string }) | null;
       }[]
     | null;
   templateServices?:
-    { id?: string; service?: (Listing & { ownerId?: string }) | null }[] | null;
+    | {
+        id?: string;
+        supplierWithdrawnAt?: Date | string | null;
+        service?: (Listing & { ownerId?: string }) | null;
+      }[]
+    | null;
   templateVenues?:
-    { id?: string; venue?: (Listing & { mayorId?: string }) | null }[] | null;
+    | {
+        id?: string;
+        supplierWithdrawnAt?: Date | string | null;
+        venue?: (Listing & { mayorId?: string }) | null;
+      }[]
+    | null;
 }
 
 /**
@@ -428,6 +439,7 @@ export function eventTemplateLines(
   const lines: EventBreakdownInputLine[] = [];
 
   for (const ta of template.templateAssets ?? []) {
+    if (ta.supplierWithdrawnAt != null) continue;
     if (isExcludedRow(exclusions?.excludedAssetIds, ta.id, "asset")) continue;
     if (!hasListing(ta.asset, "asset")) continue;
     lines.push({
@@ -441,6 +453,7 @@ export function eventTemplateLines(
     });
   }
   for (const ts of template.templateServices ?? []) {
+    if (ts.supplierWithdrawnAt != null) continue;
     if (isExcludedRow(exclusions?.excludedServiceIds, ts.id, "service"))
       continue;
     if (!hasListing(ts.service, "service")) continue;
@@ -454,6 +467,7 @@ export function eventTemplateLines(
     });
   }
   for (const tv of template.templateVenues ?? []) {
+    if (tv.supplierWithdrawnAt != null) continue;
     if (isExcludedRow(exclusions?.excludedVenueIds, tv.id, "venue")) continue;
     if (!hasListing(tv.venue, "venue")) continue;
     lines.push({

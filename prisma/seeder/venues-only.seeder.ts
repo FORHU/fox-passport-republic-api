@@ -14,6 +14,7 @@ import {
 } from "./event-venues";
 import { SAMPLE_VENUE_IMAGES, SAMPLE_VENUES } from "./sample-venues";
 import { withSeedMarker } from "./seed-marker";
+import { assertSeedDatabaseTarget } from "./seed-safety";
 
 /**
  * Only the venues of the seeded packages, events and stamps (api#500), for a
@@ -179,12 +180,14 @@ async function main() {
       `SEED_VENUES_APPLY is "${asked}", but DATABASE_URL is "${database}".`,
     );
   }
+  const pool = new Pool({ connectionString: url });
+  await assertSeedDatabaseTarget(pool, "venue seed");
   console.log(
     `${asked ? "Applying to" : "Dry run on"} "${database}" at ${hostname}`,
   );
   const prisma = withSeedMarker(
     new PrismaClient({
-      adapter: new PrismaPg(new Pool({ connectionString: url })),
+      adapter: new PrismaPg(pool),
     }),
   );
   try {

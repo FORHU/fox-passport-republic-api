@@ -14,8 +14,50 @@ import RefundSvc from "../refund/refund.service";
 import { totalPages } from "../../utils/pagination";
 import { can } from "../../types/permissions";
 import { priceJoi, quantityJoi } from "../../utils/limits";
+import SupplierWithdrawalPriceSvc from "../event-template/supplier-withdrawal-price.service";
 
 export default class BookingCtrl {
+  static async getSupplierWithdrawalPriceReview(req: Request, res: Response) {
+    try {
+      const review = await SupplierWithdrawalPriceSvc.get(
+        req.user!.userId,
+        req.params.id,
+      );
+      return res.json({ success: true, data: review });
+    } catch (e: unknown) {
+      if (e instanceof AppError) {
+        return res.status(e.status).json({
+          success: false,
+          message: e.message,
+          ...(e.code ? { code: e.code } : {}),
+        });
+      }
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  static async acceptSupplierWithdrawalPriceReview(
+    req: Request,
+    res: Response,
+  ) {
+    try {
+      const result = await SupplierWithdrawalPriceSvc.accept(
+        req.user!.userId,
+        req.params.id,
+      );
+      return res.json({ success: true, data: result });
+    } catch (e: unknown) {
+      if (e instanceof AppError) {
+        return res.status(e.status).json({
+          success: false,
+          message: e.message,
+          ...(e.code ? { code: e.code } : {}),
+        });
+      }
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   // BOOK FROM TEMPLATE — creates an Event + Booking in one shot for a logged-in client
   static async bookFromTemplate(req: Request, res: Response) {
     try {

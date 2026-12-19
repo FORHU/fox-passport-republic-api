@@ -6,7 +6,7 @@
   "packageManager": "pnpm@10.34.5",
   "scripts": {
     "predev": "prisma generate",
-    "dev": "pnpm dlx kill-port 6002 && nodemon --watch src --watch prisma/schema --watch .env --ext ts,prisma,env --exec \"prisma generate && ts-node --files ./src/server.ts\"",
+    "dev": "nodemon --watch src --watch prisma/schema --watch .env --ext ts,prisma,env --exec \"prisma generate && ts-node --files ./src/server.ts\"",
     "lint": "eslint src",
     "lint:fix": "eslint src --fix",
     "validate": "node tools/validate-architecture.mjs",
@@ -23,6 +23,7 @@
     "seed:declines": "pnpm exec tsx prisma/seeder/decline-scenario.seeder.ts",
     "seed:reels": "pnpm exec tsx prisma/seeder/reels.seeder.ts",
     "seed:reels:remote": "pnpm exec tsx prisma/seeder/reels-remote.seeder.ts",
+    "seed:reel-events": "pnpm exec tsx prisma/seeder/reel-events.seeder.ts",
     "seed:mark-users": "pnpm exec tsx prisma/seeder/mark-seed-users.ts",
     "seed:fix-logins": "pnpm exec tsx prisma/seeder/fix-seed-logins.ts",
     "seed:rotate-logins": "pnpm exec tsx prisma/seeder/rotate-seed-logins.ts",

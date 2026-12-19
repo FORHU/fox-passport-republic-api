@@ -2,6 +2,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/utils/prisma";
 import BookingSvc from "../src/modules/booking/booking.service";
 import EventTemplateSvc from "../src/modules/event-template/event-template.service";
+import SupplierWithdrawalPriceSvc from "../src/modules/event-template/supplier-withdrawal-price.service";
+import PaymentSvc from "../src/modules/payment/payment.service";
+import EventConflictSvc from "../src/modules/event-transaction/event-conflict.service";
 
 // Reward delivery is not part of what is checked here.
 vi.mock("../src/modules/reward/reward.service", () => ({
@@ -307,14 +310,20 @@ describe("a Supplier leaving a package (D5)", () => {
     });
   });
 
-  it("does not notify a Citizen whose booking is unaffected", async () => {
-    const notes = await prisma.notification.count({
-      where: {
-        userId: { in: [users.unpaid, users.paid] },
-        createdAt: { gte: leftAt },
-      },
+  it("asks only the unpaid Citizen to review the revised package total", async () => {
+    const unpaidNotes = await prisma.notification.findMany({
+      where: { userId: users.unpaid, createdAt: { gte: leftAt } },
     });
-    expect(notes).toBe(0);
+    expect(unpaidNotes).toHaveLength(1);
+    expect(unpaidNotes[0]).toMatchObject({
+      type: "BOOKING_PRICE_REVIEW_REQUIRED",
+      metadata: { bookingId: booked.unpaid.bookingId },
+    });
+    expect(
+      await prisma.notification.count({
+        where: { userId: users.paid, createdAt: { gte: leftAt } },
+      }),
+    ).toBe(0);
   });
 
   it("records the withdrawal in the package's audit history", async () => {
@@ -341,6 +350,17 @@ describe("a Supplier leaving a package (D5)", () => {
     expect(Number(made.booking.totalAmount)).toBe(referenceTotal);
   });
 
+  it("shows an optional withdrawal as removed from the server package price", async () => {
+    const loaded =
+      await EventTemplateSvc.getPublicTemplateWithItemOwners(templateId);
+    expect(loaded).not.toBeNull();
+    const shown = await EventTemplateSvc.withBreakdownForDisplay(loaded!);
+    expect(shown.price).toBe(referenceTotal);
+    expect(
+      shown.breakdown.lines.some((line) => line.itemId === assetLineId),
+    ).toBe(false);
+  });
+
   it("refuses a booking that read the package before the Supplier left", async () => {
     const spy = vi
       .spyOn(EventTemplateSvc, "getPublicTemplateWithItemOwners")
@@ -359,6 +379,77 @@ describe("a Supplier leaving a package (D5)", () => {
     expect(await prisma.event.count({ where: { clientId: users.race } })).toBe(
       0,
     );
+  });
+
+  it("blocks old payment amounts and exposes the revised server quote", async () => {
+    const review = await SupplierWithdrawalPriceSvc.get(
+      users.unpaid,
+      booked.unpaid.bookingId,
+    );
+    expect(review).toMatchObject({
+      status: "pending",
+      previousTotal: expect.any(Number),
+      revisedTotal: referenceTotal,
+      lineIds: { assets: expect.any(Array) },
+    });
+    await expect(
+      PaymentSvc.getRemainingBalance(booked.unpaid.bookingId, {
+        userId: users.unpaid,
+      }),
+    ).resolves.toMatchObject({
+      payable: false,
+    });
+    await expect(
+      PaymentSvc.createPaymentIntent(
+        { bookingId: booked.unpaid.bookingId },
+        { userId: users.unpaid },
+      ),
+    ).rejects.toMatchObject({ code: "PRICE_REVIEW_REQUIRED" });
+    await expect(
+      EventConflictSvc.replacementForBooking(
+        users.unpaid,
+        booked.unpaid.bookingId,
+      ),
+    ).resolves.toMatchObject({ unpaid: false });
+    expect(
+      await SupplierWithdrawalPriceSvc.get(users.paid, booked.paid.bookingId),
+    ).toBeNull();
+  });
+
+  it("applies the revised price only after the Citizen accepts it", async () => {
+    const accepted = await SupplierWithdrawalPriceSvc.accept(
+      users.unpaid,
+      booked.unpaid.bookingId,
+    );
+    expect(accepted).toMatchObject({
+      previousTotal: expect.any(Number),
+      totalAmount: referenceTotal,
+      currency: "PHP",
+    });
+    const booking = await prisma.booking.findUniqueOrThrow({
+      where: { id: booked.unpaid.bookingId },
+    });
+    expect(Number(booking.totalAmount)).toBe(referenceTotal);
+    expect(booking.supplierWithdrawalPriceReview).toBeNull();
+    const replacement = await EventConflictSvc.replacementForBooking(
+      users.unpaid,
+      booked.unpaid.bookingId,
+    );
+    expect(replacement.unpaid).toBe(true);
+    expect(Number(replacement.totalAmount)).toBe(referenceTotal);
+    const departed = await prisma.eventAssetTransaction.findFirstOrThrow({
+      where: { bookingId: booked.unpaid.bookingId, assetId },
+    });
+    expect(departed.included).toBe(false);
+    expect(
+      Number(
+        (
+          await prisma.booking.findUniqueOrThrow({
+            where: { id: booked.paid.bookingId },
+          })
+        ).totalAmount,
+      ),
+    ).toBeGreaterThan(referenceTotal);
   });
 
   it("refuses a new booking when a required Supplier has left", async () => {
@@ -382,6 +473,7 @@ describe("a Supplier leaving a package (D5)", () => {
         isOptional: false,
         matched: true,
         matchRequestStatus: "declined",
+        supplierWithdrawnAt: new Date(),
       },
     });
     await expect(
@@ -402,12 +494,46 @@ describe("a Supplier leaving a package (D5)", () => {
         isOptional: true,
         matched: true,
         matchRequestStatus: "declined",
+        supplierWithdrawnAt: new Date(),
       },
     });
     await expect(
       book(users.req, 66, [], legacyTemplateId),
     ).rejects.toMatchObject({ status: 409, code: "PACKAGE_SUPPLIER_LEFT" });
   });
+
+  it.each(["declined", "expired"] as const)(
+    "keeps an ordinary %s required invitation retryable instead of treating it as a withdrawal",
+    async (status) => {
+      const retryTemplateId = (await mkTemplate(`D5 retry ${status}`)).id;
+      extraTemplateIds.push(retryTemplateId);
+      await prisma.eventTemplateVenue.create({
+        data: {
+          templateId: retryTemplateId,
+          venueId,
+          matched: true,
+          matchRequestStatus: "accepted",
+        },
+      });
+      await prisma.eventTemplateAsset.create({
+        data: {
+          templateId: retryTemplateId,
+          assetId: requiredAssetId,
+          isOptional: false,
+          matched: false,
+          matchRequestStatus: status,
+          supplierWithdrawnAt: null,
+        },
+      });
+      const made = await book(
+        users.req,
+        status === "declined" ? 67 : 68,
+        [],
+        retryTemplateId,
+      );
+      expect(made.booking.status).toBe("pending");
+    },
+  );
 
   it("never books a Supplier who leaves at the same moment without counting it", async () => {
     // A booking and a withdrawal racing: either the booking holds the line

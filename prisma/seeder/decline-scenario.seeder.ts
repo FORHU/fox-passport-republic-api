@@ -5,7 +5,11 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
-import { seedPassword } from "./seed-safety";
+import {
+  assertNotProductionSeed,
+  assertSeedDatabaseTarget,
+  seedPassword,
+} from "./seed-safety";
 
 /**
  * The decline scenario (api#476, mobile#509, #511, #513).
@@ -44,6 +48,7 @@ const LOCAL_DB_HOSTS = new Set([
 ]);
 
 function assertSafeToSeed() {
+  assertNotProductionSeed("decline scenario");
   if (process.env.ALLOW_SEED === "1") return;
   const url = process.env.DATABASE_URL;
   const env = process.env.NODE_ENV ?? "development";
@@ -329,6 +334,7 @@ async function seedPackage(
 }
 
 async function main() {
+  await assertSeedDatabaseTarget(pool, "decline scenario");
   // Stops here, before anything is written, without a SEED_PASSWORD.
   seedPassword();
   await assertSchemaIsMigrated(pool);

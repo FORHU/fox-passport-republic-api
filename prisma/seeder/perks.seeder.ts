@@ -3,6 +3,10 @@ import { PrismaClient } from "@prisma/client";
 import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { withSeedMarker } from "./seed-marker";
+import {
+  assertNotProductionSeed,
+  assertSeedDatabaseTarget,
+} from "./seed-safety";
 
 /**
  * Token perks sample data.
@@ -41,6 +45,7 @@ const LOCAL_DB_HOSTS = new Set([
 ]);
 
 function assertSafeToSeed() {
+  assertNotProductionSeed("perks seeder");
   if (process.env.ALLOW_SEED === "1") return;
   const url = process.env.DATABASE_URL;
   const env = process.env.NODE_ENV ?? "development";
@@ -301,6 +306,7 @@ async function seedDemoBookings(
 }
 
 async function main() {
+  await assertSeedDatabaseTarget(pool, "perks seeder");
   // A missing table is the one thing worth saying plainly.
   const { rows } = await pool.query<{ t: string | null }>(
     "SELECT to_regclass('public.perks') AS t",

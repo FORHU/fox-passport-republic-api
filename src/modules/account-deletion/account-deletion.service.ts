@@ -300,6 +300,9 @@ export default class AccountDeletionSvc {
           data: {
             email: deletedEmail(userId),
             name: DELETED_USER_NAME,
+            firstName: null,
+            middleName: null,
+            lastName: null,
             // Same shape as the column's default: 32 hex characters.
             personalCode: randomUUID().replace(/-/g, ""),
             referralCode: null,

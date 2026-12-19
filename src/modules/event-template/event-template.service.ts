@@ -75,6 +75,7 @@ import {
 import { eventTemplateCache } from "../../utils/cache-namespaces";
 import { fingerprint } from "../../utils/cache.util";
 import { suppliersNotReadyMessage } from "./suppliers-not-ready";
+import SupplierWithdrawalPriceSvc from "./supplier-withdrawal-price.service";
 
 /**
  * Two minutes.
@@ -1692,6 +1693,7 @@ export default class EventTemplateSvc {
 
     const data = {
       matchRequestStatus: MatchRequestStatus.declined,
+      supplierWithdrawnAt: new Date(),
       declineReason: params.reason,
       declineNote: note,
       respondedAt: new Date(),
@@ -1699,6 +1701,7 @@ export default class EventTemplateSvc {
     const where = {
       id: params.matchId,
       matchRequestStatus: MatchRequestStatus.accepted,
+      supplierWithdrawnAt: null,
     };
     const { count } =
       params.type === "asset"
@@ -1735,6 +1738,18 @@ export default class EventTemplateSvc {
           itemId,
         })
       : [];
+    if (found.isOptional && params.type !== "venue" && itemId) {
+      await Promise.all(
+        openBookings.map((booking) =>
+          SupplierWithdrawalPriceSvc.requireReview({
+            bookingId: booking.bookingId,
+            type: params.type as "asset" | "service",
+            itemId,
+            providerId: params.supplierId,
+          }),
+        ),
+      );
+    }
     const bookingIds = openBookings.map((b) => b.bookingId);
     const owed = owedBookingsText(openBookings);
 

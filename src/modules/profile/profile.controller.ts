@@ -9,6 +9,7 @@ import { usernameJoi } from "../../utils/username";
 import { passwordJoi } from "../../utils/password-policy";
 import { normalizePhone } from "../../utils/phone";
 import { nameJoi } from "../../utils/limits";
+import { namePartsJoi } from "../../utils/person-name";
 import {
   AppError,
   sendAppError,
@@ -61,6 +62,11 @@ export default class ProfileCtrl {
 
       const schema = Joi.object({
         name: nameJoi().optional(),
+        // The name parts (api#817): `name` is joined from them, so it can't
+        // be sent with them.
+        firstName: namePartsJoi.firstName().optional(),
+        middleName: namePartsJoi.middleName().optional(),
+        lastName: namePartsJoi.lastName().optional(),
         username: usernameJoi().optional(),
         // "" (or null) clears the number. Anything else must be valid for
         // its country and is stored as E.164 (+639171234567); a number with
@@ -99,7 +105,7 @@ export default class ProfileCtrl {
         // the service (at least one, each in the catalog, none with bookings
         // ahead removed).
         specialties: Joi.array().items(Joi.string()).max(50).optional(),
-      });
+      }).without("name", ["firstName", "middleName", "lastName"]);
 
       const { error, value } = schema.validate(req.body);
       if (error) {
