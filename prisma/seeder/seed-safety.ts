@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { passwordPolicyError } from "../../src/utils/password-policy";
+import {
+  assertLocalDatabase,
+  localDatabaseProblem,
+} from "../../src/utils/database-safety";
+export { LOCAL_DB_HOSTS } from "../../src/utils/database-safety";
 
 type SeedTargetQuery = {
   query<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -112,18 +117,6 @@ export async function assertSeedDatabaseTarget(
  * without one stops before it writes anything.
  */
 
-/**
- * Hosts a seed is willing to write to. `postgres` and `local_postgres` cover
- * docker-compose, where the database is reached by service name.
- */
-export const LOCAL_DB_HOSTS = new Set([
-  "localhost",
-  "127.0.0.1",
-  "::1",
-  "postgres",
-  "local_postgres",
-]);
-
 /** Production must stay off limits even when a standalone seed opts in. */
 export function productionSeedProblem(
   env: NodeJS.ProcessEnv = process.env,
@@ -137,7 +130,17 @@ export function assertNotProductionSeed(
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   const problem = productionSeedProblem(env);
-  if (!problem) return;
+  if (!problem) {
+    assertLocalDatabase(
+      what,
+      {
+        ...env,
+        ALLOW_REMOTE_DB: env.ALLOW_SEED === "1" ? "1" : env.ALLOW_REMOTE_DB,
+      },
+      true,
+    );
+    return;
+  }
   console.error(
     `\n❌ Refusing to run ${what}: ${problem}.\n\n` +
       "   ALLOW_SEED=1 never permits production seeding.\n",
@@ -156,29 +159,11 @@ export function seedTargetProblem(
   const productionProblem = productionSeedProblem(env);
   if (productionProblem) return productionProblem;
   const nodeEnv = env.NODE_ENV ?? "development";
-  if (env.ALLOW_SEED === "1") return null;
+  if (env.ALLOW_SEED === "1" || env.ALLOW_REMOTE_DB === "1") return null;
   if (nodeEnv !== "development" && nodeEnv !== "test") {
     return `NODE_ENV is "${nodeEnv}", not development or test`;
   }
-  const url = env.DATABASE_URL;
-  if (!url) return "DATABASE_URL is not set";
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return "DATABASE_URL could not be parsed";
-  }
-  // pg connects to a `host` or `hostaddr` given in the query string, not to
-  // the one before the database name, so a local-looking URL could reach
-  // a shared database.
-  if (parsed.searchParams.has("host") || parsed.searchParams.has("hostaddr")) {
-    return "DATABASE_URL names its host in the query string";
-  }
-  const hostname = parsed.hostname;
-  if (!LOCAL_DB_HOSTS.has(hostname)) {
-    return `DATABASE_URL points at "${hostname}", which is not a local database`;
-  }
-  return null;
+  return localDatabaseProblem(env.DATABASE_URL);
 }
 
 /** Exits before anything is written when `seedTargetProblem` finds one. */

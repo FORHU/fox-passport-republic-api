@@ -1,3 +1,4 @@
+import { assertTestDatabase } from "../src/utils/database-safety";
 import { signTestSession } from "./helpers/test-session";
 import { prisma } from "../src/utils/prisma";
 import { RoleType, SystemRole } from "@prisma/client";
@@ -18,16 +19,7 @@ import { RoleType, SystemRole } from "@prisma/client";
  *
  * The specs that only read are unaffected: they never import this file.
  */
-const databaseName = (process.env.DATABASE_URL ?? "").split("/").pop() ?? "";
-
-if (!databaseName.replace(/\?.*$/, "").endsWith("_test")) {
-  throw new Error(
-    `Refusing to seed: DATABASE_URL points at "${databaseName || "nothing"}", ` +
-      "which is not a test database. These specs delete what they create and " +
-      "cannot tell your data from theirs. See tests/setup.ts for how to make " +
-      "one, or run with --exclude to skip the specs that seed.",
-  );
-}
+assertTestDatabase();
 
 export function createTestToken(
   userId: string,

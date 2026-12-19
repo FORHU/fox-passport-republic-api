@@ -1,3 +1,4 @@
+import { clearRedisPattern } from "./helpers/redis-cleanup";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
@@ -39,10 +40,7 @@ beforeAll(async () => {
   const redis = redisUtil.getClient();
   if (redis) {
     for (const match of ["rl:login:*", "rl:register:*"]) {
-      for await (const keys of redis.scanIterator({ MATCH: match })) {
-        const batch = Array.isArray(keys) ? keys : [keys];
-        if (batch.length) await redis.del(batch);
-      }
+      await clearRedisPattern(redis, match);
     }
   }
   await cleanUp();
