@@ -67,6 +67,7 @@ const linesInclude = {
 
 type WithLines = Prisma.EventTemplateGetPayload<{
   include: typeof linesInclude;
+  omit: { needsNewPin: true };
 }>;
 
 export interface PackageLineView {

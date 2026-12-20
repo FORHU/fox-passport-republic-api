@@ -8,7 +8,9 @@ export interface LetterData {
   placeName: string | null;
   city: string | null;
   /** Only once the guest accepted; never for a private Place before. */
+  /** A Venue's. Never a private Place's: a file can't be taken back. */
   address: string | null;
+  isPrivatePlace: boolean;
   hostName: string;
   guestName: string;
   /** What the QR carries: the guest's personal link, null without account. */
@@ -112,6 +114,9 @@ export async function renderLetter(data: LetterData): Promise<Buffer> {
   const where = [data.placeName, data.city].filter(Boolean).join(", ");
   if (where) row("Place", where);
   if (data.address) row("Address", data.address);
+  else if (data.isPrivatePlace) {
+    row("Address", "Sign in to FoxPassport to see it");
+  }
   row("Invited by", data.hostName);
   row("Guest", data.guestName);
 

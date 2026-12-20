@@ -1,13 +1,21 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import InvitationSvc, { InvitationClosedError } from "./invitation.service";
+import InvitationClaimSvc from "./invitation-claim.service";
 import { sendFailure, sendClientError } from "../../utils/errors";
 
 const answerSchema = Joi.object({
   status: Joi.string().valid("accepted", "declined").required(),
 });
 
-/** A read's failure: a started event's refusal also says who runs the door. */
+const decisionSchema = Joi.object({
+  decision: Joi.string().valid("approved", "declined").required(),
+});
+
+/**
+ * A read's failure: a started event's refusal also says who runs the door, and
+ * where a private Place is to a guest who may know.
+ */
 function sendReadFailure(res: Response, e: unknown) {
   if (e instanceof InvitationClosedError) {
     return res.status(e.status).json({
@@ -15,6 +23,7 @@ function sendReadFailure(res: Response, e: unknown) {
       message: e.message,
       code: e.code,
       doorTeam: e.doorTeam,
+      ...e.where,
     });
   }
   return sendFailure(res, e, 400, { success: true });
@@ -24,7 +33,7 @@ export default class InvitationCtrl {
   /** GET /v1/invitations/:token — public; the link is the invitation. */
   static async view(req: Request, res: Response) {
     try {
-      const data = await InvitationSvc.view(req.params.token);
+      const data = await InvitationSvc.view(req.params.token, req.user?.userId);
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendReadFailure(res, e);
@@ -70,6 +79,35 @@ export default class InvitationCtrl {
     }
   }
 
+  /** GET /v1/bookings/:bookingId/invitation-claims — the booker only. */
+  static async listClaims(req: Request, res: Response) {
+    try {
+      const data = await InvitationClaimSvc.listForBooker(
+        req.params.bookingId,
+        req.user!.userId,
+      );
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
+  /** PATCH /v1/bookings/invitation-claims/:claimId — the booker only. */
+  static async decideClaim(req: Request, res: Response) {
+    try {
+      const { error, value } = decisionSchema.validate(req.body);
+      if (error) return sendClientError(res, error, 400);
+      const data = await InvitationClaimSvc.decide(
+        req.params.claimId,
+        value.decision,
+        req.user!,
+      );
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
   private static sendPdf(
     res: Response,
     letter: { pdf: Buffer; filename: string },
@@ -79,7 +117,6 @@ export default class InvitationCtrl {
       "Content-Disposition",
       `inline; filename="${letter.filename}"`,
     );
-    res.setHeader("Cache-Control", "private, no-store");
     return res.status(200).send(letter.pdf);
   }
 

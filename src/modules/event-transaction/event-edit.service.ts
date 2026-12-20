@@ -1,3 +1,4 @@
+import PlaceAccessSvc from "../place/place-access.service";
 import Stripe from "stripe";
 import { stampEventLinePolicies } from "../cancellation-policy/agreed-policy";
 import { PaymentStatus, Prisma, RefundStatus } from "@prisma/client";
@@ -299,7 +300,7 @@ export default class EventEditSvc {
     outsideRadius: number;
   }> {
     const row = await this.line(kind, transactionId, hostId);
-    const venue = await this.eventLocation(row);
+    const venue = await this.eventLocation(row, hostId);
     // Look further than 20, as the radius drops some of them.
     const candidates = await this.listingsLike(kind, row, hostId, 100);
     const kept: ReplacementCandidate[] = [];
@@ -338,21 +339,34 @@ export default class EventEditSvc {
     return { candidates: kept.slice(0, 20), radiusKm, outsideRadius };
   }
 
-  /** Where the event is held: its Place, else a venue it books. */
+  /**
+   * Where the event is held: its Place, else a venue it books. A private
+   * Place's only while `hostId` may see its address: a few exact distances
+   * are enough to work it out (api#840).
+   */
   private static async eventLocation(
     row: LineRow,
+    hostId: string,
   ): Promise<{ lat: number; lng: number } | null> {
     const event = await prisma.event.findUnique({
       where: { id: row.eventId },
       select: {
-        place: { select: { lat: true, lng: true } },
+        placeId: true,
         venueTransactions: {
           where: { status: { notIn: ["cancelled", "rejected"] } },
           select: { venue: { select: { lat: true, lng: true } } },
         },
       },
     });
-    if (event?.place) return event.place;
+    if (event?.placeId) {
+      const shown = await PlaceAccessSvc.placesOf({ userId: hostId }, [
+        row.eventId,
+      ]);
+      const place = shown.get(row.eventId);
+      return place && "lat" in place
+        ? { lat: place.lat, lng: place.lng }
+        : null;
+    }
     for (const t of event?.venueTransactions ?? []) {
       if (t.venue.lat != null && t.venue.lng != null) {
         return { lat: t.venue.lat, lng: t.venue.lng };

@@ -442,6 +442,7 @@ export default class BookingCtrl {
         req.params.userId,
         page,
         limit,
+        req.user!,
       );
       return res.status(200).json({
         success: true,

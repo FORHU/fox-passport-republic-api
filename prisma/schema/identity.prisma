@@ -92,6 +92,8 @@ model User {
   services                Service[]
   venues                  Venue[]
   places                  Place[]
+  placeAddressGrants      PlaceAddressGrant[]
+  invitationClaims        InvitationClaim[]
   bookingAttendees        BookingAttendee[]
   invitedAttendees        BookingAttendee[]             @relation("Inviter")
   publicAgreements        PublicEventAgreement[]        @relation("PublicAgreementParty")

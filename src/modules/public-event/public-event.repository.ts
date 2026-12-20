@@ -42,9 +42,11 @@ const LISTING_SELECT = {
   },
   event: {
     select: {
+      id: true,
       name: true,
       eventStatus: true,
-      place: { select: { name: true, city: true, addressLine: true } },
+      // Never its street address: PlaceAccessSvc answers for that (api#840).
+      place: { select: { name: true, city: true } },
       // The package's photo comes first (api#601).
       template: { select: { images: FIRST_PHOTO } },
       // The event's own venue, when the booking carries no venue line.

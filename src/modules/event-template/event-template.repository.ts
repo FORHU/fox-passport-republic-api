@@ -863,19 +863,36 @@ export default class EventTemplateRepo {
     return { lines, place: template?.place ?? null };
   }
 
-  /** Puts a package at a Place, or clears it (api#520). */
-  static async setPlace(id: string, placeId: string | null) {
+  /**
+   * Puts a package at a Place, or clears it (api#520). `dropPin` as it leaves
+   * a private Place: its stored pin goes in the same write, wherever it
+   * pointed, and it gets none until its host chooses one (api#840).
+   */
+  static async setPlace(id: string, placeId: string | null, dropPin: boolean) {
     return this.retiring(
       prisma.eventTemplate.update({
         where: { id },
-        data: { placeId },
+        data: {
+          placeId,
+          ...(dropPin ? { lat: null, lng: null, needsNewPin: true } : {}),
+        },
         select: {
           id: true,
           placeId: true,
+          needsNewPin: true,
           place: { select: PUBLIC_PLACE_SELECT },
         },
       }),
     );
+  }
+
+  /** Whether the host still has to choose this package's map pin (api#840). */
+  static async needsNewPin(id: string) {
+    const row = await prisma.eventTemplate.findUnique({
+      where: { id },
+      select: { needsNewPin: true },
+    });
+    return row?.needsNewPin ?? false;
   }
 
   // TRENDING — top N public templates in a category ranked by approved-Event count

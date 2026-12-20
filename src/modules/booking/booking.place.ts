@@ -1,3 +1,5 @@
+import type { FullPlace, PublicPlace } from "../place/place-view";
+
 /**
  * Where a booking's event is, for the ticket's Directions button.
  *
@@ -5,6 +7,9 @@
  * status gets `null`. The booked venue's spot comes first (a booking on a
  * venue is held there); an event package with no venue line falls back to its
  * template's. A place with only one of the two coordinates is not a place.
+ *
+ * An event at a private Place has no spot here, and not its template's either:
+ * `withViewerPlace` adds it, for the people who may see it (api#840).
  */
 
 export type Spot = { lat: number | null; lng: number | null };
@@ -23,7 +28,10 @@ type VenueSource = Spot & {
 /** What the two ticket reads load alongside the booking to work this out. */
 export type PlaceSource = {
   status: string;
-  event: object & { template?: (Spot & { images?: Photo[] }) | null };
+  event: object & {
+    placeId?: string | null;
+    template?: (Spot & { images?: Photo[] }) | null;
+  };
   venueTransactions?: { venue: VenueSource }[];
 };
 
@@ -36,7 +44,7 @@ function whole(spot: Spot | null | undefined): Spot | null {
 }
 
 export function placeOf(booking: PlaceSource): Spot {
-  if (booking.status !== "confirmed") return NO_SPOT;
+  if (booking.status !== "confirmed" || booking.event.placeId) return NO_SPOT;
   return (
     whole(booking.venueTransactions?.[0]?.venue) ??
     whole(booking.event.template) ??
@@ -99,6 +107,28 @@ export function withPlace<T extends PlaceSource>(booking: T) {
       lng: spot.lng,
       imageUrl: photoOf(booking),
       ...venueOf(booking),
+    },
+  };
+}
+
+/**
+ * A booking with its event's private Place as this viewer may see it: `place`
+ * is null at a Venue, name and city for most, and the whole address for those
+ * `PlaceAccessSvc` lets in. Worked out for every request, after the cache.
+ *
+ * Its spot stays inside `place`. The event's own `lat` and `lng` stay null:
+ * app versions in use save those on the device and put them on public maps.
+ */
+export function withViewerPlace<T extends { event?: object | null }>(
+  booking: T,
+  place: PublicPlace | FullPlace | undefined,
+): T {
+  if (!booking.event) return booking;
+  return {
+    ...booking,
+    event: {
+      ...booking.event,
+      place: place ?? null,
     },
   };
 }

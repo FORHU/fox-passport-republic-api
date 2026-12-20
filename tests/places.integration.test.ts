@@ -123,15 +123,19 @@ describe("places", () => {
     expect(names).not.toContain(`Someone else ${run}`);
   });
 
-  it("is private: another person gets not found, an admin and the creator see it", async () => {
+  it("is private: another person gets not found, reviewers its public fields", async () => {
     const created = (await create({ ...home, name: `Private ${run}` })).body
       .data;
     const path = `/api/v1/places/${created.id}`;
     expect((await request(app).get(path).set(as("other"))).status).toBe(404);
-    for (const who of ["owner", "admin", "secretary"] as const) {
+    const mine = await request(app).get(path).set(as("owner"));
+    expect(mine.body.data.addressLine).toBe(home.addressLine);
+    // Reviewing packages takes no address (api#840).
+    for (const who of ["admin", "secretary"] as const) {
       const res = await request(app).get(path).set(as(who));
       expect(res.status, who).toBe(200);
-      expect(res.body.data.addressLine, who).toBe(home.addressLine);
+      expect(res.body.data.name, who).toBe(`Private ${run}`);
+      expect(res.body.data, who).not.toHaveProperty("addressLine");
     }
   });
 
@@ -399,16 +403,10 @@ describe("places", () => {
 
     it.each([
       ["the creator", { userId: "creator", systemRole: "user" }, {}],
-      ["an admin", { userId: "a", systemRole: "admin" }, {}],
-      [
-        "an admin secretary",
-        { userId: "s", systemRole: "admin_secretary" },
-        {},
-      ],
-      ["a confirmed guest", person, { confirmedGuest: true }],
+      ["a guest", person, { guest: true }],
       ["the Event Owner", person, { eventOwner: true }],
       ["an Event Coordinator", person, { eventCoordinator: true }],
-      ["an accepted Supplier", person, { acceptedSupplier: true }],
+      ["a Supplier", person, { supplier: true }],
     ])("%s sees it", (_who, viewer, access) => {
       expect(canSeePlaceAddress(viewer, place, access)).toBe(true);
       expect(placeForViewer(viewer, place, access)).toHaveProperty(
@@ -419,6 +417,10 @@ describe("places", () => {
     it.each([
       ["someone signed out", null],
       ["another signed-in person", person],
+      // No role opens an address by itself (api#840).
+      ["an admin", { userId: "a", systemRole: "admin" }],
+      ["an admin secretary", { userId: "s", systemRole: "admin_secretary" }],
+      ["an Event Foxer", { userId: "f", roleType: ["eventFoxer"] }],
     ])("%s gets name and city only", (_who, viewer) => {
       const shown = placeForViewer(viewer, place);
       expect(shown).toEqual({
@@ -432,9 +434,7 @@ describe("places", () => {
     });
 
     it("a pending guest is not a confirmed one", () => {
-      expect(canSeePlaceAddress(person, place, { confirmedGuest: false })).toBe(
-        false,
-      );
+      expect(canSeePlaceAddress(person, place, { guest: false })).toBe(false);
     });
   });
 });

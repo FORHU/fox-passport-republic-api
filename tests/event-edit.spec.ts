@@ -19,6 +19,7 @@ const db = vi.hoisted(() => ({
   reserve: vi.fn(),
   eventDetail: vi.fn(),
   eventFind: vi.fn(),
+  placesOf: vi.fn(),
   breakdown: vi.fn(),
   notify: vi.fn(),
   startInbox: vi.fn(),
@@ -82,6 +83,9 @@ vi.mock("../src/utils/prisma", () => {
   };
   return { prisma };
 });
+vi.mock("../src/modules/place/place-access.service", () => ({
+  default: { placesOf: db.placesOf },
+}));
 vi.mock("../src/modules/availability/availability.service", () => ({
   default: { reserve: db.reserve },
 }));
@@ -181,7 +185,7 @@ beforeEach(() => {
   Object.values(db).forEach((f) => f.mockReset());
   db.assetTxFind.mockResolvedValue(line());
   db.assetFindMany.mockResolvedValue([candidate]);
-  db.eventFind.mockResolvedValue({ place: null, venueTransactions: [] });
+  db.eventFind.mockResolvedValue({ placeId: null, venueTransactions: [] });
   db.templateAssetMatches.mockResolvedValue([]);
   db.bookingFind.mockResolvedValue({
     id: "b1",
@@ -284,7 +288,11 @@ describe("EventEditSvc.replacements near the venue (api#653)", () => {
     lng,
   });
   beforeEach(() => {
-    db.eventFind.mockResolvedValue({ place: makati, venueTransactions: [] });
+    db.eventFind.mockResolvedValue({ placeId: "p1", venueTransactions: [] });
+    db.placesOf.mockImplementation(
+      async (_viewer: unknown, [eventId]: string[]) =>
+        new Map([[eventId, makati]]),
+    );
   });
 
   it("limits non-partners to 10 km, shows distance, lists nearer first and unknown last", async () => {
