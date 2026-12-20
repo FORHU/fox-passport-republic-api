@@ -21,7 +21,7 @@ const VENUE = {
  * The event's name, kind and where it is: its Place, else its own venue,
  * and its package's photo.
  */
-const EVENT_PLACE = {
+export const EVENT_PLACE = {
   id: true,
   name: true,
   eventCategory: true,
@@ -39,7 +39,7 @@ const EVENT_PLACE = {
 } satisfies Prisma.EventSelect;
 
 /** The booking's own venue line, which comes first. */
-const BOOKING_VENUE = {
+export const BOOKING_VENUE = {
   where: { included: true },
   orderBy: { createdAt: "asc" },
   take: 1,

@@ -2,6 +2,8 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import InvitationSvc, { InvitationClosedError } from "./invitation.service";
 import InvitationClaimSvc from "./invitation-claim.service";
+import InvitedEventsSvc from "./invited-events.service";
+import { totalPages } from "../../utils/pagination";
 import { sendFailure, sendClientError } from "../../utils/errors";
 
 const answerSchema = Joi.object({
@@ -10,6 +12,12 @@ const answerSchema = Joi.object({
 
 const decisionSchema = Joi.object({
   decision: Joi.string().valid("approved", "declined").required(),
+});
+
+const invitedSchema = Joi.object({
+  when: Joi.string().valid("upcoming", "past").default("upcoming"),
+  page: Joi.number().integer().min(1).max(10_000).default(1),
+  limit: Joi.number().integer().min(1).max(50).default(10),
 });
 
 /**
@@ -66,6 +74,33 @@ export default class InvitationCtrl {
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendReadFailure(res, e);
+    }
+  }
+
+  /** GET /v1/bookings/invited — the events the signed-in account is a guest at. */
+  static async listInvited(req: Request, res: Response) {
+    try {
+      const { error, value } = invitedSchema.validate(req.query);
+      if (error) return sendClientError(res, error, 400);
+      const { when, page, limit } = value;
+      const { events, total } = await InvitedEventsSvc.list(
+        req.user!.userId,
+        when,
+        page,
+        limit,
+      );
+      return res.status(200).json({
+        success: true,
+        data: events,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: totalPages(total, limit),
+        },
+      });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
     }
   }
 
