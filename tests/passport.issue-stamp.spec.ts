@@ -29,6 +29,14 @@ vi.mock("../src/modules/milestone/milestone.service", () => ({
   default: { reconcile: vi.fn(async () => []) },
 }));
 
+const notices = vi.hoisted(() => ({ create: vi.fn(async () => ({})) }));
+vi.mock("../src/modules/notifications/user-notification.service", () => ({
+  default: notices,
+}));
+vi.mock("../src/modules/seed/seed.repository", () => ({
+  default: { isRealActivity: vi.fn(async () => true) },
+}));
+
 import PassportSvc from "../src/modules/passport/passport.service";
 
 const BOOKING = {
@@ -148,5 +156,65 @@ describe("PassportSvc.issueStamp", () => {
     repo.findApprovedVenueForBooking.mockResolvedValue(null);
     await PassportSvc.issueStamp("b1");
     expect(repo.createStamp).not.toHaveBeenCalled();
+  });
+});
+
+describe("the notice a guest gets for their stamp (api#572)", () => {
+  const twoGuests = [
+    { id: "a1", userId: "g1" },
+    { id: "a2", userId: "g2" },
+  ];
+  beforeEach(() => {
+    repo.createStamp.mockResolvedValue({});
+    repo.findStampForEvent.mockResolvedValue(null);
+    repo.findCheckedInGuests.mockResolvedValue(twoGuests as never);
+  });
+
+  it("tells each guest, and links to their passport", async () => {
+    await PassportSvc.stampGuests("b1");
+    expect(notices.create).toHaveBeenCalledTimes(2);
+    expect(notices.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: "g1",
+        type: "PASSPORT_STAMP_EARNED",
+        message: "Your stamp for Garden night is in your passport.",
+        metadata: { bookingId: "b1", eventId: "e1", link: "/user/passport" },
+      }),
+    );
+  });
+
+  it("says nothing when the guest already has the event's stamp", async () => {
+    repo.findStampForEvent.mockResolvedValue({ id: "s0" } as never);
+    await PassportSvc.stampGuests("b1");
+    expect(notices.create).not.toHaveBeenCalled();
+  });
+
+  it("says nothing when another check-in wrote the stamp first", async () => {
+    repo.createStamp.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError("dup", {
+        code: "P2002",
+        clientVersion: "test",
+      }),
+    );
+    await PassportSvc.stampGuests("b1");
+    expect(notices.create).not.toHaveBeenCalled();
+  });
+
+  it("says nothing when no stamp could be written", async () => {
+    repo.findApprovedVenueForBooking.mockResolvedValue(null);
+    await PassportSvc.stampGuests("b1");
+    expect(notices.create).not.toHaveBeenCalled();
+  });
+
+  it("still stamps the next guest when a notice fails", async () => {
+    notices.create.mockRejectedValueOnce(new Error("down"));
+    await PassportSvc.stampGuests("b1");
+    expect(repo.createStamp).toHaveBeenCalledTimes(2);
+    expect(notices.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("doesn't notify anyone after an admin's review", async () => {
+    await PassportSvc.issueStamp("b1", { byReview: true });
+    expect(notices.create).not.toHaveBeenCalled();
   });
 });
