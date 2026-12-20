@@ -1,6 +1,11 @@
-import type { InviteStatus } from "@prisma/client";
+import { TransactionStatus, type InviteStatus } from "@prisma/client";
+import type { BookingWithRelations } from "../../types/prisma";
+import type { Jsonified } from "../../utils/cache.util";
 import { can } from "../../types/permissions";
 import { isOnList } from "./attendee.where";
+
+/** A booking as it comes out of the cache. */
+type CachedBooking = Jsonified<BookingWithRelations>;
 
 interface Viewer {
   userId?: string;
@@ -64,6 +69,88 @@ export function bookingForViewer<
       } as T);
   if (seesWholeBooking(booking, viewer)) return activated;
   return { ...activated, ticketCode: null, stripePaymentId: null };
+}
+
+/**
+ * A booking as a guest invited to it may have it (api#842): the event, when
+ * and where it is, whose it is, and their own entry. What it cost, who pays,
+ * the booker's email and the Suppliers' terms are not a guest's to read.
+ *
+ * Every field is named here on purpose. Spreading the row would hand guests
+ * each column added to it later.
+ */
+export function bookingForGuest(booking: CachedBooking, userId: string) {
+  const { event } = booking;
+  return {
+    id: booking.id,
+    eventId: booking.eventId,
+    userId: booking.userId,
+    status: booking.status,
+    startAt: booking.startAt,
+    endAt: booking.endAt,
+    guestCount: booking.guestCount,
+    isGuestListLocked: booking.isGuestListLocked,
+    ticketCode: null,
+    user: booking.user && { id: booking.user.id, name: booking.user.name },
+    event: event && {
+      id: event.id,
+      name: event.name,
+      eventCategory: event.eventCategory,
+      eventStatus: event.eventStatus,
+      startAt: event.startAt,
+      endAt: event.endAt,
+      targetCity: event.targetCity,
+      targetState: event.targetState,
+      targetCountry: event.targetCountry,
+      placeId: event.placeId,
+      host: event.host,
+    },
+    venue: venueForGuest(booking),
+    attendees: booking.attendees
+      .filter((a) => a.userId === userId)
+      .map((a) => ({
+        id: a.id,
+        bookingId: a.bookingId,
+        userId: a.userId,
+        firstName: a.firstName,
+        lastName: a.lastName,
+        email: a.email,
+        phone: a.phone,
+        inviteStatus: a.inviteStatus,
+        ticketCode: guestTicketForBooking(booking, a).ticketCode,
+        checkedIn: a.checkedIn,
+        joinedAt: a.joinedAt,
+        askedToStayAt: a.askedToStayAt,
+        staysAfterPrivate: a.staysAfterPrivate,
+        invitedAt: a.invitedAt,
+        respondedAt: a.respondedAt,
+      })),
+  };
+}
+
+/**
+ * The Venue it is held at, as its public listing shows it, once the booking is
+ * confirmed. Not the Supplier line it comes from, which carries the price.
+ */
+function venueForGuest(booking: CachedBooking) {
+  if (!["confirmed", "active", "completed"].includes(booking.status)) {
+    return null;
+  }
+  const venue = booking.venueTransactions?.find(
+    (tx) => tx.status === TransactionStatus.approved,
+  )?.venue;
+  return venue
+    ? {
+        id: venue.id,
+        name: venue.name,
+        address: venue.address,
+        city: venue.city,
+        state: venue.state,
+        country: venue.country,
+        lat: venue.lat,
+        lng: venue.lng,
+      }
+    : null;
 }
 
 /** What whoever checks guests in needs of one; never contacts or codes. */

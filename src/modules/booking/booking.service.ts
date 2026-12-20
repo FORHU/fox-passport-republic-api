@@ -6,6 +6,7 @@ import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
 import {
+  bookingForGuest,
   bookingForViewer,
   guestTicketForBooking,
   guestForDoor,
@@ -1133,6 +1134,9 @@ export default class BookingSvc {
    * One booking as `viewer` may have it. The citizen who booked and a guest
    * on it also get who runs the door (api#605), so they know who may scan
    * them; staff and the venue already know.
+   *
+   * An invited guest gets the named fields of `bookingForGuest` and nothing
+   * else: not the booker's email, any amount, or a Supplier line (api#842).
    */
   static async getBookingForViewer(id: string, viewer?: BookingViewerContext) {
     const booking = await this.readBookingForViewer(id, viewer);
@@ -1185,13 +1189,8 @@ export default class BookingSvc {
     }
 
     if (
-      own.length > 0 ||
-      (eventId &&
-        (await AppointmentAccess.canOnEvent(
-          eventId,
-          userId,
-          "event:view-sales",
-        )))
+      eventId &&
+      (await AppointmentAccess.canOnEvent(eventId, userId, "event:view-sales"))
     ) {
       return withGuests([]);
     }
@@ -1206,6 +1205,11 @@ export default class BookingSvc {
       ) {
         return withGuests([]);
       }
+    }
+
+    // Last, so a guest who also works on the event keeps their team's view.
+    if (own.length > 0) {
+      return { ...bookingForGuest(booking, userId), attendeeCount };
     }
 
     throw notFound("Booking");
