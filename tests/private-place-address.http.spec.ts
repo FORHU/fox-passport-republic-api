@@ -798,6 +798,60 @@ describe("a private Place's address", () => {
       }
     });
 
+    it("a forwarded link can be claimed once, by any verified account, which then holds it alone", async () => {
+      // Invited by the email of `otherFoxer`, forwarded to `stranger`.
+      const held = await guest({
+        email: `addr_otherfoxer_${run}@test.com`,
+        inviteStatus: "accepted",
+        respondedAt: new Date(0),
+      });
+      const account = (data: object) =>
+        prisma.user.update({ where: { id: id.stranger }, data });
+      const holder = () =>
+        prisma.bookingAttendee.findUniqueOrThrow({ where: { id: held.id } });
+      // Not an account whose email isn't verified, or that was deleted.
+      for (const [off, on] of [
+        [{ isEmailVerified: false }, { isEmailVerified: true }],
+        [{ deletedAt: new Date() }, { deletedAt: null }],
+      ]) {
+        await account(off);
+        try {
+          expectNoAddress(
+            (await answer(held.token, "accepted", "stranger")).body,
+          );
+          expect((await holder()).userId).toBeNull();
+        } finally {
+          await account(on);
+        }
+      }
+
+      const claimed = await answer(held.token, "accepted", "stranger");
+      expect(claimed.body.data.address).toBe(STREET);
+      expect(await holder()).toMatchObject({
+        userId: id.stranger,
+        inviteStatus: "accepted",
+      });
+      // The person it was meant for can't take it back, by link or by email.
+      const late = await answer(held.token, "accepted", "otherFoxer");
+      expect(late.body.data).toMatchObject({
+        address: null,
+        addressStatus: "sign_in",
+      });
+      expect(await InvitationSvc.linkVerifiedEmail(id.otherFoxer)).toBe(0);
+      expect((await holder()).userId).toBe(id.stranger);
+      await expectPublic("otherFoxer");
+
+      // The citizen who booked can: taking the guest off ends it at once.
+      const off = await send(
+        "delete",
+        `/bookings/attendees/${held.id}`,
+        "booker",
+      );
+      expect(off.status).toBe(200);
+      await expectPublic("stranger");
+      expect((await view(held.token, "stranger")).status).toBe(404);
+    });
+
     it("a matching email isn't enough until the invitation is linked", async () => {
       const held = await guest({
         email: `addr_stranger_${run}@test.com`,
@@ -1147,7 +1201,7 @@ describe("a private Place's address", () => {
       expect((await edit({ name: "Garden 45" })).status).toBe(200);
     });
 
-    it("a package's map pin is hidden while it is at a private Place, and kept", async () => {
+    it("a package's map pin is hidden while it is at a private Place, and gone once it leaves", async () => {
       const own = await makePlace("foxer", "Pin home");
       const stored = async () => {
         const [row] = await prisma.$queryRaw<
@@ -1206,42 +1260,144 @@ describe("a private Place's address", () => {
         });
         expect(await stored()).toEqual({ lat: LAT, lng: LNG });
 
-        // Leaving the Place would show it: one that marks the Place goes.
+        // Leaving the Place drops it, however far from the Place it was.
         await EventTemplateSvc.clearPlace(template, id.foxer);
         expect(await stored()).toEqual(HIDDEN);
-
-        // One set somewhere else was the host's own, and comes back.
         await put(AWAY);
         await EventTemplateSvc.setPlace(template, id.foxer, own);
         await EventTemplateSvc.clearPlace(template, id.foxer);
-        expect(await stored()).toEqual(AWAY);
+        expect(await stored()).toEqual(HIDDEN);
       } finally {
-        await put({ lat: LAT, lng: LNG, isPublic: false, status: "draft" });
+        await put({
+          lat: LAT,
+          lng: LNG,
+          isPublic: false,
+          status: "draft",
+          needsNewPin: false,
+        });
       }
     });
 
-    it("a pin doesn't survive a move from one private Place to another", async () => {
+    it("after leaving, only a pin its host chooses anew is saved", async () => {
       const first = await makePlace("foxer", "First home");
-      const second = await makePlace("foxer", "Second home", {
-        lat: 10.3,
-        lng: 123.9,
+      const second = await makePlace("foxer", "Second home");
+      const AWAY = { lat: 14.5995, lng: 120.9842 };
+      const path = `/event-templates/${template}`;
+      const pin = async () => {
+        const row = await prisma.eventTemplate.findUniqueOrThrow({
+          where: { id: template },
+          select: { lat: true, lng: true },
+        });
+        return [row.lat, row.lng];
+      };
+      const save = async (body: object) => {
+        expect((await send("put", path, "foxer", body)).status).toBe(200);
+        return pin();
+      };
+      const asked = async () =>
+        (await get(path, "foxer")).body.template.needsNewPin;
+      const move = (method: "put" | "delete", placeId?: string) =>
+        send(method, `${path}/place`, "foxer", placeId ? { placeId } : {});
+      await prisma.eventTemplate.update({
+        where: { id: template },
+        data: { lat: LAT, lng: LNG },
       });
       try {
-        await EventTemplateSvc.setPlace(template, id.foxer, first);
-        await EventTemplateSvc.setPlace(template, id.foxer, second);
-        await EventTemplateSvc.clearPlace(template, id.foxer);
-        expect(
-          await prisma.eventTemplate.findUniqueOrThrow({
-            where: { id: template },
-            select: { lat: true, lng: true },
-          }),
-        ).toMatchObject({ lat: null, lng: null });
+        expect(await asked()).toBe(false);
+        // Never at a Place: saved as before.
+        expect(await save(AWAY)).toEqual([AWAY.lat, AWAY.lng]);
+        expect(await save({ lat: LAT, lng: LNG })).toEqual([LAT, LNG]);
+
+        expect((await move("put", first)).body.result.needsNewPin).toBe(false);
+        expect((await move("put", second)).body.result.needsNewPin).toBe(true);
+        // Not while it is at a Place, confirmed or not.
+        await save({ ...AWAY, confirmPin: true });
+        const left = await move("delete");
+        expect(left.status).toBe(200);
+        expect(left.body.result.needsNewPin).toBe(true);
+        expect(await pin()).toEqual([null, null]);
+        expect(await asked()).toBe(true);
+
+        // The old pin, sent again with a save by an app that still holds it.
+        expect(await save({ lat: LAT, lng: LNG })).toEqual([null, null]);
+        expect(await save({ lat: LAT, lng: LNG, confirmPin: false })).toEqual([
+          null,
+          null,
+        ]);
+        // Confirming without a whole pin confirms nothing.
+        expect(await save({ confirmPin: true })).toEqual([null, null]);
+        expect(await save({ lat: LAT, confirmPin: true })).toEqual([
+          null,
+          null,
+        ]);
+        expect(await asked()).toBe(true);
+
+        expect(await save({ ...AWAY, confirmPin: true })).toEqual([
+          AWAY.lat,
+          AWAY.lng,
+        ]);
+        expect(await asked()).toBe(false);
+        expect(await save({ lat: 10.3, lng: 123.9 })).toEqual([10.3, 123.9]);
+
+        // Nobody else learns it was at one.
+        await prisma.eventTemplate.update({
+          where: { id: template },
+          data: { isPublic: true, status: "published", needsNewPin: true },
+        });
+        for (const res of [
+          await get(`/event-templates/browse/${template}`),
+          await get(path, "admin"),
+        ]) {
+          expect(res.status).toBe(200);
+          expect(JSON.stringify(res.body)).not.toContain("needsNewPin");
+        }
       } finally {
         await prisma.eventTemplate.update({
           where: { id: template },
-          data: { placeId: null, lat: LAT, lng: LNG },
+          data: {
+            placeId: null,
+            lat: LAT,
+            lng: LNG,
+            isPublic: false,
+            status: "draft",
+            needsNewPin: false,
+          },
         });
       }
+    });
+
+    it("distances to other listings don't give it away once access ends", async () => {
+      const other = await prisma.service.create({
+        data: {
+          ownerId: id.otherFoxer,
+          category: "entertainment",
+          name: `Near DJ ${run}`,
+          description: "d",
+          price: 100,
+          billingRate: "hourly",
+          status: "available",
+          lat: LAT + 0.01,
+          lng: LNG,
+        },
+      });
+      const line = await supply();
+      const near = async () => {
+        const res = await get(
+          `/event-transactions/${line.id}/replacements?kind=service`,
+          "foxer",
+        );
+        expect(res.status).toBe(200);
+        return res.body.data.find(
+          (c: { itemId: string }) => c.itemId === other.id,
+        );
+      };
+      expect((await near()).distanceKm).toBeCloseTo(1.1, 1);
+      at(endAt.getTime() + 7 * DAY);
+      token.foxer = createTestToken(id.foxer, `addr_foxer_${run}@test.com`, [
+        "eventFoxer",
+        "providerFoxer",
+      ]);
+      expect((await near()).distanceKm).toBeNull();
     });
   });
 

@@ -49,6 +49,8 @@ const createBaseClient = () =>
     omit: {
       user: { password: true },
       bookingAttendee: { invitationTokenHash: true },
+      // Says a package was at a private Place (api#840); only its host is told.
+      eventTemplate: { needsNewPin: true },
     },
   });
 

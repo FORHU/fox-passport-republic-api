@@ -47,6 +47,9 @@ model EventTemplate {
   // Seeded demo/test package (api#524), set by the seeders.
   isSeed               Boolean                @default(false)
   matchRequests        MatchRequest[]
+  /// It left a private Place, whose pin went with it: its host has to choose a
+  /// public pin before it has one again (api#840).
+  needsNewPin          Boolean                @default(false)
 
   @@index([placeId])
   @@map("event_templates")

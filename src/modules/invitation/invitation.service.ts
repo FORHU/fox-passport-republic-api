@@ -279,10 +279,12 @@ export default class InvitationSvc {
    * Signed in, the link also claims the invitation for that account when no
    * account holds it yet (decided 2026-12-04): holding the link is the proof,
    * so a guest who signed up with another email than the invited one still
-   * gets their pass. The citizen who booked, or someone already on the
-   * booking, never claims one. Answering again with the same answer is how
-   * the app claims an invitation answered before the guest had an account.
-   * That works after the start too; a new answer doesn't (api#840).
+   * gets their pass. It needs an active account with a verified email, and
+   * belongs to that account from then on. The citizen who booked, or someone
+   * already on the booking, never claims one. Answering again with the same
+   * answer is how the app claims an invitation answered before the guest had
+   * an account. That works after the start too; a new answer doesn't
+   * (api#840).
    */
   static async respondByToken(token: string, status: Answer, userId?: string) {
     const guest = await this.findHeld(token);
@@ -326,10 +328,8 @@ export default class InvitationSvc {
       throw closed();
     }
     if (guest.userId === userId) return guest;
-    const user = await InvitationRepo.findUserEmail(userId);
     if (
       guest.userId ||
-      !user?.isEmailVerified ||
       !(await this.canClaim(guest, userId)) ||
       !(await InvitationRepo.linkAccepted(guest.id, userId, new Date()))
     ) {
@@ -394,9 +394,14 @@ export default class InvitationSvc {
     return { pdf, filename: "invitation-letter.pdf" };
   }
 
-  /** Not the citizen who booked, and not on the booking already. */
+  /**
+   * An active account with a verified email, whichever email that is (decided
+   * 2026-12-20). Not the citizen who booked, and not on the booking already.
+   */
   private static async canClaim(guest: InvitationRow, userId: string) {
     if (guest.booking.userId === userId) return false;
+    const user = await InvitationRepo.findUserEmail(userId);
+    if (!user?.isEmailVerified || user.deletedAt) return false;
     return !(await InvitationRepo.isOnBooking(guest.booking.id, userId));
   }
 

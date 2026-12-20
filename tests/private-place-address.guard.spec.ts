@@ -10,9 +10,6 @@ import { describe, expect, it } from "vitest";
 const SRC = path.resolve(__dirname, "../src");
 const HOME = "modules/place/";
 
-/** Read inside the API and never returned: distances for a host's swap. */
-const INTERNAL = ["modules/event-transaction/event-edit.service.ts"];
-
 const files = readdirSync(SRC, { recursive: true, encoding: "utf8" })
   .map((f) => f.replace(/\\/g, "/"))
   .filter((f) => f.endsWith(".ts") && !f.startsWith(HOME));
@@ -33,7 +30,7 @@ describe("a private Place's address is read in one module", () => {
     const found = files.filter((f) =>
       PRIVATE_PLACE.test(readFileSync(path.join(SRC, f), "utf8")),
     );
-    expect(found).toEqual(INTERNAL);
+    expect(found).toEqual([]);
   });
 
   it("recognises the shapes it looks for", () => {

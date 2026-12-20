@@ -331,7 +331,7 @@ export default class InvitationRepo {
   static async findUserEmail(userId: string) {
     return prisma.user.findUnique({
       where: { id: userId },
-      select: { email: true, isEmailVerified: true },
+      select: { email: true, isEmailVerified: true, deletedAt: true },
     });
   }
 

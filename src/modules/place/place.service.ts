@@ -130,12 +130,6 @@ export default class PlaceSvc {
     return open ? fullPlace(place) : publicPlace(place);
   }
 
-  /** A Place's private spot, for a check inside the API. Never return it. */
-  static async spotOf(id: string) {
-    const place = await PlaceRepo.findById(id);
-    return place && { lat: place.lat, lng: place.lng };
-  }
-
   /**
    * Deleting an account deletes its Places, and a Place an event or package
    * is held at can't go (api#520). Say so before anything is touched.

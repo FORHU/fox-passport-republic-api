@@ -89,6 +89,9 @@ export default class EventTemplateCtrl {
       targetCountry: Joi.string().optional(),
       lat: Joi.number().optional(),
       lng: Joi.number().optional(),
+      // The host chose this pin just now: needed once the package has left a
+      // private Place (api#840).
+      confirmPin: Joi.boolean().optional(),
       // Retired (#264 T6.1): the EventFoxer's one rate is set at
       // PUT /v1/profile/commission. Still accepted so older clients don't get a
       // 400, but dropped here and never saved.
