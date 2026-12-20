@@ -173,6 +173,9 @@ function announceBookingChanged(
  * phone. Mapping them from message text would have been the alternative, and
  * that is how `checkInBooking` used to do it. Mirrors `RoleAssignmentError`.
  */
+/** The code a package booking is refused with when it leaves out a required item (api#856). */
+export const REQUIRED_ITEM_EXCLUDED = "REQUIRED_ITEM_EXCLUDED";
+
 export class BookingError extends AppError {
   constructor(message: string, status: number, code?: string) {
     super(message, status, code);
@@ -1811,6 +1814,27 @@ export default class BookingSvc {
         "This package is missing a Supplier it needs. It can be booked again once the Event Foxer replaces them.",
         409,
         PACKAGE_SUPPLIER_LEFT,
+      );
+    }
+    // B9 (api#856): only optional lines can be left out. A venue is never
+    // optional. Ids that aren't lines of this package are ignored, as before.
+    const required = (
+      lines: { id: string; isOptional?: boolean }[],
+      excluded: string[] | undefined,
+      venue = false,
+    ) =>
+      (excluded ?? []).some((id) =>
+        lines.some((line) => line.id === id && (venue || !line.isOptional)),
+      );
+    if (
+      required(template.templateAssets, input.excludedAssetIds) ||
+      required(template.templateServices, input.excludedServiceIds) ||
+      required(template.templateVenues, input.excludedVenueIds, true)
+    ) {
+      throw new BookingError(
+        "This package can't be booked without its required items. Only optional items can be left out.",
+        400,
+        REQUIRED_ITEM_EXCLUDED,
       );
     }
     const withdrawnIds = (
