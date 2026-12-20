@@ -219,6 +219,11 @@ describe("booking only matched Suppliers automatically", () => {
   });
 
   it("does not ask a Supplier whose item the citizen left out", async () => {
+    // Only an optional item can be left out (api#856).
+    templates.getPublicTemplateWithItemOwners.mockResolvedValue({
+      ...TEMPLATE,
+      templateAssets: [{ ...TEMPLATE.templateAssets[0], isOptional: true }],
+    });
     await BookingSvc.bookFromTemplate({
       userId: "guest",
       templateId: "t1",

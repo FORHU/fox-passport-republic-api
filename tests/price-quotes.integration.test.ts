@@ -234,16 +234,10 @@ describe("price quotes", () => {
       );
     });
 
-    it("can't leave out a required item or the venue (api#856)", async () => {
-      const venueLine = await prisma.eventTemplateVenue.findFirstOrThrow({
-        where: { templateId: ids.template },
-      });
+    it("can't leave out a required item (api#856)", async () => {
       const dates = { startAt: at(20, 10), endAt: at(20, 16) };
       const before = await prisma.event.count({ where: { clientId: guest } });
-      for (const left of [
-        { excludedServiceIds: ids.serviceLine },
-        { excludedVenueIds: venueLine.id },
-      ]) {
+      for (const left of [{ excludedServiceIds: ids.serviceLine }]) {
         const preview = await get(PREVIEW, {
           templateId: ids.template,
           ...dates,

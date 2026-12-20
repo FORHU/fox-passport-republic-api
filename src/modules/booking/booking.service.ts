@@ -1816,20 +1816,20 @@ export default class BookingSvc {
         PACKAGE_SUPPLIER_LEFT,
       );
     }
-    // B9 (api#856): only optional lines can be left out. A venue is never
-    // optional. Ids that aren't lines of this package are ignored, as before.
+    // B9 (api#856): only optional gear and service lines can be left out.
+    // Venue lines are alternatives the person chooses between; leaving out
+    // every one is refused by the location check (VENUE_REQUIRED). Ids that
+    // aren't lines of this package are ignored, as before.
     const required = (
       lines: { id: string; isOptional?: boolean }[],
       excluded: string[] | undefined,
-      venue = false,
     ) =>
       (excluded ?? []).some((id) =>
-        lines.some((line) => line.id === id && (venue || !line.isOptional)),
+        lines.some((line) => line.id === id && !line.isOptional),
       );
     if (
       required(template.templateAssets, input.excludedAssetIds) ||
-      required(template.templateServices, input.excludedServiceIds) ||
-      required(template.templateVenues, input.excludedVenueIds, true)
+      required(template.templateServices, input.excludedServiceIds)
     ) {
       throw new BookingError(
         "This package can't be booked without its required items. Only optional items can be left out.",
