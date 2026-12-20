@@ -59,6 +59,19 @@ router.post(
   authenticate,
   InvitationCtrl.resend,
 );
+// Another account asking for an invitation (api#840): only the citizen who
+// booked sees and answers it, which InvitationClaimSvc checks. On
+// validate-rbac-guards' allow-list.
+router.get(
+  "/:bookingId/invitation-claims",
+  authenticate,
+  InvitationCtrl.listClaims,
+);
+router.patch(
+  "/invitation-claims/:claimId",
+  authenticate,
+  InvitationCtrl.decideClaim,
+);
 // The invited guest reads their invitation by guest id, from the in-app
 // notice (mobile#569). InvitationSvc checks the session user is the guest.
 // On validate-rbac-guards' allow-list.

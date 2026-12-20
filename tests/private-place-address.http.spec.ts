@@ -764,7 +764,7 @@ describe("a private Place's address", () => {
 
     it("a yes given without an account stands: linking it opens the address", async () => {
       const held = await guest({
-        ...nobody,
+        email: `addr_stranger_${run}@test.com`,
         inviteStatus: "accepted",
         respondedAt: new Date(),
       });
@@ -796,60 +796,6 @@ describe("a private Place's address", () => {
         });
         expectNoAddress(res.body);
       }
-    });
-
-    it("a forwarded link can be claimed once, by any verified account, which then holds it alone", async () => {
-      // Invited by the email of `otherFoxer`, forwarded to `stranger`.
-      const held = await guest({
-        email: `addr_otherfoxer_${run}@test.com`,
-        inviteStatus: "accepted",
-        respondedAt: new Date(0),
-      });
-      const account = (data: object) =>
-        prisma.user.update({ where: { id: id.stranger }, data });
-      const holder = () =>
-        prisma.bookingAttendee.findUniqueOrThrow({ where: { id: held.id } });
-      // Not an account whose email isn't verified, or that was deleted.
-      for (const [off, on] of [
-        [{ isEmailVerified: false }, { isEmailVerified: true }],
-        [{ deletedAt: new Date() }, { deletedAt: null }],
-      ]) {
-        await account(off);
-        try {
-          expectNoAddress(
-            (await answer(held.token, "accepted", "stranger")).body,
-          );
-          expect((await holder()).userId).toBeNull();
-        } finally {
-          await account(on);
-        }
-      }
-
-      const claimed = await answer(held.token, "accepted", "stranger");
-      expect(claimed.body.data.address).toBe(STREET);
-      expect(await holder()).toMatchObject({
-        userId: id.stranger,
-        inviteStatus: "accepted",
-      });
-      // The person it was meant for can't take it back, by link or by email.
-      const late = await answer(held.token, "accepted", "otherFoxer");
-      expect(late.body.data).toMatchObject({
-        address: null,
-        addressStatus: "sign_in",
-      });
-      expect(await InvitationSvc.linkVerifiedEmail(id.otherFoxer)).toBe(0);
-      expect((await holder()).userId).toBe(id.stranger);
-      await expectPublic("otherFoxer");
-
-      // The citizen who booked can: taking the guest off ends it at once.
-      const off = await send(
-        "delete",
-        `/bookings/attendees/${held.id}`,
-        "booker",
-      );
-      expect(off.status).toBe(200);
-      await expectPublic("stranger");
-      expect((await view(held.token, "stranger")).status).toBe(404);
     });
 
     it("a matching email isn't enough until the invitation is linked", async () => {
@@ -1401,11 +1347,466 @@ describe("a private Place's address", () => {
     });
   });
 
+  describe("an account with another email than the invited one", () => {
+    const view = (link: string, who?: Who) => get(`/invitations/${link}`, who);
+    const answer = (link: string, status: string, who?: Who) =>
+      send("patch", `/invitations/${link}/respond`, who, { status });
+    // Meant for `otherFoxer`, forwarded to `stranger`.
+    const YES = { inviteStatus: "accepted", respondedAt: new Date(0) } as const;
+    const forwarded = (over: object = {}) =>
+      guest({ email: `addr_otherfoxer_${run}@test.com`, ...YES, ...over });
+    const row = (attendee: string) =>
+      prisma.bookingAttendee.findUniqueOrThrow({
+        where: { id: attendee },
+        select: { userId: true, inviteStatus: true, respondedAt: true },
+      });
+    const list = (who?: Who) =>
+      get(`/bookings/${booking}/invitation-claims`, who);
+    const decide = (
+      claim: string,
+      decision: string,
+      who: Who | undefined = "booker",
+    ) =>
+      send("patch", `/bookings/invitation-claims/${claim}`, who, { decision });
+    const open = async () =>
+      (await list("booker")).body.data as { id: string }[];
+    const notices = (who: Who, type: string) =>
+      prisma.notification.findMany({ where: { userId: id[who], type } });
+    const audits = (attendee: string) =>
+      prisma.auditLog.findMany({ where: { targetId: attendee } });
+
+    it("asks the booker, and gets nothing until they approve", async () => {
+      const held = await forwarded();
+      const before = await view(held.token, "stranger");
+      expect(before.body.data).toMatchObject({
+        addressStatus: "link_account",
+        accountLink: "needs_approval",
+      });
+      const asked = await answer(held.token, "accepted", "stranger");
+      expect(asked.status).toBe(200);
+      expect(asked.body.data).toMatchObject({
+        status: "accepted",
+        hasAccount: false,
+        address: null,
+        addressStatus: "link_account",
+        accountLink: "pending",
+      });
+      const seen = await view(held.token, "stranger");
+      expect(seen.body.data.accountLink).toBe("pending");
+      for (const res of [before, asked, seen]) expectNoAddress(res.body);
+      expect(await row(held.id)).toEqual({ userId: null, ...YES });
+      await expectPublic("stranger");
+      expect(
+        (await get(`/bookings/attendees/${held.id}/invitation`, "stranger"))
+          .status,
+      ).toBe(404);
+      expect((await get(`/bookings/${booking}`, "stranger")).status).not.toBe(
+        200,
+      );
+
+      // The booker sees who asks, with the email masked.
+      const waiting = await list("booker");
+      expect(waiting.body.data).toEqual([
+        {
+          id: expect.any(String),
+          attendeeId: held.id,
+          guestName: "Ana Guest",
+          requester: {
+            name: "stranger Person",
+            photo: null,
+            email: "a***@test.com",
+          },
+          requestedAt: expect.any(String),
+        },
+      ]);
+      expectNoAddress(waiting.body);
+      expect(waiting.headers["cache-control"]).toBe("private, no-store");
+      await vi.waitFor(async () =>
+        expect(
+          await notices("booker", "BOOKING_INVITATION_CLAIM"),
+        ).toHaveLength(1),
+      );
+      const [notice] = await notices("booker", "BOOKING_INVITATION_CLAIM");
+      expect(notice.metadata).toMatchObject({
+        bookingId: booking,
+        attendeeId: held.id,
+        claimId: waiting.body.data[0].id,
+        link: expect.stringContaining(`/booking/${booking}`),
+      });
+      expectNoAddress(notice);
+
+      const ok = await decide(waiting.body.data[0].id, "approved");
+      expect(ok.status).toBe(200);
+      expect(ok.body.data).toEqual({
+        id: waiting.body.data[0].id,
+        status: "approved",
+      });
+      // The guest's own answer is as it was.
+      expect(await row(held.id)).toEqual({ userId: id.stranger, ...YES });
+      expect((await view(held.token, "stranger")).body.data).toMatchObject({
+        hasAccount: true,
+        address: STREET,
+        addressStatus: "visible",
+        accountLink: "linked",
+      });
+      await expectFull("stranger");
+      expect(await open()).toEqual([]);
+      expect(await audits(held.id)).toMatchObject([
+        {
+          actorId: id.booker,
+          action: "invitationClaim.approved",
+          outcome: "allowed",
+          metadata: { bookingId: booking, requesterId: id.stranger },
+        },
+      ]);
+      await vi.waitFor(async () => {
+        expect(
+          await notices("stranger", "BOOKING_INVITATION_CLAIM_APPROVED"),
+        ).toHaveLength(1);
+        expect(
+          (await notices("booker", "BOOKING_INVITATION_CLAIM"))[0].isRead,
+        ).toBe(true);
+      });
+
+      // Taking the guest off ends it at once.
+      await send("delete", `/bookings/attendees/${held.id}`, "booker");
+      await expectPublic("stranger");
+      expect((await view(held.token, "stranger")).status).toBe(404);
+    });
+
+    it("a first yes is recorded, asks once however often it is tapped", async () => {
+      const held = await forwarded({
+        inviteStatus: "pending",
+        respondedAt: null,
+      });
+      expect((await view(held.token, "stranger")).body.data).toMatchObject({
+        addressStatus: "accept",
+        accountLink: "needs_approval",
+      });
+      await Promise.all(
+        [1, 2, 3].map(() => answer(held.token, "accepted", "stranger")),
+      );
+      const after = await row(held.id);
+      expect(after).toMatchObject({ inviteStatus: "accepted", userId: null });
+      // Asking again leaves the answer's time alone.
+      await answer(held.token, "accepted", "stranger");
+      expect((await row(held.id)).respondedAt).toEqual(after.respondedAt);
+      expect(await open()).toHaveLength(1);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(await notices("booker", "BOOKING_INVITATION_CLAIM")).toHaveLength(
+        1,
+      );
+    });
+
+    it("a request never locks out the invited guest", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      const [claim] = await open();
+      expect((await view(held.token, "otherFoxer")).body.data.accountLink).toBe(
+        "available",
+      );
+      const mine = await answer(held.token, "accepted", "otherFoxer");
+      expect(mine.body.data).toMatchObject({
+        address: STREET,
+        accountLink: "linked",
+      });
+      // What was asked is over: not listed, not approvable.
+      expect(await open()).toEqual([]);
+      const late = await decide(claim.id, "approved");
+      expect(late.status).toBe(409);
+      expect(late.body.code).toBe("CLAIM_CLOSED");
+      expect((await row(held.id)).userId).toBe(id.otherFoxer);
+      expect(await audits(held.id)).toEqual([]);
+      expect((await view(held.token, "stranger")).body.data).toMatchObject({
+        addressStatus: "sign_in",
+        accountLink: null,
+      });
+      await expectPublic("stranger");
+    });
+
+    it("nor when they sign up with the invited email later", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      expect(await InvitationSvc.linkVerifiedEmail(id.otherFoxer)).toBe(1);
+      expect((await row(held.id)).userId).toBe(id.otherFoxer);
+      expect(await open()).toEqual([]);
+    });
+
+    it("someone else's taps don't use up the invited guest's answers", async () => {
+      const held = await forwarded();
+      let last = 200;
+      for (let i = 0; i < 12; i++) {
+        last = (await answer(held.token, "accepted", "stranger")).status;
+      }
+      expect(last).toBe(429);
+      expect((await answer(held.token, "accepted", "otherFoxer")).status).toBe(
+        200,
+      );
+    });
+
+    it("a no is final for that account, until a new link is sent", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      const [claim] = await open();
+      expect((await decide(claim.id, "declined")).status).toBe(200);
+      expect(await row(held.id)).toEqual({ userId: null, ...YES });
+      expect(await audits(held.id)).toMatchObject([
+        { action: "invitationClaim.declined" },
+      ]);
+      const again = await answer(held.token, "accepted", "stranger");
+      expect(again.body.data).toMatchObject({
+        address: null,
+        accountLink: "declined",
+      });
+      expect(await open()).toEqual([]);
+      await expectPublic("stranger");
+      await vi.waitFor(async () =>
+        expect(
+          await notices("stranger", "BOOKING_INVITATION_CLAIM_DECLINED"),
+        ).toHaveLength(1),
+      );
+
+      await send(
+        "post",
+        `/bookings/attendees/${held.id}/invitation/resend`,
+        "booker",
+      );
+      expect(
+        await prisma.invitationClaim.count({ where: { attendeeId: held.id } }),
+      ).toBe(0);
+    });
+
+    it("a new link closes the requests made with the old one", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      const [claim] = await open();
+      await send(
+        "post",
+        `/bookings/attendees/${held.id}/invitation/resend`,
+        "booker",
+      );
+      expect(await open()).toEqual([]);
+      expect((await decide(claim.id, "approved")).status).toBe(404);
+      expect((await row(held.id)).userId).toBeNull();
+    });
+
+    it("saying no takes the request back", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      await answer(held.token, "declined", "stranger");
+      expect(
+        await prisma.invitationClaim.count({ where: { attendeeId: held.id } }),
+      ).toBe(0);
+      expect(await row(held.id)).toMatchObject({
+        userId: null,
+        inviteStatus: "declined",
+      });
+    });
+
+    it("the same decision twice is fine, the opposite one refused", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      const [claim] = await open();
+      await decide(claim.id, "approved");
+      expect((await decide(claim.id, "approved")).status).toBe(200);
+      const no = await decide(claim.id, "declined");
+      expect(no.status).toBe(409);
+      expect(no.body.code).toBe("CLAIM_DECIDED");
+      expect((await row(held.id)).userId).toBe(id.stranger);
+      expect(await audits(held.id)).toHaveLength(1);
+    });
+
+    it("two accounts approved at once: one gets it", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      await answer(held.token, "accepted", "admin");
+      const claims = await open();
+      expect(claims).toHaveLength(2);
+      const both = await Promise.all(
+        claims.map((c) => decide(c.id, "approved")),
+      );
+      expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+      expect(await audits(held.id)).toHaveLength(1);
+    });
+
+    it("one account can't be given two places on a booking", async () => {
+      const a = await forwarded();
+      const b = await forwarded({ email: `addr_second_${run}@test.com` });
+      await answer(a.token, "accepted", "stranger");
+      await answer(b.token, "accepted", "stranger");
+      const claims = await open();
+      expect(claims).toHaveLength(2);
+      const both = await Promise.all(
+        claims.map((c) => decide(c.id, "approved")),
+      );
+      expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+      expect(
+        await prisma.bookingAttendee.count({
+          where: { bookingId: booking, userId: id.stranger },
+        }),
+      ).toBe(1);
+    });
+
+    it("only the booker sees and answers requests", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      const [claim] = await open();
+      for (const who of [
+        "foxer",
+        "coordinator",
+        "creator",
+        "stranger",
+        "invited",
+        "admin",
+      ] as const) {
+        expect((await list(who)).status, who).toBe(404);
+        expect((await decide(claim.id, "approved", who)).status, who).toBe(404);
+      }
+      expect((await list()).status).toBe(401);
+      expect(
+        (
+          await send(
+            "patch",
+            `/bookings/invitation-claims/${claim.id}`,
+            undefined,
+            { decision: "approved" },
+          )
+        ).status,
+      ).toBe(401);
+      expect((await decide(claim.id, "pending")).status).toBe(400);
+      expect((await row(held.id)).userId).toBeNull();
+    });
+
+    it("never an unverified or deleted account, also after it asked", async () => {
+      const account = (data: object) =>
+        prisma.user.update({ where: { id: id.stranger }, data });
+      for (const [off, on] of [
+        [{ isEmailVerified: false }, { isEmailVerified: true }],
+        [{ deletedAt: new Date() }, { deletedAt: null }],
+      ]) {
+        const held = await forwarded();
+        await account(off);
+        try {
+          const res = await answer(held.token, "accepted", "stranger");
+          expect(res.body.data?.accountLink ?? null).toBeNull();
+          expect(await open()).toEqual([]);
+          await account(on);
+          await answer(held.token, "accepted", "stranger");
+          const [claim] = await open();
+          await account(off);
+          expect(await open()).toEqual([]);
+          expect((await decide(claim.id, "approved")).body.code).toBe(
+            "CLAIM_CLOSED",
+          );
+          expect((await row(held.id)).userId).toBeNull();
+        } finally {
+          await account(on);
+        }
+      }
+    });
+
+    it("nothing to approve once removed, declined, cancelled or over", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      const [claim] = await open();
+      const refused = async () => {
+        expect(await open()).toEqual([]);
+        const res = await decide(claim.id, "approved");
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe("CLAIM_CLOSED");
+        expect((await row(held.id)).userId).toBeNull();
+        // Still waiting: the refusal wrote nothing.
+        expect(
+          await prisma.invitationClaim.findUniqueOrThrow({
+            where: { id: claim.id },
+          }),
+        ).toMatchObject({ status: "pending", decidedAt: null });
+      };
+      const attendee = (inviteStatus: "accepted" | "declined" | "cancelled") =>
+        prisma.bookingAttendee.update({
+          where: { id: held.id },
+          data: { inviteStatus },
+        });
+      for (const status of ["declined", "cancelled"] as const) {
+        await attendee(status);
+        await refused();
+      }
+      await attendee("accepted");
+      for (const status of ["cancelled", "disputed"] as const) {
+        await prisma.booking.update({
+          where: { id: booking },
+          data: { status },
+        });
+        await refused();
+      }
+      await prisma.booking.update({
+        where: { id: booking },
+        data: { status: "confirmed" },
+      });
+      await prisma.event.update({
+        where: { id: event },
+        data: { eventStatus: "cancelled" },
+      });
+      await refused();
+      await prisma.event.update({
+        where: { id: event },
+        data: { eventStatus: "ongoing" },
+      });
+      at(endAt.getTime() + DAY);
+      await refused();
+      at(endAt.getTime() + DAY - 1);
+      expect((await decide(claim.id, "approved")).status).toBe(200);
+    });
+
+    it("can ask after the start, until access would end", async () => {
+      const held = await forwarded();
+      at(startAt.getTime() + HOUR);
+      expect((await view(held.token, "stranger")).body).toMatchObject({
+        code: "INVITATION_CLOSED",
+        addressStatus: "link_account",
+        accountLink: "needs_approval",
+      });
+      const asked = await answer(held.token, "accepted", "stranger");
+      expect(asked.body.data).toMatchObject({
+        address: null,
+        accountLink: "pending",
+      });
+      const shut = await view(held.token, "stranger");
+      expect(shut.body.accountLink).toBe("pending");
+      expectNoAddress([asked.body, shut.body]);
+      const other = await forwarded({ email: `addr_second_${run}@test.com` });
+      at(endAt.getTime() + DAY);
+      const late = await answer(other.token, "accepted", "stranger");
+      expect(late.status).toBe(409);
+      expect(late.body.code).toBe("INVITATION_CLOSED");
+    });
+
+    it("not recorded, not decided", async () => {
+      const held = await forwarded();
+      await answer(held.token, "accepted", "stranger");
+      const [claim] = await open();
+      // A booker whose audit row can't be written.
+      const email = (
+        await prisma.user.findUniqueOrThrow({ where: { id: id.booker } })
+      ).email;
+      const broken = createTestToken(id.booker, `${email}\u0000`);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const res = await request(app)
+        .patch(`/api/v1/bookings/invitation-claims/${claim.id}`)
+        .set("Authorization", `Bearer ${broken}`)
+        .send({ decision: "approved" });
+      expect(res.status).toBe(503);
+      expect(res.body.code).toBe("AUDIT_UNAVAILABLE");
+      expect((await row(held.id)).userId).toBeNull();
+      expect(await open()).toHaveLength(1);
+    });
+  });
+
   describe("linking an account after the event started", () => {
     const view = (link: string, who?: Who) => get(`/invitations/${link}`, who);
     const answer = (link: string, status: string, who?: Who) =>
       send("patch", `/invitations/${link}/respond`, who, { status });
-    const nobody = { email: `addr_late_${run}@test.com` };
+    const nobody = { email: `addr_stranger_${run}@test.com` };
     const YES = { inviteStatus: "accepted", respondedAt: new Date(0) } as const;
     const holder = async (attendee: string) =>
       prisma.bookingAttendee.findUniqueOrThrow({
@@ -1562,14 +1963,14 @@ describe("a private Place's address", () => {
       expect((await holder(held.id)).userId).toBeNull();
     });
 
-    it("two accounts at once: one gets it", async () => {
+    it("tapped twice at once: linked once, and the loser isn't left out", async () => {
       const held = await guest({ ...nobody, ...YES });
       at(startAt.getTime() + HOUR);
-      const both = await Promise.all([
+      await Promise.all([
         answer(held.token, "accepted", "stranger"),
-        answer(held.token, "accepted", "otherFoxer"),
+        answer(held.token, "accepted", "stranger"),
       ]);
-      expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+      expect(await holder(held.id)).toEqual({ userId: id.stranger, ...YES });
     });
 
     it("signing up with the invited email links a yes, and only a yes", async () => {

@@ -1,10 +1,15 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import InvitationSvc, { InvitationClosedError } from "./invitation.service";
+import InvitationClaimSvc from "./invitation-claim.service";
 import { sendFailure, sendClientError } from "../../utils/errors";
 
 const answerSchema = Joi.object({
   status: Joi.string().valid("accepted", "declined").required(),
+});
+
+const decisionSchema = Joi.object({
+  decision: Joi.string().valid("approved", "declined").required(),
 });
 
 /**
@@ -68,6 +73,35 @@ export default class InvitationCtrl {
   static async resend(req: Request, res: Response) {
     try {
       const data = await InvitationSvc.resend(req.params.id, req.user!.userId);
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
+  /** GET /v1/bookings/:bookingId/invitation-claims — the booker only. */
+  static async listClaims(req: Request, res: Response) {
+    try {
+      const data = await InvitationClaimSvc.listForBooker(
+        req.params.bookingId,
+        req.user!.userId,
+      );
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
+  /** PATCH /v1/bookings/invitation-claims/:claimId — the booker only. */
+  static async decideClaim(req: Request, res: Response) {
+    try {
+      const { error, value } = decisionSchema.validate(req.body);
+      if (error) return sendClientError(res, error, 400);
+      const data = await InvitationClaimSvc.decide(
+        req.params.claimId,
+        value.decision,
+        req.user!,
+      );
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendFailure(res, e, 400, { success: true });

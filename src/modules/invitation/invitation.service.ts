@@ -12,6 +12,11 @@ import InvitationRepo, {
   InvitationRow,
   findLetterExtras,
 } from "./invitation.repository";
+import InvitationClaimSvc, {
+  AccountLink,
+  maskEmail,
+} from "./invitation-claim.service";
+import InvitationClaimRepo from "./invitation-claim.repository";
 import { renderLetter } from "./invitation-letter.pdf";
 import PassportSvc from "../passport/passport.service";
 import AppointmentAccess from "../appointment/appointment.access";
@@ -53,7 +58,7 @@ export class InvitationClosedError extends AppError {
   constructor(
     public readonly doorTeam:
       { name: string; photo: string | null; role: string }[] | undefined,
-    public readonly where?: AddressView,
+    public readonly where?: AddressView & { accountLink: AccountLink | null },
   ) {
     super(CLOSED_MESSAGE, 409, "INVITATION_CLOSED");
   }
@@ -66,14 +71,6 @@ const newToken = () => crypto.randomBytes(32).toString("base64url");
 
 const firstName = (name: string | null | undefined) =>
   (name ?? "").trim().split(/\s+/)[0] || null;
-
-/** "ana.cruz@company.com" → "a***@company.com"; the domain stays readable. */
-export const maskEmail = (email: string | null) => {
-  if (!email) return null;
-  const at = email.lastIndexOf("@");
-  if (at < 1) return null;
-  return `${email[0]}***${email.slice(at)}`;
-};
 
 const day = (at: Date) =>
   at.toLocaleDateString("en-PH", {
@@ -174,7 +171,7 @@ function whereOf(booking: Located) {
  * - `accept`: the guest hasn't said yes;
  * - `sign_in`: they said yes; sign in with the account holding the invitation;
  * - `link_account`: signed in and said yes, but no account holds it yet.
- *   Sending the same answer again links it;
+ *   `accountLink` says whether this account can link it or has to ask;
  * - `unavailable`: cancelled, over, or there is no address.
  */
 export type InvitationAddressStatus =
@@ -253,6 +250,7 @@ export default class InvitationSvc {
       this.occasionOf(booking, now),
       async (tx) => {
         await EmailOutboxSvc.cancelPending(inviteKey(guest.id), "replaced", tx);
+        await InvitationClaimRepo.clear(guest.id, tx);
         return InvitationRepo.replaceToken(guest.id, hashToken(token), now, tx);
       },
     );
@@ -276,15 +274,13 @@ export default class InvitationSvc {
   /**
    * Answers by link: no sign-in needed, since the link is the invitation.
    *
-   * Signed in, the link also claims the invitation for that account when no
-   * account holds it yet (decided 2026-12-04): holding the link is the proof,
-   * so a guest who signed up with another email than the invited one still
-   * gets their pass. It needs an active account with a verified email, and
-   * belongs to that account from then on. The citizen who booked, or someone
-   * already on the booking, never claims one. Answering again with the same
-   * answer is how the app claims an invitation answered before the guest had
-   * an account. That works after the start too; a new answer doesn't
-   * (api#840).
+   * Signed in, the link also claims the invitation when no account holds it
+   * yet, if the account's verified email is the invited one. With any other
+   * email a yes asks the citizen who booked, and links nothing until they
+   * approve it (decided 2026-12-20): a forwarded link is no proof. Answering
+   * again with the same answer is how the app claims an invitation answered
+   * before the guest had an account. That works after the start too; a new
+   * answer doesn't (api#840).
    */
   static async respondByToken(token: string, status: Answer, userId?: string) {
     const guest = await this.findHeld(token);
@@ -292,11 +288,20 @@ export default class InvitationSvc {
       const linked = await this.linkLate(guest, status, userId);
       return this.toView(linked, await this.doorTeamOf(guest), userId);
     }
-    const link =
-      userId && !guest.userId && (await this.canClaim(guest, userId))
-        ? userId
-        : undefined;
-    await this.answer(guest, status, link);
+    const right = userId
+      ? await InvitationClaimSvc.rightOf(guest, userId)
+      : null;
+    const link = right === "own_email" ? userId : undefined;
+    const asks = right === "ask" ? userId : undefined;
+    // Asking after a yes answers nothing new, so its time stays.
+    if (!asks || !this.saidAlready(guest, status)) {
+      await this.answer(guest, status, link);
+    }
+    if (asks && status === "accepted")
+      await InvitationClaimSvc.ask(guest, asks);
+    if (asks && status === "declined") {
+      await InvitationClaimSvc.withdraw(guest, asks);
+    }
     return this.toView(
       {
         ...guest,
@@ -309,11 +314,16 @@ export default class InvitationSvc {
     );
   }
 
+  private static saidAlready(guest: InvitationRow, status: Answer) {
+    return !!guest.respondedAt && guest.inviteStatus === status;
+  }
+
   /**
    * Links `userId` to a yes given before the event started, until the guest's
    * access to the address would end (api#840). It answers nothing: whoever
    * hadn't said yes, said no or was taken off gets the usual refusal. Linking
-   * again is fine, so a tap repeated by a slow phone isn't an error.
+   * again is fine, so a tap repeated by a slow phone isn't an error. An account
+   * with another email asks the booker instead, here too.
    */
   private static async linkLate(
     guest: InvitationRow,
@@ -328,9 +338,13 @@ export default class InvitationSvc {
       throw closed();
     }
     if (guest.userId === userId) return guest;
+    const right = await InvitationClaimSvc.rightOf(guest, userId);
+    if (right === "ask") {
+      if (!(await InvitationClaimSvc.ask(guest, userId))) throw closed();
+      return guest;
+    }
     if (
-      guest.userId ||
-      !(await this.canClaim(guest, userId)) ||
+      right !== "own_email" ||
       !(await InvitationRepo.linkAccepted(guest.id, userId, new Date()))
     ) {
       throw closed();
@@ -392,17 +406,6 @@ export default class InvitationSvc {
         : null,
     });
     return { pdf, filename: "invitation-letter.pdf" };
-  }
-
-  /**
-   * An active account with a verified email, whichever email that is (decided
-   * 2026-12-20). Not the citizen who booked, and not on the booking already.
-   */
-  private static async canClaim(guest: InvitationRow, userId: string) {
-    if (guest.booking.userId === userId) return false;
-    const user = await InvitationRepo.findUserEmail(userId);
-    if (!user?.isEmailVerified || user.deletedAt) return false;
-    return !(await InvitationRepo.isOnBooking(guest.booking.id, userId));
   }
 
   /**
@@ -546,7 +549,7 @@ export default class InvitationSvc {
     }
     const now = new Date();
     // The same answer again (claiming with the app) tells nobody anything.
-    const changed = !(guest.respondedAt && guest.inviteStatus === status);
+    const changed = !this.saidAlready(guest, status);
     // The booker hears of a yes only from a guest with an account (decided
     // 2026-12-04): right away if they have one, else once they've signed up.
     // A no is told right away.
@@ -665,7 +668,12 @@ export default class InvitationSvc {
     if (!on && !keepsAddress) return closed();
     return new InvitationClosedError(
       on ? await this.doorTeamOf(guest) : undefined,
-      keepsAddress ? await this.addressFor(guest, userId) : undefined,
+      keepsAddress
+        ? {
+            ...(await this.addressFor(guest, userId)),
+            accountLink: await InvitationClaimSvc.accountLink(guest, userId),
+          }
+        : undefined,
     );
   }
 
@@ -910,6 +918,7 @@ export default class InvitationSvc {
       // none does, which email to sign up with, masked: "a***@company.com".
       hasAccount: guest.userId !== null,
       inviteEmail: guest.userId === null ? maskEmail(guest.email) : null,
+      accountLink: await InvitationClaimSvc.accountLink(guest, userId),
       ...(await this.addressFor(guest, userId)),
     };
   }

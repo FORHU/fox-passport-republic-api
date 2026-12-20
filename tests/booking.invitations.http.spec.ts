@@ -302,10 +302,8 @@ describe("guest invitations (HTTP)", () => {
       expect(JSON.stringify(res.body)).not.toContain("ana.cruz");
     });
 
-    it("signed in, the link claims the invitation whatever the account's email", async () => {
-      const { row, token } = await invited({
-        email: `work_${run}@company.com`,
-      });
+    it("signed in with the invited email, the link claims the invitation", async () => {
+      const { row, token } = await invited({ email: other.email });
       const res = await respond(token, "accepted", other);
       expect(res.status).toBe(200);
       expect(res.body.data).toMatchObject({
@@ -320,7 +318,7 @@ describe("guest invitations (HTTP)", () => {
     });
 
     it("claims an invitation answered before the account existed, telling the booker once", async () => {
-      const { row, token } = await invited({ email: `friend_${run}@test.com` });
+      const { row, token } = await invited({ email: guest.email });
       expect((await respond(token, "accepted")).status).toBe(200);
       expect(await bookerEmails(row.id)).toBe(0);
 

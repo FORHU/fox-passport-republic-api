@@ -51,7 +51,7 @@ const BOOKING_VENUE = {
  * for as long as its guests may see the address (api#840). Read from the rows
  * as they are when it is written, so nothing cancelled in between is linked.
  */
-const linkableYes = (now: Date) =>
+export const linkableYes = (now: Date) =>
   ({
     inviteStatus: InviteStatus.accepted,
     booking: {
@@ -259,12 +259,35 @@ export default class InvitationRepo {
    * Links an account to a yes already given. The answer and its time stay as
    * they were. Only while no account holds it, so one of two wins.
    */
-  static async linkAccepted(attendeeId: string, userId: string, now: Date) {
-    const { count } = await prisma.bookingAttendee.updateMany({
+  static async linkAccepted(
+    attendeeId: string,
+    userId: string,
+    now: Date,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const { count } = await tx.bookingAttendee.updateMany({
       where: { id: attendeeId, userId: null, ...linkableYes(now) },
       data: { userId },
     });
     return count === 1;
+  }
+
+  /** Whether an approved account can be given a place on this booking now. */
+  static async canHold(
+    userId: string,
+    bookingId: string,
+    tx: AppTransactionClient,
+  ) {
+    const user = await tx.user.findFirst({
+      where: {
+        id: userId,
+        isEmailVerified: true,
+        deletedAt: null,
+        bookingAttendees: { none: { bookingId, ...ON_LIST } },
+      },
+      select: { id: true },
+    });
+    return user !== null;
   }
 
   /** Whether this account is on the booking's guest list already. */

@@ -129,6 +129,10 @@ const ALLOW_LIST = new Set([
   // Guest invitations (api#569). Only the citizen who booked sends a guest a
   // new link (InvitationSvc). Ownership, not a capability.
   "booking.routes.ts POST /attendees/:id/invitation/resend",
+  // Only the citizen who booked sees and answers who may use an invitation
+  // (api#840); InvitationClaimSvc checks it.
+  "booking.routes.ts GET /:bookingId/invitation-claims",
+  "booking.routes.ts PATCH /invitation-claims/:claimId",
   // The invited guest reads their own invitation by guest id (mobile#569).
   // InvitationSvc checks the session user is that guest. Ownership, not a
   // capability.

@@ -122,9 +122,11 @@ export function linkForNotification(
     case "PACKAGE_SUPPLIER_OBLIGATIONS":
       return providerRequestsLink();
     // A guest answered the booker's invitation (api#570): the booking page,
-    // where the guest list shows each answer. The guest's own "You're invited"
+    // where the guest list shows each answer, and each request to use an
+    // invitation from another account (api#840). The guest's own "You're invited"
     // notice (BOOKING_INVITATION) has no web page by guest id, so it stays
     // linkless here; the mobile app opens it by the guest id in its metadata.
+    case "BOOKING_INVITATION_CLAIM":
     case "BOOKING_INVITATION_ACCEPTED":
     case "BOOKING_INVITATION_DECLINED": {
       const bookingId = id(m, "bookingId");
