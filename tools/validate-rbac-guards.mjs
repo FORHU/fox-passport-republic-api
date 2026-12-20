@@ -71,6 +71,11 @@ const ALLOW_LIST = new Set([
   // The waitlist dashboard reads only the signed-in Citizen's own entries.
   "waitlist.routes.ts GET /me",
 
+  // What cancelling a gear or service booking would refund (api#839): a read of
+  // the caller's own booking; the service answers 404 to anyone else.
+  "asset-booking.routes.ts GET /:id/cancel-preview",
+  "service-booking.routes.ts GET /:id/cancel-preview",
+
   // A citizen's own personal code (api#605): read it or replace it. Both act
   // only on the signed-in caller's own code; every account is a Citizen, so no
   // capability permission applies. No admin route changes a code.

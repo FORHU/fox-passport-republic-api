@@ -25,6 +25,9 @@ router.post("/:id/confirm", authenticate, AssetBookingCtrl.confirmPayment);
 // Protected — provider or booker updates status (e.g. active, returned)
 router.patch("/:id/status", authenticate, AssetBookingCtrl.updateStatus);
 
+// Protected — what cancelling would refund; changes nothing
+router.get("/:id/cancel-preview", authenticate, AssetBookingCtrl.previewCancel);
+
 // Protected — cancel booking
 router.delete("/:id", authenticate, AssetBookingCtrl.cancel);
 

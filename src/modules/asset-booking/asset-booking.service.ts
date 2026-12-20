@@ -24,7 +24,7 @@ import PricingSvc from "../pricing/pricing.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
-import { AppError } from "../../utils/errors";
+import { AppError, notFound } from "../../utils/errors";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
@@ -463,6 +463,25 @@ export default class AssetBookingSvc {
     return updated;
   }
 
+  /** What cancelling would refund, for the person who booked it (api#839). */
+  static async previewCancel(id: string, requesterId: string) {
+    const booking = await AssetBookingRepo.findById(id);
+    if (!booking || booking.userId !== requesterId) {
+      throw notFound("Asset booking");
+    }
+    return RefundSvc.itemCancelPreview({
+      status: booking.status,
+      startAt: booking.startDate,
+      totalAmount: booking.totalAmount,
+      paymentStatus: booking.paymentStatus,
+      paymentTransactionId: booking.paymentTransactionId,
+      policy: agreedPolicy(
+        booking.cancellationPolicySnapshot,
+        booking.asset?.cancellationPolicy ?? null,
+      ),
+    });
+  }
+
   /**
    * The citizen cancels their own booking — unlike `providerCancel` below
    * (always 100%, since the provider caused it), the refund is prorated by
@@ -489,21 +508,24 @@ export default class AssetBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
     }
 
-    const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
-      booking.startDate,
-      agreedPolicy(
+    const {
+      refundPercent,
+      reason: policyReason,
+      paidAmount,
+      refundAmount: estimatedRefund,
+    } = RefundSvc.itemCancelRefund({
+      startAt: booking.startDate,
+      totalAmount: booking.totalAmount,
+      paymentStatus: cancelled.paymentStatus,
+      paymentTransactionId: cancelled.paymentTransactionId,
+      policy: agreedPolicy(
         booking.cancellationPolicySnapshot,
         booking.asset?.cancellationPolicy ?? null,
       ),
-    );
+    });
 
     let refund = null;
-    if (
-      cancelled.paymentStatus === "paid" &&
-      cancelled.paymentTransactionId?.startsWith("pi_")
-    ) {
-      const estimatedRefund = booking.totalAmount.mul(refundPercent).div(100);
-
+    if (paidAmount && cancelled.paymentTransactionId) {
       if (refundPercent <= 0) {
         refund = await prisma.refund.create({
           data: {

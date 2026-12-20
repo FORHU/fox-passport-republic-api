@@ -1,11 +1,17 @@
 import Stripe from "stripe";
 import { agreedPolicy } from "../cancellation-policy/agreed-policy";
-import { Prisma, PaymentStatus, RefundStatus } from "@prisma/client";
+import {
+  ItemBookingStatus,
+  Prisma,
+  PaymentStatus,
+  RefundStatus,
+} from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
+import { OPEN_STATUSES } from "../../utils/booking-status";
 import { bookingLink, invoiceRefundLink } from "../../utils/notification-links";
 import { sendRefundUpdateEmail } from "../../utils/emails/refund";
 import NotificationService from "../notifications/user-notification.service";
@@ -22,6 +28,16 @@ interface CancellationRule {
 
 interface CancellationPolicy {
   rules: CancellationRule[];
+}
+
+/** What a gear or service booking's cancellation refund depends on. */
+interface CancellableItemBooking {
+  status: ItemBookingStatus;
+  startAt: Date;
+  totalAmount: Prisma.Decimal;
+  paymentStatus: PaymentStatus;
+  paymentTransactionId: string | null;
+  policy: CancellationPolicy | null | undefined;
 }
 
 export default class RefundSvc {
@@ -87,6 +103,63 @@ export default class RefundSvc {
       reason: matchedRule
         ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
         : "Too close to the start for any rule of the cancellation policy — 0% refund",
+    };
+  }
+
+  /**
+   * What the Citizen gets back for cancelling a gear or service booking.
+   * `cancelWithRefund` and its preview both ask here, so they can't disagree.
+   * `paidAmount` is null when there is no card payment to refund.
+   */
+  static itemCancelRefund(
+    booking: Omit<CancellableItemBooking, "status">,
+    now: Date = new Date(),
+  ) {
+    const { refundPercent, hoursUntilEvent, reason } = RefundSvc.computeRefund(
+      booking.startAt,
+      booking.policy,
+      now,
+    );
+    const isPaid =
+      booking.paymentStatus === PaymentStatus.paid &&
+      !!booking.paymentTransactionId?.startsWith("pi_");
+    return {
+      refundPercent,
+      hoursUntilStart: hoursUntilEvent,
+      reason,
+      paidAmount: isPaid ? booking.totalAmount : null,
+      refundAmount: isPaid
+        ? booking.totalAmount.mul(refundPercent).div(100)
+        : new Prisma.Decimal(0),
+    };
+  }
+
+  /**
+   * What cancelling would do, without doing it (api#839). An estimate: the
+   * policy is read against the clock again when the Citizen cancels.
+   */
+  static itemCancelPreview(
+    booking: CancellableItemBooking,
+    now: Date = new Date(),
+  ) {
+    const eligible = OPEN_STATUSES.some((s) => s === booking.status);
+    const { refundPercent, hoursUntilStart, reason, paidAmount, refundAmount } =
+      RefundSvc.itemCancelRefund(booking, now);
+    const money = (amount: Prisma.Decimal) =>
+      toStripeCents(amount.toNumber()) / 100;
+    return {
+      eligible,
+      message: !eligible
+        ? `This booking is ${booking.status}, so it can't be cancelled`
+        : paidAmount
+          ? reason
+          : "Nothing has been paid, so there is nothing to refund",
+      refundPercent: eligible ? refundPercent : 0,
+      totalPaid: paidAmount ? money(paidAmount) : 0,
+      estimatedRefund: eligible ? money(refundAmount) : 0,
+      currency: "PHP",
+      startAt: booking.startAt,
+      hoursUntilStart: Math.round(hoursUntilStart * 10) / 10,
     };
   }
 

@@ -188,6 +188,19 @@ export default class AssetBookingCtrl {
     }
   }
 
+  // GET /asset/bookings/:id/cancel-preview
+  static async previewCancel(req: Request, res: Response) {
+    try {
+      const preview = await AssetBookingSvc.previewCancel(
+        req.params.id,
+        req.user!.userId,
+      );
+      return res.status(200).json({ success: true, data: preview });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
   // DELETE /asset/bookings/:id
   static async cancel(req: Request, res: Response) {
     try {

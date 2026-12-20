@@ -182,6 +182,19 @@ export default class ServiceBookingCtrl {
     }
   }
 
+  // GET /service/bookings/:id/cancel-preview
+  static async previewCancel(req: Request, res: Response) {
+    try {
+      const preview = await ServiceBookingSvc.previewCancel(
+        req.params.id,
+        req.user!.userId,
+      );
+      return res.status(200).json({ success: true, data: preview });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
   // DELETE /service/bookings/:id
   static async cancel(req: Request, res: Response) {
     try {
