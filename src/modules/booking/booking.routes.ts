@@ -115,6 +115,8 @@ router.get("/availability", BookingCtrl.getAvailability); // must be before /:id
 // and the service scopes results to what the caller is party to. It was public.
 router.get("/", authenticate, BookingCtrl.getAllBookings);
 router.get("/upcoming", authenticate, BookingCtrl.getUpcomingBookings); // must be before /:id
+// The events the signed-in account is a guest at (api#844); its own entries only.
+router.get("/invited", authenticate, InvitationCtrl.listInvited);
 router.get("/user/:userId", authenticate, BookingCtrl.getUserBookings);
 // Price review is a Citizen self-service action; the service enforces booking
 // ownership and returns 404 for anyone else.

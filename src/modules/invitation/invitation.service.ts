@@ -69,7 +69,7 @@ export const hashToken = (token: string) =>
 
 const newToken = () => crypto.randomBytes(32).toString("base64url");
 
-const firstName = (name: string | null | undefined) =>
+export const firstName = (name: string | null | undefined) =>
   (name ?? "").trim().split(/\s+/)[0] || null;
 
 const day = (at: Date) =>
@@ -123,7 +123,7 @@ type Located = {
 };
 
 /** The event's picture: its package's photo, else its venue's (as api#601). */
-function photoOf(booking: Located): string | null {
+export function photoOf(booking: Located): string | null {
   return (
     booking.event?.template?.images[0]?.url ??
     booking.venueTransactions[0]?.venue.images[0]?.url ??
@@ -133,7 +133,7 @@ function photoOf(booking: Located): string | null {
 }
 
 /** A profile photo an inbox can load: a public https address, else none. */
-const publicImage = (url: string | null | undefined) =>
+export const publicImage = (url: string | null | undefined) =>
   url && /^https:\/\//i.test(url) ? url : null;
 
 /**
@@ -142,7 +142,7 @@ const publicImage = (url: string | null | undefined) =>
  * signed-in viewer (api#840). Letters and emails can't be taken back, so they
  * never carry it.
  */
-function whereOf(booking: Located) {
+export function whereOf(booking: Located) {
   const place = booking.event?.place;
   if (place) {
     return {
