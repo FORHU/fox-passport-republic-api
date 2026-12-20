@@ -157,6 +157,11 @@ const ALLOW_LIST = new Set([
   "booking.routes.ts GET /:id/visibility",
   "booking.routes.ts PUT /:id/visibility",
 
+  // An admin's one-hour look at a private address (api#840). PlaceAccessSvc
+  // checks `places:reveal-address` against the role in the database and
+  // records the refusal, which a route guard would not.
+  "place.routes.ts POST /:id/address-grants",
+
   // Free public events (api#566). Any signed-in citizen may browse and
   // join; PublicEventSvc keeps the rules (own event, full, started, already
   // a guest) and leaves only the joiner's own place. Self-service, so no

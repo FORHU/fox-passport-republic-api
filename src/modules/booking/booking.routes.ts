@@ -5,9 +5,12 @@ import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
 import BookingVisibilityCtrl from "../booking-visibility/booking-visibility.controller";
 import InvitationCtrl from "../invitation/invitation.controller";
+import { privateNoStore } from "../../middleware/no-store.middleware";
 import { authenticate, optionalAuth } from "../../middleware/auth.middleware";
 
 const router = express.Router();
+// Tickets and invitations here can carry a private address (api#840).
+router.use(privateNoStore);
 
 // ========== MULTI-STEP BOOKING ROUTES ==========
 router.post("/from-template", authenticate, BookingCtrl.bookFromTemplate); // Book directly from an approved template

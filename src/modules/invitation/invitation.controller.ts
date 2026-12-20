@@ -24,7 +24,7 @@ export default class InvitationCtrl {
   /** GET /v1/invitations/:token — public; the link is the invitation. */
   static async view(req: Request, res: Response) {
     try {
-      const data = await InvitationSvc.view(req.params.token);
+      const data = await InvitationSvc.view(req.params.token, req.user?.userId);
       return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendReadFailure(res, e);
@@ -79,7 +79,6 @@ export default class InvitationCtrl {
       "Content-Disposition",
       `inline; filename="${letter.filename}"`,
     );
-    res.setHeader("Cache-Control", "private, no-store");
     return res.status(200).send(letter.pdf);
   }
 

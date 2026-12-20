@@ -11,6 +11,7 @@ import request from "supertest";
 import { prisma } from "../src/utils/prisma";
 import { createTestToken } from "./setup";
 import app from "../src/app";
+import { renderGuestGoingEmail } from "../src/utils/emails/invitation";
 import EmailOutboxSvc, {
   MAX_ATTEMPTS,
 } from "../src/modules/email-outbox/email-outbox.service";
@@ -285,7 +286,7 @@ describe("email outbox", () => {
       expect(await sendAll()).toHaveLength(1);
     });
 
-    it("accepting without an account emails the guest (with the address) once, and not yet the booker", async () => {
+    it("accepting without an account emails the guest (never a private address) once, and not yet the booker", async () => {
       await prisma.bookingAttendee.create({
         data: { bookingId, firstName: "Ana", lastName: "G", email: guestEmail },
       });
@@ -305,7 +306,47 @@ describe("email outbox", () => {
       expect(sent).toHaveLength(1);
       const toGuest = sent.find((e) => e.to === guestEmail)!;
       expect(toGuest.subject).toContain("You're going");
-      expect(toGuest.html).toContain(`12 Secret St ${run}`);
+      expect(toGuest.html).not.toContain("Secret St");
+      expect(toGuest.html).toContain("Sign in to FoxPassport to see it");
+    });
+
+    it("one still waiting from before carries its old address nowhere", async () => {
+      // Written by the version before api#840, which put any address here.
+      await prisma.emailOutbox.create({
+        data: {
+          kind: "guest_going",
+          to: guestEmail,
+          dedupeKey: `test:${run}:old_going`,
+          payload: {
+            guestFirstName: "Ana",
+            hostFirstName: "Host",
+            eventName: "Party",
+            startDate: new Date().toISOString(),
+            placeName: `Garden ${run}`,
+            address: `12 Secret St ${run}`,
+            inviteEmail: null,
+          },
+        },
+      });
+      const [email] = await sendAll();
+      expect(email.html).toContain(`Garden ${run}`);
+      expect(JSON.stringify(email)).not.toContain("Secret St");
+    });
+
+    it("a Venue's address is in the email as before", () => {
+      const email = renderGuestGoingEmail({
+        to: guestEmail,
+        guestFirstName: "Ana",
+        hostFirstName: "Host",
+        eventName: "Party",
+        startDate: new Date().toISOString(),
+        placeName: "Grand Hall",
+        venueAddress: "7 Ayala Avenue",
+        isPrivatePlace: false,
+        inviteEmail: null,
+      });
+      expect(email.html).toContain("7 Ayala Avenue");
+      expect(email.text).toContain("Address: 7 Ayala Avenue");
     });
   });
 });

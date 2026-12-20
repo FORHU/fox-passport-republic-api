@@ -11,7 +11,7 @@ model Place {
   city          String
   state         String?
   country       String                @default("Philippines")
-  /// Private: only for people taking part (see `canSeePlaceAddress`).
+  /// Private: only for people taking part (see `place-access.ts`).
   addressLine   String
   lat           Float
   lng           Float
@@ -27,9 +27,31 @@ model Place {
   changesFrom   EventLocationChange[] @relation("LocationChangeFrom")
   changesTo     EventLocationChange[] @relation("LocationChangeTo")
   matchRequests MatchRequest[]
+  addressGrants PlaceAddressGrant[]
 
   @@index([creatorId, archivedAt])
   @@map("places")
+}
+
+/// One admin's permission to read one private Place's address (api#840): for
+/// 60 minutes, with a purpose and a reference. Never renewed or shared. Being
+/// given and every use are in `audit_logs`, which outlives this row.
+model PlaceAddressGrant {
+  id        String    @id @default(uuid())
+  placeId   String
+  adminId   String
+  purpose   String
+  /// The ticket or case the purpose belongs to.
+  reference String
+  expiresAt DateTime
+  /// Set when the admin role is taken away, so getting it back revives nothing.
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  place     Place     @relation(fields: [placeId], references: [id], onDelete: Cascade)
+  admin     User      @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([adminId, placeId, expiresAt])
+  @@map("place_address_grants")
 }
 
 /// A recorded move of an event from one Place to another once a booking is

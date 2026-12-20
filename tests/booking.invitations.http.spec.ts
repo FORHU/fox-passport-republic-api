@@ -272,11 +272,15 @@ describe("guest invitations (HTTP)", () => {
   });
 
   describe("answering by link", () => {
-    it("accepts without signing in and shows the address; the booker isn't told until they sign up", async () => {
+    it("accepts without signing in, and the address waits for an account; the booker isn't told until they sign up", async () => {
       const { row, token } = await invited({ email: `friend_${run}@test.com` });
       const res = await respond(token, "accepted");
       expect(res.status).toBe(200);
-      expect(res.body.data.address).toBe(`12 Secret St ${run}`);
+      expect(res.body.data).toMatchObject({
+        address: null,
+        addressStatus: "sign_in",
+      });
+      expect(JSON.stringify(res.body)).not.toContain("Secret St");
       const after = await reload(row.id);
       expect(after.inviteStatus).toBe("accepted");
       expect(after.respondedAt).toBeInstanceOf(Date);

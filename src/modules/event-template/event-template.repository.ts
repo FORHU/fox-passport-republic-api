@@ -863,12 +863,16 @@ export default class EventTemplateRepo {
     return { lines, place: template?.place ?? null };
   }
 
-  /** Puts a package at a Place, or clears it (api#520). */
+  /**
+   * Puts a package at a Place, or clears it (api#520). The package's own map
+   * pin is public, and at a Place it can mark that private address, so it goes
+   * (api#840).
+   */
   static async setPlace(id: string, placeId: string | null) {
     return this.retiring(
       prisma.eventTemplate.update({
         where: { id },
-        data: { placeId },
+        data: { placeId, ...(placeId && { lat: null, lng: null }) },
         select: {
           id: true,
           placeId: true,

@@ -1,8 +1,10 @@
 import express from "express";
 import PublicEventCtrl from "./public-event.controller";
+import { privateNoStore } from "../../middleware/no-store.middleware";
 import { authenticate } from "../../middleware/auth.middleware";
 
 const router = express.Router();
+router.use(privateNoStore);
 
 // Free public events (api#566). Any signed-in citizen may browse and join;
 // PublicEventSvc keeps the rules (own event, full, started, already a guest)

@@ -258,12 +258,13 @@ describe("events and packages at a Place", () => {
         },
       });
 
-    it("the Event Owner and an admin see the full address", async () => {
-      for (const who of ["owner", "admin"] as const) {
-        const res = await look(who);
-        expect(res.status, who).toBe(200);
-        expect(res.body.data.addressLine, who).toBe("12 Mabini Street");
-      }
+    it("the Event Owner sees the full address; an admin doesn't by role", async () => {
+      expect((await look("owner")).body.data.addressLine).toBe(
+        "12 Mabini Street",
+      );
+      const res = await look("admin");
+      expect(res.status).toBe(200);
+      expect(res.body.data).not.toHaveProperty("addressLine");
     });
 
     it("anyone else sees name and city only", async () => {

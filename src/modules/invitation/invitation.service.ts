@@ -15,6 +15,7 @@ import InvitationRepo, {
 import { renderLetter } from "./invitation-letter.pdf";
 import PassportSvc from "../passport/passport.service";
 import AppointmentAccess from "../appointment/appointment.access";
+import PlaceAccessSvc from "../place/place-access.service";
 
 /**
  * Guest invitations (api#569). The guest record is the invitation: one per
@@ -90,6 +91,8 @@ type Occasion = {
   startAt: Date;
   city: string | null;
   placeName: string | null;
+  /** At a private Place: its address is in the app, never in an email. */
+  isPrivatePlace: boolean;
   photoUrl: string | null;
   hostPhotoUrl: string | null;
   category: string | null;
@@ -109,7 +112,7 @@ type Located = {
     name: string;
     eventCategory: string;
     template: Photo | null;
-    place: { name: string; city: string; addressLine: string | null } | null;
+    place: { name: string; city: string } | null;
     venueTransactions: { venue: LocatedVenue }[];
   } | null;
   venueTransactions: { venue: LocatedVenue }[];
@@ -129,18 +132,46 @@ function photoOf(booking: Located): string | null {
 const publicImage = (url: string | null | undefined) =>
   url && /^https:\/\//i.test(url) ? url : null;
 
+/**
+ * `address` is a Venue's, which is a public listing. A private Place's is never
+ * here: `isPrivate` says there is one, and only `toView` may ask for it, for a
+ * signed-in viewer (api#840). Letters and emails can't be taken back, so they
+ * never carry it.
+ */
 function whereOf(booking: Located) {
   const place = booking.event?.place;
   if (place) {
-    return { name: place.name, city: place.city, address: place.addressLine };
+    return {
+      name: place.name,
+      city: place.city,
+      address: null,
+      isPrivate: true,
+    };
   }
   const venue =
     booking.venueTransactions[0]?.venue ??
     booking.event?.venueTransactions[0]?.venue;
   return venue
-    ? { name: venue.name, city: venue.city, address: venue.address }
-    : { name: null, city: null, address: null };
+    ? {
+        name: venue.name,
+        city: venue.city,
+        address: venue.address,
+        isPrivate: false,
+      }
+    : { name: null, city: null, address: null, isPrivate: false };
 }
+
+/**
+ * Why an invitation shows its address or not, so a page can say what to do:
+ * - `visible`: it is in `address`;
+ * - `accept`: the guest hasn't said yes;
+ * - `sign_in`: they said yes; sign in with the account holding the invitation;
+ * - `link_account`: signed in and said yes, but no account holds it yet.
+ *   Sending the same answer again links it;
+ * - `unavailable`: cancelled, over, or there is no address.
+ */
+export type InvitationAddressStatus =
+  "visible" | "accept" | "sign_in" | "link_account" | "unavailable";
 
 const inviteKey = (attendeeId: string) => `guest_invitation:${attendeeId}:`;
 
@@ -223,11 +254,14 @@ export default class InvitationSvc {
     return { invitedAt: now };
   }
 
-  /** What the invitation page shows, to whoever holds the link. */
-  static async view(token: string) {
+  /**
+   * What the invitation page shows, to whoever holds the link. The address of
+   * a private Place only to the guest's own account, signed in (api#840).
+   */
+  static async view(token: string, userId?: string) {
     const guest = await this.findHeld(token);
     if (guest.booking.startAt <= new Date()) throw await this.closedFor(guest);
-    return this.toView(guest, await this.doorTeamOf(guest));
+    return this.toView(guest, await this.doorTeamOf(guest), userId);
   }
 
   /**
@@ -255,6 +289,7 @@ export default class InvitationSvc {
         respondedAt: new Date(),
       },
       await this.doorTeamOf(guest),
+      userId,
     );
   }
 
@@ -297,6 +332,7 @@ export default class InvitationSvc {
         isHost || guest.inviteStatus === InviteStatus.accepted
           ? where.address
           : null,
+      isPrivatePlace: where.isPrivate,
       hostName: guest.booking.user?.name ?? "A citizen",
       guestName: `${guest.firstName} ${extras?.lastName ?? ""}`.trim(),
       qrUrl: extras?.user?.personalCode
@@ -358,11 +394,9 @@ export default class InvitationSvc {
   static async viewAsAccount(attendeeId: string, userId?: string) {
     const { guest } = await this.findForAccount(attendeeId, userId);
     if (guest.booking.startAt <= new Date()) throw await this.closedFor(guest);
+    const view = await this.toView(guest, await this.doorTeamOf(guest), userId);
     // The reader has an account: no sign-up hint.
-    return this.toView(
-      { ...guest, userId: guest.userId ?? userId ?? null },
-      await this.doorTeamOf(guest),
-    );
+    return { ...view, hasAccount: true, inviteEmail: null };
   }
 
   /**
@@ -581,8 +615,9 @@ export default class InvitationSvc {
   }
 
   /**
-   * A guest who accepted and has an email gets "You're going" with the
-   * address and how to get their pass, once.
+   * A guest who accepted and has an email gets "You're going" with a Venue's
+   * address, or where to find a private Place's, and how to get their pass,
+   * once.
    */
   private static guestEmail(
     guest: InvitationRow,
@@ -607,7 +642,8 @@ export default class InvitationSvc {
           eventName,
           startDate,
           placeName: where.name,
-          address: where.address,
+          venueAddress: where.address,
+          isPrivatePlace: where.isPrivate,
           photoUrl: publicImage(photoOf(booking)),
           category: booking.event?.eventCategory ?? null,
           // Claimed with this answer: no sign-up hint.
@@ -636,6 +672,7 @@ export default class InvitationSvc {
       startAt: booking.startAt,
       city: where.city,
       placeName: where.name,
+      isPrivatePlace: where.isPrivate,
       photoUrl: publicImage(photoOf(booking)),
       hostPhotoUrl: publicImage(booking.user?.imgId),
       category: booking.event?.eventCategory ?? null,
@@ -676,6 +713,7 @@ export default class InvitationSvc {
                 startDate: o.startAt.toISOString(),
                 city: o.city,
                 placeName: o.placeName,
+                isPrivatePlace: o.isPrivatePlace,
                 photoUrl: o.photoUrl,
                 hostPhotoUrl: o.hostPhotoUrl,
                 category: o.category,
@@ -719,10 +757,6 @@ export default class InvitationSvc {
     );
   }
 
-  /**
-   * Never other guests, contact details or the payment. The address only
-   * once the guest has accepted.
-   */
   /** Who runs the door, so the guest knows who may scan them (api#605). */
   private static async doorTeamOf(guest: InvitationRow) {
     const eventId = guest.booking.event?.id;
@@ -731,9 +765,46 @@ export default class InvitationSvc {
     return team.map((m) => ({ ...m, photo: publicImage(m.photo) }));
   }
 
-  private static toView(
+  /**
+   * The address, and why it is or isn't there. A Venue's comes with the yes. A
+   * private Place's also needs the guest's own account, signed in: holding the
+   * link is enough to answer, not to learn where someone lives (api#840).
+   */
+  private static async addressFor(
+    guest: InvitationRow,
+    userId: string | undefined,
+  ): Promise<{
+    address: string | null;
+    addressStatus: InvitationAddressStatus;
+  }> {
+    const where = whereOf(guest.booking);
+    const hidden = (addressStatus: InvitationAddressStatus) => ({
+      address: null,
+      addressStatus,
+    });
+    if (where.isPrivate && guest.booking.status === BookingStatus.cancelled) {
+      return hidden("unavailable");
+    }
+    if (guest.inviteStatus !== InviteStatus.accepted) return hidden("accept");
+    if (where.isPrivate) {
+      if (!userId || (guest.userId && guest.userId !== userId)) {
+        return hidden("sign_in");
+      }
+      if (!guest.userId) return hidden("link_account");
+    }
+    const address = where.isPrivate
+      ? await PlaceAccessSvc.addressOf({ userId }, guest.booking.event!.id)
+      : where.address;
+    return address
+      ? { address, addressStatus: "visible" }
+      : hidden("unavailable");
+  }
+
+  /** Never other guests, contact details or the payment. */
+  private static async toView(
     guest: InvitationRow,
     doorTeam: { name: string; photo: string | null; role: string }[],
+    userId: string | undefined,
   ) {
     const { booking } = guest;
     const where = whereOf(booking);
@@ -760,8 +831,7 @@ export default class InvitationSvc {
       // none does, which email to sign up with, masked: "a***@company.com".
       hasAccount: guest.userId !== null,
       inviteEmail: guest.userId === null ? maskEmail(guest.email) : null,
-      address:
-        guest.inviteStatus === InviteStatus.accepted ? where.address : null,
+      ...(await this.addressFor(guest, userId)),
     };
   }
 }

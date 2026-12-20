@@ -182,6 +182,12 @@ export default class EventTemplateSvc {
     if (data.isPublic && existing.status !== EventTemplateStatus.published) {
       delete data.isPublic;
     }
+    // At a private Place a package has no map pin: everyone can read it, and it
+    // would mark the address (api#840).
+    if (existing.placeId) {
+      delete data.lat;
+      delete data.lng;
+    }
     // The window the package will hold: the request's dates over the stored
     // ones, so clearing one can't leave an invalid pair (api#675).
     if ("priorityOpenAt" in data || "publicOpenAt" in data) {

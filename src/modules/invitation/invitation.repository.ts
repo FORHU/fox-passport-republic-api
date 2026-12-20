@@ -24,7 +24,8 @@ const EVENT_PLACE = {
   name: true,
   eventCategory: true,
   template: { select: { images: FIRST_PHOTO } },
-  place: { select: { name: true, city: true, addressLine: true } },
+  // Never its street address: PlaceAccessSvc answers for that (api#840).
+  place: { select: { name: true, city: true } },
   venueTransactions: {
     where: { status: "approved", included: true },
     orderBy: { createdAt: "asc" },

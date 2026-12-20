@@ -1,12 +1,13 @@
 import { AppError, notFound } from "../../utils/errors";
 import { isPhAddress, isPhilippines } from "../locations/ph-geo";
 import PlaceRepo from "./place.repository";
-import AppointmentAccess from "../appointment/appointment.access";
+import { can } from "../../types/permissions";
+import PlaceAccessSvc from "./place-access.service";
+import { revealsAddress } from "./place-name";
 import {
   canSeePlaceAddress,
   fullPlace,
-  placeForViewer,
-  type PlaceEventAccess,
+  publicPlace,
   type PlaceViewer,
 } from "./place-view";
 
@@ -41,6 +42,17 @@ function checkAddress(p: {
   }
 }
 
+/** The name is public, so it can't hold the address that isn't (api#840). */
+function checkName(p: { name: string; addressLine: string }) {
+  if (revealsAddress(p.name, p.addressLine)) {
+    throw new AppError(
+      "The name is shown to everyone, so leave the street address out of it.",
+      400,
+      "PLACE_NAME_ADDRESS",
+    );
+  }
+}
+
 /**
  * Places: non-commercial event locations (epic #517, api#518). Any signed-in
  * account may make one: every account is a Citizen, and Provider Foxers make
@@ -60,6 +72,7 @@ export default class PlaceSvc {
       notes: blankToNull(input.notes),
     };
     checkAddress(data);
+    checkName(data);
     return fullPlace(await PlaceRepo.create({ ...data, creatorId }));
   }
 
@@ -68,13 +81,20 @@ export default class PlaceSvc {
   }
 
   /**
-   * One Place, for its creator or an admin. Anyone else gets "not found":
-   * outside an event a Place is private, so there is nothing public to show.
+   * One Place, for its creator. The people who review packages get its public
+   * fields, and an admin with a live grant on it the address, recorded
+   * (api#840). Anyone else gets "not found": outside an event a Place is
+   * private, so there is nothing public to show.
    */
   static async get(viewer: PlaceViewer, id: string) {
     const place = await PlaceRepo.findById(id);
-    if (!place || !canSeePlaceAddress(viewer, place)) throw notFound("Place");
-    return fullPlace(place);
+    if (!place) throw notFound("Place");
+    if (canSeePlaceAddress(viewer, place)) return fullPlace(place);
+    if (await PlaceAccessSvc.openWithGrant(viewer, id, { from: "place" })) {
+      return fullPlace(place);
+    }
+    if (can(viewer, "queue:read")) return publicPlace(place);
+    throw notFound("Place");
   }
 
   /**
@@ -92,38 +112,22 @@ export default class PlaceSvc {
 
   /**
    * The Place an event is held at, as this viewer may see it (api#520): the
-   * full address for the people taking part, name and city for anyone else.
-   * The apps ask here for the address instead of every event response
-   * carrying it.
+   * full address for the people taking part (`place-access.ts`) and an admin
+   * with a live grant on it, name and city for anyone else.
    */
   static async getForEvent(viewer: PlaceViewer, eventId: string) {
-    const { event, access } = await this.eventAccess(viewer, eventId);
-    if (!event?.place) throw notFound("Place");
-    return placeForViewer(viewer, event.place, access);
-  }
-
-  /** An event at a Place, and the viewer's part in it (api#520, api#521). */
-  static async eventAccess(viewer: PlaceViewer, eventId: string) {
-    const event = await PlaceRepo.findEventPlace(eventId);
-    const userId = viewer.userId ?? "";
-    const [participation, coordinator] =
-      event && userId
-        ? await Promise.all([
-            PlaceRepo.findEventParticipation(eventId, userId),
-            // Appointed Event Coordinators hold this; Check-in Helpers don't.
-            AppointmentAccess.canOnEvent(
-              eventId,
-              userId,
-              "event:message-attendees",
-            ),
-          ])
-        : [{ confirmedGuest: false, acceptedSupplier: false }, false];
-    const access: PlaceEventAccess = {
-      ...participation,
-      eventOwner: !!userId && event?.organizerId === userId,
-      eventCoordinator: coordinator,
-    };
-    return { event, access };
+    const found = (await PlaceAccessSvc.forEvents(viewer, [eventId])).get(
+      eventId,
+    );
+    if (!found?.place) throw notFound("Place");
+    const { place, access } = found;
+    const open =
+      canSeePlaceAddress(viewer, place, access) ||
+      (await PlaceAccessSvc.openWithGrant(viewer, place.id, {
+        from: "event",
+        eventId,
+      }));
+    return open ? fullPlace(place) : publicPlace(place);
   }
 
   /**
@@ -181,6 +185,7 @@ export default class PlaceSvc {
       notes: patch.notes === undefined ? place.notes : blankToNull(patch.notes),
     };
     checkAddress(next);
+    checkName(next);
     return fullPlace(await PlaceRepo.update(id, next));
   }
 

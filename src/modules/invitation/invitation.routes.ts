@@ -1,9 +1,11 @@
 import express from "express";
 import InvitationCtrl from "./invitation.controller";
 import { optionalAuth } from "../../middleware/auth.middleware";
+import { privateNoStore } from "../../middleware/no-store.middleware";
 import { invitationAnswerRateLimit } from "../../middleware/rate-limit.middleware";
 
 const router = express.Router();
+router.use(privateNoStore);
 
 // Guest invitations by link (api#569). Public on purpose: the link's token is
 // the invitation, and a guest may not have an account yet. Answering signed

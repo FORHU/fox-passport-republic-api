@@ -106,6 +106,12 @@ export const PERMISSIONS = [
    * secretaries.
    */
   "payouts:hold",
+  /**
+   * May give themselves a 60-minute, audited look at one private Place's
+   * address (api#840). Admins only: not queue secretaries, who work the queues
+   * without seeing where anyone lives. Holding it shows no address by itself.
+   */
+  "places:reveal-address",
   /** May view and accept/reject bids submitted against one's own event. */
   "bid:manage",
   /** May submit a service bid against an event's open slot. */
@@ -296,6 +302,7 @@ const GRANTS: Record<SystemRole, readonly Permission[]> = {
     "chat:typed",
     "investments:manage",
     "payouts:hold",
+    "places:reveal-address",
     // The only supply-side permission an admin holds, because the guard it
     // replaces — `requireHost` — was `["eventFoxer", "admin"]`. Every other
     // `venue:` / `asset:` / `service:` / `template:` / `payouts:` capability
