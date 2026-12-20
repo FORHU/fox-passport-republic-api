@@ -25,6 +25,8 @@ export class AppError extends Error {
     message: string,
     public readonly status: number = 500,
     code?: string,
+    /** More for the client to act on, sent as `details`: never private data. */
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = new.target.name;
@@ -104,6 +106,7 @@ export function sendAppError(
     ...(opts.success ? { success: false } : {}),
     message: err.message,
     code: err.code,
+    ...(err.details ? { details: err.details } : {}),
   });
 }
 

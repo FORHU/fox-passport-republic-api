@@ -26,7 +26,7 @@ export function venueItemsTotal(
   startAt: Date,
   endAt: Date,
   guestCount: number,
-): { itemsTotal: Prisma.Decimal; extraGuests: number } {
+): { itemsTotal: Prisma.Decimal; extraGuests: number; periods: number } {
   // Also refuses an end before the start, and over 60 days.
   const days = bookingDays(startAt, endAt);
   const rateMultiplier =
@@ -53,5 +53,6 @@ export function venueItemsTotal(
   return {
     itemsTotal: venue.price.mul(rateMultiplier).add(overageAmount),
     extraGuests,
+    periods: rateMultiplier,
   };
 }

@@ -17,6 +17,11 @@ router.post("/from-template", authenticate, BookingCtrl.bookFromTemplate); // Bo
 router.post("/draft", authenticate, BookingCtrl.createDraftBooking); // Step 1: Create draft
 router.get("/venue-price-preview", authenticate, BookingCtrl.previewVenuePrice); // must be before /:id
 router.get(
+  "/package-price-preview",
+  authenticate,
+  BookingCtrl.previewPackagePrice,
+); // must be before /:id
+router.get(
   "/schedule-conflicts",
   authenticate,
   BookingCtrl.getScheduleConflicts,

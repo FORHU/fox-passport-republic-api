@@ -35,6 +35,8 @@ export default class AssetBookingCtrl {
       }),
       notes: Joi.string().allow("").optional(),
       voucherCode: Joi.string().trim().uppercase().allow("").optional(),
+      // The total the person was shown, only ever compared (api#850).
+      quotedTotal: Joi.number().min(0).optional(),
       // NOTE: totalAmount intentionally not accepted — always server-computed.
     });
 
