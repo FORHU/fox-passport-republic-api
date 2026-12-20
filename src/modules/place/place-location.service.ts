@@ -3,7 +3,11 @@ import { AppError, notFound } from "../../utils/errors";
 import NotificationSvc from "../notifications/user-notification.service";
 import PlaceRepo from "./place.repository";
 import PlaceLocationRepo from "./place-location.repository";
-import PlaceSvc from "./place.service";
+import AppointmentAccess from "../appointment/appointment.access";
+import { can } from "../../types/permissions";
+import PlaceAccessRepo from "./place-access.repository";
+import PlaceAccessSvc from "./place-access.service";
+import { revealsAddress } from "./place-name";
 import { canSeePlaceAddress, type PlaceViewer } from "./place-view";
 
 /** Where a Place was, kept on a change so later edits never rewrite it. */
@@ -17,6 +21,24 @@ const snapshot = (p: Place) => ({
   lat: p.lat,
   lng: p.lng,
 });
+
+type Snapshot = ReturnType<typeof snapshot>;
+
+/** What anyone reading the history may know of a Place it went through. */
+const publicSnapshot = (s: Snapshot) => ({
+  placeId: s.placeId,
+  name: s.name,
+  city: s.city,
+  state: s.state,
+  country: s.country,
+});
+
+/** Whether a snapshot is the address `place` has now, not an earlier one. */
+const isCurrent = (s: Snapshot, place: Place) =>
+  s.placeId === place.id &&
+  s.addressLine === place.addressLine &&
+  s.lat === place.lat &&
+  s.lng === place.lng;
 
 const same = (a?: string | null, b?: string | null) =>
   (a ?? "").trim().toLowerCase() === (b ?? "").trim().toLowerCase();
@@ -40,10 +62,15 @@ export default class PlaceLocationSvc {
     eventId: string,
     input: { placeId: string; reason: string },
   ) {
-    const { access } = await PlaceSvc.eventAccess(viewer, eventId);
     const event = await PlaceLocationRepo.findEvent(eventId);
     if (!event) throw notFound("Event");
-    if (!access.eventOwner && !access.eventCoordinator) {
+    // Its Event Foxer and Event Coordinators hold this; Check-in Helpers don't.
+    const mayMove = await AppointmentAccess.canOnEvent(
+      eventId,
+      viewer.userId ?? "",
+      "event:message-attendees",
+    );
+    if (!mayMove) {
       throw new AppError(
         "Only the event's owner or its coordinators can change where it is held.",
         403,
@@ -74,6 +101,17 @@ export default class PlaceLocationSvc {
       (to.creatorId === viewer.userId || to.creatorId === event.clientId);
     if (!to || !usable) throw notFound("Place");
 
+    // Guests read the reason, and not all of them may see both addresses.
+    if (
+      [event.place, to].some((p) => revealsAddress(input.reason, p.addressLine))
+    ) {
+      throw new AppError(
+        "Guests read the reason, so leave the street address out of it.",
+        400,
+        "REASON_ADDRESS",
+      );
+    }
+
     const material = isMaterial(event.place, to);
     const change = await PlaceLocationRepo.moveEvent({
       eventId,
@@ -101,19 +139,76 @@ export default class PlaceLocationSvc {
         metadata: { link: `/booking/${g.id}`, eventId, changeId: change.id },
       });
     }
-    return { change, guestsNotified: told.size };
+    const [shown] = await this.forViewer(viewer, eventId, [change]);
+    return { change: shown, guestsNotified: told.size };
   }
 
   /**
-   * The history, for the people who may see the address: the snapshots hold
-   * it. Anyone else gets "not found".
+   * The history, for the people who may see where the event is now, and for
+   * admins who may open an address. Anyone else gets "not found".
    */
   static async listEventChanges(viewer: PlaceViewer, eventId: string) {
-    const { event, access } = await PlaceSvc.eventAccess(viewer, eventId);
-    if (!event?.place || !canSeePlaceAddress(viewer, event.place, access)) {
+    const found = (await PlaceAccessSvc.forEvents(viewer, [eventId])).get(
+      eventId,
+    );
+    if (
+      !found?.place ||
+      (!canSeePlaceAddress(viewer, found.place, found.access) &&
+        !can(viewer, "places:reveal-address"))
+    ) {
       throw notFound("Event");
     }
-    return PlaceLocationRepo.listChanges(eventId);
+    return this.forViewer(
+      viewer,
+      eventId,
+      await PlaceLocationRepo.listChanges(eventId),
+    );
+  }
+
+  /**
+   * Changes as `viewer` may read them (api#840). Each Place is decided on its
+   * own: taking part in the event opens the address it has now, never one it
+   * had before, which may be someone else's home. A Place's creator sees it
+   * wherever it appears, and an admin only with a grant on that Place.
+   */
+  private static async forViewer<
+    T extends { fromSnapshot: unknown; toSnapshot: unknown },
+  >(viewer: PlaceViewer, eventId: string, changes: T[]) {
+    const current = (await PlaceAccessSvc.forEvents(viewer, [eventId])).get(
+      eventId,
+    );
+    const seesCurrent =
+      !!current?.place &&
+      canSeePlaceAddress(viewer, current.place, current.access);
+    const snapshots = changes.flatMap(
+      (c) => [c.fromSnapshot, c.toSnapshot] as Snapshot[],
+    );
+    const creators = await PlaceAccessRepo.findCreators([
+      ...new Set(snapshots.map((s) => s.placeId)),
+    ]);
+    // Asked, and recorded, once per Place for one read of the history.
+    const open = new Map<string, boolean>();
+    for (const { id, creatorId } of creators) {
+      open.set(
+        id,
+        creatorId === viewer.userId ||
+          (await PlaceAccessSvc.openWithGrant(viewer, id, {
+            from: "location_history",
+            eventId,
+          })),
+      );
+    }
+    const show = (raw: unknown) => {
+      const s = raw as Snapshot;
+      const visible =
+        open.get(s.placeId) || (seesCurrent && isCurrent(s, current!.place!));
+      return visible ? s : publicSnapshot(s);
+    };
+    return changes.map((c) => ({
+      ...c,
+      fromSnapshot: show(c.fromSnapshot),
+      toSnapshot: show(c.toSnapshot),
+    }));
   }
 
   /** A confirmed guest acknowledges a change (idempotent). */

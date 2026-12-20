@@ -5,9 +5,12 @@ import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
 import BookingVisibilityCtrl from "../booking-visibility/booking-visibility.controller";
 import InvitationCtrl from "../invitation/invitation.controller";
+import { privateNoStore } from "../../middleware/no-store.middleware";
 import { authenticate, optionalAuth } from "../../middleware/auth.middleware";
 
 const router = express.Router();
+// Tickets and invitations here can carry a private address (api#840).
+router.use(privateNoStore);
 
 // ========== MULTI-STEP BOOKING ROUTES ==========
 router.post("/from-template", authenticate, BookingCtrl.bookFromTemplate); // Book directly from an approved template
@@ -55,6 +58,19 @@ router.post(
   "/attendees/:id/invitation/resend",
   authenticate,
   InvitationCtrl.resend,
+);
+// Another account asking for an invitation (api#840): only the citizen who
+// booked sees and answers it, which InvitationClaimSvc checks. On
+// validate-rbac-guards' allow-list.
+router.get(
+  "/:bookingId/invitation-claims",
+  authenticate,
+  InvitationCtrl.listClaims,
+);
+router.patch(
+  "/invitation-claims/:claimId",
+  authenticate,
+  InvitationCtrl.decideClaim,
 );
 // The invited guest reads their invitation by guest id, from the in-app
 // notice (mobile#569). InvitationSvc checks the session user is the guest.

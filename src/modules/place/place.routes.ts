@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
+import { privateNoStore } from "../../middleware/no-store.middleware";
 import PlaceCtrl from "./place.controller";
 
 /**
@@ -7,6 +8,7 @@ import PlaceCtrl from "./place.controller";
  * returns is decided per viewer in the service and `place-view.ts`.
  */
 const router = Router();
+router.use(privateNoStore);
 
 router.post("/", authenticate, PlaceCtrl.create);
 router.get("/mine", authenticate, PlaceCtrl.listMine);
@@ -28,6 +30,10 @@ router.post(
   authenticate,
   PlaceCtrl.acknowledgeChange,
 );
+// An admin opens one address for an hour, audited (api#840). The service checks
+// `places:reveal-address` against the stored role, so refusals are recorded.
+// On validate-rbac-guards' allow-list.
+router.post("/:id/address-grants", authenticate, PlaceCtrl.grantAddress);
 router.get("/:id", authenticate, PlaceCtrl.get);
 router.patch("/:id", authenticate, PlaceCtrl.update);
 // Deletes an unused Place; archives one that something uses (api#641).

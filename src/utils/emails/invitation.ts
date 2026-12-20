@@ -293,6 +293,8 @@ export interface GuestInvitationParams {
   startDate: string;
   city: string | null;
   placeName: string | null;
+  /** At a private Place: the address needs the guest's account (api#840). */
+  isPrivatePlace?: boolean;
   /** The invitation page, carrying the secret link token. */
   link: string;
   /** The invited email, masked, for the sign-up hint. */
@@ -327,6 +329,9 @@ export function renderGuestInvitationEmail(
   const passText = p.hasAccount
     ? "Your pass is your FoxPassport QR. Say yes and it's ready in your FoxPassport app."
     : `Your pass is your FoxPassport QR. Say yes, then sign up in the FoxPassport app${signUpTo}.`;
+  const addressNote = p.isPrivatePlace
+    ? "Exact address in FoxPassport once you say yes and sign in"
+    : "Exact address once you say yes";
   const inner = `
     ${hostHeading(`${host} invited you`, `Hi ${p.guestFirstName}, you're on the guest list.`, host, p.hostPhotoUrl)}
     ${ticket(
@@ -338,7 +343,7 @@ export function renderGuestInvitationEmail(
         {
           label: "Where",
           value: where,
-          note: "Exact address once you say yes",
+          note: addressNote,
         },
       ],
       { photoUrl: p.photoUrl, category: p.category },
@@ -355,7 +360,9 @@ export function renderGuestInvitationEmail(
     "",
     `Date:  ${day}`,
     `Time:  ${time}`,
-    where ? `Where: ${where} (exact address once you say yes)` : "",
+    where
+      ? `Where: ${where} (${addressNote[0].toLowerCase()}${addressNote.slice(1)})`
+      : "",
     `Host:  ${host}`,
     "",
     `I'm going: ${withAnswer(p.link, "accepted")}`,
@@ -420,7 +427,13 @@ export interface GuestGoingParams {
   eventName: string;
   startDate: string;
   placeName: string | null;
-  address: string | null;
+  /**
+   * A Venue's address. A private Place's never goes in an email (api#840), so
+   * the old `address` key, which carried either, is not read: emails written
+   * before this was released go out without one.
+   */
+  venueAddress?: string | null;
+  isPrivatePlace?: boolean;
   inviteEmail: string | null;
   photoUrl?: string | null;
   category?: string | null;
@@ -429,8 +442,8 @@ export interface GuestGoingParams {
 }
 
 /**
- * To the guest after accepting: the same ticket, now with the address, and
- * how to get their pass. No QR in the email: the pass is the citizen's
+ * To the guest after accepting: the same ticket, now with a Venue's address or
+ * where to find a private Place's, and how to get their pass. No QR in the email: the pass is the citizen's
  * personal QR in the app (decided 2026-12-04).
  */
 export function renderGuestGoingEmail(p: GuestGoingParams): EmailPayload {
@@ -441,6 +454,9 @@ export function renderGuestGoingEmail(p: GuestGoingParams): EmailPayload {
     p.inviteEmail && !p.hasAccount
       ? `Get the FoxPassport app and sign up with ${bEmail(p.inviteEmail)}. Your pass is there, ready to be scanned at the door.`
       : "Open the FoxPassport app: your pass is there, ready to be scanned at the door.";
+  const address =
+    p.venueAddress ??
+    (p.isPrivatePlace ? "Sign in to FoxPassport to see it" : "");
   const inner = `
     ${heading("You're going")}
     ${para(p.hasAccount ? `Hi ${esc(p.guestFirstName)}, ${esc(host)} knows you're coming. See you there.` : `Hi ${esc(p.guestFirstName)}, sign up and we'll tell ${esc(host)} you're coming.`, "0")}
@@ -451,7 +467,7 @@ export function renderGuestGoingEmail(p: GuestGoingParams): EmailPayload {
         { label: "Date", value: day },
         { label: "Time", value: time },
         { label: "Place", value: p.placeName ?? "" },
-        { label: "Address", value: p.address ?? "" },
+        { label: "Address", value: address },
       ],
       { photoUrl: p.photoUrl, category: p.category },
     )}
@@ -468,7 +484,7 @@ export function renderGuestGoingEmail(p: GuestGoingParams): EmailPayload {
     `Date:    ${day}`,
     `Time:    ${time}`,
     p.placeName ? `Place:   ${p.placeName}` : "",
-    p.address ? `Address: ${p.address}` : "",
+    address ? `Address: ${address}` : "",
     "",
     p.inviteEmail
       ? `Your pass is your FoxPassport QR: sign up in the FoxPassport app with ${p.inviteEmail}.`

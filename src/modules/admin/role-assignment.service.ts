@@ -184,7 +184,18 @@ export default class RoleAssignmentSvc {
 
     const updated = await prisma.user.update({
       where: { id: target.id },
-      data: { systemRole: nextRole as SystemRole },
+      data: {
+        systemRole: nextRole as SystemRole,
+        // Any address they had open closes with the role, for good (api#840).
+        ...(previous === SystemRole.admin && {
+          placeAddressGrants: {
+            updateMany: {
+              where: { revokedAt: null },
+              data: { revokedAt: new Date() },
+            },
+          },
+        }),
+      },
       select: { id: true, email: true, systemRole: true, roleType: true },
     });
     // A role change is what the public foxer listings filter on.

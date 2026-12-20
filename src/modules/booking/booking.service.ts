@@ -11,7 +11,8 @@ import {
   guestForDoor,
   seesWholeBooking,
 } from "./booking.view";
-import { withPlace } from "./booking.place";
+import { withPlace, withViewerPlace } from "./booking.place";
+import PlaceAccessSvc from "../place/place-access.service";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import EventRepo from "../event/event.repository";
 import EventRequestRepo from "../event-request/event-request.repository";
@@ -1135,7 +1136,10 @@ export default class BookingSvc {
    * them; staff and the venue already know.
    */
   static async getBookingForViewer(id: string, viewer?: BookingViewerContext) {
-    const booking = await this.readBookingForViewer(id, viewer);
+    const [booking] = await this.withPlaces(
+      [await this.readBookingForViewer(id, viewer)],
+      viewer,
+    );
     const userId = viewer?.userId;
     const isParty =
       !!userId &&
@@ -1146,6 +1150,21 @@ export default class BookingSvc {
       ...booking,
       doorTeam: await AppointmentAccess.doorTeam(booking.eventId),
     };
+  }
+
+  /**
+   * Bookings with the private Place each event is held at, as `viewer` may see
+   * it now. Run on what comes out of the cache, never on what goes in: the
+   * answer differs by viewer and ends with their booking (api#840).
+   */
+  private static async withPlaces<
+    T extends { eventId: string; event?: { placeId?: string | null } | null },
+  >(bookings: T[], viewer: BookingViewerContext | undefined): Promise<T[]> {
+    const places = await PlaceAccessSvc.placesOf(
+      viewer,
+      bookings.filter((b) => b.event?.placeId).map((b) => b.eventId),
+    );
+    return bookings.map((b) => withViewerPlace(b, places.get(b.eventId)));
   }
 
   private static async readBookingForViewer(
@@ -1401,10 +1420,16 @@ export default class BookingSvc {
     return InvitationSvc.respondAsAccount(attendeeId, status, userId);
   }
 
-  static async getUserBookings(userId: string, page = 1, limit = 10) {
+  /** `viewer` is who asks: the citizen who booked, or an admin. */
+  static async getUserBookings(
+    userId: string,
+    page = 1,
+    limit = 10,
+    viewer: BookingViewerContext = { userId },
+  ) {
     const skip = (page - 1) * limit;
 
-    return bookingCache.cached(
+    const { bookings, total } = await bookingCache.cached(
       `user:${userId}:${page}:${limit}`,
       BOOKING_TTL,
       async () => {
@@ -1416,12 +1441,17 @@ export default class BookingSvc {
         return { bookings: bookings.map(withPlace), total };
       },
     );
+    return { bookings: await this.withPlaces(bookings, viewer), total };
   }
 
   static async getUpcomingBookings(userId: string) {
-    return bookingCache.cached(`upcoming:${userId}`, BOOKING_TTL, async () =>
-      (await BookingRepo.findUpcomingByUserId(userId)).map(withPlace),
+    const bookings = await bookingCache.cached(
+      `upcoming:${userId}`,
+      BOOKING_TTL,
+      async () =>
+        (await BookingRepo.findUpcomingByUserId(userId)).map(withPlace),
     );
+    return this.withPlaces(bookings, { userId });
   }
 
   // The same lifecycle as gear and service bookings (utils/booking-status.ts).
