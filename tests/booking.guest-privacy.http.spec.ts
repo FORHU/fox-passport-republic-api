@@ -225,12 +225,16 @@ describe("what an invited guest gets of a booking (HTTP)", () => {
       "host",
       "id",
       "name",
+      "place",
       "placeId",
       "startAt",
       "targetCity",
       "targetCountry",
       "targetState",
     ]);
+    // Filled per viewer by the private Place rule (api#840); this event is
+    // at a venue, so there is none.
+    expect(data.event.place).toBeNull();
     expect(keys(data.venue)).toEqual([
       "address",
       "city",
