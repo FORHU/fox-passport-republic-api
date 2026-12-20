@@ -7,7 +7,13 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import BookingDoorSvc from "./booking-door.service";
 import BookingSvc from "./booking.service";
-import { bookingForDoor, bookingForViewer, guestForDoor } from "./booking.view";
+import {
+  bookingBasics,
+  bookingForDoor,
+  bookingForViewer,
+  guestForDoor,
+  seesWholeBooking,
+} from "./booking.view";
 import BookingHostDeclineSvc from "./booking-host-decline.service";
 import { AppError } from "../../utils/errors";
 import RefundSvc from "../refund/refund.service";
@@ -494,9 +500,15 @@ export default class BookingCtrl {
         value.status,
         req.user!.userId,
       );
-      return res
-        .status(200)
-        .json({ success: true, data: bookingForViewer(booking, req.user) });
+      // The door may complete a booking, and doesn't see what it cost.
+      const sales = await BookingSvc.salesSeenBy([booking], req.user);
+      return res.status(200).json({
+        success: true,
+        data:
+          sales.has(booking.eventId) || seesWholeBooking(booking, req.user)
+            ? bookingForViewer(booking, req.user)
+            : bookingBasics(booking),
+      });
     } catch (e: unknown) {
       return sendFailure(res, e, 400, { success: true });
     }
@@ -528,9 +540,16 @@ export default class BookingCtrl {
         req.user!.userId,
       );
 
+      const { booking } = result;
+      const sales = await BookingSvc.salesSeenBy(
+        booking ? [booking] : [],
+        req.user,
+      );
       return res.status(200).json({
         success: true,
-        data: result.booking && bookingForDoor(result.booking, req.user),
+        data:
+          booking &&
+          bookingForDoor(booking, req.user, sales.has(booking.eventId)),
         payoutTriggered: result.payoutTriggered,
       });
     } catch (e: unknown) {

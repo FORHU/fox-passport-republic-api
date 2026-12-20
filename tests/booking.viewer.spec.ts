@@ -15,6 +15,7 @@ const access = vi.hoisted(() => ({
 
 vi.mock("../src/modules/appointment/appointment.access", () => ({
   default: access,
+  isVenueMayor: (v: { mayorId: string } | null, u: string) => v?.mayorId === u,
 }));
 
 import BookingSvc from "../src/modules/booking/booking.service";
@@ -25,7 +26,7 @@ const BOOKING = {
   eventId: "e1",
   event: { host: { id: "owner" } },
   attendees: [{ userId: "friend", isDraft: false }],
-  venueTransactions: [{ venueId: "v1" }],
+  venueTransactions: [{ venueId: "v1", venue: { mayorId: "mayor" } }],
 };
 
 beforeEach(() => {
