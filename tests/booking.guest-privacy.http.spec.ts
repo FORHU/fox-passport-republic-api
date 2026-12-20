@@ -1,4 +1,12 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  beforeEach,
+  afterEach,
+} from "vitest";
 import request from "supertest";
 import type { InviteStatus } from "@prisma/client";
 import { prisma } from "../src/utils/prisma";
@@ -297,5 +305,104 @@ describe("what an invited guest gets of a booking (HTTP)", () => {
       const { body } = await get(guest, path);
       expect([path, leaks(body)]).toEqual([path, []]);
     }
+  });
+
+  describe("the door and the Venue's staff", () => {
+    const appoint = (
+      target: { eventId: string } | { venueId: string },
+      permissions: string[],
+      kind: "organizer" | "check_in_helper" = "organizer",
+    ) =>
+      prisma.appointment.create({
+        data: {
+          ...target,
+          userId: stranger.id,
+          kind,
+          status: "active",
+          permissions,
+          appointedById: host.id,
+        },
+      });
+    const lock = async (isGuestListLocked: boolean) => {
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { isGuestListLocked },
+      });
+      await bookingCache.invalidateAll();
+    };
+    afterEach(async () => {
+      await prisma.appointment.deleteMany({ where: { userId: stranger.id } });
+      await lock(false);
+    });
+
+    it("gives a Check-in Helper the event and the list, not the money", async () => {
+      await appoint({ eventId }, ["booking:check-in"], "check_in_helper");
+      await lock(true);
+      const { status, body } = await get(stranger);
+      expect(status).toBe(200);
+      expect(body.data.event.name).toBe(`Privacy ${run}`);
+      expect(body.data.user).toEqual({
+        id: booker.id,
+        name: `booker ${run}`,
+      });
+      expect(
+        body.data.attendees.map((a: { firstName: string }) => a.firstName),
+      ).toHaveLength(2);
+      expect(leaks(body)).toEqual([]);
+    });
+
+    it("gives a Venue's staff the booking, and its Mayor their own price", async () => {
+      await appoint({ venueId }, ["venue:view-bookings"]);
+      const staff = (await get(stranger)).body;
+      expect(staff.data.venueTransactions).toHaveLength(1);
+      expect(leaks(staff)).toEqual([]);
+
+      const own = (await get(mayor)).body;
+      expect(Number(own.data.venueTransactions[0].agreedPrice)).toBe(
+        SECRET.supplier,
+      );
+      expect(leaks(own)).toEqual([String(SECRET.supplier)]);
+    });
+
+    it("keeps the money out of a Venue's list, and in the host's", async () => {
+      const path = `/bookings?eventId=${eventId}&limit=20`;
+      const row = async (u: Person) =>
+        (await get(u, path)).body.data.find(
+          (b: { id: string }) => b.id === bookingId,
+        );
+      expect(leaks(await row(mayor))).toEqual([]);
+      expect((await row(mayor)).event.name).toBe(`Privacy ${run}`);
+      for (const u of [host, booker]) {
+        expect(Number((await row(u)).totalAmount)).toBe(SECRET.total);
+      }
+    });
+
+    it("answers a helper's old ticket scan without the money", async () => {
+      await appoint({ eventId }, ["booking:check-in"], "check_in_helper");
+      const now = Date.now();
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: {
+          ticketCode: `FOX-${run}`,
+          status: "completed",
+          startAt: new Date(now - 3_600_000),
+          endAt: new Date(now + 3_600_000),
+        },
+      });
+      const res = await request(app)
+        .patch("/api/v1/bookings/check-in")
+        .set(
+          "Authorization",
+          `Bearer ${createTestToken(stranger.id, stranger.email)}`,
+        )
+        .send({ ticketCode: `FOX-${run}` });
+      expect(res.status).toBe(200);
+      expect(res.body.data.id).toBe(bookingId);
+      expect(leaks(res.body)).toEqual([]);
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { status: "confirmed", startAt, endAt },
+      });
+    });
   });
 });

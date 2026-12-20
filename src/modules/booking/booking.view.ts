@@ -1,4 +1,8 @@
-import { TransactionStatus, type InviteStatus } from "@prisma/client";
+import {
+  TransactionStatus,
+  type BookingStatus,
+  type InviteStatus,
+} from "@prisma/client";
 import type { BookingWithRelations } from "../../types/prisma";
 import type { Jsonified } from "../../utils/cache.util";
 import { can } from "../../types/permissions";
@@ -71,16 +75,41 @@ export function bookingForViewer<
   return { ...activated, ticketCode: null, stripePaymentId: null };
 }
 
+interface BasicBooking {
+  id: string;
+  eventId: string;
+  userId: string;
+  status: BookingStatus;
+  startAt: Date | string;
+  endAt: Date | string;
+  guestCount: number;
+  isGuestListLocked: boolean;
+  user?: { id?: string; name: string } | null;
+  event?: {
+    id: string;
+    name: string;
+    eventCategory: string;
+    eventStatus: string;
+    startAt: Date | string;
+    endAt: Date | string;
+    targetCity: string | null;
+    targetState: string | null;
+    targetCountry: string | null;
+    placeId: string | null;
+    host?: { id: string; name: string; imgId: string | null } | null;
+  } | null;
+}
+
 /**
- * A booking as a guest invited to it may have it (api#842): the event, when
- * and where it is, whose it is, and their own entry. What it cost, who pays,
- * the booker's email and the Suppliers' terms are not a guest's to read.
+ * What anyone with a part in a booking may know of it (api#842): the event,
+ * when and roughly where it is, and whose it is. What it cost, who pays, the
+ * booker's email and the Suppliers' terms take a permission of their own.
  *
- * Every field is named here on purpose. Spreading the row would hand guests
- * each column added to it later.
+ * Every field is named here on purpose. Spreading the row would hand out each
+ * column added to it later.
  */
-export function bookingForGuest(booking: CachedBooking, userId: string) {
-  const { event } = booking;
+export function bookingBasics(booking: BasicBooking) {
+  const { event, user } = booking;
   return {
     id: booking.id,
     eventId: booking.eventId,
@@ -91,7 +120,7 @@ export function bookingForGuest(booking: CachedBooking, userId: string) {
     guestCount: booking.guestCount,
     isGuestListLocked: booking.isGuestListLocked,
     ticketCode: null,
-    user: booking.user && { id: booking.user.id, name: booking.user.name },
+    user: user && { id: booking.userId, name: user.name },
     event: event && {
       id: event.id,
       name: event.name,
@@ -105,6 +134,13 @@ export function bookingForGuest(booking: CachedBooking, userId: string) {
       placeId: event.placeId,
       host: event.host,
     },
+  };
+}
+
+/** A booking as a guest invited to it may have it: with their own entry. */
+export function bookingForGuest(booking: CachedBooking, userId: string) {
+  return {
+    ...bookingBasics(booking),
     venue: venueForGuest(booking),
     attendees: booking.attendees
       .filter((a) => a.userId === userId)
@@ -128,6 +164,33 @@ export function bookingForGuest(booking: CachedBooking, userId: string) {
   };
 }
 
+type VenueLine = NonNullable<CachedBooking["venueTransactions"]>[number];
+
+/**
+ * A booked Venue's own line, for its Mayor and staff. What was agreed for it
+ * is the Mayor's to read; the staff's permission covers bookings, not sales.
+ */
+export function venueLineForStaff(line: VenueLine, isMayor: boolean) {
+  return {
+    id: line.id,
+    venueId: line.venueId,
+    status: line.status,
+    ...(isMayor && { agreedPrice: line.agreedPrice }),
+    venue: publicVenue(line.venue),
+  };
+}
+
+const publicVenue = (venue: VenueLine["venue"]) => ({
+  id: venue.id,
+  name: venue.name,
+  address: venue.address,
+  city: venue.city,
+  state: venue.state,
+  country: venue.country,
+  lat: venue.lat,
+  lng: venue.lng,
+});
+
 /**
  * The Venue it is held at, as its public listing shows it, once the booking is
  * confirmed. Not the Supplier line it comes from, which carries the price.
@@ -139,18 +202,7 @@ function venueForGuest(booking: CachedBooking) {
   const venue = booking.venueTransactions?.find(
     (tx) => tx.status === TransactionStatus.approved,
   )?.venue;
-  return venue
-    ? {
-        id: venue.id,
-        name: venue.name,
-        address: venue.address,
-        city: venue.city,
-        state: venue.state,
-        country: venue.country,
-        lat: venue.lat,
-        lng: venue.lng,
-      }
-    : null;
+  return venue ? publicVenue(venue) : null;
 }
 
 /** What whoever checks guests in needs of one; never contacts or codes. */
@@ -170,17 +222,23 @@ export function guestForDoor(a: {
   };
 }
 
-/** A booking as the person who just checked it in may have it. */
+/**
+ * A booking as the person who just checked it in may have it: the basics and
+ * who is on the list, and what it cost only for whoever `seesSales`.
+ */
 export function bookingForDoor<
-  T extends Ticketed & {
-    isGuestListLocked: boolean;
-    attendees: Parameters<typeof guestForDoor>[0][];
-  },
->(booking: T, viewer: Viewer | undefined) {
+  T extends Ticketed &
+    BasicBooking & {
+      checkedIn: boolean;
+      attendees: Parameters<typeof guestForDoor>[0][];
+    },
+>(booking: T, viewer: Viewer | undefined, seesSales: boolean) {
   const visible = bookingForViewer(booking, viewer);
   if (seesWholeBooking(booking, viewer)) return visible;
   return {
-    ...visible,
+    ...(seesSales
+      ? visible
+      : { ...bookingBasics(booking), checkedIn: booking.checkedIn }),
     attendees: booking.isGuestListLocked
       ? booking.attendees.filter(isOnList).map(guestForDoor)
       : [],
