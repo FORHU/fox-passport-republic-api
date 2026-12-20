@@ -26,11 +26,3 @@ ALTER TABLE "place_address_grants"
     ADD CONSTRAINT "place_address_grants_adminId_fkey"
     FOREIGN KEY ("adminId") REFERENCES "users"("id")
     ON DELETE CASCADE ON UPDATE CASCADE;
-
--- A package's own map pin is public. On a package held at a private Place it
--- can mark that Place exactly, so it is removed; the Place keeps its own
--- coordinates, and the package keeps its target city.
-UPDATE "event_templates"
-SET "lat" = NULL, "lng" = NULL
-WHERE "placeId" IS NOT NULL
-  AND ("lat" IS NOT NULL OR "lng" IS NOT NULL);

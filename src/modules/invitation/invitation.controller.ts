@@ -7,7 +7,10 @@ const answerSchema = Joi.object({
   status: Joi.string().valid("accepted", "declined").required(),
 });
 
-/** A read's failure: a started event's refusal also says who runs the door. */
+/**
+ * A read's failure: a started event's refusal also says who runs the door, and
+ * where a private Place is to a guest who may know.
+ */
 function sendReadFailure(res: Response, e: unknown) {
   if (e instanceof InvitationClosedError) {
     return res.status(e.status).json({
@@ -15,6 +18,7 @@ function sendReadFailure(res: Response, e: unknown) {
       message: e.message,
       code: e.code,
       doorTeam: e.doorTeam,
+      ...e.where,
     });
   }
   return sendFailure(res, e, 400, { success: true });

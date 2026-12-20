@@ -1,6 +1,6 @@
 import EventChatSvc from "../event-chat/event-chat.service";
 import crypto from "crypto";
-import { BookingStatus, InviteStatus } from "@prisma/client";
+import { BookingStatus, EventStatus, InviteStatus } from "@prisma/client";
 import { AppError } from "../../utils/errors";
 import NotificationService from "../notifications/user-notification.service";
 import { AppTransactionClient } from "../../utils/prisma";
@@ -16,6 +16,8 @@ import { renderLetter } from "./invitation-letter.pdf";
 import PassportSvc from "../passport/passport.service";
 import AppointmentAccess from "../appointment/appointment.access";
 import PlaceAccessSvc from "../place/place-access.service";
+import { QUALIFYING } from "../place/place-access.repository";
+import { isParticipantWindowOpen } from "../place/place-access";
 
 /**
  * Guest invitations (api#569). The guest record is the invitation: one per
@@ -36,17 +38,22 @@ const CLOSED_MESSAGE =
 
 const closed = () => new AppError(CLOSED_MESSAGE, 409, "INVITATION_CLOSED");
 
+type AddressView = {
+  address: string | null;
+  addressStatus: InvitationAddressStatus;
+};
+
 /**
- * The same refusal while the event is on, carrying who runs the door: that is
- * when a guest is standing in front of someone with a phone (api#802).
+ * The same refusal with what a guest still needs: while the event is on, who
+ * runs the door, for when they stand in front of someone with a phone
+ * (api#802); and after a yes at a private Place, the address or how to get it,
+ * until their access to it ends (api#840).
  */
 export class InvitationClosedError extends AppError {
   constructor(
-    public readonly doorTeam: {
-      name: string;
-      photo: string | null;
-      role: string;
-    }[],
+    public readonly doorTeam:
+      { name: string; photo: string | null; role: string }[] | undefined,
+    public readonly where?: AddressView,
   ) {
     super(CLOSED_MESSAGE, 409, "INVITATION_CLOSED");
   }
@@ -260,7 +267,9 @@ export default class InvitationSvc {
    */
   static async view(token: string, userId?: string) {
     const guest = await this.findHeld(token);
-    if (guest.booking.startAt <= new Date()) throw await this.closedFor(guest);
+    if (guest.booking.startAt <= new Date()) {
+      throw await this.closedFor(guest, userId);
+    }
     return this.toView(guest, await this.doorTeamOf(guest), userId);
   }
 
@@ -273,9 +282,14 @@ export default class InvitationSvc {
    * gets their pass. The citizen who booked, or someone already on the
    * booking, never claims one. Answering again with the same answer is how
    * the app claims an invitation answered before the guest had an account.
+   * That works after the start too; a new answer doesn't (api#840).
    */
   static async respondByToken(token: string, status: Answer, userId?: string) {
-    const guest = await this.findLive(token);
+    const guest = await this.findHeld(token);
+    if (guest.booking.startAt <= new Date()) {
+      const linked = await this.linkLate(guest, status, userId);
+      return this.toView(linked, await this.doorTeamOf(guest), userId);
+    }
     const link =
       userId && !guest.userId && (await this.canClaim(guest, userId))
         ? userId
@@ -291,6 +305,41 @@ export default class InvitationSvc {
       await this.doorTeamOf(guest),
       userId,
     );
+  }
+
+  /**
+   * Links `userId` to a yes given before the event started, until the guest's
+   * access to the address would end (api#840). It answers nothing: whoever
+   * hadn't said yes, said no or was taken off gets the usual refusal. Linking
+   * again is fine, so a tap repeated by a slow phone isn't an error.
+   */
+  private static async linkLate(
+    guest: InvitationRow,
+    status: Answer,
+    userId: string | undefined,
+  ): Promise<InvitationRow> {
+    if (
+      !userId ||
+      status !== "accepted" ||
+      guest.inviteStatus !== InviteStatus.accepted
+    ) {
+      throw closed();
+    }
+    if (guest.userId === userId) return guest;
+    const user = await InvitationRepo.findUserEmail(userId);
+    if (
+      guest.userId ||
+      !user?.isEmailVerified ||
+      !(await this.canClaim(guest, userId)) ||
+      !(await InvitationRepo.linkAccepted(guest.id, userId, new Date()))
+    ) {
+      throw closed();
+    }
+    await InvitationRepo.invalidate();
+    // Checked in before they had an account: their stamp was waiting for it.
+    if (guest.checkedIn) await PassportSvc.stampGuests(guest.booking.id);
+    await EventChatSvc.sync(guest.booking.id);
+    return { ...guest, userId };
   }
 
   /** The letter, by link: whoever holds the link, until the booking starts. */
@@ -393,7 +442,9 @@ export default class InvitationSvc {
    */
   static async viewAsAccount(attendeeId: string, userId?: string) {
     const { guest } = await this.findForAccount(attendeeId, userId);
-    if (guest.booking.startAt <= new Date()) throw await this.closedFor(guest);
+    if (guest.booking.startAt <= new Date()) {
+      throw await this.closedFor(guest, userId);
+    }
     const view = await this.toView(guest, await this.doorTeamOf(guest), userId);
     // The reader has an account: no sign-up hint.
     return { ...view, hasAccount: true, inviteEmail: null };
@@ -412,6 +463,15 @@ export default class InvitationSvc {
       throw new AppError("Sign in to answer this invitation.", 401);
     }
     const { guest, byEmail } = await this.findForAccount(attendeeId, userId);
+    if (guest.booking.startAt <= new Date()) {
+      await this.linkLate(guest, status, userId);
+      return {
+        id: guest.id,
+        inviteStatus: status,
+        invitedAt: guest.invitedAt,
+        respondedAt: guest.respondedAt,
+      };
+    }
     await this.answer(guest, status, byEmail ? userId : undefined);
     return {
       id: guest.id,
@@ -441,10 +501,12 @@ export default class InvitationSvc {
             tx,
           );
           // Nobody is "coming" to an event they have already been to.
-          const coming = await InvitationRepo.findAccepted(
-            linked.filter((g) => !g.checkedIn).map((g) => g.id),
-            tx,
-          );
+          const coming = (
+            await InvitationRepo.findAccepted(
+              linked.filter((g) => !g.checkedIn).map((g) => g.id),
+              tx,
+            )
+          ).filter((g) => g.booking.startAt > now);
           const emails = coming.flatMap((g) =>
             this.bookerEmail(g, "accepted", now),
           );
@@ -456,9 +518,9 @@ export default class InvitationSvc {
       for (const g of linked.filter((g) => g.checkedIn)) {
         await PassportSvc.stampGuests(g.bookingId);
       }
-      for (const guest of coming) {
-        this.tellBooker(guest, "accepted");
-        await EventChatSvc.sync(guest.booking.id);
+      for (const guest of coming) this.tellBooker(guest, "accepted");
+      for (const bookingId of new Set(linked.map((g) => g.bookingId))) {
+        await EventChatSvc.sync(bookingId);
       }
       return count;
     } catch (e) {
@@ -578,13 +640,28 @@ export default class InvitationSvc {
     return guest;
   }
 
-  /** How a started invitation is refused: with the door team until it ends. */
-  private static async closedFor(guest: InvitationRow) {
-    const { status, endAt } = guest.booking;
-    if (status === BookingStatus.cancelled || endAt <= new Date()) {
-      return closed();
-    }
-    return new InvitationClosedError(await this.doorTeamOf(guest));
+  /**
+   * How a started invitation is refused: with the door team until it ends, and
+   * with the address, or how to get it, for a guest who had said yes.
+   */
+  private static async closedFor(
+    guest: InvitationRow,
+    userId: string | undefined,
+  ) {
+    const { status, endAt, event } = guest.booking;
+    const now = new Date();
+    const on = status !== BookingStatus.cancelled && endAt > now;
+    const keepsAddress =
+      guest.inviteStatus === InviteStatus.accepted &&
+      !!event?.place &&
+      QUALIFYING.includes(status) &&
+      event.eventStatus !== EventStatus.cancelled &&
+      isParticipantWindowOpen(event.endAt, now);
+    if (!on && !keepsAddress) return closed();
+    return new InvitationClosedError(
+      on ? await this.doorTeamOf(guest) : undefined,
+      keepsAddress ? await this.addressFor(guest, userId) : undefined,
+    );
   }
 
   /** The booker's email about an answer (api#570). */
@@ -773,10 +850,7 @@ export default class InvitationSvc {
   private static async addressFor(
     guest: InvitationRow,
     userId: string | undefined,
-  ): Promise<{
-    address: string | null;
-    addressStatus: InvitationAddressStatus;
-  }> {
+  ): Promise<AddressView> {
     const where = whereOf(guest.booking);
     const hidden = (addressStatus: InvitationAddressStatus) => ({
       address: null,

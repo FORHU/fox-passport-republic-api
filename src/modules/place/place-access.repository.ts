@@ -10,7 +10,7 @@ import { prisma, type AppTransactionClient } from "../../utils/prisma";
  * Bookings that give a place at the event. Checking in turns one `completed`,
  * so that has to count or guests lose the address at the door.
  */
-const QUALIFYING: BookingStatus[] = [
+export const QUALIFYING: BookingStatus[] = [
   BookingStatus.confirmed,
   BookingStatus.active,
   BookingStatus.completed,

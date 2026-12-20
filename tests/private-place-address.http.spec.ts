@@ -14,7 +14,9 @@ import app from "../src/app";
 import { prisma } from "../src/utils/prisma";
 import { bookingCache } from "../src/utils/cache-namespaces";
 import { createTestToken } from "./setup";
-import { hashToken } from "../src/modules/invitation/invitation.service";
+import InvitationSvc, {
+  hashToken,
+} from "../src/modules/invitation/invitation.service";
 import RoleAssignmentSvc from "../src/modules/admin/role-assignment.service";
 import EventTemplateSvc from "../src/modules/event-template/event-template.service";
 
@@ -1145,29 +1147,312 @@ describe("a private Place's address", () => {
       expect((await edit({ name: "Garden 45" })).status).toBe(200);
     });
 
-    it("a package at a private Place has no map pin, and can't get one", async () => {
+    it("a package's map pin is hidden while it is at a private Place, and kept", async () => {
       const own = await makePlace("foxer", "Pin home");
-      const pin = () =>
-        prisma.eventTemplate.findUniqueOrThrow({
+      const stored = async () => {
+        const [row] = await prisma.$queryRaw<
+          { lat: number | null; lng: number | null }[]
+        >`SELECT lat, lng FROM event_templates WHERE id = ${template}`;
+        return row;
+      };
+      const HIDDEN = { lat: null, lng: null };
+      const AWAY = { lat: 14.5995, lng: 120.9842 };
+      const put = (pin: object) =>
+        prisma.eventTemplate.update({
           where: { id: template },
-          select: { lat: true, lng: true },
+          data: { placeId: null, isPublic: true, status: "published", ...pin },
         });
       try {
-        expect((await pin()).lat).toBe(LAT);
+        await put({ lat: LAT, lng: LNG });
         await EventTemplateSvc.setPlace(template, id.foxer, own);
-        expect(await pin()).toEqual({ lat: null, lng: null });
+        expect(await stored()).toEqual({ lat: LAT, lng: LNG });
+
+        // Alone, nested, and through the public routes.
+        const select = { lat: true, lng: true };
+        const alone = await prisma.eventTemplate.findUniqueOrThrow({
+          where: { id: template },
+          select,
+        });
+        expect([alone.lat, alone.lng]).toEqual([null, null]);
+        const copy = { ...alone };
+        expect([copy.lat, copy.lng]).toEqual([null, null]);
+        expect(Object.keys(copy).sort()).toEqual(["lat", "lng"]);
+        // As it is sent, or cached.
+        expect(JSON.parse(JSON.stringify(alone))).toEqual(HIDDEN);
+        const nested = await prisma.event.findUniqueOrThrow({
+          where: { id: event },
+          include: { template: true },
+        });
+        expect(nested.template).toMatchObject(HIDDEN);
+        const inside = await prisma.$transaction((tx) =>
+          tx.eventTemplate.findMany({ where: { id: template } }),
+        );
+        expect(inside[0]).toMatchObject(HIDDEN);
+        for (const path of [
+          `/event-templates/browse/${template}`,
+          `/event-templates/browse?q=${encodeURIComponent(`Garden package ${run}`)}&limit=50`,
+        ]) {
+          const res = await get(path);
+          expect(res.status, path).toBe(200);
+          expect(JSON.stringify(res.body), path).toContain(template);
+          expectNoAddress(res.body);
+        }
+
+        // It can't be given one there.
         await EventTemplateSvc.updateTemplate({
           id: template,
           ownerId: id.foxer,
-          data: { name: `Garden package ${run}`, lat: LAT, lng: LNG },
+          data: { name: `Garden package ${run}`, ...AWAY },
         });
-        expect(await pin()).toEqual({ lat: null, lng: null });
+        expect(await stored()).toEqual({ lat: LAT, lng: LNG });
+
+        // Leaving the Place would show it: one that marks the Place goes.
+        await EventTemplateSvc.clearPlace(template, id.foxer);
+        expect(await stored()).toEqual(HIDDEN);
+
+        // One set somewhere else was the host's own, and comes back.
+        await put(AWAY);
+        await EventTemplateSvc.setPlace(template, id.foxer, own);
+        await EventTemplateSvc.clearPlace(template, id.foxer);
+        expect(await stored()).toEqual(AWAY);
+      } finally {
+        await put({ lat: LAT, lng: LNG, isPublic: false, status: "draft" });
+      }
+    });
+
+    it("a pin doesn't survive a move from one private Place to another", async () => {
+      const first = await makePlace("foxer", "First home");
+      const second = await makePlace("foxer", "Second home", {
+        lat: 10.3,
+        lng: 123.9,
+      });
+      try {
+        await EventTemplateSvc.setPlace(template, id.foxer, first);
+        await EventTemplateSvc.setPlace(template, id.foxer, second);
+        await EventTemplateSvc.clearPlace(template, id.foxer);
+        expect(
+          await prisma.eventTemplate.findUniqueOrThrow({
+            where: { id: template },
+            select: { lat: true, lng: true },
+          }),
+        ).toMatchObject({ lat: null, lng: null });
       } finally {
         await prisma.eventTemplate.update({
           where: { id: template },
           data: { placeId: null, lat: LAT, lng: LNG },
         });
       }
+    });
+  });
+
+  describe("linking an account after the event started", () => {
+    const view = (link: string, who?: Who) => get(`/invitations/${link}`, who);
+    const answer = (link: string, status: string, who?: Who) =>
+      send("patch", `/invitations/${link}/respond`, who, { status });
+    const nobody = { email: `addr_late_${run}@test.com` };
+    const YES = { inviteStatus: "accepted", respondedAt: new Date(0) } as const;
+    const holder = async (attendee: string) =>
+      prisma.bookingAttendee.findUniqueOrThrow({
+        where: { id: attendee },
+        select: { userId: true, inviteStatus: true, respondedAt: true },
+      });
+
+    it("the closed invitation says how, and linking opens the address", async () => {
+      const held = await guest({ ...nobody, ...YES });
+      at(startAt.getTime() + HOUR);
+      const out = await view(held.token);
+      expect(out.status).toBe(409);
+      expect(out.body).toMatchObject({
+        code: "INVITATION_CLOSED",
+        address: null,
+        addressStatus: "sign_in",
+      });
+      expect(out.body.doorTeam).toBeDefined();
+      const signedIn = await view(held.token, "stranger");
+      expect(signedIn.body).toMatchObject({
+        address: null,
+        addressStatus: "link_account",
+      });
+      expectNoAddress([out.body, signedIn.body]);
+
+      const linked = await answer(held.token, "accepted", "stranger");
+      expect(linked.status).toBe(200);
+      expect(linked.body.data).toMatchObject({
+        status: "accepted",
+        address: STREET,
+        addressStatus: "visible",
+      });
+      // The answer itself is untouched.
+      expect(await holder(held.id)).toEqual({ userId: id.stranger, ...YES });
+      await expectFull("stranger");
+      expect((await view(held.token, "stranger")).body).toMatchObject({
+        address: STREET,
+        addressStatus: "visible",
+      });
+      // Tapped twice.
+      expect((await answer(held.token, "accepted", "stranger")).status).toBe(
+        200,
+      );
+    });
+
+    it("until 24 hours after the scheduled end, not at 24 hours", async () => {
+      const first = await guest({ ...nobody, ...YES });
+      at(endAt.getTime() + DAY - 1);
+      expect((await answer(first.token, "accepted", "stranger")).status).toBe(
+        200,
+      );
+      const second = await guest({ ...nobody, ...YES });
+      at(endAt.getTime() + DAY);
+      const res = await answer(second.token, "accepted", "otherFoxer");
+      expect(res.status).toBe(409);
+      expect((await holder(second.id)).userId).toBeNull();
+      const seen = await view(second.token, "otherFoxer");
+      expect(seen.status).toBe(409);
+      expect(seen.body).not.toHaveProperty("addressStatus");
+      expectNoAddress([res.body, seen.body]);
+    });
+
+    it("never a new answer: a pending or declined one stays closed", async () => {
+      for (const inviteStatus of ["pending", "declined"] as const) {
+        const held = await guest({ ...nobody, inviteStatus });
+        at(startAt.getTime() + HOUR);
+        for (const who of [undefined, "stranger"] as const) {
+          const res = await answer(held.token, "accepted", who);
+          expect(res.status).toBe(409);
+          expect(res.body.code).toBe("INVITATION_CLOSED");
+          expect((await view(held.token, who)).body).not.toHaveProperty(
+            "addressStatus",
+          );
+        }
+        expect(await holder(held.id)).toMatchObject({
+          inviteStatus,
+          userId: null,
+        });
+        vi.useRealTimers();
+      }
+    });
+
+    it("a yes can't be turned into a no by then", async () => {
+      const held = await guest({ ...nobody, ...YES });
+      at(startAt.getTime() + HOUR);
+      expect((await answer(held.token, "declined", "stranger")).status).toBe(
+        409,
+      );
+      expect(await holder(held.id)).toEqual({ userId: null, ...YES });
+    });
+
+    it("never a revoked invitation, booking or event", async () => {
+      const held = await guest({ ...nobody, ...YES });
+      const refused = async (status: number) => {
+        const res = await answer(held.token, "accepted", "stranger");
+        expect(res.status).toBe(status);
+        expect((await holder(held.id)).userId).toBeNull();
+        const seen = await view(held.token, "stranger");
+        expect(seen.status).toBe(status);
+        expect(seen.body).not.toHaveProperty("addressStatus");
+      };
+      at(startAt.getTime() + HOUR);
+      await prisma.event.update({
+        where: { id: event },
+        data: { eventStatus: "cancelled" },
+      });
+      await refused(409);
+      await prisma.event.update({
+        where: { id: event },
+        data: { eventStatus: "ongoing" },
+      });
+      for (const status of ["cancelled", "disputed"] as const) {
+        await prisma.booking.update({
+          where: { id: booking },
+          data: { status },
+        });
+        await refused(409);
+      }
+      await prisma.booking.update({
+        where: { id: booking },
+        data: { status: "confirmed" },
+      });
+      await prisma.bookingAttendee.update({
+        where: { id: held.id },
+        data: { inviteStatus: "cancelled" },
+      });
+      await refused(404);
+    });
+
+    it("never another guest's, the booker's, or an unverified account's", async () => {
+      const held = await guest({ ...nobody, ...YES });
+      at(startAt.getTime() + HOUR);
+      // Bound to `invited` already.
+      expect(
+        (await answer(invitation.token, "accepted", "stranger")).status,
+      ).toBe(409);
+      expect((await holder(invitation.id)).userId).toBe(id.invited);
+      expect((await answer(held.token, "accepted")).status).toBe(409);
+      expect((await answer(held.token, "accepted", "booker")).status).toBe(409);
+      expect((await answer(held.token, "accepted", "joiner")).status).toBe(409);
+      const verified = (isEmailVerified: boolean) =>
+        prisma.user.update({
+          where: { id: id.stranger },
+          data: { isEmailVerified },
+        });
+      await verified(false);
+      try {
+        expect((await answer(held.token, "accepted", "stranger")).status).toBe(
+          409,
+        );
+      } finally {
+        await verified(true);
+      }
+      expect((await holder(held.id)).userId).toBeNull();
+    });
+
+    it("two accounts at once: one gets it", async () => {
+      const held = await guest({ ...nobody, ...YES });
+      at(startAt.getTime() + HOUR);
+      const both = await Promise.all([
+        answer(held.token, "accepted", "stranger"),
+        answer(held.token, "accepted", "otherFoxer"),
+      ]);
+      expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+    });
+
+    it("signing up with the invited email links a yes, and only a yes", async () => {
+      const email = `addr_stranger_${run}@test.com`;
+      const yes = await guest({ email, ...YES });
+      at(startAt.getTime() + HOUR);
+      expect(await InvitationSvc.linkVerifiedEmail(id.stranger)).toBe(1);
+      expect(await holder(yes.id)).toEqual({ userId: id.stranger, ...YES });
+      // The booker isn't told someone is coming to a party already on.
+      expect(
+        await prisma.notification.count({
+          where: { userId: id.booker, type: "BOOKING_INVITATION_ACCEPTED" },
+        }),
+      ).toBe(0);
+      await prisma.bookingAttendee.delete({ where: { id: yes.id } });
+      const pending = await guest({ email });
+      expect(await InvitationSvc.linkVerifiedEmail(id.stranger)).toBe(0);
+      expect((await holder(pending.id)).userId).toBeNull();
+    });
+
+    it("works from the app's notice too, by the invited email", async () => {
+      const held = await guest({
+        email: `addr_stranger_${run}@test.com`,
+        ...YES,
+      });
+      at(startAt.getTime() + HOUR);
+      const path = `/bookings/attendees/${held.id}`;
+      expect((await get(`${path}/invitation`, "stranger")).body).toMatchObject({
+        address: null,
+        addressStatus: "link_account",
+      });
+      const res = await send("patch", `${path}/respond`, "stranger", {
+        status: "accepted",
+      });
+      expect(res.status).toBe(200);
+      expect((await get(`${path}/invitation`, "stranger")).body).toMatchObject({
+        address: STREET,
+        addressStatus: "visible",
+      });
     });
   });
 

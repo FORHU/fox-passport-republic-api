@@ -182,8 +182,8 @@ export default class EventTemplateSvc {
     if (data.isPublic && existing.status !== EventTemplateStatus.published) {
       delete data.isPublic;
     }
-    // At a private Place a package has no map pin: everyone can read it, and it
-    // would mark the address (api#840).
+    // At a private Place a package can't be given a map pin: it would mark the
+    // address for everyone (api#840).
     if (existing.placeId) {
       delete data.lat;
       delete data.lng;
@@ -1020,12 +1020,24 @@ export default class EventTemplateSvc {
         "This package has a venue. Remove the venue before choosing a place.",
       );
     }
+    await this.leavePlace(template, placeId);
     return EventTemplateRepo.setPlace(templateId, placeId);
+  }
+
+  /** Before a package leaves the private Place it is at (api#840). */
+  private static async leavePlace(
+    template: { id: string; placeId: string | null },
+    nextPlaceId: string | null,
+  ) {
+    if (!template.placeId || template.placeId === nextPlaceId) return;
+    const left = await PlaceSvc.spotOf(template.placeId);
+    if (left) await EventTemplateRepo.dropPinNear(template.id, left);
   }
 
   /** Takes a package off its Place. */
   static async clearPlace(templateId: string, ownerId: string) {
-    await this.verifyOwnership(templateId, ownerId);
+    const template = await this.verifyOwnership(templateId, ownerId);
+    await this.leavePlace(template, null);
     return EventTemplateRepo.setPlace(templateId, null);
   }
 

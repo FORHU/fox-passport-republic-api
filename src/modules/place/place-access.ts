@@ -21,6 +21,10 @@ import { EVENT_ORGANIZER_GRACE_MS } from "../appointment/appointment.access";
 /** How long guests and Suppliers keep the address after the scheduled end. */
 export const PARTICIPANT_GRACE_MS = 24 * 60 * 60 * 1000;
 
+/** Whether guests and Suppliers of an event that ends at `endAt` still have it. */
+export const isParticipantWindowOpen = (endAt: Date, now: Date) =>
+  now.getTime() - endAt.getTime() < PARTICIPANT_GRACE_MS;
+
 /** The viewer's live part in an event held at a Place. */
 export interface PlaceEventAccess {
   guest?: boolean;
@@ -49,7 +53,7 @@ export function eventAccessFrom(
   if (facts.eventStatus === EventStatus.cancelled) return {};
   const sinceEnd = now.getTime() - facts.endAt.getTime();
   const running = sinceEnd < EVENT_ORGANIZER_GRACE_MS;
-  const takingPart = sinceEnd < PARTICIPANT_GRACE_MS;
+  const takingPart = isParticipantWindowOpen(facts.endAt, now);
   return {
     eventOwner: running && facts.isOrganizer,
     eventCoordinator: running && facts.isCoordinator,

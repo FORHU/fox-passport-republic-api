@@ -864,15 +864,25 @@ export default class EventTemplateRepo {
   }
 
   /**
-   * Puts a package at a Place, or clears it (api#520). The package's own map
-   * pin is public, and at a Place it can mark that private address, so it goes
-   * (api#840).
+   * Removes a package's map pin when it marks this spot (about a kilometre
+   * around). Called as the package leaves a private Place: the pin is hidden
+   * while it is there (`utils/prisma.ts`), and would give it away afterwards
+   * (api#840). A pin set somewhere else stays.
    */
+  static async dropPinNear(id: string, spot: { lat: number; lng: number }) {
+    const near = (at: number) => ({ gte: at - 0.01, lte: at + 0.01 });
+    await prisma.eventTemplate.updateMany({
+      where: { id, lat: near(spot.lat), lng: near(spot.lng) },
+      data: { lat: null, lng: null },
+    });
+  }
+
+  /** Puts a package at a Place, or clears it (api#520). */
   static async setPlace(id: string, placeId: string | null) {
     return this.retiring(
       prisma.eventTemplate.update({
         where: { id },
-        data: { placeId, ...(placeId && { lat: null, lng: null }) },
+        data: { placeId },
         select: {
           id: true,
           placeId: true,
