@@ -5,6 +5,7 @@ import { assertQuotedTotal, buildPriceQuote } from "../pricing/price-quote";
 import { venueItemsTotal } from "../pricing/venue-price";
 import { originalPriceLines } from "../pricing/booking-price-lines";
 import { voidOpenChanges } from "../booking-edit-request/open-changes";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
@@ -54,7 +55,7 @@ import {
   PLATFORM_FEE_PERCENT,
   STRIPE_SECRET_KEY,
 } from "../../config";
-import { toStripeCents, formatCurrency } from "../../utils/pricing";
+import { formatCurrency } from "../../utils/pricing";
 import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
@@ -2652,8 +2653,61 @@ export default class BookingSvc {
 
     // The cancellation wins before any money moves, as for gear and services:
     // a second cancel at the same moment, or a check-in that completed the
-    // booking, loses here and refunds nothing (api#670, audit INT-05).
-    const updated = await BookingRepo.claimPaidCancellation(id);
+    // booking, loses here and refunds nothing (api#670, audit INT-05). What is
+    // owed is recorded in the same transaction, from the payments as they are
+    // once the booking is held: a change may have just been applied (api#851).
+    const owed: Refund[] = [];
+    let paidPayments = completedPayments;
+    const updated = await BookingRepo.claimPaidCancellation(id, async (tx) => {
+      paidPayments = (
+        await PaymentRepo.getBookingPayments(id, undefined, tx)
+      ).filter((p) => RefundSvc.isRefundable(p));
+      // What already went back (a change's difference) is not refunded twice.
+      const alreadyRefunded = await RefundSvc.refundedByPayment(
+        paidPayments.map((p) => p.id),
+        tx,
+      );
+      const share = fullRefund
+        ? null
+        : await RefundSvc.bookedShare({ bookingId: id }, tx);
+      for (const payment of paidPayments) {
+        const amount = RefundSvc.refundFor(
+          payment.amount,
+          alreadyRefunded.get(payment.id),
+          refundPercent,
+          share,
+        );
+        const intent = payment.providerReference;
+        if (amount.gt(0) && intent?.startsWith("pi_")) {
+          owed.push(
+            await queueRefund(tx, {
+              target: { bookingId: id },
+              paymentId: payment.id,
+              intent,
+              amount,
+              reason: matchedRuleInfo,
+              // One cancellation refunds a payment once (api#670).
+              sendKey: `booking-cancel-${id}-${payment.id}`,
+            }),
+          );
+          continue;
+        }
+        owed.push(
+          await tx.refund.create({
+            data: {
+              bookingId: id,
+              paymentId: payment.id,
+              amount,
+              reason: matchedRuleInfo,
+              // Money that didn't come through Stripe is given back by hand.
+              status: amount.gt(0)
+                ? RefundStatus.pending
+                : RefundStatus.succeeded,
+            },
+          }),
+        );
+      }
+    });
     if (!updated) {
       throw new AppError(
         "This booking was already cancelled or completed.",
@@ -2661,98 +2715,9 @@ export default class BookingSvc {
         "CANCEL_LOST",
       );
     }
-
-    const refunds: Refund[] = [];
-    // What already went back (a change's difference) is not refunded twice.
-    const alreadyRefunded = await RefundSvc.refundedByPayment(
-      completedPayments.map((p) => p.id),
-    );
-
-    const share = fullRefund
-      ? null
-      : await RefundSvc.bookedShare({ bookingId: id });
     await voidOpenChanges("booking", id);
-
-    for (const payment of completedPayments) {
-      let stripeRefundId: string | null = null;
-      let refundStatus: RefundStatus = RefundStatus.pending;
-      let failureReason: string | null = null;
-
-      const estimatedRefund = RefundSvc.refundFor(
-        payment.amount,
-        alreadyRefunded.get(payment.id),
-        refundPercent,
-        share,
-      );
-
-      if (refundPercent <= 0 || estimatedRefund.lte(0)) {
-        refunds.push(
-          await BookingRepo.createRefund({
-            bookingId: id,
-            paymentId: payment.id,
-            amount: 0,
-            providerReference: null,
-            status: RefundStatus.succeeded,
-            reason: matchedRuleInfo,
-          }),
-        );
-        continue;
-      }
-
-      if (payment.providerReference?.startsWith("pi_")) {
-        try {
-          // One cancellation refunds a payment once, even if the request
-          // is retried (api#670).
-          const refund = await stripe.refunds.create(
-            {
-              payment_intent: payment.providerReference,
-              amount: toStripeCents(estimatedRefund.toNumber()),
-            },
-            { idempotencyKey: `booking-cancel-${id}-${payment.id}` },
-          );
-          stripeRefundId = refund.id;
-          refundStatus =
-            refund.status === "succeeded"
-              ? RefundStatus.succeeded
-              : RefundStatus.pending;
-          if (refund.status === "failed") {
-            failureReason = refund.failure_reason ?? "Unknown Stripe error";
-            refundStatus = RefundStatus.failed;
-          }
-        } catch (e: unknown) {
-          const err = e as Error;
-          stripeRefundId = null;
-          refundStatus = RefundStatus.failed;
-          failureReason = err.message ?? "Stripe refund failed";
-        }
-      }
-
-      // No `failureReason`/`initiatedBy` columns on `Refund` any more —
-      // logged for the record, not persisted; `reason` carries the policy
-      // explanation, the one piece worth keeping on the row itself.
-      if (failureReason) {
-        console.error(
-          `Refund failed for payment ${payment.id} (booking ${id}, requested by ${requesterId}): ${failureReason}`,
-        );
-      }
-
-      const refund = await BookingRepo.createRefund({
-        bookingId: id,
-        paymentId: payment.id,
-        amount: estimatedRefund,
-        providerReference: stripeRefundId,
-        status: refundStatus,
-        reason: matchedRuleInfo,
-      });
-
-      // By amount: a policy refund below 100% leaves the payment
-      // `partially_refunded`, not `refunded` (api#362).
-      if (refundStatus === "succeeded") {
-        await PaymentRepo.markRefundStatusFromRefunds(payment.id);
-      }
-
-      refunds.push(refund);
-    }
+    const refunds = await sendRefunds(owed);
+    await bookingCache.invalidateAll();
 
     // Its venue, gear and service dates opened again with the claim above
     // (api#545).
@@ -2770,7 +2735,7 @@ export default class BookingSvc {
       ),
     );
 
-    const totalPaid = completedPayments.reduce(
+    const totalPaid = paidPayments.reduce(
       (sum, p) => sum.add(p.amount),
       new Prisma.Decimal(0),
     );
@@ -2789,7 +2754,9 @@ export default class BookingSvc {
         refundAmount: formatCurrency(totalRefunded),
         refundStatus: refunds.some((r) => r.status === RefundStatus.failed)
           ? "Some refunds failed — contact support"
-          : "Processed successfully",
+          : refunds.some((r) => r.status === RefundStatus.pending)
+            ? "On its way"
+            : "Processed successfully",
       });
     }
 

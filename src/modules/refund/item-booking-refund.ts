@@ -1,12 +1,6 @@
-import Stripe from "stripe";
 import { PaymentStatus, Prisma, Refund, RefundStatus } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
-import { STRIPE_SECRET_KEY } from "../../config";
-import { toStripeAmount, DEFAULT_CURRENCY } from "../../utils/currency";
-
-const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-08-27.basil",
-});
+import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { queueRefund, sendRefunds, type RefundOrder } from "./refund-outbox";
 
 /** A gear or service booking's refund; `amount` is all of it, however many payments it came from. */
 export type ItemRefund = Refund;
@@ -57,16 +51,18 @@ type ItemKind = "asset" | "service";
 const itemKey = (kind: ItemKind, id: string) =>
   kind === "asset" ? { assetBookingId: id } : { serviceBookingId: id };
 
-/** What already went back, by payment. Rows that name none belong to the first payment. */
+/**
+ * What already went back or is still owed, by payment: a failed refund waits to
+ * be sent again, so its money is spoken for. Rows that name no payment belong to
+ * the first one.
+ */
 export async function refundedOn(
   where: Prisma.RefundWhereInput,
   firstPaymentId: string | null,
+  db: AppTransactionClient = prisma,
 ): Promise<Map<string | null, Prisma.Decimal>> {
-  const rows = await prisma.refund.findMany({
-    where: {
-      ...where,
-      status: { in: [RefundStatus.succeeded, RefundStatus.pending] },
-    },
+  const rows = await db.refund.findMany({
+    where,
     select: { paymentId: true, amount: true },
   });
   const out = new Map<string | null, Prisma.Decimal>();
@@ -85,8 +81,9 @@ export async function itemPayments(
     paymentTransactionId: string | null;
     totalAmount: Prisma.Decimal;
   },
+  db: AppTransactionClient = prisma,
 ): Promise<RefundablePayment[]> {
-  const rows = await prisma.payment.findMany({
+  const rows = await db.payment.findMany({
     where: {
       ...itemKey(kind, booking.id),
       status: { in: [PaymentStatus.paid, PaymentStatus.partially_refunded] },
@@ -115,155 +112,170 @@ export async function itemPayments(
   ];
 }
 
-const statusOf = (sr: Stripe.Refund) =>
-  sr.status === "succeeded"
-    ? RefundStatus.succeeded
-    : sr.status === "failed"
-      ? RefundStatus.failed
-      : RefundStatus.pending;
-
-/**
- * Refunds a cancelled gear or service booking and records it. A part Stripe
- * refuses is recorded as failed for the admin refunds queue, never thrown. Null
- * when no Stripe payment holds money for it.
- */
-export async function refundItemBooking(
-  kind: ItemKind,
-  booking: {
-    id: string;
-    paymentTransactionId: string | null;
-    totalAmount: Prisma.Decimal;
-  },
-  opts: {
-    amount: Prisma.Decimal;
-    reason: string;
-    failedReason?: (message: string) => string;
-  },
-): Promise<ItemRefund | null> {
-  const key = itemKey(kind, booking.id);
-  const payments = await itemPayments(kind, booking);
-  if (payments.length === 0) return null;
-  if (opts.amount.lte(0)) {
-    return prisma.refund.create({
-      data: {
-        ...key,
-        amount: 0,
-        providerReference: null,
-        status: RefundStatus.succeeded,
-        reason: opts.reason,
-      },
-    });
-  }
-
-  // One payment is refunded as it always was, on the booking alone.
-  const several = payments.length > 1;
-  const parts = several
-    ? splitRefund(
-        payments,
-        await refundedOn(key, payments[payments.length - 1].id),
-        opts.amount,
-      )
-    : [
-        {
-          paymentId: null,
-          intent: payments[0].intent,
-          amount: opts.amount,
-        },
-      ];
-
-  const refunds: Refund[] = [];
-  for (const part of parts) {
-    let reference: string | null = null;
-    let status: RefundStatus = RefundStatus.failed;
-    let reason = opts.reason;
-    try {
-      const sr = await stripe.refunds.create({
-        payment_intent: part.intent,
-        amount: toStripeAmount(part.amount.toNumber(), DEFAULT_CURRENCY),
-      });
-      reference = sr.id;
-      status = statusOf(sr);
-    } catch (e: unknown) {
-      const message = (e as Error).message;
-      console.error(`Refund failed for ${kind} booking ${booking.id}`, e);
-      reason = opts.failedReason?.(message) ?? opts.reason;
-    }
-    refunds.push(
-      await prisma.refund.create({
-        data: {
-          ...key,
-          ...(part.paymentId && { paymentId: part.paymentId }),
-          amount: part.amount,
-          providerReference: reference,
-          status,
-          reason,
-        },
-      }),
-    );
-  }
-  const failed = refunds.find((r) => r.status === RefundStatus.failed);
-  return { ...(failed ?? refunds[0]), amount: opts.amount };
+interface CancelledItem {
+  id: string;
+  paymentTransactionId: string | null;
+  totalAmount: Prisma.Decimal;
+}
+interface ItemRefundOrder {
+  amount: Prisma.Decimal;
+  reason: string;
 }
 
 /**
- * Gives back [amount] for a change that makes a booking smaller. Throws when
- * Stripe refuses, so the change is not applied; trying again reuses what
- * already went out, by the change's own key.
+ * Records what a gear or service booking gets back, one row per payment it comes
+ * from. Nothing when no Stripe payment holds money for it.
  */
-export async function refundBookingChange(input: {
-  target: Prisma.RefundWhereInput & {
-    assetBookingId?: string;
-    serviceBookingId?: string;
-    bookingId?: string;
-  };
-  payments: RefundablePayment[];
-  editRequestId: string;
-  amount: Prisma.Decimal;
-  currency: string;
-  reason: string;
-}): Promise<string | null> {
-  const { target, payments, editRequestId } = input;
-  if (input.amount.lte(0) || payments.length === 0) return null;
-  const refunded = await refundedOn(
-    {
-      ...target,
-      OR: [{ editRequestId: null }, { editRequestId: { not: editRequestId } }],
-    },
-    payments[payments.length - 1].id,
-  );
-  const parts = splitRefund(payments, refunded, input.amount);
-  let first: string | null = null;
-  for (const [i, part] of parts.entries()) {
-    const sr = await stripe.refunds.create(
-      {
-        payment_intent: part.intent,
-        amount: toStripeAmount(part.amount.toNumber(), input.currency),
-      },
-      {
-        idempotencyKey: `booking-edit-refund-${editRequestId}${i ? `-${i}` : ""}`,
-      },
-    );
-    first ??= sr.id;
-    // A claim released after the refund went out is retried with the same
-    // Stripe refund: it gets one row.
-    const known = await prisma.refund.findFirst({
-      where: { providerReference: sr.id },
-      select: { id: true },
-    });
-    if (known) continue;
-    await prisma.refund.create({
-      data: {
-        assetBookingId: target.assetBookingId,
-        serviceBookingId: target.serviceBookingId,
-        bookingId: target.bookingId,
-        ...(part.paymentId && { paymentId: part.paymentId }),
-        editRequestId,
-        amount: part.amount,
-        providerReference: sr.id,
-        status: statusOf(sr),
-        reason: input.reason,
-      },
-    });
+async function queueItemRefund(
+  tx: AppTransactionClient,
+  kind: ItemKind,
+  booking: CancelledItem,
+  { amount, reason }: ItemRefundOrder,
+): Promise<Refund[]> {
+  const target = itemKey(kind, booking.id);
+  const payments = await itemPayments(kind, booking, tx);
+  if (payments.length === 0) return [];
+  if (amount.lte(0)) {
+    return [
+      await tx.refund.create({
+        data: {
+          ...target,
+          amount: 0,
+          providerReference: null,
+          status: RefundStatus.succeeded,
+          reason,
+        },
+      }),
+    ];
   }
-  return first;
+  // One payment is refunded as it always was, on the booking alone.
+  const parts =
+    payments.length > 1
+      ? splitRefund(
+          payments,
+          await refundedOn(target, payments[payments.length - 1].id, tx),
+          amount,
+        )
+      : [{ paymentId: null, intent: payments[0].intent, amount }];
+  const rows: Refund[] = [];
+  for (const part of parts) {
+    rows.push(await queueRefund(tx, { target, ...part, reason }));
+  }
+  return rows;
+}
+
+async function sendItemRefund(
+  queued: Refund[],
+  amount: Prisma.Decimal,
+): Promise<ItemRefund | null> {
+  if (queued.length === 0) return null;
+  const rows = await sendRefunds(queued);
+  const failed = rows.find((r) => r.status === RefundStatus.failed);
+  return {
+    ...(failed ?? rows[0]),
+    amount: Prisma.Decimal.max(0, amount),
+  };
+}
+
+/**
+ * Refunds a gear or service booking that is already cancelled. A refund Stripe
+ * can't make right now is sent again by the sweep, never thrown. Null when no
+ * Stripe payment holds money for it.
+ */
+export async function refundItemBooking(
+  kind: ItemKind,
+  booking: CancelledItem,
+  order: ItemRefundOrder,
+): Promise<ItemRefund | null> {
+  const queued = await prisma.$transaction((tx) =>
+    queueItemRefund(tx, kind, booking, order),
+  );
+  return sendItemRefund(queued, order.amount);
+}
+
+/**
+ * Cancels a gear or service booking and records its refund in one transaction,
+ * then sends the refund. [cancel] takes the booking (null when something else
+ * closed it first); its row lock makes a change being applied at the same moment
+ * finish or fail before the refund is worked out, so [order] prices what is
+ * really booked.
+ */
+export async function cancelItemBooking<
+  T extends CancelledItem & { paymentStatus: PaymentStatus },
+>(
+  kind: ItemKind,
+  cancel: (tx: AppTransactionClient) => Promise<T | null>,
+  order: (booking: T, tx: AppTransactionClient) => Promise<ItemRefundOrder>,
+): Promise<{ booking: T; refund: ItemRefund | null } | null> {
+  const done = await prisma.$transaction(async (tx) => {
+    const booking = await cancel(tx);
+    if (!booking) return null;
+    if (booking.paymentStatus !== PaymentStatus.paid) {
+      return { booking, amount: ZERO, queued: [] };
+    }
+    const owed = await order(booking, tx);
+    return {
+      booking,
+      amount: owed.amount,
+      queued: await queueItemRefund(tx, kind, booking, owed),
+    };
+  });
+  if (!done) return null;
+  return {
+    booking: done.booking,
+    refund: await sendItemRefund(done.queued, done.amount),
+  };
+}
+
+/**
+ * Records what a change that makes a booking smaller gives back, in the
+ * transaction that applies it. Call `sendRefunds` once that has committed.
+ */
+export async function queueChangeRefund(
+  tx: AppTransactionClient,
+  input: {
+    target: RefundOrder["target"] & Prisma.RefundWhereInput;
+    payments: RefundablePayment[];
+    editRequestId: string;
+    amount: Prisma.Decimal;
+    currency: string;
+    reason: string;
+  },
+): Promise<Refund[]> {
+  const { target, payments, editRequestId, amount, currency, reason } = input;
+  if (amount.lte(0)) return [];
+  if (payments.length === 0) {
+    // Paid outside Stripe: an admin gives it back by hand.
+    return [
+      await tx.refund.create({
+        data: {
+          ...target,
+          editRequestId,
+          amount,
+          reason,
+          status: RefundStatus.failed,
+          lastError: "No Stripe payment to refund",
+        } as Prisma.RefundUncheckedCreateInput,
+      }),
+    ];
+  }
+  const parts = splitRefund(
+    payments,
+    await refundedOn(target, payments[payments.length - 1].id, tx),
+    amount,
+  );
+  const rows: Refund[] = [];
+  for (const [i, part] of parts.entries()) {
+    rows.push(
+      await queueRefund(tx, {
+        target,
+        ...part,
+        currency,
+        reason,
+        editRequestId,
+        sendKey: `booking-edit-refund-${editRequestId}${i ? `-${i}` : ""}`,
+      }),
+    );
+  }
+  return rows;
 }

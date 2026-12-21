@@ -27,8 +27,8 @@ import { AppError } from "../../utils/errors";
 import { assertQuotedTotal, itemPriceQuote } from "../pricing/price-quote";
 import { originalPriceLines } from "../pricing/booking-price-lines";
 import {
+  cancelItemBooking,
   refundItemBooking,
-  type ItemRefund,
 } from "../refund/item-booking-refund";
 import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
@@ -503,34 +503,35 @@ export default class AssetBookingSvc {
     }
 
     // The cancellation wins before any money moves, so a second one, or a
-    // completion at the same moment, can't also refund or pay out.
-    const cancelled = await AssetBookingRepo.cancel(id);
-    if (!cancelled) {
+    // completion at the same moment, can't also refund or pay out. Priced from
+    // the booking as it was cancelled: a change may have just been applied.
+    const done = await cancelItemBooking(
+      "asset",
+      (tx) => AssetBookingRepo.cancel(id, tx),
+      async (b, tx) => {
+        const { refundPercent, reason } = RefundSvc.computeRefund(
+          b.startDate,
+          agreedPolicy(
+            b.cancellationPolicySnapshot,
+            booking.asset?.cancellationPolicy ?? null,
+          ),
+        );
+        const share = await RefundSvc.bookedShare({ assetBookingId: id }, tx);
+        return {
+          amount: RefundSvc.refundFor(
+            b.totalAmount,
+            undefined,
+            refundPercent,
+            share,
+          ),
+          reason,
+        };
+      },
+    );
+    if (!done) {
       throw new Error("Booking cannot be cancelled at this stage");
     }
-
-    const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
-      booking.startDate,
-      agreedPolicy(
-        booking.cancellationPolicySnapshot,
-        booking.asset?.cancellationPolicy ?? null,
-      ),
-    );
-
-    let refund: ItemRefund | null = null;
-    if (cancelled.paymentStatus === "paid") {
-      const share = await RefundSvc.bookedShare({ assetBookingId: id });
-      refund = await refundItemBooking("asset", cancelled, {
-        amount: RefundSvc.refundFor(
-          cancelled.totalAmount,
-          undefined,
-          refundPercent,
-          share,
-        ),
-        reason: policyReason,
-        failedReason: (message) => `Refund attempt failed: ${message}`,
-      });
-    }
+    const { booking: cancelled, refund } = done;
     await voidOpenChanges("asset", id);
 
     PromotionSvc.releaseRedemption({ assetBookingId: id }).catch((e) =>
@@ -587,8 +588,8 @@ export default class AssetBookingSvc {
   /**
    * Refunds everything that was paid, through Stripe, and records it. Used when
    * the customer is not at fault: the provider cancelled, or an admin ruled for
-   * the customer on a dispute. A Stripe failure is recorded as a failed refund
-   * for the admin refunds queue rather than thrown.
+   * the customer on a dispute. A refund Stripe can't make right now is sent again
+   * later (refund-outbox.ts) rather than thrown.
    */
   static async refundInFull(
     booking: Pick<
@@ -622,11 +623,18 @@ export default class AssetBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
 
     // Won before any money moves; see cancelWithRefund.
-    const cancelled = await AssetBookingRepo.providerCancel(id, reason);
-    if (!cancelled) {
+    const done = await cancelItemBooking(
+      "asset",
+      (tx) => AssetBookingRepo.providerCancel(id, reason, tx),
+      async (b) => ({
+        amount: b.totalAmount,
+        reason: `Provider cancelled: ${reason}`,
+      }),
+    );
+    if (!done) {
       throw new Error("Booking cannot be cancelled at this stage");
     }
-    await this.refundInFull(cancelled, `Provider cancelled: ${reason}`);
+    const { booking: cancelled } = done;
     await voidOpenChanges("asset", id);
 
     PromotionSvc.releaseRedemption({ assetBookingId: id }).catch((e) =>

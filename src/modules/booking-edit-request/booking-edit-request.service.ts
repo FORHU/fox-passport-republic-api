@@ -5,7 +5,6 @@ import {
   BookingEditRequestStatus,
   PaymentStatus,
   Prisma,
-  RefundStatus,
 } from "@prisma/client";
 import BookingEditRequestRepo from "./booking-edit-request.repository";
 import { changeOf, OPEN_CHANGE, type BookingKind } from "./open-changes";
@@ -14,6 +13,7 @@ import {
   billedPeriods,
   originalPriceLines,
   priceBookingChange,
+  purchaseBalances,
   type BookedScope,
   type CurrentOffer,
   type PriceLineTerms,
@@ -29,10 +29,12 @@ import PaymentRepo from "../payment/payment.repository";
 import PayableRepo from "../payment/payable.repository";
 import {
   itemPayments,
-  refundBookingChange,
+  queueChangeRefund,
   type RefundablePayment,
 } from "../refund/item-booking-refund";
+import { queueRefund, sendRefund, sendRefunds } from "../refund/refund-outbox";
 import RefundSvc from "../refund/refund.service";
+import { RESCHEDULE_MIN_LEAD_HOURS } from "../event-transaction/event-reschedule.service";
 import PricingSvc from "../pricing/pricing.service";
 import { PRICE_CHANGED } from "../pricing/price-quote";
 import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
@@ -52,7 +54,10 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
 });
 
 const HOUR = 3_600_000;
-/** How long the provider has to answer, and the citizen then has to pay. */
+/**
+ * How long the provider has to answer, and the citizen then has to pay, unless
+ * the booking's own cutoff comes first (`answerBy`).
+ */
 const EXPIRY_HOURS = 48;
 const ACTIVE_STATUSES = ["pending", "confirmed", "active"] as const;
 const isActive = (status: string) =>
@@ -120,7 +125,10 @@ export interface BookingChangeQuote {
     itemsAmount: number;
     discountAmount: number;
     platformFeeAmount: number;
+    /** Fixed when the change was asked for: a late answer never moves it. */
     refundPercent: number;
+    /** The policy rule it came from. */
+    refundReason?: string;
     totalAmount: number;
   };
   /** added - removed: paid when positive, refunded when negative. */
@@ -329,27 +337,42 @@ export default class BookingEditRequestSvc {
     return ["service", request.serviceBookingId!];
   }
 
-  /** Today's percentage fee, resolved as a new booking of the listing would be. */
-  private static async feePercentNow(b: LoadedBooking): Promise<number> {
+  /** Today's fee, resolved as a new booking of the listing would be. */
+  private static async feeNow(
+    b: LoadedBooking,
+  ): Promise<{ percent: number; fixed: number }> {
     if (b.kind !== "booking") {
       const { default: PassportSvc } =
         await import("../passport/passport.service");
       const perk = b.kind === "asset" ? "lower_fees" : "service_lower_fees";
-      if (await PassportSvc.hasPerk(b.ownerId, perk)) return 0;
+      if (await PassportSvc.hasPerk(b.ownerId, perk)) {
+        return { percent: 0, fixed: 0 };
+      }
     }
     const rule = await PricingSvc.resolvePricingRule({
       transactionType: b.kind === "booking" ? "venue" : b.kind,
       category: b.category,
     });
-    return rule?.percentage ? rule.percentage.toNumber() : PLATFORM_FEE_PERCENT;
+    return {
+      percent: rule?.percentage
+        ? rule.percentage.toNumber()
+        : PLATFORM_FEE_PERCENT,
+      fixed: rule?.fixedAmount?.toNumber() ?? 0,
+    };
   }
 
   /**
-   * The rows a booking made before api#851 would have had, from its own stored
-   * totals: exact when the listing still prices it the same, otherwise with an
-   * average unit price (`estimated`). The totals are what was charged either way.
+   * Rows for a booking made before api#851, worked out from its own stored
+   * totals, so a change to it can be priced. Only the totals are what was
+   * charged. The unit price, the fee's percentage and fixed part and the split
+   * of extra guests were never recorded: they are worked out with today's
+   * listing and fee where those reproduce the totals, otherwise as averages.
+   * Always `estimated`, and never shown as history (`shownLines`).
    */
-  private static linesFromTotals(b: LoadedBooking): PriceLineTerms[] {
+  private static linesFromTotals(
+    b: LoadedBooking,
+    feeNow: { percent: number; fixed: number },
+  ): PriceLineTerms[] {
     const priced = pricedAs(b.kind);
     const net = b.total.minus(b.platformFee);
     const items = net.plus(b.discount);
@@ -366,16 +389,27 @@ export default class BookingEditRequestSvc {
       .plus(extraRate.mul(extraUnits))
       .toDecimalPlaces(2)
       .equals(items);
-    // A fee above the price itself was a fixed one, not a percentage.
-    const feePercent = net.gt(0) ? b.platformFee.div(net).mul(100) : D(0);
-    const isFixed = net.lte(0) || feePercent.gt(100);
+    // Today's fee rule when it comes to what was charged. Otherwise a
+    // percentage, or a fixed fee when it is more than the price itself.
+    const sameFee = net
+      .mul(feeNow.percent)
+      .div(100)
+      .plus(feeNow.fixed)
+      .toDecimalPlaces(2)
+      .equals(b.platformFee);
+    const average = net.gt(0) ? b.platformFee.div(net).mul(100) : D(0);
+    const isFixed = net.lte(0) || average.gt(100);
+    const fee = sameFee
+      ? { feePercent: feeNow.percent, fixedFee: feeNow.fixed }
+      : isFixed
+        ? { feePercent: 0, fixedFee: b.platformFee }
+        : { feePercent: average.toDecimalPlaces(4), fixedFee: 0 };
     return originalPriceLines({
       itemsTotal: items,
       discountAmount: b.discount,
       platformFeeAmount: b.platformFee,
       totalAmount: b.total,
-      feePercent: isFixed ? 0 : feePercent.toDecimalPlaces(4),
-      fixedFee: isFixed ? b.platformFee : 0,
+      ...fee,
       unitPrice: exact ? b.offer.price : items.div(units),
       billingRate: b.offer.billingRate,
       units,
@@ -389,7 +423,7 @@ export default class BookingEditRequestSvc {
         exact && extraUnits > 0
           ? { unitPrice: extraRate, units: extraUnits }
           : null,
-      estimated: !exact,
+      estimated: true,
     });
   }
 
@@ -400,22 +434,69 @@ export default class BookingEditRequestSvc {
     });
   }
 
-  /** A booking's price rows, written now for one made before they existed. */
-  private static async ensureLines(
+  /**
+   * A booking's price rows, worked out for one made before they existed. Those
+   * have fixed ids, so two people asking at once write them once.
+   */
+  private static async linesOf(
     b: LoadedBooking,
+    feeNow?: { percent: number; fixed: number },
   ): Promise<StoredPriceLine[]> {
     const stored = await this.storedLines(b.kind, b.id);
     if (stored.length > 0) return stored;
-    // Fixed ids, so two people asking at once write them once.
-    await prisma.bookingPriceLine.createMany({
-      data: this.linesFromTotals(b).map((l) => ({
-        ...l,
-        ...changeOf(b.kind, b.id),
-        id: `${b.id}:${l.item}`,
-      })),
-      skipDuplicates: true,
-    });
-    return this.storedLines(b.kind, b.id);
+    return this.linesFromTotals(b, feeNow ?? (await this.feeNow(b))).map(
+      (l) => ({ ...l, id: `${b.id}:${l.item}`, createdAt: new Date() }),
+    );
+  }
+
+  /**
+   * When a change must be answered, and then paid: 48 hours, or the booking's
+   * own cutoff if that is sooner. The cutoff is its start, today's or the new
+   * one, since a booking is paid for before it starts; one that is under way can
+   * be extended until it ends. Refuses a change asked for after it.
+   */
+  private static answerBy(b: LoadedBooking, proposed: BookedScope): Date {
+    const now = Date.now();
+    const started = b.scope.startAt.getTime() <= now;
+    const cutoff = started
+      ? b.scope.endAt.getTime()
+      : Math.min(b.scope.startAt.getTime(), proposed.startAt.getTime());
+    if (cutoff <= now) {
+      throw new AppError(
+        started
+          ? "This booking is over, so it can't be changed."
+          : "A booking can't be moved into the past.",
+        409,
+        "CHANGE_TOO_LATE",
+      );
+    }
+    return new Date(Math.min(now + EXPIRY_HOURS * HOUR, cutoff));
+  }
+
+  /**
+   * Moving a booking to other dates follows the platform's date-change rule:
+   * the same notice as a package's event, before both starts. Dropping days
+   * from the front only gives some back, which the cancellation policy covers.
+   */
+  private static assertCanMove(b: LoadedBooking, proposed: BookedScope) {
+    const { startAt, endAt } = b.scope;
+    if (proposed.startAt.getTime() === startAt.getTime()) return;
+    if (startAt.getTime() <= Date.now()) {
+      throw new AppError(
+        "This booking has started, so its start can't be moved.",
+        409,
+        "CHANGE_TOO_LATE",
+      );
+    }
+    if (proposed.startAt > startAt && proposed.endAt <= endAt) return;
+    const earliest = Date.now() + RESCHEDULE_MIN_LEAD_HOURS * HOUR;
+    if (Math.min(startAt.getTime(), proposed.startAt.getTime()) < earliest) {
+      throw new AppError(
+        `A date change needs at least ${RESCHEDULE_MIN_LEAD_HOURS} hours' notice, before both the current and the new start.`,
+        409,
+        "RESCHEDULE_NOTICE",
+      );
+    }
   }
 
   /** The checks and the price of a change, the same for a preview and a request. */
@@ -469,17 +550,22 @@ export default class BookingEditRequestSvc {
     if (b.stock !== null && proposed.quantity > b.stock)
       throw new Error(`Only ${b.stock} unit(s) available`);
 
-    const { refundPercent } = RefundSvc.computeRefund(
+    const expiresAt = this.answerBy(b, proposed);
+    this.assertCanMove(b, proposed);
+
+    const { refundPercent, reason: refundReason } = RefundSvc.computeRefund(
       b.scope.startAt,
       agreedPolicy(b.policySnapshot, b.policy),
     );
+    const fee = await this.feeNow(b);
+    const lines = await this.linesOf(b, fee);
     const priced = priceBookingChange({
       kind: pricedAs(kind),
-      lines: await this.ensureLines(b),
+      lines,
       current: b.scope,
       proposed,
       offer: b.offer,
-      feePercent: await this.feePercentNow(b),
+      feePercent: fee.percent,
       refundPercent,
     });
 
@@ -518,6 +604,7 @@ export default class BookingEditRequestSvc {
         discountAmount: n(removed.discount.neg()),
         platformFeeAmount: n(removed.platformFee.neg()),
         refundPercent,
+        refundReason,
         totalAmount: n(removed.total.neg()),
       },
       priceDelta: n(priced.delta),
@@ -536,7 +623,7 @@ export default class BookingEditRequestSvc {
         refundPercent: l.refundPercent == null ? null : n(l.refundPercent),
       })),
     };
-    return { b, quote, delta: priced.delta };
+    return { b, quote, delta: priced.delta, lines, expiresAt };
   }
 
   /**
@@ -592,7 +679,7 @@ export default class BookingEditRequestSvc {
 
   static async create(input: CreateInput) {
     const { bookingKind, bookingId, requestedById, reason } = input;
-    const { b, quote, delta } = await this.priceChange(input);
+    const { b, quote, delta, lines, expiresAt } = await this.priceChange(input);
     if (
       input.quotedDelta !== undefined &&
       !D(input.quotedDelta).toDecimalPlaces(2).equals(delta)
@@ -626,6 +713,17 @@ export default class BookingEditRequestSvc {
             : "An approved change on this booking is waiting to be paid. Pay for it or withdraw it first.",
         );
       }
+      // Kept from here on for a booking made before the rows existed: the
+      // change's own rows point at them.
+      await tx.bookingPriceLine.createMany({
+        data: lines
+          .filter((l) => l.id.includes(":"))
+          .map((l) => ({
+            ...l,
+            ...changeOf(bookingKind, bookingId),
+          })),
+        skipDuplicates: true,
+      });
       return tx.bookingEditRequest.create({
         data: {
           ...changeOf(bookingKind, bookingId),
@@ -645,7 +743,7 @@ export default class BookingEditRequestSvc {
           priceDelta: delta,
           priceQuote: quote as unknown as Prisma.InputJsonValue,
           reason,
-          expiresAt: new Date(Date.now() + EXPIRY_HOURS * HOUR),
+          expiresAt,
         },
       });
     });
@@ -677,8 +775,7 @@ export default class BookingEditRequestSvc {
     return (
       !request.appliedAt &&
       (request.status === BookingEditRequestStatus.pending ||
-        (request.status === BookingEditRequestStatus.approved &&
-          !!request.deltaPaymentIntentId)) &&
+        request.status === BookingEditRequestStatus.approved) &&
       request.expiresAt.getTime() < Date.now()
     );
   }
@@ -686,7 +783,7 @@ export default class BookingEditRequestSvc {
   /**
    * Ends a request nobody answered, or an approved one nobody paid for, in time.
    * Its payment is cancelled at Stripe first, so it can't be paid afterwards;
-   * one that was paid just before is applied instead.
+   * one that was paid just before is applied instead. The booking stays as it is.
    */
   private static async closeIfLapsed(
     request: BookingEditRequest,
@@ -703,11 +800,42 @@ export default class BookingEditRequestSvc {
         if (pi.status !== "canceled") return request;
       }
     }
-    await prisma.bookingEditRequest.updateMany({
+    const { count } = await prisma.bookingEditRequest.updateMany({
       where: { id: request.id, status: request.status, appliedAt: null },
       data: { status: BookingEditRequestStatus.expired },
     });
+    if (count > 0) this.notifyExpired(request);
     return (await BookingEditRequestRepo.findById(request.id))!;
+  }
+
+  private static notifyExpired(request: BookingEditRequest) {
+    const [bookingKind, bookingId] = this.kindOf(request);
+    announceToUser(request.requestedById, "bookings");
+    NotificationService.create({
+      userId: request.requestedById,
+      type: "booking_edit_expired",
+      title: "Your booking change ended",
+      message:
+        request.status === BookingEditRequestStatus.approved
+          ? "The price difference wasn't paid in time, so the change wasn't made. Your booking stays as it was."
+          : "The provider didn't answer in time, so the change wasn't made. Your booking stays as it was.",
+      metadata: { link: this.fulfillmentLink(bookingKind, bookingId) },
+    }).catch((e) => console.error("Failed to notify of an ended change", e));
+  }
+
+  /** Ends every change whose time ran out. See booking-change-sweep.job.ts. */
+  static async sweepLapsed(): Promise<number> {
+    const lapsed = await prisma.bookingEditRequest.findMany({
+      where: { ...OPEN_CHANGE, expiresAt: { lt: new Date() } },
+      orderBy: { expiresAt: "asc" },
+      take: 100,
+    });
+    for (const request of lapsed) {
+      await this.closeIfLapsed(request).catch((e) =>
+        console.error(`Couldn't end booking change ${request.id}`, e),
+      );
+    }
+    return lapsed.length;
   }
 
   static async approve(id: string, respondedById: string) {
@@ -734,54 +862,65 @@ export default class BookingEditRequestSvc {
     }
     this.assertUnchanged(booking, request);
 
-    // The slot may have filled since the citizen submitted this request.
-    await prisma.$transaction((tx) =>
-      this.assertFree(tx, booking, this.proposedScope(booking, request)),
-    );
+    const proposed = this.proposedScope(booking, request);
+    const { priceDelta } = request;
+    const currency = this.quoteOf(request)?.currency ?? "PHP";
+    const answer = {
+      status: BookingEditRequestStatus.approved,
+      respondedById,
+      respondedAt: new Date(),
+    };
+    const pending = { id, status: BookingEditRequestStatus.pending };
 
-    // The approval wins before any money moves: a second approval at the same
-    // moment loses here and refunds or charges nothing (api#787). Everything
-    // that can refuse it is above.
-    const claimed = await prisma.bookingEditRequest.updateMany({
-      where: { id, status: BookingEditRequestStatus.pending },
-      data: {
-        status: BookingEditRequestStatus.approved,
-        respondedById,
-        respondedAt: new Date(),
-      },
-    });
-    if (claimed.count === 0)
-      throw new Error("This edit request is no longer pending");
-
-    try {
-      const { priceDelta } = request;
-      const currency = this.quoteOf(request)?.currency ?? "PHP";
-
-      if (priceDelta.gt(0)) {
-        // Nothing about the booking changes until this is paid.
-        const paymentIntent = await stripe.paymentIntents.create(
-          {
-            amount: toStripeAmount(priceDelta.toNumber(), currency),
-            currency: currency.toLowerCase(),
-            metadata: { bookingEditRequestId: id },
-            description: "Booking change — price difference",
-            automatic_payment_methods: { enabled: true },
-          },
-          { idempotencyKey: `booking-edit-delta-${id}` },
-        );
-        const updated = await BookingEditRequestRepo.updateStatus(
-          id,
-          BookingEditRequestStatus.approved,
-          {
-            deltaPaymentIntentId: paymentIntent.id,
-            expiresAt: new Date(Date.now() + EXPIRY_HOURS * HOUR),
-          },
-        );
-        this.notifyApproved(bookingKind, citizenId, request, true);
-        return { ...updated, deltaClientSecret: paymentIntent.client_secret };
+    if (priceDelta.gt(0)) {
+      // The slot may have filled since the citizen submitted this request.
+      await prisma.$transaction((tx) => this.assertFree(tx, booking, proposed));
+      const expiresAt = this.answerBy(booking, proposed);
+      // Nothing about the booking changes until this is paid. Two approvals at
+      // once get the same payment, by its key, and one of them wins below.
+      const paymentIntent = await stripe.paymentIntents.create(
+        {
+          amount: toStripeAmount(priceDelta.toNumber(), currency),
+          currency: currency.toLowerCase(),
+          metadata: { bookingEditRequestId: id },
+          description: "Booking change — price difference",
+          automatic_payment_methods: { enabled: true },
+        },
+        { idempotencyKey: `booking-edit-delta-${id}` },
+      );
+      const { count } = await prisma.bookingEditRequest.updateMany({
+        where: pending,
+        data: { ...answer, deltaPaymentIntentId: paymentIntent.id, expiresAt },
+      });
+      const updated = (await BookingEditRequestRepo.findById(id))!;
+      if (count === 0) {
+        if (updated.deltaPaymentIntentId !== paymentIntent.id) {
+          await stripe.paymentIntents
+            .cancel(paymentIntent.id)
+            .catch((e) =>
+              console.error(`Couldn't cancel the payment of ${id}`, e),
+            );
+        }
+        throw new Error("This edit request is no longer pending");
       }
+      this.notifyApproved(bookingKind, citizenId, request, true);
+      return { ...updated, deltaClientSecret: paymentIntent.client_secret };
+    }
 
-      const deltaRefundId = await refundBookingChange({
+    // The answer, the change and the refund it owes are one transaction, so a
+    // cancellation at the same moment comes wholly before or after it, and a
+    // second approval finds nothing to approve (api#787). Money moves only once
+    // that has committed, and is sent again by the refund sweep if it doesn't.
+    const owed = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.bookingEditRequest.updateMany({
+        where: pending,
+        data: answer,
+      });
+      if (count === 0)
+        throw new Error("This edit request is no longer pending");
+      await this.assertFree(tx, booking, proposed);
+      await this.applyChange(tx, booking, request);
+      return queueChangeRefund(tx, {
         target: changeOf(bookingKind, booking.id),
         payments: booking.payments,
         editRequestId: id,
@@ -789,21 +928,13 @@ export default class BookingEditRequestSvc {
         currency,
         reason: "Booking edit request — price decreased",
       });
-      await prisma.$transaction((tx) =>
-        this.applyChange(tx, booking, request, { deltaRefundId }),
-      );
-    } catch (e) {
-      // Nothing was applied: the provider can approve again. The Stripe calls
-      // above carry idempotency keys, so a second try reuses what went out.
-      await prisma.bookingEditRequest.updateMany({
-        where: { id, appliedAt: null, deltaPaymentIntentId: null },
-        data: {
-          status: BookingEditRequestStatus.pending,
-          respondedById: null,
-          respondedAt: null,
-        },
+    });
+    const [refund] = await sendRefunds(owed);
+    if (refund?.providerReference) {
+      await prisma.bookingEditRequest.update({
+        where: { id },
+        data: { deltaRefundId: refund.providerReference },
       });
-      throw e;
     }
     await this.afterApplied(booking, request);
     this.notifyApproved(bookingKind, citizenId, request, false);
@@ -954,12 +1085,10 @@ export default class BookingEditRequestSvc {
     tx: AppTransactionClient,
     b: LoadedBooking,
     request: BookingEditRequest,
-    extra: Prisma.BookingEditRequestUncheckedUpdateManyInput = {},
   ): Promise<void> {
     const taken = await tx.bookingEditRequest.updateMany({
       where: { id: request.id, appliedAt: null },
       data: {
-        ...extra,
         status: BookingEditRequestStatus.approved,
         appliedAt: new Date(),
       },
@@ -1065,6 +1194,12 @@ export default class BookingEditRequestSvc {
       startAt: request.proposedStartDate ?? undefined,
       endAt: request.proposedEndDate ?? undefined,
     };
+    // The line before the booking, the order a cancellation takes them in
+    // (BookingRepo.claimPaidCancellation), so the two can't deadlock.
+    await tx.eventVenueTransaction.update({
+      where: { id: b.venueLineId! },
+      data: { agreedPrice: { increment: moved.items.minus(moved.discount) } },
+    });
     assertMoved(
       await tx.booking.updateMany({
         where,
@@ -1080,10 +1215,6 @@ export default class BookingEditRequestSvc {
         ...amounts,
         itemsTotal: { increment: moved.items },
       },
-    });
-    await tx.eventVenueTransaction.update({
-      where: { id: b.venueLineId! },
-      data: { agreedPrice: { increment: moved.items.minus(moved.discount) } },
     });
   }
 
@@ -1192,6 +1323,14 @@ export default class BookingEditRequestSvc {
         throw new AppError(`This change was already ${request.status}.`, 409);
       }
       await prisma.$transaction(async (tx) => {
+        // Its payment was given back already: a repeated event from Stripe must
+        // not make the change for free.
+        await this.lockSettling(tx, id);
+        const undone = await tx.refund.findFirst({
+          where: { editRequestId: id },
+          select: { id: true },
+        });
+        if (undone) throw new AppError("This change was not made.", 409);
         await this.assertFree(
           tx,
           booking,
@@ -1221,6 +1360,11 @@ export default class BookingEditRequestSvc {
     return (await BookingEditRequestRepo.findById(id))!;
   }
 
+  /** One settling of a change's payment at a time: it is applied or given back. */
+  private static async lockSettling(tx: AppTransactionClient, id: string) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`booking-change-settle:${id}`}))`;
+  }
+
   /** Gives back what was paid for a change that couldn't be made. */
   private static async refundUnapplied(
     b: LoadedBooking,
@@ -1228,26 +1372,8 @@ export default class BookingEditRequestSvc {
     intent: string,
     currency: string,
   ) {
-    let reference: string | null = null;
-    let status: RefundStatus = RefundStatus.failed;
-    try {
-      const sr = await stripe.refunds.create(
-        { payment_intent: intent },
-        { idempotencyKey: `booking-edit-undo-${request.id}` },
-      );
-      reference = sr.id;
-      status =
-        sr.status === "succeeded"
-          ? RefundStatus.succeeded
-          : RefundStatus.pending;
-    } catch (e) {
-      console.error(
-        `[PAYMENT-ATTENTION] Refund of change ${request.id} failed`,
-        e,
-      );
-    }
-    await prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`booking-change-undo:${request.id}`}))`;
+    const refund = await prisma.$transaction(async (tx) => {
+      await this.lockSettling(tx, request.id);
       const payment = await this.recordPayment(
         tx,
         b,
@@ -1255,28 +1381,28 @@ export default class BookingEditRequestSvc {
         request.priceDelta,
         currency,
       );
-      const done = await tx.refund.findFirst({
-        where: { editRequestId: request.id },
-        select: { id: true },
-      });
-      if (!done) {
-        await tx.refund.create({
-          data: {
-            ...changeOf(b.kind, b.id),
-            paymentId: payment.id,
-            editRequestId: request.id,
-            amount: request.priceDelta,
-            providerReference: reference,
-            status,
-            reason: "Booking change not applied — payment refunded",
-          },
-        });
-      }
       await tx.bookingEditRequest.updateMany({
         where: { id: request.id, ...OPEN_CHANGE },
         data: { status: BookingEditRequestStatus.expired },
       });
+      const done = await tx.refund.findFirst({
+        where: { editRequestId: request.id },
+      });
+      return (
+        done ??
+        (await queueRefund(tx, {
+          target: changeOf(b.kind, b.id),
+          paymentId: payment.id,
+          editRequestId: request.id,
+          intent,
+          amount: request.priceDelta,
+          currency,
+          reason: "Booking change not applied — payment refunded",
+          sendKey: `booking-edit-undo-${request.id}`,
+        }))
+      );
     });
+    await sendRefund(refund.id);
     await bookingCache.invalidateAll();
     announceToUser(b.citizenId, "bookings");
     announceToAdmins("bookings");
@@ -1359,8 +1485,8 @@ export default class BookingEditRequestSvc {
     if (!isOwner && viewerId !== b.citizenId && !canReadAll) {
       throw new Error("Booking not found");
     }
-    const [stored, changes, payments, refunds] = await Promise.all([
-      this.storedLines(kind, bookingId),
+    const [lines, changes, payments, refunds] = await Promise.all([
+      this.linesOf(b),
       prisma.bookingEditRequest.findMany({
         where: { ...changeOf(kind, bookingId), appliedAt: { not: null } },
         orderBy: { appliedAt: "asc" },
@@ -1407,7 +1533,7 @@ export default class BookingEditRequestSvc {
         platformFeeAmount: b.platformFee,
         totalAmount: b.total,
       },
-      lines: stored.length > 0 ? stored : this.linesFromTotals(b),
+      lines: this.shownLines(lines),
       changes: changes.map((c) => ({
         id: c.id,
         appliedAt: c.appliedAt,
@@ -1425,6 +1551,67 @@ export default class BookingEditRequestSvc {
       refunds,
       ...((isOwner || canReadAll) && { payout: await this.payoutOf(b) }),
     };
+  }
+
+  /**
+   * Price rows as history: each purchase with what is left of it, was refunded
+   * and was kept. What was only worked out for an older booking is left out (its
+   * original purchase is one row of recorded totals), so an estimate is never
+   * read as the price that was agreed.
+   */
+  private static shownLines(lines: StoredPriceLine[]) {
+    const balances = purchaseBalances(lines);
+    const unknown = {
+      unitPrice: null,
+      includedGuests: null,
+      feePercent: null,
+      fixedFeeAmount: null,
+    };
+    const old = lines.filter((l) => l.kind === "original" && l.estimated);
+    const oldIds = new Set(old.map((l) => l.id));
+    const oldTotals = amountsOf(old);
+    const sumOld = (key: "refunded" | "kept") =>
+      balances
+        .filter((p) => oldIds.has(p.lineId))
+        .reduce((sum, p) => sum.plus(p[key]), D(0));
+    return [
+      ...(old.length > 0
+        ? [
+            {
+              ...old[0],
+              ...unknown,
+              item: "base" as const,
+              units: null,
+              billingRate: null,
+              itemsAmount: oldTotals.items,
+              discountAmount: oldTotals.discount,
+              platformFeeAmount: oldTotals.platformFee,
+              totalAmount: oldTotals.total,
+              balance: {
+                unitsLeft: null,
+                refunded: sumOld("refunded"),
+                kept: sumOld("kept"),
+              },
+            },
+          ]
+        : []),
+      ...lines
+        .filter((l) => !oldIds.has(l.id))
+        .map((l) => {
+          const own = balances.find((p) => p.lineId === l.id);
+          return {
+            ...l,
+            ...(l.estimated && { ...unknown, reversesId: old[0]?.id }),
+            ...(own && {
+              balance: {
+                unitsLeft: own.unitsLeft,
+                refunded: own.refunded,
+                kept: own.kept,
+              },
+            }),
+          };
+        }),
+    ];
   }
 
   private static async payoutOf(b: LoadedBooking) {

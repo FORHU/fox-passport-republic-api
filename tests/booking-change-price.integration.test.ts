@@ -31,7 +31,17 @@ const stripeState = vi.hoisted(() => ({
   >(),
   keys: new Map<string, string>(),
   charges: new Map<string, { amount: number; refunded: number }>(),
-  refunds: [] as { id: string; payment_intent: string; amount: number }[],
+  refunds: [] as {
+    id: string;
+    payment_intent: string;
+    amount: number;
+    status: string;
+    metadata?: Record<string, string>;
+  }[],
+  /** What goes wrong with the next refund calls, in order. */
+  trouble: [] as ("refused" | "short" | "lost" | "down")[],
+  /** Holds every refund call this long, so requests really overlap. */
+  slow: 0,
   n: 0,
 }));
 const stripeApi = vi.hoisted(() => ({
@@ -66,10 +76,24 @@ const stripeApi = vi.hoisted(() => ({
   },
   refunds: {
     create: async (
-      a: { payment_intent: string; amount?: number },
+      a: {
+        payment_intent: string;
+        amount?: number;
+        metadata?: Record<string, string>;
+      },
       o?: { idempotencyKey?: string },
     ) => {
       const s = stripeState;
+      if (s.slow) await new Promise((r) => setTimeout(r, s.slow));
+      const trouble = s.trouble.shift();
+      if (trouble === "down") throw new Error("connect ECONNREFUSED");
+      if (trouble === "short" || trouble === "refused") {
+        throw Object.assign(new Error(`Stripe says ${trouble}`), {
+          statusCode: 400,
+          code:
+            trouble === "short" ? "balance_insufficient" : "charge_disputed",
+        });
+      }
       const known =
         o?.idempotencyKey && s.keys.get(`refund:${o.idempotencyKey}`);
       if (known) return { id: known, status: "succeeded" };
@@ -77,13 +101,30 @@ const stripeApi = vi.hoisted(() => ({
       if (!charge) throw new Error("No such charge");
       const amount = a.amount ?? charge.amount - charge.refunded;
       if (amount > charge.amount - charge.refunded)
-        throw new Error("Refund amount is greater than unrefunded amount");
+        throw Object.assign(
+          new Error("Refund amount is greater than unrefunded amount"),
+          { statusCode: 400 },
+        );
       charge.refunded += amount;
       const id = `re_change_${Date.now()}_${++s.n}`;
-      s.refunds.push({ id, payment_intent: a.payment_intent, amount });
+      s.refunds.push({
+        id,
+        payment_intent: a.payment_intent,
+        amount,
+        status: "succeeded",
+        metadata: a.metadata,
+      });
       if (o?.idempotencyKey) s.keys.set(`refund:${o.idempotencyKey}`, id);
+      if (trouble === "lost") throw new Error("socket hang up");
       return { id, status: "succeeded", amount };
     },
+    list: async ({ payment_intent }: { payment_intent: string }) => ({
+      data: stripeState.refunds.filter(
+        (r) => r.payment_intent === payment_intent,
+      ),
+    }),
+    retrieve: async (id: string) =>
+      stripeState.refunds.find((r) => r.id === id)!,
   },
 }));
 vi.mock("stripe", () => ({
@@ -116,6 +157,8 @@ const Payments = (await import("../src/modules/payment/payment.service"))
 const Payouts = (await import("../src/modules/payout/payout.service")).default;
 const PaymentRepo = (await import("../src/modules/payment/payment.repository"))
   .default;
+const Refunds = (await import("../src/modules/refund/refund.service")).default;
+const { sendDueRefunds } = await import("../src/modules/refund/refund-outbox");
 
 describe("booking changes keep accepted prices (api#851)", () => {
   const run = Math.random().toString(36).slice(2, 8);
@@ -253,6 +296,8 @@ describe("booking changes keep accepted prices (api#851)", () => {
   });
   beforeEach(() => {
     stripeState.refunds.length = 0;
+    stripeState.trouble.length = 0;
+    stripeState.slow = 0;
   });
 
   afterAll(async () => {
@@ -530,7 +575,7 @@ describe("booking changes keep accepted prices (api#851)", () => {
     // A booking made before the ledger gets its rows from its own totals.
     const [line] = (await gearRow(booking.id)).priceLines;
     expect(line.discountAmount.toNumber()).toBe(400);
-    expect(line.estimated).toBe(false);
+    expect(line.estimated).toBe(true);
     const { deltaPaymentIntentId } = await Edits.approve(req.id, foxer);
     payChange(deltaPaymentIntentId!);
     await Edits.settlePayment(req.id);
@@ -690,6 +735,25 @@ describe("booking changes keep accepted prices (api#851)", () => {
       ]);
     });
 
+    it.each([0, 1, 2, 3])(
+      "gives back the same whether a removed day or a cancellation gets there first (%i)",
+      async (n) => {
+        const { id, from } = await bookedHall();
+        const req = await ask("booking", id, { proposedEndDate: at(from + 1) });
+        const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        const [, cancelled] = await Promise.allSettled([
+          wait(n % 2 ? n * 4 : 0).then(() => Edits.approve(req.id, foxer)),
+          wait(n % 2 ? 0 : n * 4).then(() =>
+            Bookings.cancelWithRefunds(id, guest),
+          ),
+        ]);
+        expect(cancelled.status).toBe("fulfilled");
+        expect(stripeState.refunds.reduce((s, r) => s + r.amount, 0)).toBe(
+          1050000,
+        );
+      },
+    );
+
     it("refuses added days when the venue is taken", async () => {
       const { venue, id, from } = await bookedHall();
       await prisma.venue.update({
@@ -710,6 +774,364 @@ describe("booking changes keep accepted prices (api#851)", () => {
       await expect(
         ask("booking", id, { proposedGuestCount: 101 }),
       ).rejects.toThrow(/single-provider venue/);
+    });
+  });
+
+  describe("when things go wrong or happen at once", () => {
+    const HOUR = 3_600_000;
+    const refundsOf = (assetBookingId: string) =>
+      prisma.refund.findMany({
+        where: { assetBookingId },
+        orderBy: { createdAt: "asc" },
+      });
+    /** The sweep, as if the wait before the next try were over. */
+    const sweepRefunds = async (assetBookingId: string) => {
+      await prisma.refund.updateMany({
+        where: { assetBookingId, nextAttemptAt: { not: null } },
+        data: { nextAttemptAt: new Date() },
+      });
+      await sendDueRefunds();
+    };
+    const back = () => stripeState.refunds.reduce((s, r) => s + r.amount, 0);
+    const lapse = (id: string) =>
+      prisma.bookingEditRequest.update({
+        where: { id },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+    /** Puts a booking's dates near now, whatever it was booked for. */
+    const near = (id: string, startIn: number, endIn: number) =>
+      prisma.assetBooking.update({
+        where: { id },
+        data: {
+          startDate: new Date(Date.now() + startIn * HOUR),
+          endDate: new Date(Date.now() + endIn * HOUR),
+        },
+      });
+
+    it.each([
+      ["never reached Stripe", "down" as const],
+      ["was made but its answer was lost", "lost" as const],
+      ["was refused while our balance was short", "short" as const],
+    ])("sends a refund again that %s, once", async (_, trouble) => {
+      const { booking } = await bookedGear();
+      const req = await ask("asset", booking.id, { proposedQuantity: 1 });
+      stripeState.trouble.push(trouble);
+      expect((await Edits.approve(req.id, foxer)).appliedAt).not.toBeNull();
+      expect((await gearRow(booking.id)).totalAmount.toNumber()).toBe(3150);
+      expect(await refundsOf(booking.id)).toMatchObject([
+        { status: "pending", attempts: 1, editRequestId: req.id },
+      ]);
+      // Stripe forgets a key after a day: the refund is found by its row.
+      stripeState.keys.clear();
+      await sweepRefunds(booking.id);
+      await sweepRefunds(booking.id);
+      expect(await refundsOf(booking.id)).toMatchObject([
+        { status: "succeeded", nextAttemptAt: null },
+      ]);
+      expect(back()).toBe(105000);
+    });
+
+    it("leaves a refund Stripe will never make to an admin, and still counts it as owed", async () => {
+      const { booking } = await bookedGear();
+      const req = await ask("asset", booking.id, { proposedQuantity: 1 });
+      stripeState.trouble.push("refused");
+      await Edits.approve(req.id, foxer);
+      const [failed] = await refundsOf(booking.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        lastError: "Stripe says refused",
+      });
+      await sweepRefunds(booking.id);
+      expect(stripeState.refunds).toHaveLength(0);
+
+      await Assets.cancelWithRefund(booking.id, guest);
+      expect(back()).toBe(105000); // the cancellation's own half of what is left
+      await Refunds.retryRefund(failed.id, other);
+      expect(back()).toBe(210000);
+    });
+
+    it("sends a cancellation's refund again when Stripe was down", async () => {
+      const { booking } = await bookedGear();
+      stripeState.trouble.push("down");
+      const { refund } = await Assets.cancelWithRefund(booking.id, guest);
+      expect(refund).toMatchObject({ status: "pending" });
+      await sweepRefunds(booking.id);
+      expect(back()).toBe(210000);
+    });
+
+    it("sends a refund once when the sweep runs twice at the same moment", async () => {
+      const { booking } = await bookedGear();
+      stripeState.trouble.push("down");
+      await Assets.cancelWithRefund(booking.id, guest);
+      stripeState.slow = 40;
+      stripeState.keys.clear();
+      await prisma.refund.updateMany({
+        where: { assetBookingId: booking.id },
+        data: { nextAttemptAt: new Date() },
+      });
+      await Promise.all([sendDueRefunds(), sendDueRefunds()]);
+      expect(stripeState.refunds).toHaveLength(1);
+    });
+
+    it.each([0, 1, 2, 3, 4, 5])(
+      "gives back the same whether a reduction or a cancellation gets there first (%i)",
+      async (n) => {
+        const { booking } = await bookedGear();
+        const req = await ask("asset", booking.id, { proposedQuantity: 1 });
+        const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        const results = await Promise.allSettled([
+          wait(n % 2 ? n * 3 : 0).then(() => Edits.approve(req.id, foxer)),
+          wait(n % 2 ? 0 : n * 3).then(() =>
+            Assets.cancelWithRefund(booking.id, guest),
+          ),
+        ]);
+        expect(results[1].status).toBe("fulfilled");
+        // Half of the 4,200 paid either way: 1,050 + 1,050, or 2,100 at once.
+        expect(back()).toBe(210000);
+        const rows = await refundsOf(booking.id);
+        expect(rows.every((r) => r.status === "succeeded")).toBe(true);
+      },
+    );
+
+    it("never gives back more than was paid when the provider cancels while a unit is taken off", async () => {
+      const { booking } = await bookedGear();
+      const req = await ask("asset", booking.id, { proposedQuantity: 1 });
+      await Promise.allSettled([
+        Edits.approve(req.id, foxer),
+        Assets.providerCancel(booking.id, foxer, "Broken"),
+      ]);
+      expect(back()).toBe(420000);
+    });
+
+    it("takes several changes off the latest purchase first and accounts for each", async () => {
+      const { asset, booking, intent } = await bookedGear();
+      await prisma.asset.update({
+        where: { id: asset.id },
+        data: { price: 1500 },
+      });
+      const more = await ask("asset", booking.id, { proposedQuantity: 4 });
+      expect(more.priceDelta.toNumber()).toBe(6300); // 2 × 2 days × 1,500 + 5%
+      const { deltaPaymentIntentId } = await Edits.approve(more.id, foxer);
+      payChange(deltaPaymentIntentId!);
+      await Edits.settlePayment(more.id);
+
+      // Three units off: two from the 1,500 purchase, one from the 1,000 one.
+      const less = await ask("asset", booking.id, { proposedQuantity: 1 });
+      expect(less.priceDelta.toNumber()).toBe(-4200); // half of 6,300 + 2,100
+      await Edits.approve(less.id, foxer);
+      expect(stripeState.refunds).toMatchObject([
+        { payment_intent: deltaPaymentIntentId, amount: 420000 },
+      ]);
+
+      const { lines } = await Edits.breakdown("asset", booking.id, guest);
+      const [first, second, ...offs] = lines;
+      expect(second.kind).toBe("addition");
+      expect(offs.map((l) => l.reversesId)).toEqual([second.id, first.id]);
+      const balance = (l: unknown) => {
+        const { unitsLeft, refunded, kept } = (
+          l as { balance: Record<string, { toNumber(): number }> }
+        ).balance;
+        return [unitsLeft, refunded, kept].map((d) => d.toNumber());
+      };
+      expect(balance(first)).toEqual([2, 1050, 1050]);
+      expect(balance(second)).toEqual([0, 3150, 3150]);
+
+      // 10,500 paid at half back is 5,250, however it is taken off.
+      await Assets.cancelWithRefund(booking.id, guest);
+      expect(back()).toBe(525000);
+      for (const pi of [intent, deltaPaymentIntentId!]) {
+        const c = stripeState.charges.get(pi)!;
+        expect(c.refunded).toBeLessThanOrEqual(c.amount);
+      }
+    });
+
+    it("keeps the refund percentage of the day the change was asked for", async () => {
+      const { booking } = await bookedGear();
+      const req = await ask("asset", booking.id, { proposedQuantity: 1 });
+      expect(req.priceQuote).toMatchObject({ removed: { refundPercent: 50 } });
+      // By the time it is approved the policy would give nothing back.
+      await prisma.assetBooking.update({
+        where: { id: booking.id },
+        data: {
+          cancellationPolicySnapshot: {
+            name: "Strict",
+            rules: [{ hoursBeforeEvent: 9999, refundPercent: 100 }],
+          },
+        },
+      });
+      await Edits.approve(req.id, foxer);
+      expect(back()).toBe(105000);
+      const off = (await gearRow(booking.id)).priceLines[1];
+      expect(off.refundPercent!.toNumber()).toBe(50);
+    });
+
+    it("gives 48 hours to answer and pay, or until the booking starts", async () => {
+      const { booking } = await bookedGear();
+      const far = await ask("asset", booking.id, { proposedQuantity: 3 });
+      const hours = (d: Date) => (d.getTime() - Date.now()) / HOUR;
+      expect(hours(far.expiresAt)).toBeCloseTo(48, 1);
+      await Edits.withdraw(far.id, guest);
+
+      await near(booking.id, 5, 53);
+      const soon = await ask("asset", booking.id, { proposedQuantity: 3 });
+      expect(hours(soon.expiresAt)).toBeCloseTo(5, 1);
+      const approved = await Edits.approve(soon.id, foxer);
+      expect(hours(approved.expiresAt)).toBeCloseTo(5, 1);
+    });
+
+    it("ends an unpaid change by itself, and leaves the booking as it was", async () => {
+      const { booking, from } = await bookedGear();
+      const req = await ask("asset", booking.id, {
+        proposedEndDate: at(from + 3),
+      });
+      const { deltaPaymentIntentId } = await Edits.approve(req.id, foxer);
+      const before = await gearRow(booking.id);
+      await lapse(req.id);
+      await Edits.sweepLapsed();
+      const after = await prisma.bookingEditRequest.findUniqueOrThrow({
+        where: { id: req.id },
+      });
+      expect(after.status).toBe("expired");
+      expect(stripeState.intents.get(deltaPaymentIntentId!)!.status).toBe(
+        "canceled",
+      );
+      expect(await gearRow(booking.id)).toEqual(before);
+      expect(stripeState.refunds).toHaveLength(0);
+    });
+
+    it("refuses to approve a quotation that ran out", async () => {
+      const { booking } = await bookedGear();
+      const req = await ask("asset", booking.id, { proposedQuantity: 1 });
+      await lapse(req.id);
+      await expect(Edits.approve(req.id, foxer)).rejects.toThrow(/expired/);
+      expect((await gearRow(booking.id)).quantity).toBe(2);
+      expect(stripeState.refunds).toHaveLength(0);
+    });
+
+    it("applies a change that was paid without us hearing about it", async () => {
+      const { booking } = await bookedGear();
+      const req = await ask("asset", booking.id, { proposedQuantity: 3 });
+      const { deltaPaymentIntentId } = await Edits.approve(req.id, foxer);
+      payChange(deltaPaymentIntentId!);
+      await lapse(req.id);
+      await Edits.sweepLapsed();
+      expect((await gearRow(booking.id)).quantity).toBe(3);
+    });
+
+    it("doesn't make a change for free when Stripe repeats a payment that was given back", async () => {
+      const { asset, booking, from } = await bookedGear();
+      const req = await ask("asset", booking.id, {
+        proposedEndDate: at(from + 3),
+      });
+      const { deltaPaymentIntentId } = await Edits.approve(req.id, foxer);
+      const taken = await Assets.create({
+        assetId: asset.id,
+        userId: guest,
+        startDate: at(from + 2),
+        endDate: at(from + 3),
+        quantity: 4,
+        fulfillmentType: "pickup",
+      });
+      payChange(deltaPaymentIntentId!);
+      await expect(Edits.settlePayment(req.id)).rejects.toThrow(/refunded/);
+      // The day opens again, and the event arrives a second and third time.
+      await prisma.assetBooking.update({
+        where: { id: taken.id },
+        data: { status: "cancelled" },
+      });
+      await Promise.allSettled([
+        Edits.settlePayment(req.id),
+        Edits.settlePayment(req.id),
+      ]);
+      expect((await gearRow(booking.id)).totalAmount.toNumber()).toBe(4200);
+      expect(back()).toBe(210000);
+    });
+
+    it("gives back a change paid for while the booking was being cancelled", async () => {
+      const { booking } = await bookedGear();
+      const req = await ask("asset", booking.id, { proposedQuantity: 3 });
+      const { deltaPaymentIntentId } = await Edits.approve(req.id, foxer);
+      payChange(deltaPaymentIntentId!);
+      await Assets.cancelWithRefund(booking.id, guest);
+      await Edits.sweepLapsed();
+      expect(stripeState.charges.get(deltaPaymentIntentId!)).toEqual({
+        amount: 210000,
+        refunded: 210000,
+      });
+      expect(back()).toBe(420000);
+    });
+
+    it("moves a booking for free only with the platform's notice", async () => {
+      const { asset, booking, from } = await bookedGear();
+      await prisma.asset.update({
+        where: { id: asset.id },
+        data: { price: 9000 },
+      });
+      const move = await ask("asset", booking.id, {
+        proposedStartDate: at(from + 4),
+        proposedEndDate: at(from + 6),
+      });
+      expect(move.priceDelta.toNumber()).toBe(0);
+      expect((await gearRow(booking.id)).startDate.toISOString()).toBe(
+        at(from),
+      );
+      await Edits.approve(move.id, foxer);
+      const row = await gearRow(booking.id);
+      expect(row.startDate.toISOString()).toBe(at(from + 4));
+      expect(row.priceLines).toHaveLength(1);
+
+      await near(booking.id, 20, 68);
+      const later = {
+        proposedStartDate: at(from + 4),
+        proposedEndDate: at(from + 6),
+      };
+      await expect(ask("asset", booking.id, later)).rejects.toMatchObject({
+        code: "RESCHEDULE_NOTICE",
+      });
+      await near(booking.id, -20, 28);
+      await expect(ask("asset", booking.id, later)).rejects.toMatchObject({
+        code: "CHANGE_TOO_LATE",
+      });
+      await near(booking.id, -68, -20);
+      await expect(
+        ask("asset", booking.id, { proposedQuantity: 1 }),
+      ).rejects.toMatchObject({ code: "CHANGE_TOO_LATE" });
+    });
+
+    it("shows a booking from before the ledger by its recorded totals only", async () => {
+      const { booking } = await bookedGear();
+      await prisma.bookingPriceLine.deleteMany({
+        where: { assetBookingId: booking.id },
+      });
+      const change = { proposedQuantity: 1 };
+      await Edits.preview({
+        bookingKind: "asset",
+        bookingId: booking.id,
+        requestedById: guest,
+        ...change,
+      });
+      // Looking at a price writes no history.
+      expect((await gearRow(booking.id)).priceLines).toHaveLength(0);
+      const req = await ask("asset", booking.id, change);
+      await Edits.approve(req.id, foxer);
+
+      const { lines } = await Edits.breakdown("asset", booking.id, guest);
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toMatchObject({
+        estimated: true,
+        unitPrice: null,
+        units: null,
+        billingRate: null,
+        feePercent: null,
+        fixedFeeAmount: null,
+      });
+      expect(Number(lines[0].totalAmount)).toBe(4200);
+      expect(lines[1]).toMatchObject({
+        kind: "reduction",
+        estimated: true,
+        unitPrice: null,
+        reversesId: lines[0].id,
+      });
     });
   });
 

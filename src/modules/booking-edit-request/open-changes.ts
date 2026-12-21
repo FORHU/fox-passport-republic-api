@@ -41,11 +41,18 @@ export async function voidOpenChanges(
     });
     for (const change of open) {
       if (change.deltaPaymentIntentId) {
-        await stripe.paymentIntents
-          .cancel(change.deltaPaymentIntentId)
-          .catch((e) =>
-            console.error(`Couldn't cancel the payment of ${change.id}`, e),
-          );
+        try {
+          await stripe.paymentIntents.cancel(change.deltaPaymentIntentId);
+        } catch (e) {
+          console.error(`Couldn't cancel the payment of ${change.id}`, e);
+          // It may just have been paid: the change stays open but is out of
+          // time, so the sweep settles it and gives the payment back.
+          await prisma.bookingEditRequest.updateMany({
+            where: { id: change.id, ...OPEN_CHANGE },
+            data: { expiresAt: new Date() },
+          });
+          continue;
+        }
       }
       await prisma.bookingEditRequest.updateMany({
         where: { id: change.id, ...OPEN_CHANGE },

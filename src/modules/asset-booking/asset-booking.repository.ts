@@ -106,8 +106,9 @@ export default class AssetBookingRepo {
     id: string,
     from: readonly ItemBookingStatus[],
     data: Prisma.AssetBookingUncheckedUpdateManyInput,
+    tx: AppTransactionClient = prisma,
   ) {
-    const { count } = await prisma.assetBooking.updateMany({
+    const { count } = await tx.assetBooking.updateMany({
       where: { id, status: { in: [...from] } },
       data,
     });
@@ -249,14 +250,23 @@ export default class AssetBookingRepo {
     });
   }
 
-  static async providerCancel(id: string, reason: string) {
-    const changed = await this.changeFrom(id, OPEN_STATUSES, {
-      status: ItemBookingStatus.cancelled,
-      providerCancelledAt: new Date(),
-      providerCancelReason: reason,
-    });
+  static async providerCancel(
+    id: string,
+    reason: string,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const changed = await this.changeFrom(
+      id,
+      OPEN_STATUSES,
+      {
+        status: ItemBookingStatus.cancelled,
+        providerCancelledAt: new Date(),
+        providerCancelReason: reason,
+      },
+      tx,
+    );
     if (!changed) return null;
-    return prisma.assetBooking.findUniqueOrThrow({
+    return tx.assetBooking.findUniqueOrThrow({
       where: { id },
       include: {
         asset: {
@@ -271,12 +281,17 @@ export default class AssetBookingRepo {
   }
 
   /** The citizen's own cancellation — see AssetBookingSvc.cancelWithRefund. */
-  static async cancel(id: string) {
-    const changed = await this.changeFrom(id, OPEN_STATUSES, {
-      status: ItemBookingStatus.cancelled,
-    });
+  static async cancel(id: string, tx: AppTransactionClient = prisma) {
+    const changed = await this.changeFrom(
+      id,
+      OPEN_STATUSES,
+      {
+        status: ItemBookingStatus.cancelled,
+      },
+      tx,
+    );
     if (!changed) return null;
-    return prisma.assetBooking.findUniqueOrThrow({
+    return tx.assetBooking.findUniqueOrThrow({
       where: { id },
       include: {
         asset: {

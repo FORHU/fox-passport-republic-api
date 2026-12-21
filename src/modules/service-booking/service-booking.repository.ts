@@ -104,8 +104,9 @@ export default class ServiceBookingRepo {
     id: string,
     from: readonly ItemBookingStatus[],
     data: Prisma.ServiceBookingUncheckedUpdateManyInput,
+    tx: AppTransactionClient = prisma,
   ) {
-    const { count } = await prisma.serviceBooking.updateMany({
+    const { count } = await tx.serviceBooking.updateMany({
       where: { id, status: { in: [...from] } },
       data,
     });
@@ -249,14 +250,23 @@ export default class ServiceBookingRepo {
     });
   }
 
-  static async providerCancel(id: string, reason: string) {
-    const changed = await this.changeFrom(id, OPEN_STATUSES, {
-      status: ItemBookingStatus.cancelled,
-      providerCancelledAt: new Date(),
-      providerCancelReason: reason,
-    });
+  static async providerCancel(
+    id: string,
+    reason: string,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const changed = await this.changeFrom(
+      id,
+      OPEN_STATUSES,
+      {
+        status: ItemBookingStatus.cancelled,
+        providerCancelledAt: new Date(),
+        providerCancelReason: reason,
+      },
+      tx,
+    );
     if (!changed) return null;
-    return prisma.serviceBooking.findUniqueOrThrow({
+    return tx.serviceBooking.findUniqueOrThrow({
       where: { id },
       include: {
         service: {
@@ -271,12 +281,17 @@ export default class ServiceBookingRepo {
   }
 
   /** The citizen's own cancellation — see ServiceBookingSvc.cancelWithRefund. */
-  static async cancel(id: string) {
-    const changed = await this.changeFrom(id, OPEN_STATUSES, {
-      status: ItemBookingStatus.cancelled,
-    });
+  static async cancel(id: string, tx: AppTransactionClient = prisma) {
+    const changed = await this.changeFrom(
+      id,
+      OPEN_STATUSES,
+      {
+        status: ItemBookingStatus.cancelled,
+      },
+      tx,
+    );
     if (!changed) return null;
-    return prisma.serviceBooking.findUniqueOrThrow({
+    return tx.serviceBooking.findUniqueOrThrow({
       where: { id },
       include: {
         service: {

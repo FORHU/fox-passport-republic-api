@@ -355,6 +355,37 @@ export function priceBookingChange(input: {
   };
 }
 
+type BalanceLine = Pick<
+  StoredPriceLine,
+  "id" | "kind" | "units" | "fixedFeeAmount" | "totalAmount"
+> & { reversesId?: string | null };
+
+/**
+ * What became of each purchase: how much of it is still booked, what was given
+ * back for the rest, and what the cancellation policy kept of that.
+ */
+export function purchaseBalances(lines: BalanceLine[]) {
+  return lines
+    .filter((l) => l.kind !== "reduction")
+    .map((bought) => {
+      const reductions = lines.filter(
+        (l) => l.kind === "reduction" && l.reversesId === bought.id,
+      );
+      const price = bought.totalAmount.minus(bought.fixedFeeAmount);
+      let unitsLeft = bought.units;
+      let refunded = ZERO;
+      let kept = ZERO;
+      for (const r of reductions) {
+        unitsLeft = unitsLeft.plus(r.units);
+        refunded = refunded.minus(r.totalAmount);
+        kept = kept
+          .plus(price.mul(r.units.neg().div(bought.units)))
+          .plus(r.totalAmount);
+      }
+      return { lineId: bought.id, unitsLeft, refunded, kept };
+    });
+}
+
 /**
  * The share of a booking's price that is still booked: 1 unless a change took
  * something off under a policy that kept part of its price. What was kept then
@@ -362,24 +393,13 @@ export function priceBookingChange(input: {
  * percentage of the rest only. Otherwise shrinking a booking before cancelling
  * it would refund more than cancelling it outright.
  */
-export function stillBookedShare(
-  lines: (Pick<
-    StoredPriceLine,
-    "id" | "kind" | "units" | "fixedFeeAmount" | "totalAmount"
-  > & { reversesId?: string | null })[],
-): Decimal {
+export function stillBookedShare(lines: BalanceLine[]): Decimal {
   const total = lines.reduce((sum, l) => sum.plus(l.totalAmount), ZERO);
   if (total.lte(0)) return D(1);
-  let kept = ZERO;
-  for (const r of lines) {
-    if (r.kind !== "reduction") continue;
-    const bought = lines.find((l) => l.id === r.reversesId);
-    if (!bought) continue;
-    const price = bought.totalAmount
-      .minus(bought.fixedFeeAmount)
-      .mul(r.units.neg().div(bought.units));
-    kept = kept.plus(price).plus(r.totalAmount);
-  }
+  const kept = purchaseBalances(lines).reduce(
+    (sum, p) => sum.plus(p.kept),
+    ZERO,
+  );
   return Prisma.Decimal.max(0, total.minus(kept)).div(total);
 }
 
