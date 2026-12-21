@@ -1818,10 +1818,14 @@ export default class BookingSvc {
     }
 
     if (template.maxAttendees) {
-      const currentAttendees = await WaitlistSvc.getCurrentAttendees(
+      // A spot held for someone on the waitlist counts as taken, unless it is
+      // held for this citizen (api#865).
+      const hasRoom = await WaitlistSvc.hasRoomFor(
         template.id,
+        template.maxAttendees,
+        input.userId,
       );
-      if (currentAttendees >= template.maxAttendees) {
+      if (!hasRoom) {
         throw new BookingError(
           "This event is at capacity. You can join the waitlist instead.",
           409,
@@ -2133,6 +2137,11 @@ export default class BookingSvc {
       Number(totalAmount) <= 0 && asked.length === 0
         ? await this.confirmFreeBooking(booking)
         : booking;
+
+    // Booked: their place in line, and a spot held for them, are used up.
+    await WaitlistSvc.booked(template.id, input.userId).catch((e) =>
+      console.error(`Waitlist entry of booking ${booking.id} not cleared`, e),
+    );
 
     // How many Suppliers must answer before the citizen can pay.
     return {
@@ -2630,7 +2639,7 @@ export default class BookingSvc {
   private static async notifyWaitlist(templateId: string | null | undefined) {
     if (!templateId) return;
     try {
-      await WaitlistSvc.notifyFirstInLine(templateId);
+      await WaitlistSvc.offerOpenSpots(templateId);
     } catch (err) {
       console.error("Failed to notify waitlist after cancellation:", err);
     }

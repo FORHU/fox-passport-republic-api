@@ -1,22 +1,40 @@
 import WaitlistRepo from "./waitlist.repository";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import NotificationService from "../notifications/user-notification.service";
 import { sendWaitlistSpotAvailableEmail } from "../../utils/emails/waitlist";
 import { notFound } from "../../utils/errors";
 
+/** How long an opened spot is held for the next person in line (api#865). */
+export const WAITLIST_HOLD_MS = 2 * 60 * 60 * 1000;
+
+const holdEnd = (when: Date) =>
+  when.toLocaleTimeString("en-PH", {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "Asia/Manila",
+  });
+
 export default class WaitlistSvc {
   static async getActiveEntriesForUser(userId: string) {
-    return WaitlistRepo.findActiveByUser(userId);
+    const entries = await WaitlistRepo.findActiveByUser(userId);
+    // A hold that ran out but isn't swept yet reads as no hold.
+    return entries.map((e) => ({
+      ...e,
+      offerExpiresAt: activeOffer(e.offerExpiresAt),
+    }));
   }
 
-  static async getCurrentAttendees(templateId: string): Promise<number> {
-    const events = await prisma.event.findMany({
+  static async getCurrentAttendees(
+    templateId: string,
+    db: AppTransactionClient = prisma,
+  ): Promise<number> {
+    const events = await db.event.findMany({
       where: { templateId },
       select: { id: true },
     });
     if (events.length === 0) return 0;
 
-    const result = await prisma.booking.aggregate({
+    const result = await db.booking.aggregate({
       where: {
         eventId: { in: events.map((e) => e.id) },
         status: { notIn: ["cancelled"] },
@@ -46,7 +64,8 @@ export default class WaitlistSvc {
     }
 
     const currentAttendees = await this.getCurrentAttendees(templateId);
-    if (currentAttendees < template.maxAttendees) {
+    const held = await WaitlistRepo.countHeld(templateId);
+    if (currentAttendees + held < template.maxAttendees) {
       throw new Error("This event is not at capacity — book directly instead");
     }
 
@@ -87,6 +106,7 @@ export default class WaitlistSvc {
         position: null,
         entryId: null,
         totalWaiting,
+        offerExpiresAt: null,
       };
     }
 
@@ -97,48 +117,141 @@ export default class WaitlistSvc {
         position: null,
         entryId: null,
         totalWaiting,
+        offerExpiresAt: null,
       };
     }
 
     const position = await WaitlistRepo.getPosition(templateId, userId);
-    return { isOnWaitlist: true, position, entryId: entry.id, totalWaiting };
+    return {
+      isOnWaitlist: true,
+      position,
+      entryId: entry.id,
+      totalWaiting,
+      offerExpiresAt: activeOffer(entry.offerExpiresAt),
+    };
   }
 
-  static async notifyFirstInLine(templateId: string) {
-    const entry = await WaitlistRepo.getFirstInLine(templateId);
-    if (!entry) return null;
+  /**
+   * Can [userId] take a place on [templateId]? Spots held for other people
+   * on the waitlist count as taken; one held for [userId] does not (api#865).
+   */
+  static async hasRoomFor(
+    templateId: string,
+    maxAttendees: number,
+    userId: string,
+  ): Promise<boolean> {
+    const [attendees, heldForOthers] = await Promise.all([
+      this.getCurrentAttendees(templateId),
+      WaitlistRepo.countHeld(templateId, userId),
+    ]);
+    return attendees + heldForOthers < maxAttendees;
+  }
+
+  /** [userId] booked [templateId]: their place in line, and any hold, end. */
+  static async booked(templateId: string, userId: string) {
+    await WaitlistRepo.removeForUser(templateId, userId);
+  }
+
+  /**
+   * Holds every free spot on [templateId] for the next people in line, for
+   * WAITLIST_HOLD_MS, and tells them until when (api#865). A spot is free
+   * when the bookings and the holds already given leave room. One caller at
+   * a time per package (advisory lock), so two instances never hold the same
+   * spot twice. Safe to call any time: with no free spot it does nothing.
+   */
+  static async offerOpenSpots(templateId: string) {
+    const now = new Date();
+    const until = new Date(now.getTime() + WAITLIST_HOLD_MS);
+    const offered = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`waitlist:${templateId}`}, 0))`;
+      const template = await tx.eventTemplate.findUnique({
+        where: { id: templateId },
+        select: { maxAttendees: true },
+      });
+      if (!template?.maxAttendees) return [];
+      const [attendees, held] = await Promise.all([
+        this.getCurrentAttendees(templateId, tx),
+        WaitlistRepo.countHeld(templateId, undefined, tx),
+      ]);
+      const free = template.maxAttendees - attendees - held;
+      if (free <= 0) return [];
+      const next = await WaitlistRepo.nextWaiting(templateId, free, tx);
+      if (next.length === 0) return [];
+      await tx.waitlist.updateMany({
+        where: { id: { in: next.map((e) => e.id) }, offerExpiresAt: null },
+        data: { offerExpiresAt: until },
+      });
+      return next;
+    });
+    if (offered.length === 0) return [];
 
     const template = await prisma.eventTemplate.findUnique({
       where: { id: templateId },
       select: { name: true },
     });
-
     const eventName = template?.name ?? "the event";
-
-    try {
-      await NotificationService.create({
-        userId: entry.userId,
-        type: "waitlist_spot_available",
-        title: "A spot opened up!",
-        message: `A spot just opened for "${eventName}". Book now before it fills up again.`,
-        metadata: { templateId },
-      });
-    } catch (err) {
-      console.error("Failed to create waitlist notification:", err);
-    }
-
-    try {
-      if (entry.user?.email) {
-        await sendWaitlistSpotAvailableEmail({
-          to: entry.user.email,
-          eventName,
-          templateId,
+    for (const entry of offered) {
+      try {
+        await NotificationService.create({
+          userId: entry.userId,
+          type: "waitlist_spot_available",
+          title: "A spot opened up!",
+          message: `A spot opened for "${eventName}". It's held for you until ${holdEnd(until)}, then it goes to the next person.`,
+          metadata: { templateId, offerExpiresAt: until.toISOString() },
         });
+      } catch (err) {
+        console.error("Failed to create waitlist notification:", err);
       }
-    } catch (err) {
-      console.error("Failed to send waitlist email:", err);
+      try {
+        if (entry.user?.email) {
+          await sendWaitlistSpotAvailableEmail({
+            to: entry.user.email,
+            eventName,
+            templateId,
+            heldUntil: holdEnd(until),
+          });
+        }
+      } catch (err) {
+        console.error("Failed to send waitlist email:", err);
+      }
     }
-
-    return entry;
+    return offered;
   }
+
+  /**
+   * Every 5 minutes (jobs/waitlist-hold.job.ts): holds that ran out end, their
+   * people leave the waitlist and are told, and every package with people
+   * waiting offers whatever spots are free now, however they were freed.
+   */
+  static async sweep(now = new Date()) {
+    const lapsed = await WaitlistRepo.findLapsedHolds(now);
+    for (const entry of lapsed) {
+      // Only the instance that removes it tells them.
+      const { count } = await WaitlistRepo.removeLapsed(entry.id, now);
+      if (count === 0) continue;
+      try {
+        await NotificationService.create({
+          userId: entry.userId,
+          type: "waitlist_hold_ended",
+          title: "Your held spot was released",
+          message: `The spot held for you on "${entry.template.name}" went to the next person. You can join the waitlist again.`,
+          metadata: { templateId: entry.templateId },
+        });
+      } catch (err) {
+        console.error("Failed to tell a lapsed waitlist hold:", err);
+      }
+    }
+    for (const templateId of await WaitlistRepo.templatesWithWaiting()) {
+      try {
+        await this.offerOpenSpots(templateId);
+      } catch (err) {
+        console.error(`Waitlist offers for ${templateId} failed:`, err);
+      }
+    }
+  }
+}
+
+/** A hold that hasn't run out, or null. */
+function activeOffer(until: Date | null | undefined): Date | null {
+  return until && until > new Date() ? until : null;
 }
