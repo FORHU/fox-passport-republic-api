@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import request from "supertest";
+import app from "../src/app";
 import { prisma } from "../src/utils/prisma";
 import WaitlistSvc, {
   WAITLIST_HOLD_MS,
@@ -115,6 +117,16 @@ describe("waitlist holds", () => {
     expect(theirs.offerExpiresAt).toBeNull();
     const [entry] = await WaitlistSvc.getActiveEntriesForUser(a);
     expect(entry.offerExpiresAt).toEqual(await holdOf(a));
+  });
+
+  it("counts the held spot as taken on the package page", async () => {
+    const res = await request(app).get(
+      `/api/v1/event-templates/browse/${templateId}`,
+    );
+    expect(res.status).toBe(200);
+    // One booking left, plus the spot held for a.
+    expect(res.body.data.currentAttendees).toBe(2);
+    expect(res.body.data.maxAttendees).toBe(2);
   });
 
   it("passes a hold that ran out to the next person, and tells both", async () => {

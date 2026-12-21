@@ -147,6 +147,18 @@ export default class WaitlistSvc {
     return attendees + heldForOthers < maxAttendees;
   }
 
+  /**
+   * Spots on [templateId] that can't be booked now: its bookings, plus spots
+   * held for people on the waitlist (api#865). What the package page shows.
+   */
+  static async takenSpots(templateId: string): Promise<number> {
+    const [attendees, held] = await Promise.all([
+      this.getCurrentAttendees(templateId),
+      WaitlistRepo.countHeld(templateId),
+    ]);
+    return attendees + held;
+  }
+
   /** [userId] booked [templateId]: their place in line, and any hold, end. */
   static async booked(templateId: string, userId: string) {
     await WaitlistRepo.removeForUser(templateId, userId);
