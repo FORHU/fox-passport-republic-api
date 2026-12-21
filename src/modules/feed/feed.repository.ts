@@ -11,6 +11,7 @@ import {
   ServiceCategory,
   ServiceStatus,
   VenueStatus,
+  RoleType,
 } from "@prisma/client";
 
 const CITY_SELECT = {
@@ -339,6 +340,42 @@ export const FEED_CATEGORIES: readonly string[] = [
 ];
 
 /**
+ * The public listings in `categories`, one filter per kind; a kind with no
+ * category asked for is absent.
+ */
+export function listingFilters(categories: readonly string[]): {
+  venue?: Prisma.VenueWhereInput;
+  service?: Prisma.ServiceWhereInput;
+  asset?: Prisma.AssetWhereInput;
+} {
+  const services = Object.values(ServiceCategory).filter((c) =>
+    categories.includes(c),
+  );
+  const assets = Object.values(AssetCategory).filter((c) =>
+    categories.includes(c),
+  );
+  return {
+    ...(categories.includes("venues") && {
+      venue: { status: VenueStatus.available },
+    }),
+    ...(services.length > 0 && {
+      service: {
+        category: { in: services },
+        status: ServiceStatus.available,
+        deletedAt: null,
+      },
+    }),
+    ...(assets.length > 0 && {
+      asset: {
+        category: { in: assets },
+        status: { in: [AssetStatus.available, AssetStatus.reserved] },
+        deletedAt: null,
+      },
+    }),
+  };
+}
+
+/**
  * Posts in one of [categories]: a post about a listing counts for that
  * listing's category only; a post about no listing counts for every category
  * its author has a live listing in. Matches nothing when none of them is a
@@ -347,34 +384,18 @@ export const FEED_CATEGORIES: readonly string[] = [
 export function categoryWhere(
   categories: readonly string[],
 ): Prisma.PostWhereInput {
-  const services = Object.values(ServiceCategory).filter((c) =>
-    categories.includes(c),
-  );
-  const assets = Object.values(AssetCategory).filter((c) =>
-    categories.includes(c),
-  );
+  const { venue, service, asset } = listingFilters(categories);
   const about: Prisma.PostWhereInput[] = [];
   const owns: Prisma.UserWhereInput[] = [];
-  if (categories.includes("venues")) {
-    const venue = { status: VenueStatus.available };
+  if (venue) {
     about.push({ venue });
     owns.push({ venues: { some: venue } });
   }
-  if (services.length > 0) {
-    const service = {
-      category: { in: services },
-      status: ServiceStatus.available,
-      deletedAt: null,
-    };
+  if (service) {
     about.push({ service });
     owns.push({ services: { some: service } });
   }
-  if (assets.length > 0) {
-    const asset = {
-      category: { in: assets },
-      status: { in: [AssetStatus.available, AssetStatus.reserved] },
-      deletedAt: null,
-    };
+  if (asset) {
     about.push({ asset });
     owns.push({ assets: { some: asset } });
   }
@@ -393,6 +414,40 @@ export function categoryWhere(
   // Nothing it knows: nothing matches, rather than everything.
   return or.length > 0 ? { OR: or } : { id: { in: [] } };
 }
+
+/** A Foxer with a listing in a category and no reel yet, as Home shows them. */
+export interface ProviderCard {
+  foxer: {
+    id: string;
+    name: string;
+    image: string | null;
+    city: string | null;
+  };
+  listing: {
+    kind: "venue" | "service" | "asset";
+    id: string;
+    name: string;
+    category: string;
+    city: string | null;
+    price: string;
+    billingRate: string;
+    imageUrl: string | null;
+  };
+}
+
+const CARD_LISTING_SELECT = {
+  id: true,
+  name: true,
+  city: true,
+  price: true,
+  billingRate: true,
+  images: {
+    where: { deletedAt: null, isPrivate: false },
+    take: 1,
+    orderBy: { createdAt: "asc" },
+    select: { url: true },
+  },
+} as const;
 
 export interface QueryFeedOptions extends FeedFilters {
   limit?: number;
@@ -536,6 +591,118 @@ export default class FeedRepo {
       if (location) found.set(row.id, location);
     }
     return found;
+  }
+
+  /**
+   * Foxers with a public listing in one of `categories` who have no public
+   * video reel yet, newest account first, each with one such listing (a
+   * service or gear first, then a venue). Services and gear count only for
+   * Provider Foxers, as in the public browse.
+   */
+  static async findProvidersWithoutReels(options: {
+    categories: readonly string[];
+    limit: number;
+    cursor?: string;
+  }): Promise<{ items: ProviderCard[]; nextCursor: string | null }> {
+    const { limit, cursor } = options;
+    const { venue, service, asset } = listingFilters(options.categories);
+    const provider: Prisma.UserWhereInput = {
+      roleType: { has: RoleType.providerFoxer },
+    };
+    const owns: Prisma.UserWhereInput[] = [
+      ...(venue ? [{ venues: { some: venue } }] : []),
+      ...(service ? [{ ...provider, services: { some: service } }] : []),
+      ...(asset ? [{ ...provider, assets: { some: asset } }] : []),
+    ];
+    if (owns.length === 0) return { items: [], nextCursor: null };
+
+    const withReels = await prisma.$queryRaw<{ authorId: string }[]>`
+      SELECT DISTINCT "authorId" FROM "feed_posts"
+      WHERE "isArchived" = false
+        AND "visibility" = 'public'
+        AND EXISTS (
+          SELECT 1 FROM unnest("mediaUrls") AS url
+          WHERE split_part(url, '?', 1) ~* '\\.(mp4|mov|webm|m4v)$'
+        )`;
+    const none = { id: { in: [] as string[] } };
+    const newest = { createdAt: "desc" } as const;
+    const users = await prisma.user.findMany({
+      where: {
+        deletedAt: null,
+        id: { notIn: withReels.map((r) => r.authorId) },
+        OR: owns,
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: limit + 1,
+      skip: cursor ? 1 : 0,
+      cursor: cursor ? { id: cursor } : undefined,
+      select: {
+        id: true,
+        name: true,
+        image: true,
+        city: true,
+        roleType: true,
+        venues: {
+          where: venue ?? none,
+          take: 1,
+          orderBy: newest,
+          select: CARD_LISTING_SELECT,
+        },
+        services: {
+          where: service ?? none,
+          take: 1,
+          orderBy: newest,
+          select: { ...CARD_LISTING_SELECT, category: true },
+        },
+        assets: {
+          where: asset ?? none,
+          take: 1,
+          orderBy: newest,
+          select: { ...CARD_LISTING_SELECT, category: true },
+        },
+      },
+    });
+
+    const hasNextPage = users.length > limit;
+    const page = hasNextPage ? users.slice(0, limit) : users;
+    const items: ProviderCard[] = [];
+    for (const u of page) {
+      const isProvider = u.roleType.includes(RoleType.providerFoxer);
+      const listed =
+        (isProvider &&
+          u.services[0] && {
+            kind: "service" as const,
+            ...u.services[0],
+          }) ||
+        (isProvider &&
+          u.assets[0] && {
+            kind: "asset" as const,
+            ...u.assets[0],
+          }) ||
+        (u.venues[0] && {
+          kind: "venue" as const,
+          ...u.venues[0],
+          category: "venues",
+        });
+      if (!listed) continue;
+      items.push({
+        foxer: { id: u.id, name: u.name, image: u.image, city: u.city },
+        listing: {
+          kind: listed.kind,
+          id: listed.id,
+          name: listed.name,
+          category: listed.category,
+          city: listed.city ?? null,
+          price: listed.price.toString(),
+          billingRate: listed.billingRate,
+          imageUrl: listed.images[0]?.url ?? null,
+        },
+      });
+    }
+    return {
+      items,
+      nextCursor: hasNextPage ? page[page.length - 1].id : null,
+    };
   }
 
   /**

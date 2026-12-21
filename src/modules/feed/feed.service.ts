@@ -13,7 +13,11 @@ import {
   ReactionType,
   RoleType,
 } from "@prisma/client";
-import FeedRepo, { FeedFilters, QueryFeedOptions } from "./feed.repository";
+import FeedRepo, {
+  FEED_CATEGORIES,
+  FeedFilters,
+  QueryFeedOptions,
+} from "./feed.repository";
 import {
   FRESH_POOL_SIZE,
   OLDER_POOL_SIZE,
@@ -362,6 +366,25 @@ export default class FeedService {
       // skew can't hide or double-count a post.
       anchor: anchor.toISOString(),
     };
+  }
+
+  /**
+   * Foxers in `categories` (every category when none is given) who have a
+   * listing but no reel yet, so Home can show their photos among the reels.
+   */
+  static async getProvidersWithoutReels(options: {
+    categories?: readonly string[];
+    limit?: number;
+    cursor?: string;
+  }) {
+    return FeedRepo.findProvidersWithoutReels({
+      categories:
+        options.categories && options.categories.length > 0
+          ? options.categories
+          : FEED_CATEGORIES,
+      limit: options.limit ?? 20,
+      cursor: options.cursor,
+    });
   }
 
   /**

@@ -96,6 +96,41 @@ export default class FeedController {
     }
   }
 
+  /**
+   * GET /feed/providers?categories&limit&cursor: Foxers with a listing in
+   * those categories and no reel yet (api#871).
+   */
+  static async getProviders(req: Request, res: Response) {
+    const categories = parseFeedCategories(req.query.categories);
+    if (categories === false) {
+      return res.status(400).json({
+        success: false,
+        message: "Unknown category in categories",
+      });
+    }
+    const { error, value } = Joi.object({
+      categories: Joi.any(),
+      limit: Joi.number().integer().min(1).max(50),
+      cursor: Joi.string().uuid(),
+    }).validate(req.query, VALIDATE_ALL);
+    if (error) return sendValidationError(res, error, { success: true });
+
+    try {
+      const result = await FeedService.getProvidersWithoutReels({
+        categories,
+        limit: value.limit,
+        cursor: value.cursor,
+      });
+      return res.status(200).json({
+        success: true,
+        data: result.items,
+        nextCursor: result.nextCursor,
+      });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   /** GET /feed/reels?country&city&province: reels, nearest first (api#646). */
   static async getReels(req: Request, res: Response) {
     const place = Joi.string().trim().max(100);
