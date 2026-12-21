@@ -6,6 +6,11 @@ import {
   Prisma,
   PostVisibility,
   ReactionType,
+  AssetCategory,
+  AssetStatus,
+  ServiceCategory,
+  ServiceStatus,
+  VenueStatus,
 } from "@prisma/client";
 
 const CITY_SELECT = {
@@ -319,6 +324,56 @@ export interface FeedFilters {
   authorId?: string;
   search?: string;
   viewerId?: string;
+  /**
+   * Provider categories (api#871): only posts by someone with a live listing
+   * in one of them, or about such a listing. `venues` is any venue.
+   */
+  categories?: string[];
+}
+
+/** The categories the feed can be narrowed to: `venues`, then every service and gear category. */
+export const FEED_CATEGORIES: readonly string[] = [
+  "venues",
+  ...Object.values(ServiceCategory),
+  ...Object.values(AssetCategory),
+];
+
+/**
+ * Posts by a Foxer with a live listing in one of [categories], or about one
+ * such listing. Null when none of them is a category the feed knows.
+ */
+export function categoryWhere(
+  categories: readonly string[],
+): Prisma.PostWhereInput {
+  const services = Object.values(ServiceCategory).filter((c) =>
+    categories.includes(c),
+  );
+  const assets = Object.values(AssetCategory).filter((c) =>
+    categories.includes(c),
+  );
+  const or: Prisma.PostWhereInput[] = [];
+  if (categories.includes("venues")) {
+    const venue = { status: VenueStatus.available };
+    or.push({ author: { venues: { some: venue } } }, { venue });
+  }
+  if (services.length > 0) {
+    const service = {
+      category: { in: services },
+      status: ServiceStatus.available,
+      deletedAt: null,
+    };
+    or.push({ author: { services: { some: service } } }, { service });
+  }
+  if (assets.length > 0) {
+    const asset = {
+      category: { in: assets },
+      status: { in: [AssetStatus.available, AssetStatus.reserved] },
+      deletedAt: null,
+    };
+    or.push({ author: { assets: { some: asset } } }, { asset });
+  }
+  // Nothing it knows: nothing matches, rather than everything.
+  return or.length > 0 ? { OR: or } : { id: { in: [] } };
 }
 
 export interface QueryFeedOptions extends FeedFilters {
@@ -357,10 +412,13 @@ export default class FeedRepo {
     filters: FeedFilters,
     followingIds: Set<string>,
   ): Prisma.PostWhereInput {
-    const { tab, type, authorId, search, viewerId } = filters;
+    const { tab, type, authorId, search, viewerId, categories } = filters;
 
     const andClauses: Prisma.PostWhereInput[] = [{ isArchived: false }];
     if (tab) andClauses.push({ tab });
+    if (categories && categories.length > 0) {
+      andClauses.push(categoryWhere(categories));
+    }
     if (type) andClauses.push({ type });
     if (authorId) andClauses.push({ authorId });
 

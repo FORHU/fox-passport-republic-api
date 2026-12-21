@@ -298,6 +298,7 @@ export default class FeedService {
       authorId: options.authorId,
       search: options.search,
       viewerId,
+      categories: options.categories,
     };
     const followingIds: Set<string> = viewerId
       ? await FeedRepo.getFollowingIds(viewerId)
@@ -1345,3 +1346,6 @@ export default class FeedService {
     return { success: true };
   }
 }
+
+/** The categories `GET /feed?categories=` accepts (api#871). */
+export { FEED_CATEGORIES } from "./feed.repository";

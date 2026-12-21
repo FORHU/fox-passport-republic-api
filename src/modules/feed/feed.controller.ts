@@ -5,7 +5,7 @@ import Joi from "joi";
 import { parseWaveform } from "../../utils/waveform";
 import { postJoi } from "../../utils/limits";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
-import FeedService, { FeedMode } from "./feed.service";
+import FeedService, { FEED_CATEGORIES, FeedMode } from "./feed.service";
 import {
   PostType,
   FeedTab,
@@ -39,11 +39,37 @@ function statusForError(err: Error): number {
   return 400;
 }
 
+/**
+ * `categories=photography,videography` (api#871): a comma list of at most 20
+ * known categories. Empty for none; false when one is unknown.
+ */
+export function parseFeedCategories(value: unknown): string[] | false {
+  if (value === undefined || value === "") return [];
+  if (typeof value !== "string") return false;
+  const list = [
+    ...new Set(
+      value
+        .split(",")
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0),
+    ),
+  ];
+  if (list.length > 20) return false;
+  return list.every((c) => FEED_CATEGORIES.includes(c)) ? list : false;
+}
+
 export default class FeedController {
   static async getFeed(req: Request, res: Response) {
     try {
       const { tab, type, authorId, search, limit, cursor, mode } = req.query;
       const parsedLimit = limit ? parseInt(limit as string, 10) : NaN;
+      const categories = parseFeedCategories(req.query.categories);
+      if (categories === false) {
+        return res.status(400).json({
+          success: false,
+          message: "Unknown category in categories",
+        });
+      }
 
       const result = await FeedService.getFeed({
         tab: tab && tab !== "all" ? (tab as FeedTab) : undefined,
@@ -56,6 +82,7 @@ export default class FeedController {
         cursor: cursor as string | undefined,
         viewerId: req.user?.userId,
         mode: parseFeedMode(mode),
+        ...(categories.length > 0 && { categories }),
       });
 
       return res.status(200).json({
