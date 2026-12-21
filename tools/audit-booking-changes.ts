@@ -13,9 +13,9 @@
  * names or contact details. Works before and after the api#851 migration;
  * changes priced by the new rules are left out.
  *
- * Usage:
- *   pnpm exec tsx tools/audit-booking-changes.ts           (summary and rows)
- *   pnpm exec tsx tools/audit-booking-changes.ts --json    (for a spreadsheet)
+ * Usage (the database named must be the one in DATABASE_URL, or it stops):
+ *   pnpm exec tsx tools/audit-booking-changes.ts --expect-db=<name>
+ *   pnpm exec tsx tools/audit-booking-changes.ts --expect-db=<name> --json
  *
  * `certain`: the records alone show it. `check`: they can't settle it, so
  * compare with Stripe or the listing's price at the time.
@@ -233,6 +233,18 @@ const CHECKS: Check[] = [
        ORDER BY 1, 2`,
   },
   {
+    code: "FEE_NOT_UPDATED",
+    title:
+      "Platform fee on record is from before the change: the old code changed the total and never the fee",
+    certainty: "certain",
+    sql: Prisma.sql`WITH ${OLD_CHANGES}
+      SELECT DISTINCT kind, booking_id AS "bookingId", NULL AS "refId",
+             fee AS amount, 'booking total now ' || total AS detail
+        FROM changes
+       WHERE applied_at IS NOT NULL AND delta <> 0
+       ORDER BY 1, 2`,
+  },
+  {
     code: "PAYOUT_AFTER_CHANGE",
     title:
       "Provider payout on a changed booking: its fee, and any dropped discount, were not worked out again",
@@ -254,18 +266,52 @@ const CHECKS: Check[] = [
   },
 ];
 
-export async function auditBookingChanges(): Promise<AuditCheck[]> {
+/** How much there was to check, so that finding nothing means something. */
+export interface AuditScope {
+  bookings: number;
+  changeRequests: number;
+  appliedChanges: number;
+  /** Changes this audit covers: made by the old rules. */
+  appliedByOldRules: number;
+  packageProposals: number;
+  acceptedPackageProposals: number;
+  refunds: number;
+  payouts: number;
+}
+
+export async function auditScope(): Promise<AuditScope> {
+  return readOnly(async (tx) => {
+    const [row] = await tx.$queryRaw<AuditScope[]>`
+      SELECT (SELECT COUNT(*) FROM bookings)::int
+               + (SELECT COUNT(*) FROM asset_bookings)::int
+               + (SELECT COUNT(*) FROM service_bookings)::int AS bookings,
+             (SELECT COUNT(*) FROM booking_edit_requests)::int AS "changeRequests",
+             (SELECT COUNT(*) FROM booking_edit_requests
+               WHERE "appliedAt" IS NOT NULL)::int AS "appliedChanges",
+             (SELECT COUNT(*) FROM booking_edit_requests r
+               WHERE "appliedAt" IS NOT NULL
+                 AND to_jsonb(r) ->> 'priceQuote' IS NULL)::int
+               AS "appliedByOldRules",
+             (SELECT COUNT(*) FROM event_edit_proposals)::int
+               AS "packageProposals",
+             (SELECT COUNT(*) FROM event_edit_proposals
+               WHERE status::text = 'accepted')::int
+               AS "acceptedPackageProposals",
+             (SELECT COUNT(*) FROM refunds)::int AS refunds,
+             (SELECT COUNT(*) FROM payouts)::int AS payouts`;
+    return row;
+  });
+}
+
+/** One read-only snapshot: the database itself refuses any write in it. */
+function readOnly<T>(
+  read: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
   return prisma.$transaction(
     async (tx) => {
-      // From here the database itself refuses any write.
       await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-      const out: AuditCheck[] = [];
-      for (const { sql, ...check } of CHECKS) {
-        out.push({ ...check, rows: await tx.$queryRaw<AuditRow[]>(sql) });
-      }
-      return out;
+      return read(tx as Prisma.TransactionClient);
     },
-    // One snapshot, so the checks agree with each other.
     {
       isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
       timeout: 120_000,
@@ -273,12 +319,38 @@ export async function auditBookingChanges(): Promise<AuditCheck[]> {
   );
 }
 
+export async function auditBookingChanges(): Promise<AuditCheck[]> {
+  return readOnly(async (tx) => {
+    const out: AuditCheck[] = [];
+    for (const { sql, ...check } of CHECKS) {
+      out.push({ ...check, rows: await tx.$queryRaw<AuditRow[]>(sql) });
+    }
+    return out;
+  });
+}
+
+/** Host and database only, to be sure it is the one that was meant. */
+function target(): string {
+  const url = new URL(process.env.DATABASE_URL!);
+  return `${url.hostname}${url.pathname}`;
+}
+
 async function main() {
+  const expected = process.argv
+    .find((a) => a.startsWith("--expect-db="))
+    ?.slice("--expect-db=".length);
+  if (!expected || !target().endsWith(`/${expected}`)) {
+    throw new Error(
+      `This would read ${target()}. Say so with --expect-db=<database name>.`,
+    );
+  }
+  const scope = await auditScope();
   const checks = await auditBookingChanges();
   if (process.argv.includes("--json")) {
-    console.log(JSON.stringify(checks, null, 2));
+    console.log(JSON.stringify({ target: target(), scope, checks }, null, 2));
     return;
   }
+  console.log(`Database: ${target()}\nLooked at:`, scope);
   for (const { code, title, certainty, rows } of checks) {
     console.log(`\n${code} (${certainty}): ${rows.length}\n  ${title}`);
     for (const r of rows) {

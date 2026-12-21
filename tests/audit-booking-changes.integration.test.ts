@@ -228,6 +228,7 @@ describe("audit of past booking changes", () => {
   it("finds a repriced booking, its unrecorded payment and its payout", () => {
     expect(found("raised")).toEqual([
       "DIFFERENCE_PAID_NOT_RECORDED",
+      "FEE_NOT_UPDATED",
       "PAYOUT_AFTER_CHANGE",
       "REPRICED",
     ]);
@@ -244,8 +245,9 @@ describe("audit of past booking changes", () => {
   });
 
   it("tells a reduction that was refunded from one that wasn't", () => {
-    expect(found("lowered")).toEqual(["REPRICED"]);
+    expect(found("lowered")).toEqual(["FEE_NOT_UPDATED", "REPRICED"]);
     expect(found("notrefunded")).toEqual([
+      "FEE_NOT_UPDATED",
       "REDUCTION_NOT_REFUNDED",
       "REPRICED",
     ]);
@@ -262,6 +264,7 @@ describe("audit of past booking changes", () => {
   it("knows a guest count never changes a service's price", () => {
     expect(found("guests")).toEqual([
       "DIFFERENCE_PAID_NOT_RECORDED",
+      "FEE_NOT_UPDATED",
       "GUESTS_REPRICED",
     ]);
   });
