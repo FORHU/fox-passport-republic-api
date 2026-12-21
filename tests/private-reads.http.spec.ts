@@ -11,7 +11,7 @@ import { signTestSession } from "./helpers/test-session";
 const findUserById = vi.hoisted(() => vi.fn());
 const findByOrganizer = vi.hoisted(() => vi.fn());
 const findLatestForBooking = vi.hoisted(() => vi.fn());
-const updateStatus = vi.hoisted(() => vi.fn());
+const findEditById = vi.hoisted(() => vi.fn());
 const findAssetBooking = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/modules/users/users.repository", async (importOriginal) => {
@@ -38,7 +38,7 @@ vi.mock(
         typeof import("../src/modules/booking-edit-request/booking-edit-request.repository")
       >();
     actual.default.findLatestForBooking = findLatestForBooking;
-    actual.default.updateStatus = updateStatus;
+    actual.default.findById = findEditById;
     return actual;
   },
 );
@@ -83,7 +83,7 @@ beforeEach(() => {
     userId: "citizen",
     asset: { ownerId: "owner" },
   });
-  findLatestForBooking.mockResolvedValue({
+  const edit = {
     id: "edit1",
     assetBookingId: "ab1",
     serviceBookingId: null,
@@ -93,8 +93,10 @@ beforeEach(() => {
     expiresAt: new Date(Date.now() - 60_000),
     appliedAt: null,
     deltaPaymentIntentId: null,
-  });
-  updateStatus.mockResolvedValue({});
+  };
+  findLatestForBooking.mockResolvedValue(edit);
+  // Read again once it was expired.
+  findEditById.mockResolvedValue({ ...edit, status: "expired" });
 });
 
 describe("GET /users/:id", () => {
@@ -130,13 +132,19 @@ describe("GET /events?organizerId=", () => {
       .set("Authorization", auth);
 
   it("refuses another organizer's events", async () => {
-    const res = await list("organizer", as("someone-else", "user", ["eventFoxer"]));
+    const res = await list(
+      "organizer",
+      as("someone-else", "user", ["eventFoxer"]),
+    );
     expect(res.status).toBe(403);
     expect(findByOrganizer).not.toHaveBeenCalled();
   });
 
   it("lists your own events", async () => {
-    const res = await list("organizer", as("organizer", "user", ["eventFoxer"]));
+    const res = await list(
+      "organizer",
+      as("organizer", "user", ["eventFoxer"]),
+    );
     expect(res.status).toBe(200);
     expect(res.body.events).toEqual([{ id: "e1" }]);
   });
@@ -158,7 +166,7 @@ describe("GET /booking-edit-requests", () => {
     const res = await read(as("someone-else"));
     expect(res.status).toBe(200);
     expect(res.body.data).toBeNull();
-    expect(updateStatus).not.toHaveBeenCalled();
+    expect(findEditById).not.toHaveBeenCalled();
   });
 
   it("shows it to the booker and the owner", async () => {

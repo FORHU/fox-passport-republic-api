@@ -19,7 +19,11 @@ vi.mock("stripe", () => ({
 
 const db = vi.hoisted(() => ({ findUnique: vi.fn() }));
 vi.mock("../src/utils/prisma", () => ({
-  prisma: { booking: { findUnique: db.findUnique } },
+  prisma: {
+    booking: { findUnique: db.findUnique },
+    // No change was paid for on its own (api#851).
+    bookingEditRequest: { findFirst: async () => null },
+  },
 }));
 
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))

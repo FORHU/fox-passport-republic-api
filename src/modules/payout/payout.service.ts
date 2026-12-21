@@ -72,6 +72,18 @@ export default class PayoutSvc {
       total = refunds._sum.amount ?? undefined;
     }
     if (!total?.gt(0)) return;
+    // Refunds of a change (api#851) came off the booking's price before it was
+    // paid out, so the provider owes nothing for them.
+    const ofChanges = await prisma.refund.aggregate({
+      where: {
+        status: "succeeded",
+        editRequestId: { not: null },
+        ...(assetBookingId ? { assetBookingId } : { serviceBookingId }),
+      },
+      _sum: { amount: true },
+    });
+    total = total.minus(ofChanges._sum.amount ?? 0);
+    if (!total.gt(0)) return;
     const payout = await prisma.payout.findFirst({
       where: {
         sourceId,
@@ -985,7 +997,7 @@ export default class PayoutSvc {
    * A booking with no voucher at all reads as platform-absorbed (a no-op,
    * since discountAmount is 0 either way).
    */
-  private static async isProviderFundedDiscount(
+  static async isProviderFundedDiscount(
     voucherId: string | null,
   ): Promise<boolean> {
     if (!voucherId) return false;
@@ -1068,6 +1080,28 @@ export default class PayoutSvc {
   }
 
   /**
+   * Whether part of a booking was paid for on its own, by a later change
+   * (api#851). Its payout is then more than either charge, and Stripe refuses a
+   * transfer larger than the charge it names, so it draws on the balance.
+   */
+  private static async hasPaidChange(
+    of: Pick<
+      Prisma.BookingEditRequestWhereInput,
+      "assetBookingId" | "serviceBookingId" | "bookingId"
+    >,
+  ): Promise<boolean> {
+    const paid = await prisma.bookingEditRequest.findFirst({
+      where: {
+        ...of,
+        deltaPaymentIntentId: { not: null },
+        appliedAt: { not: null },
+      },
+      select: { id: true },
+    });
+    return !!paid;
+  }
+
+  /**
    * The client's payment for a direct Asset/Service booking: the booking's own
    * PaymentIntent, or else its paid Central Payment row.
    */
@@ -1076,6 +1110,10 @@ export default class PayoutSvc {
     assetBookingId?: string;
     serviceBookingId?: string;
   }): Promise<string | null> {
+    const { assetBookingId, serviceBookingId } = booking;
+    if (await this.hasPaidChange({ assetBookingId, serviceBookingId })) {
+      return null;
+    }
     if (booking.stripePaymentId) return booking.stripePaymentId;
     const payment = await prisma.payment.findFirst({
       where: {
@@ -1317,6 +1355,10 @@ export default class PayoutSvc {
       booking.venueTransactions.length === 1 &&
       booking.assetTransactions.length === 0 &&
       booking.serviceTransactions.length === 0;
+    const fromBalance =
+      isDirectVenueBooking &&
+      (await this.hasPaidChange({ bookingId: booking.id }));
+    const venueRef = (lineId: string) => (fromBalance ? null : lineRef(lineId));
     const venueDiscountAddBack =
       isDirectVenueBooking &&
       (await this.isProviderFundedDiscount(booking.event.voucherId))
@@ -1332,7 +1374,7 @@ export default class PayoutSvc {
         { targetVenueId: tx.venueId },
         tx.id,
         jobs,
-        lineRef(tx.id),
+        venueRef(tx.id),
         paidAt,
       );
       jobs.push(
@@ -1341,7 +1383,7 @@ export default class PayoutSvc {
           sourceType: PayoutSourceType.event_venue_transaction,
           sourceId: tx.id,
           amount: ownerAmount,
-          paymentReference: lineRef(tx.id),
+          paymentReference: venueRef(tx.id),
         }),
       );
     }

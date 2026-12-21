@@ -34,7 +34,10 @@ vi.mock("stripe", () => ({
       cancel: vi.fn(),
       create: vi.fn(),
     };
-    refunds = { create: stripeMock.refundsCreate };
+    refunds = {
+      create: stripeMock.refundsCreate,
+      list: async () => ({ data: [] }),
+    };
     transfers = { createReversal: vi.fn() };
     webhooks = { constructEvent: vi.fn() };
   },
@@ -57,6 +60,7 @@ const BookingEditRequestSvc = (
 ).default;
 const RefundSvc = (await import("../src/modules/refund/refund.service"))
   .default;
+const { sendRefund } = await import("../src/modules/refund/refund-outbox");
 
 /** A Stripe refund that takes a moment, so two requests really overlap. */
 const slowRefund = async (args: { amount: number }) => {
@@ -309,7 +313,7 @@ describe("refund claims (api#786, #787, #788)", () => {
     expect(after.quantity).toBe(1);
   });
 
-  it("lets the provider approve again when Stripe refused the refund (api#787)", async () => {
+  it("makes the change and keeps the refund to send when Stripe doesn't answer (api#851)", async () => {
     const booking = await paidGearBooking("edit-retry", 2100);
     const request = await prisma.bookingEditRequest.create({
       data: {
@@ -322,31 +326,28 @@ describe("refund claims (api#786, #787, #788)", () => {
         expiresAt: new Date(Date.now() + 86_400_000),
       },
     });
-    stripeMock.refundsCreate.mockRejectedValueOnce(new Error("card_declined"));
-
-    await expect(
-      BookingEditRequestSvc.approve(request.id, ids.owner),
-    ).rejects.toThrow(/card_declined/);
-    expect(
-      (
-        await prisma.bookingEditRequest.findUniqueOrThrow({
-          where: { id: request.id },
-        })
-      ).status,
-    ).toBe("pending");
-    expect(
-      (
-        await prisma.assetBooking.findUniqueOrThrow({
-          where: { id: booking.id },
-        })
-      ).quantity,
-    ).toBe(2);
+    stripeMock.refundsCreate.mockRejectedValueOnce(new Error("timed out"));
 
     const approved = await BookingEditRequestSvc.approve(request.id, ids.owner);
-    expect(approved.status).toBe("approved");
-    expect(
-      await prisma.refund.count({ where: { assetBookingId: booking.id } }),
-    ).toBe(1);
+    expect(approved.appliedAt).not.toBeNull();
+    const owed = await prisma.refund.findMany({
+      where: { assetBookingId: booking.id },
+    });
+    expect(owed).toMatchObject([
+      { status: "pending", providerReference: null, lastError: "timed out" },
+    ]);
+
+    await prisma.refund.update({
+      where: { id: owed[0].id },
+      data: { nextAttemptAt: new Date() },
+    });
+    expect((await sendRefund(owed[0].id)).status).toBe("succeeded");
+    const keys = stripeMock.refundsCreate.mock.calls.map(
+      ([, o]) => o.idempotencyKey,
+    );
+    expect(new Set(keys)).toEqual(
+      new Set([`booking-edit-refund-${request.id}`]),
+    );
   });
 
   it("retries a failed refund once when it is retried twice at the same moment (api#788)", async () => {

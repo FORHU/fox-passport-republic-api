@@ -161,6 +161,14 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
         ],
       },
     });
+    await prisma.bookingPriceLine.deleteMany({
+      where: {
+        OR: [
+          { assetBooking: { userId: citizen } },
+          { serviceBooking: { userId: citizen } },
+        ],
+      },
+    });
     await prisma.assetBooking.deleteMany({ where: { userId: citizen } });
     await prisma.serviceBooking.deleteMany({ where: { userId: citizen } });
     await prisma.asset.deleteMany({ where: { ownerId: owner } });
@@ -214,6 +222,53 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
       expect(refund.reason).toBe(body.data.message);
     },
   );
+
+  it("doesn't refund again what an earlier change gave back or kept", async () => {
+    // Bought 4 days for 4,000. Two were given up when half came back, so
+    // 1,000 was refunded, 1,000 kept, and 3,000 of the money is still held.
+    const id = await book({ total: 3000 });
+    const row = {
+      ...(kind === "asset" ? { assetBookingId: id } : { serviceBookingId: id }),
+      item: "base" as const,
+      unitPrice: 1000,
+      billingRate: "daily" as const,
+      feePercent: 0,
+    };
+    const bought = await prisma.bookingPriceLine.create({
+      data: {
+        ...row,
+        kind: "original",
+        units: 4,
+        itemsAmount: 4000,
+        platformFeeAmount: 0,
+        totalAmount: 4000,
+      },
+    });
+    await prisma.bookingPriceLine.create({
+      data: {
+        ...row,
+        kind: "reduction",
+        reversesId: bought.id,
+        units: -2,
+        itemsAmount: -1000,
+        platformFeeAmount: 0,
+        totalAmount: -1000,
+        refundPercent: 50,
+      },
+    });
+
+    // Only the two days still booked come back, though 100% applies.
+    const { body } = await preview(id);
+    expect(body.data).toMatchObject({
+      eligible: true,
+      refundPercent: 100,
+      totalPaid: 3000,
+      estimatedRefund: 2000,
+    });
+    expect((await cancel(id)).status).toBe(200);
+    expect(refundsCreate.mock.calls[0][0].amount).toBe(200000);
+    expect(refundsCreate).toHaveBeenCalledTimes(1);
+  });
 
   it("says nothing is refunded when nothing was paid", async () => {
     const id = await book({ status: "pending", paid: false });

@@ -457,6 +457,23 @@ model Refund {
   initiatedByAdmin     User?                    @relation("RefundInitiatedByAdmin", fields: [initiatedByAdminId], references: [id], onDelete: SetNull)
   initiatedByAdminId   String?
 
+  /// The booking change this refund belongs to (api#851): the price of what was
+  /// taken off, or a payment for a change that could no longer be applied.
+  editRequest   BookingEditRequest? @relation(fields: [editRequestId], references: [id], onDelete: SetNull)
+  editRequestId String?
+
+  /// Sending it to Stripe (refund-outbox.ts, api#851). All null on a refund that
+  /// was never queued: one made before this, or one with nothing to send.
+  /// `nextAttemptAt`: when to send it, or to ask Stripe again; null when done.
+  providerIntent String?
+  currency       String?
+  sendKey        String?
+  attempts       Int       @default(0)
+  nextAttemptAt  DateTime?
+  lastError      String?
+
+  @@index([editRequestId])
+  @@index([status, nextAttemptAt])
   @@map("refunds")
 }
 

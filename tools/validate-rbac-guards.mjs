@@ -318,6 +318,14 @@ const ALLOW_LIST = new Set([
   "event-transaction.routes.ts POST /proposals/:id/confirm-payment",
   "event-transaction.routes.ts GET /:id/replacements",
   "event-transaction.routes.ts POST /:id/replace",
+  // What a published package costs for some dates (api#850): the same for
+  // everyone signed in, and it reads no booking.
+  "booking.routes.ts GET /package-price-preview",
+  // A booking change's price and what a booking was bought, paid and refunded
+  // at (api#851). The service checks the caller is the booking's citizen, or for
+  // the breakdown its provider or an admin.
+  "booking-edit-request.routes.ts POST /preview",
+  "booking-edit-request.routes.ts GET /breakdown",
   // The host leaves an unpaid booking (ADR 0011): the service allows only the
   // event's own organizer.
   "booking.routes.ts POST /:id/decline",
