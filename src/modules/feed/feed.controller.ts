@@ -97,6 +97,70 @@ export default class FeedController {
   }
 
   /**
+   * GET /feed/map?north&south&east&west | lat&lng, categories, limit: the
+   * Home map's pins, inside a box or nearest a point (api#871).
+   */
+  static async getMap(req: Request, res: Response) {
+    const categories = parseFeedCategories(req.query.categories);
+    if (categories === false) {
+      return res.status(400).json({
+        success: false,
+        message: "Unknown category in categories",
+      });
+    }
+    const lat = Joi.number().min(-90).max(90);
+    const lng = Joi.number().min(-180).max(180);
+    const { error, value } = Joi.object({
+      categories: Joi.any(),
+      north: lat,
+      south: lat,
+      east: lng,
+      west: lng,
+      lat,
+      lng,
+      limit: Joi.number().integer().min(1).max(200),
+    })
+      .and("north", "south", "east", "west")
+      .and("lat", "lng")
+      .xor("north", "lat")
+      .validate(req.query, VALIDATE_ALL);
+    if (error) return sendValidationError(res, error, { success: true });
+    if (
+      value.north !== undefined &&
+      (value.north <= value.south ||
+        value.east <= value.west ||
+        value.north - value.south > 10 ||
+        value.east - value.west > 10)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "The box must be north of south, east of west, and at most 10 degrees a side",
+      });
+    }
+
+    try {
+      const pins = await FeedService.getMapPins({
+        ...(value.north !== undefined
+          ? {
+              box: {
+                north: value.north,
+                south: value.south,
+                east: value.east,
+                west: value.west,
+              },
+            }
+          : { near: { lat: value.lat, lng: value.lng } }),
+        categories,
+        limit: value.limit,
+      });
+      return res.status(200).json({ success: true, data: pins });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /**
    * GET /feed/providers?categories&limit&cursor: Foxers with a listing in
    * those categories and no reel yet (api#871).
    */

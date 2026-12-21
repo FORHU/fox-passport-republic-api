@@ -16,6 +16,7 @@ import {
 import FeedRepo, {
   FEED_CATEGORIES,
   FeedFilters,
+  MapBox,
   QueryFeedOptions,
 } from "./feed.repository";
 import {
@@ -263,6 +264,52 @@ function withVoice<
   };
 }
 
+/** One pin on the Home map (api#871). */
+export interface MapPin {
+  kind: "event" | "venue" | "service" | "asset";
+  id: string;
+  name: string;
+  /** The occasion for an event, `venues` for a venue, else the listing's. */
+  category: string;
+  city: string | null;
+  lat: number;
+  lng: number;
+  /** What it costs; null when it cannot be priced. */
+  price: number | null;
+  billingRate: string | null;
+  imageUrl: string | null;
+  ownerName: string | null;
+  /** A video reel about it (or its owner's) to play; null when none. */
+  reelPostId: string | null;
+}
+
+/** Half-sizes, in degrees, of the boxes tried around a point, smallest first. */
+const NEAR_STEPS = [0.1, 0.3, 0.9, 2.7, 8.1];
+
+/** Squared flat-earth distance, enough to order pins. */
+function away(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number },
+) {
+  const dLat = a.lat - b.lat;
+  const dLng = (a.lng - b.lng) * Math.cos((b.lat * Math.PI) / 180);
+  return dLat * dLat + dLng * dLng;
+}
+
+/** The box `half` degrees of latitude around a point, as wide on the ground. */
+export function boxAround(
+  at: { lat: number; lng: number },
+  half: number,
+): MapBox {
+  const cos = Math.max(0.2, Math.cos((at.lat * Math.PI) / 180));
+  return {
+    north: Math.min(90, at.lat + half),
+    south: Math.max(-90, at.lat - half),
+    east: Math.min(180, at.lng + half / cos),
+    west: Math.max(-180, at.lng - half / cos),
+  };
+}
+
 export default class FeedService {
   static async getFeed({ mode, ...options }: GetFeedInput) {
     if (mode === "foryou") return FeedService.getForYouFeed(options);
@@ -366,6 +413,138 @@ export default class FeedService {
       // skew can't hide or double-count a post.
       anchor: anchor.toISOString(),
     };
+  }
+
+  /**
+   * The Home map's pins (api#871). With `categories`, the listings in them
+   * (venues when `venues` is one); without, everything: events, venues, and
+   * Provider Foxers' services and gear.
+   *
+   * Inside `box`; or, from `near`, the nearest ones, nearest first: boxes
+   * around the point grow until enough are found, so the map always opens on
+   * something even far from anyone.
+   */
+  static async getMapPins(options: {
+    box?: MapBox;
+    near?: { lat: number; lng: number };
+    categories?: readonly string[];
+    limit?: number;
+  }): Promise<MapPin[]> {
+    const limit = options.limit ?? 100;
+    const categories =
+      options.categories && options.categories.length > 0
+        ? options.categories
+        : null;
+    if (options.box) {
+      return FeedService.mapPinsIn(options.box, categories, limit);
+    }
+    const near = options.near;
+    if (!near) return [];
+    const enough = Math.min(limit, 12);
+    let pins: MapPin[] = [];
+    for (const half of NEAR_STEPS) {
+      pins = await FeedService.mapPinsIn(
+        boxAround(near, half),
+        categories,
+        limit,
+      );
+      if (pins.length >= enough) break;
+    }
+    return pins.sort((a, b) => away(a, near) - away(b, near)).slice(0, limit);
+  }
+
+  private static async mapPinsIn(
+    box: MapBox,
+    categories: readonly string[] | null,
+    limit: number,
+  ): Promise<MapPin[]> {
+    const { default: EventTemplateSvc } =
+      await import("../event-template/event-template.service");
+    const [listings, events] = await Promise.all([
+      FeedRepo.findMapListings(box, categories, limit),
+      categories === null
+        ? EventTemplateSvc.getPublicTemplatesInBox({ ...box, limit })
+        : Promise.resolve([]),
+    ]);
+    const { venues, services, assets } = listings;
+    const reels = await FeedRepo.findMapReels({
+      venues: venues.map((v) => v.id),
+      services: services.map((v) => v.id),
+      assets: assets.map((v) => v.id),
+      templates: events.map((e) => e.id),
+      owners: [
+        ...venues.map((v) => ({
+          kind: "venue" as const,
+          id: v.id,
+          ownerId: v.mayor.id,
+        })),
+        ...services.map((v) => ({
+          kind: "service" as const,
+          id: v.id,
+          ownerId: v.owner.id,
+        })),
+        ...assets.map((v) => ({
+          kind: "asset" as const,
+          id: v.id,
+          ownerId: v.owner.id,
+        })),
+      ],
+    });
+
+    const pins: MapPin[] = [];
+    const listing = (
+      kind: "venue" | "service" | "asset",
+      l: {
+        id: string;
+        name: string;
+        city: string | null;
+        lat: number | null;
+        lng: number | null;
+        price: { toString(): string };
+        billingRate: string;
+        images: { url: string }[];
+      },
+      category: string,
+      ownerName: string | null,
+    ) => {
+      if (l.lat == null || l.lng == null) return;
+      pins.push({
+        kind,
+        id: l.id,
+        name: l.name,
+        category,
+        city: l.city ?? null,
+        lat: l.lat,
+        lng: l.lng,
+        price: Number(l.price),
+        billingRate: l.billingRate,
+        imageUrl: l.images[0]?.url ?? null,
+        ownerName,
+        reelPostId: reels.get(`${kind}:${l.id}`) ?? null,
+      });
+    };
+    for (const e of events) {
+      if (e.lat == null || e.lng == null) continue;
+      const priced = "price" in e && typeof e.price === "number";
+      pins.push({
+        kind: "event",
+        id: e.id,
+        name: e.name,
+        category: e.category,
+        city: e.targetCity ?? e.templateVenues[0]?.venue?.city ?? null,
+        lat: e.lat,
+        lng: e.lng,
+        price: priced ? (e.price as number) : null,
+        billingRate: null,
+        imageUrl: e.images[0]?.url ?? null,
+        ownerName: e.owner?.name ?? null,
+        reelPostId: reels.get(`event:${e.id}`) ?? null,
+      });
+    }
+    for (const v of venues) listing("venue", v, "venues", v.mayor.name);
+    for (const v of services) listing("service", v, v.category, v.owner.name);
+    for (const v of assets) listing("asset", v, v.category, v.owner.name);
+    return pins;
   }
 
   /**

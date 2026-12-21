@@ -415,6 +415,31 @@ export function categoryWhere(
   return or.length > 0 ? { OR: or } : { id: { in: [] } };
 }
 
+/** A box on the map, in degrees. */
+export interface MapBox {
+  north: number;
+  south: number;
+  east: number;
+  west: number;
+}
+
+/** What a map pin needs from a venue, service or gear listing. */
+const MAP_LISTING_SELECT = {
+  id: true,
+  name: true,
+  city: true,
+  lat: true,
+  lng: true,
+  price: true,
+  billingRate: true,
+  images: {
+    where: { deletedAt: null, isPrivate: false },
+    take: 1,
+    orderBy: { createdAt: "asc" },
+    select: { url: true },
+  },
+} as const;
+
 /** A Foxer with a listing in a category and no reel yet, as Home shows them. */
 export interface ProviderCard {
   foxer: {
@@ -591,6 +616,134 @@ export default class FeedRepo {
       if (location) found.set(row.id, location);
     }
     return found;
+  }
+
+  /**
+   * Public listings pinned inside `box` for the Home map (api#871): venues
+   * when asked, and Provider Foxers' services and gear in `categories` (all
+   * of them when `categories` is null), newest first, at most `limit` each.
+   */
+  static async findMapListings(
+    box: MapBox,
+    categories: readonly string[] | null,
+    limit: number,
+  ) {
+    const inBox = {
+      lat: { gte: box.south, lte: box.north },
+      lng: { gte: box.west, lte: box.east },
+    };
+    const provider: Prisma.UserWhereInput = {
+      roleType: { has: RoleType.providerFoxer },
+      deletedAt: null,
+    };
+    const all = categories === null;
+    const { venue, service, asset } = all
+      ? {
+          venue: { status: VenueStatus.available },
+          service: { status: ServiceStatus.available, deletedAt: null },
+          asset: {
+            status: { in: [AssetStatus.available, AssetStatus.reserved] },
+            deletedAt: null,
+          },
+        }
+      : listingFilters(categories);
+    const owner = { select: { id: true, name: true } } as const;
+    const newest = { createdAt: "desc" } as const;
+    const [venues, services, assets] = await Promise.all([
+      venue
+        ? prisma.venue.findMany({
+            where: { ...venue, ...inBox },
+            select: { ...MAP_LISTING_SELECT, mayor: owner },
+            orderBy: newest,
+            take: limit,
+          })
+        : [],
+      service
+        ? prisma.service.findMany({
+            where: { ...service, ...inBox, owner: provider },
+            select: { ...MAP_LISTING_SELECT, category: true, owner },
+            orderBy: newest,
+            take: limit,
+          })
+        : [],
+      asset
+        ? prisma.asset.findMany({
+            where: { ...asset, ...inBox, owner: provider },
+            select: { ...MAP_LISTING_SELECT, category: true, owner },
+            orderBy: newest,
+            take: limit,
+          })
+        : [],
+    ]);
+    return { venues, services, assets };
+  }
+
+  /**
+   * The newest public video reel for each listing and event template given:
+   * one about it, else (listings only) one of its owner's about nothing in
+   * particular. Keys are `venue:<id>`, `service:<id>`, `asset:<id>` and
+   * `event:<templateId>`.
+   */
+  static async findMapReels(ids: {
+    venues: string[];
+    services: string[];
+    assets: string[];
+    templates: string[];
+    owners: {
+      kind: "venue" | "service" | "asset";
+      id: string;
+      ownerId: string;
+    }[];
+  }) {
+    const owners = [...new Set(ids.owners.map((o) => o.ownerId))];
+    const rows = await prisma.$queryRaw<
+      {
+        id: string;
+        venueId: string | null;
+        serviceId: string | null;
+        assetId: string | null;
+        authorId: string;
+        templateId: string | null;
+        loose: boolean;
+      }[]
+    >`
+      SELECT p."id", p."venueId", p."serviceId", p."assetId", p."authorId",
+        e."templateId",
+        (p."venueId" IS NULL AND p."serviceId" IS NULL AND p."assetId" IS NULL
+          AND p."eventId" IS NULL) AS "loose"
+      FROM "feed_posts" p
+      LEFT JOIN "events" e ON e."id" = p."eventId"
+      WHERE p."isArchived" = false
+        AND p."visibility" = 'public'
+        AND (
+          p."venueId" = ANY(${ids.venues})
+          OR p."serviceId" = ANY(${ids.services})
+          OR p."assetId" = ANY(${ids.assets})
+          OR e."templateId" = ANY(${ids.templates})
+          OR p."authorId" = ANY(${owners})
+        )
+        AND EXISTS (
+          SELECT 1 FROM unnest(p."mediaUrls") AS url
+          WHERE split_part(url, '?', 1) ~* '\\.(mp4|mov|webm|m4v)$'
+        )
+      ORDER BY p."createdAt" DESC, p."id" DESC`;
+    const reels = new Map<string, string>();
+    const loose = new Map<string, string>();
+    const keep = (key: string, id: string) => {
+      if (!reels.has(key)) reels.set(key, id);
+    };
+    for (const r of rows) {
+      if (r.venueId) keep(`venue:${r.venueId}`, r.id);
+      if (r.serviceId) keep(`service:${r.serviceId}`, r.id);
+      if (r.assetId) keep(`asset:${r.assetId}`, r.id);
+      if (r.templateId) keep(`event:${r.templateId}`, r.id);
+      if (r.loose && !loose.has(r.authorId)) loose.set(r.authorId, r.id);
+    }
+    for (const o of ids.owners) {
+      const own = loose.get(o.ownerId);
+      if (own) keep(`${o.kind}:${o.id}`, own);
+    }
+    return reels;
   }
 
   /**
