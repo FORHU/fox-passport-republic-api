@@ -144,6 +144,12 @@ export default class RefundSvc {
         refundPercent,
         share,
       ),
+      stillBooked: RefundSvc.refundFor(
+        booking.totalAmount,
+        undefined,
+        100,
+        share,
+      ),
     };
   }
 
@@ -151,14 +157,21 @@ export default class RefundSvc {
    * What cancelling would do, without doing it (api#839). An estimate: the
    * policy is read against the clock again when the Citizen cancels.
    * `totalPaid` is what is paid now, less what earlier changes gave back.
+   * `stillBooked` is what the percentage is of: less than `totalPaid` once a
+   * change took something off and the policy kept part of its price.
    */
   static async itemCancelPreview(
     kind: "asset" | "service",
     booking: CancellableItemBooking,
   ) {
     const eligible = OPEN_STATUSES.some((s) => s === booking.status);
-    const { refundPercent, hoursUntilStart, reason, refundAmount } =
-      await RefundSvc.itemCancelRefund(kind, booking);
+    const {
+      refundPercent,
+      hoursUntilStart,
+      reason,
+      refundAmount,
+      stillBooked,
+    } = await RefundSvc.itemCancelRefund(kind, booking);
     const isPaid =
       booking.paymentStatus === PaymentStatus.paid &&
       (await itemPayments(kind, booking)).length > 0;
@@ -171,6 +184,7 @@ export default class RefundSvc {
           : "Nothing has been paid, so there is nothing to refund",
       refundPercent: eligible ? refundPercent : 0,
       totalPaid: isPaid ? booking.totalAmount.toNumber() : 0,
+      stillBooked: isPaid ? stillBooked.toDecimalPlaces(2).toNumber() : 0,
       estimatedRefund:
         eligible && isPaid ? refundAmount.toDecimalPlaces(2).toNumber() : 0,
       currency: "PHP",
@@ -360,18 +374,15 @@ export default class RefundSvc {
     const share = fullRefund
       ? null
       : await RefundSvc.bookedShare({ bookingId });
-    const estimatedRefund = payments.reduce(
-      (sum, p) =>
-        sum.add(
-          RefundSvc.refundFor(
-            p.amount,
-            refunded.get(p.id),
-            refundPercent,
-            share,
+    const refundAt = (percent: number) =>
+      payments.reduce(
+        (sum, p) =>
+          sum.add(
+            RefundSvc.refundFor(p.amount, refunded.get(p.id), percent, share),
           ),
-        ),
-      new Prisma.Decimal(0),
-    );
+        new Prisma.Decimal(0),
+      );
+    const estimatedRefund = refundAt(refundPercent);
 
     return {
       eligible,
@@ -379,6 +390,8 @@ export default class RefundSvc {
       refundPercent,
       fullRefund,
       totalPaid,
+      // What the percentage is of, once earlier changes are taken off.
+      stillBooked: refundAt(100).toDecimalPlaces(2).toNumber(),
       estimatedRefund,
       startAt: booking.startAt,
       hoursUntilStart: Math.round(hoursUntilEvent * 10) / 10,

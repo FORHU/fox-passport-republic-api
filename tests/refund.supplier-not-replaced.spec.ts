@@ -222,6 +222,7 @@ describe("what already went back is not refunded twice", () => {
     const out = await RefundSvc.checkEligibility("b1", "citizen1");
 
     expect(out.estimatedRefund.toNumber()).toBe(700);
+    expect(out.stillBooked).toBe(700);
     expect(m.refunded.mock.calls[0][0].where).toEqual({
       paymentId: { in: ["pay1"] },
       OR: [

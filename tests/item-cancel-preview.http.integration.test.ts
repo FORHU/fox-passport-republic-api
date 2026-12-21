@@ -263,6 +263,7 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
       eligible: true,
       refundPercent: 100,
       totalPaid: 3000,
+      stillBooked: 2000,
       estimatedRefund: 2000,
     });
     expect((await cancel(id)).status).toBe(200);
