@@ -155,6 +155,22 @@ describe("a booking the system cancels tells its guests", () => {
     await expectGuestsTold(bookingId);
   });
 
+  it("tells the booker once when its time to pay runs out (api#863)", async () => {
+    const bookingId = await makeBooking();
+    await addOldPayment(bookingId);
+    await PaymentSvc.sweepExpiredPayments();
+    await PaymentSvc.sweepExpiredPayments();
+    const told = await prisma.notification.findMany({
+      where: {
+        userId: booker,
+        type: "BOOKING_AUTO_CANCELLED",
+        metadata: { path: ["bookingId"], equals: bookingId },
+      },
+    });
+    expect(told).toHaveLength(1);
+    expect(told[0].message).toContain("wasn't paid in time");
+  });
+
   it("when a public event's time to pay runs out", async () => {
     const bookingId = await makeBooking();
     await prisma.bookingPublicListing.create({
