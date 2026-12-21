@@ -339,8 +339,10 @@ export const FEED_CATEGORIES: readonly string[] = [
 ];
 
 /**
- * Posts by a Foxer with a live listing in one of [categories], or about one
- * such listing. Null when none of them is a category the feed knows.
+ * Posts in one of [categories]: a post about a listing counts for that
+ * listing's category only; a post about no listing counts for every category
+ * its author has a live listing in. Matches nothing when none of them is a
+ * category the feed knows.
  */
 export function categoryWhere(
   categories: readonly string[],
@@ -351,10 +353,12 @@ export function categoryWhere(
   const assets = Object.values(AssetCategory).filter((c) =>
     categories.includes(c),
   );
-  const or: Prisma.PostWhereInput[] = [];
+  const about: Prisma.PostWhereInput[] = [];
+  const owns: Prisma.UserWhereInput[] = [];
   if (categories.includes("venues")) {
     const venue = { status: VenueStatus.available };
-    or.push({ author: { venues: { some: venue } } }, { venue });
+    about.push({ venue });
+    owns.push({ venues: { some: venue } });
   }
   if (services.length > 0) {
     const service = {
@@ -362,7 +366,8 @@ export function categoryWhere(
       status: ServiceStatus.available,
       deletedAt: null,
     };
-    or.push({ author: { services: { some: service } } }, { service });
+    about.push({ service });
+    owns.push({ services: { some: service } });
   }
   if (assets.length > 0) {
     const asset = {
@@ -370,8 +375,21 @@ export function categoryWhere(
       status: { in: [AssetStatus.available, AssetStatus.reserved] },
       deletedAt: null,
     };
-    or.push({ author: { assets: { some: asset } } }, { asset });
+    about.push({ asset });
+    owns.push({ assets: { some: asset } });
   }
+  const or: Prisma.PostWhereInput[] =
+    about.length === 0
+      ? []
+      : [
+          ...about,
+          {
+            venueId: null,
+            serviceId: null,
+            assetId: null,
+            author: { OR: owns },
+          },
+        ];
   // Nothing it knows: nothing matches, rather than everything.
   return or.length > 0 ? { OR: or } : { id: { in: [] } };
 }

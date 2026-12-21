@@ -53,7 +53,7 @@ describe("feed narrowed by Provider category", () => {
     });
 
   beforeAll(async () => {
-    for (const key of ["photographer", "lights", "drafty", "citizen"]) {
+    for (const key of ["photographer", "lights", "drafty", "citizen", "both"]) {
       await user(key);
     }
     const shoot = await service(ids.photographer, "photography");
@@ -69,6 +69,27 @@ describe("feed narrowed by Provider category", () => {
         billingRate: "daily",
         status: "available",
       },
+    });
+
+    // Someone with listings in two categories.
+    await service(ids.both, "photography");
+    const bothLights = await prisma.asset.create({
+      data: {
+        ownerId: ids.both,
+        category: "lighting",
+        name: `Moving heads ${runId}`,
+        description: "desc",
+        quantity: 2,
+        price: 800,
+        billingRate: "daily",
+        status: "available",
+      },
+    });
+    await post("bothPlain", ids.both);
+    await post("bothAboutLights", ids.both, {
+      type: "gear_offering",
+      tab: "marketplace",
+      assetId: bothLights.id,
     });
 
     await post("byPhotographer", ids.photographer);
@@ -103,14 +124,26 @@ describe("feed narrowed by Provider category", () => {
 
   it("keeps the posts of Foxers with a live listing in the category", async () => {
     expect(await feed(["photography"])).toEqual(
-      [posts.byPhotographer, posts.aboutShoot].sort(),
+      [posts.byPhotographer, posts.aboutShoot, posts.bothPlain].sort(),
     );
-    expect(await feed(["lighting"])).toEqual([posts.byLights]);
+    expect(await feed(["lighting"])).toEqual(
+      [posts.byLights, posts.bothPlain, posts.bothAboutLights].sort(),
+    );
+  });
+
+  it("counts a post about a listing for that listing's category only", async () => {
+    expect(await feed(["photography"])).not.toContain(posts.bothAboutLights);
   });
 
   it("takes several categories at once", async () => {
     expect(await feed(["photography", "lighting"])).toEqual(
-      [posts.byPhotographer, posts.aboutShoot, posts.byLights].sort(),
+      [
+        posts.byPhotographer,
+        posts.aboutShoot,
+        posts.byLights,
+        posts.bothPlain,
+        posts.bothAboutLights,
+      ].sort(),
     );
   });
 
@@ -119,7 +152,7 @@ describe("feed narrowed by Provider category", () => {
   });
 
   it("is the whole feed without categories", async () => {
-    expect(await feed()).toHaveLength(5);
+    expect(await feed()).toHaveLength(7);
   });
 
   it("works with For you too", async () => {
@@ -129,7 +162,9 @@ describe("feed narrowed by Provider category", () => {
       limit: 50,
       categories: ["lighting"],
     });
-    expect(rows.map((p: { id: string }) => p.id)).toEqual([posts.byLights]);
+    expect(rows.map((p: { id: string }) => p.id).sort()).toEqual(
+      [posts.byLights, posts.bothPlain, posts.bothAboutLights].sort(),
+    );
   });
 });
 
@@ -137,8 +172,13 @@ describe("categoryWhere", () => {
   it("venues is any live venue, owned or posted about", () => {
     expect(categoryWhere(["venues"])).toEqual({
       OR: [
-        { author: { venues: { some: { status: "available" } } } },
         { venue: { status: "available" } },
+        {
+          venueId: null,
+          serviceId: null,
+          assetId: null,
+          author: { OR: [{ venues: { some: { status: "available" } } }] },
+        },
       ],
     });
   });
