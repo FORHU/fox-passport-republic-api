@@ -19,7 +19,14 @@ const { default: FeedRepo } =
 
 const savedWithEvent = (
   postId: string,
-  template: { id: string; isPublic: boolean; status: string } | null,
+  template: {
+    id: string;
+    isPublic: boolean;
+    status: string;
+    templateVenues?: { id: string }[];
+    templateServices?: { service: { category: string } | null }[];
+    templateAssets?: { asset: { category: string } | null }[];
+  } | null,
 ) => ({
   postId,
   userId: "viewer",
@@ -37,12 +44,21 @@ beforeEach(() => {
 });
 
 describe("feed post event templateId", () => {
-  it("asks for the template's id, visibility and status", async () => {
+  it("asks for the template's id, visibility, status and item categories", async () => {
     prisma.savedPost.findMany.mockResolvedValue([]);
     await FeedRepo.findSavedPosts("viewer");
     const args = prisma.savedPost.findMany.mock.calls[0][0];
     expect(args.include.post.include.event.select.template).toEqual({
-      select: { id: true, isPublic: true, status: true },
+      select: {
+        id: true,
+        isPublic: true,
+        status: true,
+        templateVenues: { select: { id: true }, take: 1 },
+        templateServices: {
+          select: { service: { select: { category: true } } },
+        },
+        templateAssets: { select: { asset: { select: { category: true } } } },
+      },
     });
   });
 
@@ -55,7 +71,47 @@ describe("feed post event templateId", () => {
       id: "event-a",
       name: "Golden Hour",
       templateId: "pkg-1",
+      categories: [],
     });
+  });
+
+  it("says which categories the package contains, once each (api#868)", async () => {
+    prisma.savedPost.findMany.mockResolvedValue([
+      savedWithEvent("a", {
+        id: "pkg-1",
+        isPublic: true,
+        status: "published",
+        templateVenues: [{ id: "tv1" }],
+        templateServices: [
+          { service: { category: "dj" } },
+          { service: { category: "photography" } },
+          { service: { category: "dj" } },
+          // Still waiting for its listing: no category yet.
+          { service: null },
+        ],
+        templateAssets: [{ asset: { category: "lighting" } }, { asset: null }],
+      }),
+      // A private package still says what it contains, not which it is.
+      savedWithEvent("b", {
+        id: "pkg-2",
+        isPublic: false,
+        status: "published",
+        templateServices: [{ service: { category: "catering" } }],
+      }),
+      savedWithEvent("c", null),
+    ]);
+    const { posts } = await FeedRepo.findSavedPosts("viewer");
+    expect(posts[0].event?.categories).toEqual([
+      "venues",
+      "dj",
+      "photography",
+      "lighting",
+    ]);
+    expect(posts[1].event).toMatchObject({
+      templateId: null,
+      categories: ["catering"],
+    });
+    expect(posts[2].event?.categories).toEqual([]);
   });
 
   it("keeps a private, unpublished or missing package null", async () => {

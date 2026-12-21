@@ -183,8 +183,22 @@ const ENTITY_INCLUDE = {
       guestCount: true,
       totalAmount: true,
       targetCity: true,
-      // Read only to send `templateId` (api#824), never sent as is.
-      template: { select: { id: true, isPublic: true, status: true } },
+      // Read only to send `templateId` (api#824) and the categories in the
+      // package (api#868), never sent as is.
+      template: {
+        select: {
+          id: true,
+          isPublic: true,
+          status: true,
+          templateVenues: { select: { id: true }, take: 1 },
+          templateServices: {
+            select: { service: { select: { category: true } } },
+          },
+          templateAssets: {
+            select: { asset: { select: { category: true } } },
+          },
+        },
+      },
     },
   },
   review: {
@@ -276,23 +290,53 @@ function hideDeletedAuthor<
   };
 }
 
+type PackageOfPost = {
+  id: string;
+  isPublic: boolean;
+  status: string;
+  templateVenues?: { id: string }[];
+  templateServices?: { service: { category: string } | null }[];
+  templateAssets?: { asset: { category: string } | null }[];
+};
+
+/**
+ * What a package contains, as categories (api#868): `venues` when it has a
+ * venue, then each service and gear category, once each. Home filters reels
+ * by them. A line still waiting for its listing has no category yet.
+ */
+export function packageCategories(template: PackageOfPost | null | undefined) {
+  if (!template) return [];
+  const found = new Set<string>();
+  if (template.templateVenues?.length) found.add("venues");
+  for (const line of template.templateServices ?? []) {
+    if (line.service?.category) found.add(line.service.category);
+  }
+  for (const line of template.templateAssets ?? []) {
+    if (line.asset?.category) found.add(line.asset.category);
+  }
+  return [...found];
+}
+
 /**
  * A post's event carries the package it was made from as `templateId`
  * (api#824), so a reel's I'm in can open the package and its dates. Only a
- * public, published package is named: a private one stays null.
+ * public, published package is named: a private one stays null. Its
+ * `categories` (api#868) say what the package contains.
  */
 function withPackageId<T>(post: T): T {
   const linked = post as unknown as {
-    event?: {
-      template?: { id: string; isPublic: boolean; status: string } | null;
-    } | null;
+    event?: { template?: PackageOfPost | null } | null;
   };
   if (!linked.event || !("template" in linked.event)) return post;
   const { template, ...event } = linked.event;
   const open = template?.isPublic === true && template.status === "published";
   return {
     ...post,
-    event: { ...event, templateId: open ? template.id : null },
+    event: {
+      ...event,
+      templateId: open ? template.id : null,
+      categories: packageCategories(template),
+    },
   } as T;
 }
 
