@@ -4,6 +4,7 @@ import { bookingLink } from "../../utils/notification-links";
 import BlockRepo from "../block/block.repository";
 import EventChatSvc from "../event-chat/event-chat.service";
 import NotificationSvc from "../notifications/user-notification.service";
+import PlaceAccessSvc from "../place/place-access.service";
 import PublicEventRepo, {
   type ListFilters,
   LISTED_STATUSES,
@@ -80,7 +81,7 @@ export default class PublicEventSvc {
     if (!joined && (await BlockRepo.isBlockedEitherWay(userId, row.userId))) {
       throw notFound("Event");
     }
-    return this.toDetail(row, joined);
+    return this.toDetail(row, joined, userId);
   }
 
   static async join(bookingId: string, userId: string) {
@@ -129,11 +130,11 @@ export default class PublicEventSvc {
       },
     );
     await EventChatSvc.sync(bookingId);
-    return this.toDetail(await this.findBooking(bookingId), {
-      ticketCode,
-      askedToStayAt: null,
-      staysAfterPrivate: null,
-    });
+    return this.toDetail(
+      await this.findBooking(bookingId),
+      { ticketCode, askedToStayAt: null, staysAfterPrivate: null },
+      userId,
+    );
   }
 
   static async leave(bookingId: string, userId: string) {
@@ -246,10 +247,11 @@ export default class PublicEventSvc {
     if (!this.isListed(booking)) throw closed();
   }
 
+  /** `address` is a Venue's; a private Place's is asked for in `toDetail`. */
   private static where(row: PublicEventRow) {
     const place = row.event.place;
     if (place) {
-      return { name: place.name, city: place.city, address: place.addressLine };
+      return { name: place.name, city: place.city, address: null };
     }
     const venue =
       row.venueTransactions[0]?.venue ?? row.event.venueTransactions[0]?.venue;
@@ -288,13 +290,27 @@ export default class PublicEventSvc {
     };
   }
 
-  private static toDetail(row: PublicEventRow, place: Place | null) {
+  /**
+   * The address only for someone who joined. A private Place's also follows the
+   * rule every other reader of it does: gone a day after the event, or at once
+   * if it is cancelled (api#840).
+   */
+  private static async toDetail(
+    row: PublicEventRow,
+    place: Place | null,
+    userId: string,
+  ) {
     const joined = place !== null;
+    const address = !joined
+      ? null
+      : row.event.place
+        ? await PlaceAccessSvc.addressOf({ userId }, row.event.id)
+        : this.where(row).address;
     return {
       ...this.toListing(row),
       joined,
       ticketCode: place?.ticketCode ?? null,
-      address: joined ? this.where(row).address : null,
+      address,
       // Asked whether they still go after it turned private, and no answer
       // yet; their answer once given (api#577).
       askedToStay:

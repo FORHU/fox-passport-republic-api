@@ -21,7 +21,8 @@ import { seedPasswordFor } from "./seed-safety";
  *   pnpm seed:reels:remote --check-limit   # also confirm a 31 s clip is refused
  *
  * Needs ffmpeg on the PATH and the main seed's accounts on the target. It
- * refuses any host other than localhost or dev.* unless --force is passed.
+ * refuses every host other than localhost or dev.foxpassport.com. Unknown and production
+ * hosts are never eligible targets.
  * Running it again deletes its own earlier posts (those with #seedreel) first.
  */
 
@@ -147,15 +148,17 @@ async function makeClip(
   ]);
 }
 
-/** Refuses anything but a local or dev.* API unless --force is given. */
-export function assertSafeTarget(baseUrl: string, force: boolean): URL {
+/** Only localhost and the known development API host are valid destinations. */
+export function assertSafeTarget(baseUrl: string): URL {
   const url = new URL(baseUrl);
   const host = url.hostname;
   const allowed =
-    host === "localhost" || host === "127.0.0.1" || host.startsWith("dev.");
-  if (!allowed && !force) {
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "dev.foxpassport.com";
+  if (!allowed) {
     throw new Error(
-      `${host} is not localhost or dev.*. Pass --force if you really mean to post sample reels there.`,
+      `${host} is not an approved local or development seed target.`,
     );
   }
   return url;
@@ -304,7 +307,6 @@ async function main() {
   const args = new Set(process.argv.slice(2));
   const base = assertSafeTarget(
     process.env.SEED_API_URL ?? "http://localhost:6002",
-    args.has("--force"),
   ).origin;
 
   if (!(await ffmpegExists())) {

@@ -75,6 +75,7 @@ import {
 import { eventTemplateCache } from "../../utils/cache-namespaces";
 import { fingerprint } from "../../utils/cache.util";
 import { suppliersNotReadyMessage } from "./suppliers-not-ready";
+import SupplierWithdrawalPriceSvc from "./supplier-withdrawal-price.service";
 
 /**
  * Two minutes.
@@ -169,17 +170,36 @@ export default class EventTemplateSvc {
       targetCountry?: string;
       lat?: number;
       lng?: number;
+      confirmPin?: boolean;
+      needsNewPin?: boolean;
       maxAttendees: number | null;
       priorityOpenAt: Date | null;
       publicOpenAt: Date | null;
     }>;
   }) {
     const { id, ownerId } = params;
-    const data = { ...params.data };
+    const { confirmPin, ...data } = params.data;
     const existing = await this.verifyOwnership(id, ownerId);
     // An owner can hide a package; only an admin's approval makes one public.
     if (data.isPublic && existing.status !== EventTemplateStatus.published) {
       delete data.isPublic;
+    }
+    // At a private Place a package can't be given a map pin: it would mark the
+    // address for everyone (api#840). After it leaves, only one its host
+    // chose anew: the apps send the pin they still hold with every save, and
+    // that one may mark the Place.
+    if (data.lat !== undefined || data.lng !== undefined) {
+      const chosen =
+        confirmPin && data.lat !== undefined && data.lng !== undefined;
+      if (
+        existing.placeId ||
+        (!chosen && (await EventTemplateRepo.needsNewPin(id)))
+      ) {
+        delete data.lat;
+        delete data.lng;
+      } else if (chosen) {
+        data.needsNewPin = false;
+      }
     }
     // The window the package will hold: the request's dates over the stored
     // ones, so clearing one can't leave an invalid pair (api#675).
@@ -523,7 +543,10 @@ export default class EventTemplateSvc {
   static async getTemplateForViewer(id: string, viewer: TemplateViewer) {
     const template = await this.getTemplateById(id);
     if (!canReadTemplate(template, viewer)) throw notFound("Event template");
-    return redactForViewer(template, viewer);
+    const shown = redactForViewer(template, viewer);
+    return template.ownerId === viewer.userId
+      ? { ...shown, needsNewPin: await EventTemplateRepo.needsNewPin(id) }
+      : shown;
   }
 
   static async getTemplateById(id: string) {
@@ -1013,13 +1036,14 @@ export default class EventTemplateSvc {
         "This package has a venue. Remove the venue before choosing a place.",
       );
     }
-    return EventTemplateRepo.setPlace(templateId, placeId);
+    const leaves = !!template.placeId && template.placeId !== placeId;
+    return EventTemplateRepo.setPlace(templateId, placeId, leaves);
   }
 
   /** Takes a package off its Place. */
   static async clearPlace(templateId: string, ownerId: string) {
-    await this.verifyOwnership(templateId, ownerId);
-    return EventTemplateRepo.setPlace(templateId, null);
+    const template = await this.verifyOwnership(templateId, ownerId);
+    return EventTemplateRepo.setPlace(templateId, null, !!template.placeId);
   }
 
   private static async verifyOwnership(templateId: string, ownerId: string) {
@@ -1692,6 +1716,7 @@ export default class EventTemplateSvc {
 
     const data = {
       matchRequestStatus: MatchRequestStatus.declined,
+      supplierWithdrawnAt: new Date(),
       declineReason: params.reason,
       declineNote: note,
       respondedAt: new Date(),
@@ -1699,6 +1724,7 @@ export default class EventTemplateSvc {
     const where = {
       id: params.matchId,
       matchRequestStatus: MatchRequestStatus.accepted,
+      supplierWithdrawnAt: null,
     };
     const { count } =
       params.type === "asset"
@@ -1735,6 +1761,18 @@ export default class EventTemplateSvc {
           itemId,
         })
       : [];
+    if (found.isOptional && params.type !== "venue" && itemId) {
+      await Promise.all(
+        openBookings.map((booking) =>
+          SupplierWithdrawalPriceSvc.requireReview({
+            bookingId: booking.bookingId,
+            type: params.type as "asset" | "service",
+            itemId,
+            providerId: params.supplierId,
+          }),
+        ),
+      );
+    }
     const bookingIds = openBookings.map((b) => b.bookingId);
     const owed = owedBookingsText(openBookings);
 

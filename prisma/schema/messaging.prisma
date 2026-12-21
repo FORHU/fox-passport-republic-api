@@ -186,6 +186,9 @@ model Message {
   // Set on edit — null means never edited. Editing is content-only; a
   // message that started with attachments/a shared post keeps them.
   editedAt       DateTime?
+  // Set on a voice message only: its length and the bars the app draws.
+  voiceDurationMs Int?
+  voiceWaveform   Float[]          @default([])
   // Shared across the whole thread (not per-user, unlike
   // ConversationSettings.pinnedAt on the thread itself) — anyone in the
   // conversation can pin/unpin, and everyone sees the same pinned message.

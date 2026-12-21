@@ -6,6 +6,12 @@ model User {
   password        String?
   passwordHash    String?
   name            String
+  // The parts of the name, asked separately at sign-up (api#817). `name`
+  // stays the whole name, joined from them, so everything that reads it keeps
+  // working. Empty on accounts made before, and on Google and Facebook ones.
+  firstName       String?
+  middleName      String?
+  lastName        String?
   username        String?    @unique
   systemRole      SystemRole @default(user)
   roleType        RoleType[]
@@ -86,6 +92,8 @@ model User {
   services                Service[]
   venues                  Venue[]
   places                  Place[]
+  placeAddressGrants      PlaceAddressGrant[]
+  invitationClaims        InvitationClaim[]
   bookingAttendees        BookingAttendee[]
   invitedAttendees        BookingAttendee[]             @relation("Inviter")
   publicAgreements        PublicEventAgreement[]        @relation("PublicAgreementParty")

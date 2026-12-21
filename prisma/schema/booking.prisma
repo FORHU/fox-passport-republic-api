@@ -15,6 +15,8 @@ model Booking {
   // so another way of paying can ask Stripe whether it is still under way.
   // Not the paid one: that is stripePaymentId.
   openPaymentIntentId        String?
+  /// A supplier withdrawal changed this unpaid package's price; payment is blocked until the citizen accepts the server quote.
+  supplierWithdrawalPriceReview Json?
   status                     BookingStatus                  @default(pending)
   startAt                    DateTime
   endAt                      DateTime
@@ -114,8 +116,33 @@ model BookingAttendee {
   booking             Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
   user                User?          @relation(fields: [userId], references: [id], onDelete: Cascade)
   invitedBy           User?          @relation("Inviter", fields: [invitedById], references: [id])
+  claims              InvitationClaim[]
 
   @@map("booking_attendees")
+}
+
+enum InvitationClaimStatus {
+  pending
+  approved
+  declined
+}
+
+/// An account asking for an invitation that was sent to another email
+/// (api#840). It links nothing until the citizen who booked approves it.
+/// Decisions are in `audit_logs`, which outlives this row.
+model InvitationClaim {
+  id         String                @id @default(uuid())
+  attendeeId String
+  userId     String
+  status     InvitationClaimStatus @default(pending)
+  createdAt  DateTime              @default(now())
+  decidedAt  DateTime?
+  attendee   BookingAttendee       @relation(fields: [attendeeId], references: [id], onDelete: Cascade)
+  user       User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([attendeeId, userId])
+  @@index([userId])
+  @@map("invitation_claims")
 }
 
 model ServiceBooking {

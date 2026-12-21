@@ -1,7 +1,9 @@
-import { InviteStatus, Prisma } from "@prisma/client";
+import { EventStatus, InviteStatus, Prisma } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { ON_LIST } from "../booking/attendee.where";
+import { QUALIFYING } from "../place/place-access.repository";
+import { PARTICIPANT_GRACE_MS } from "../place/place-access";
 
 /** The first public photo, for the invitation email's picture (api#570). */
 const FIRST_PHOTO = {
@@ -19,12 +21,15 @@ const VENUE = {
  * The event's name, kind and where it is: its Place, else its own venue,
  * and its package's photo.
  */
-const EVENT_PLACE = {
+export const EVENT_PLACE = {
   id: true,
   name: true,
   eventCategory: true,
+  eventStatus: true,
+  endAt: true,
   template: { select: { images: FIRST_PHOTO } },
-  place: { select: { name: true, city: true, addressLine: true } },
+  // Never its street address: PlaceAccessSvc answers for that (api#840).
+  place: { select: { name: true, city: true } },
   venueTransactions: {
     where: { status: "approved", included: true },
     orderBy: { createdAt: "asc" },
@@ -34,12 +39,29 @@ const EVENT_PLACE = {
 } satisfies Prisma.EventSelect;
 
 /** The booking's own venue line, which comes first. */
-const BOOKING_VENUE = {
+export const BOOKING_VENUE = {
   where: { included: true },
   orderBy: { createdAt: "asc" },
   take: 1,
   select: { venue: VENUE },
 } satisfies Prisma.Booking$venueTransactionsArgs;
+
+/**
+ * A yes that an account may still be linked to, also after the event started:
+ * for as long as its guests may see the address (api#840). Read from the rows
+ * as they are when it is written, so nothing cancelled in between is linked.
+ */
+export const linkableYes = (now: Date) =>
+  ({
+    inviteStatus: InviteStatus.accepted,
+    booking: {
+      status: { in: QUALIFYING },
+      event: {
+        eventStatus: { not: EventStatus.cancelled },
+        endAt: { gt: new Date(now.getTime() - PARTICIPANT_GRACE_MS) },
+      },
+    },
+  }) satisfies Prisma.BookingAttendeeWhereInput;
 
 /** One guest's invitation, with what its page may show and its rules read. */
 const INVITATION_SELECT = {
@@ -50,6 +72,7 @@ const INVITATION_SELECT = {
   inviteStatus: true,
   invitedAt: true,
   respondedAt: true,
+  checkedIn: true,
   user: { select: { email: true } },
   booking: {
     select: {
@@ -232,6 +255,41 @@ export default class InvitationRepo {
     return count === 1;
   }
 
+  /**
+   * Links an account to a yes already given. The answer and its time stay as
+   * they were. Only while no account holds it, so one of two wins.
+   */
+  static async linkAccepted(
+    attendeeId: string,
+    userId: string,
+    now: Date,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const { count } = await tx.bookingAttendee.updateMany({
+      where: { id: attendeeId, userId: null, ...linkableYes(now) },
+      data: { userId },
+    });
+    return count === 1;
+  }
+
+  /** Whether an approved account can be given a place on this booking now. */
+  static async canHold(
+    userId: string,
+    bookingId: string,
+    tx: AppTransactionClient,
+  ) {
+    const user = await tx.user.findFirst({
+      where: {
+        id: userId,
+        isEmailVerified: true,
+        deletedAt: null,
+        bookingAttendees: { none: { bookingId, ...ON_LIST } },
+      },
+      select: { id: true },
+    });
+    return user !== null;
+  }
+
   /** Whether this account is on the booking's guest list already. */
   static async isOnBooking(bookingId: string, userId: string) {
     const row = await prisma.bookingAttendee.findFirst({
@@ -243,8 +301,9 @@ export default class InvitationRepo {
 
   /**
    * Links the email-only invitations to the account that just verified that
-   * email: still on the list, before the event, never on the account's own
-   * booking or one it is already a guest of.
+   * email: still on the list, before the event (or after a yes, until a day
+   * after it ends), never on the account's own booking or one it is already a
+   * guest of.
    */
   static async linkByEmail(
     userId: string,
@@ -264,7 +323,14 @@ export default class InvitationRepo {
         // Before the event, or after for a guest who turned up, whose stamp
         // waits for their account (api#571).
         AND: [
-          { OR: [{ checkedIn: true }, { booking: { startAt: { gt: now } } }] },
+          {
+            OR: [
+              { checkedIn: true },
+              { booking: { startAt: { gt: now } } },
+              // Said yes: their address is still theirs to see (api#840).
+              linkableYes(now),
+            ],
+          },
         ],
       },
       data: { userId },
@@ -288,7 +354,7 @@ export default class InvitationRepo {
   static async findUserEmail(userId: string) {
     return prisma.user.findUnique({
       where: { id: userId },
-      select: { email: true, isEmailVerified: true },
+      select: { email: true, isEmailVerified: true, deletedAt: true },
     });
   }
 

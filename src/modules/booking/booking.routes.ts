@@ -5,9 +5,12 @@ import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
 import BookingVisibilityCtrl from "../booking-visibility/booking-visibility.controller";
 import InvitationCtrl from "../invitation/invitation.controller";
+import { privateNoStore } from "../../middleware/no-store.middleware";
 import { authenticate, optionalAuth } from "../../middleware/auth.middleware";
 
 const router = express.Router();
+// Tickets and invitations here can carry a private address (api#840).
+router.use(privateNoStore);
 
 // ========== MULTI-STEP BOOKING ROUTES ==========
 router.post("/from-template", authenticate, BookingCtrl.bookFromTemplate); // Book directly from an approved template
@@ -56,6 +59,19 @@ router.post(
   authenticate,
   InvitationCtrl.resend,
 );
+// Another account asking for an invitation (api#840): only the citizen who
+// booked sees and answers it, which InvitationClaimSvc checks. On
+// validate-rbac-guards' allow-list.
+router.get(
+  "/:bookingId/invitation-claims",
+  authenticate,
+  InvitationCtrl.listClaims,
+);
+router.patch(
+  "/invitation-claims/:claimId",
+  authenticate,
+  InvitationCtrl.decideClaim,
+);
 // The invited guest reads their invitation by guest id, from the in-app
 // notice (mobile#569). InvitationSvc checks the session user is the guest.
 // On validate-rbac-guards' allow-list.
@@ -99,7 +115,21 @@ router.get("/availability", BookingCtrl.getAvailability); // must be before /:id
 // and the service scopes results to what the caller is party to. It was public.
 router.get("/", authenticate, BookingCtrl.getAllBookings);
 router.get("/upcoming", authenticate, BookingCtrl.getUpcomingBookings); // must be before /:id
+// The events the signed-in account is a guest at (api#844); its own entries only.
+router.get("/invited", authenticate, InvitationCtrl.listInvited);
 router.get("/user/:userId", authenticate, BookingCtrl.getUserBookings);
+// Price review is a Citizen self-service action; the service enforces booking
+// ownership and returns 404 for anyone else.
+router.get(
+  "/:id/supplier-withdrawal-price-review",
+  authenticate,
+  BookingCtrl.getSupplierWithdrawalPriceReview,
+);
+router.post(
+  "/:id/supplier-withdrawal-price-review/accept",
+  authenticate,
+  BookingCtrl.acceptSupplierWithdrawalPriceReview,
+);
 router.get("/:id", authenticate, BookingCtrl.getBookingById); // BookingSvc.getBookingForViewer decides who
 router.post("/create", authenticate, BookingCtrl.createBooking);
 router.post("/:id/confirm", authenticate, BookingCtrl.confirmBooking);

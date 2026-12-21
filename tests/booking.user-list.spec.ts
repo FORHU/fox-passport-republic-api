@@ -55,12 +55,23 @@ describe("BookingCtrl.getUserBookings", () => {
   it("lists the caller's own bookings", async () => {
     const res = await call("bea", { userId: "bea", systemRole: "user" });
     expect(res.status).toHaveBeenCalledWith(200);
-    expect(BookingSvc.getUserBookings).toHaveBeenCalledWith("bea", 1, 4);
+    expect(BookingSvc.getUserBookings).toHaveBeenCalledWith(
+      "bea",
+      1,
+      4,
+      expect.objectContaining({ userId: "bea" }),
+    );
   });
 
   it("lets an admin list anyone's", async () => {
     const res = await call("alice", { userId: "root", systemRole: "admin" });
     expect(res.status).toHaveBeenCalledWith(200);
-    expect(BookingSvc.getUserBookings).toHaveBeenCalledWith("alice", 1, 4);
+    expect(BookingSvc.getUserBookings).toHaveBeenCalledWith(
+      "alice",
+      1,
+      4,
+      // Whoever asks decides what it may carry (api#840), not whose list it is.
+      expect.objectContaining({ userId: "root" }),
+    );
   });
 });

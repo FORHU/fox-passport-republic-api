@@ -1,3 +1,4 @@
+import { clearRedisPattern } from "./helpers/redis-cleanup";
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import request from "supertest";
 
@@ -54,10 +55,7 @@ async function clearLimits() {
   const redis = redisUtil.getClient();
   if (!redis) return;
   for (const match of ["rl:login:*", "rl:register:*", "rl:otp-send:*"]) {
-    for await (const keys of redis.scanIterator({ MATCH: match })) {
-      const batch = Array.isArray(keys) ? keys : [keys];
-      if (batch.length) await redis.del(batch);
-    }
+    await clearRedisPattern(redis, match);
   }
 }
 

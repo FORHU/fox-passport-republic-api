@@ -571,6 +571,7 @@ export default class EventConflictSvc {
         eventId: true,
         status: true,
         totalAmount: true,
+        supplierWithdrawalPriceReview: true,
         event: { select: EVENT_WITH_SUPPLIERS },
       },
     });
@@ -611,7 +612,9 @@ export default class EventConflictSvc {
       awaitingConfirmation,
       // Not paid yet, and what it comes to: the citizen pays once no
       // Supplier is left to answer.
-      unpaid: booking.status === "pending",
+      unpaid:
+        booking.status === "pending" &&
+        booking.supplierWithdrawalPriceReview == null,
       totalAmount: booking.totalAmount,
     };
   }

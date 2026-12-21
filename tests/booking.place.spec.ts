@@ -60,8 +60,19 @@ const TEMPLATE = { lat: 10.3157, lng: 123.8854 };
 function booking(
   over: {
     status?: string;
-    venue?: { lat: number | null; lng: number | null } | null;
-    template?: { lat: number | null; lng: number | null } | null;
+    venue?: {
+      lat: number | null;
+      lng: number | null;
+      name?: string;
+      address?: string;
+      city?: string;
+      images?: { url: string }[];
+    } | null;
+    template?: {
+      lat: number | null;
+      lng: number | null;
+      images?: { url: string }[];
+    } | null;
   } = {},
 ) {
   const { status = "confirmed", venue = VENUE, template = TEMPLATE } = over;
@@ -124,6 +135,9 @@ describe("withPlace", () => {
       name: "Night",
       lat: VENUE.lat,
       lng: VENUE.lng,
+      imageUrl: null,
+      venueName: null,
+      venueAddress: null,
     });
     expect(out).not.toHaveProperty("venueTransactions");
     expect(out.event).not.toHaveProperty("template");
@@ -134,6 +148,57 @@ describe("withPlace", () => {
     expect(out.id).toBe("b1");
     expect(out.userId).toBe("u1");
     expect(out.status).toBe("confirmed");
+  });
+});
+
+describe("photo and venue details", () => {
+  const venue = {
+    ...VENUE,
+    name: " Capitol Commons ",
+    address: "Meralco Ave",
+    city: "Pasig",
+    images: [{ url: "https://cdn/venue.jpg" }],
+  };
+  const template = { ...TEMPLATE, images: [{ url: "https://cdn/pkg.jpg" }] };
+
+  it("names the venue and its address once confirmed", () => {
+    const out = withPlace(booking({ venue, template }));
+    expect(out.event.venueName).toBe("Capitol Commons");
+    expect(out.event.venueAddress).toBe("Meralco Ave, Pasig");
+    expect(out.event.imageUrl).toBe("https://cdn/venue.jpg");
+  });
+
+  it("keeps the name and address back until then, but shows the photo", () => {
+    for (const status of ["pending", "cancelled"]) {
+      const out = withPlace(booking({ status, venue, template }));
+      expect(out.event.venueName).toBeNull();
+      expect(out.event.venueAddress).toBeNull();
+      expect(out.event.imageUrl).toBe("https://cdn/venue.jpg");
+    }
+  });
+
+  it("uses the package photo when the venue has none", () => {
+    const out = withPlace(
+      booking({ venue: { ...venue, images: [] }, template }),
+    );
+    expect(out.event.imageUrl).toBe("https://cdn/pkg.jpg");
+  });
+
+  it("skips an empty (private) photo url", () => {
+    const out = withPlace(
+      booking({
+        venue: { ...venue, images: [{ url: "" }] },
+        template: { ...TEMPLATE, images: [] },
+      }),
+    );
+    expect(out.event.imageUrl).toBeNull();
+  });
+
+  it("leaves out an empty address part", () => {
+    const out = withPlace(
+      booking({ venue: { ...venue, address: "", city: "Pasig" } }),
+    );
+    expect(out.event.venueAddress).toBe("Pasig");
   });
 });
 

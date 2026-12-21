@@ -133,6 +133,13 @@ export default class PaymentSvc {
     if (!payable.open) {
       throw new AppError("This booking can't be paid now.", 409, "NOT_PAYABLE");
     }
+    if (payable.priceReview != null) {
+      throw new AppError(
+        "Review the updated package price before paying for this booking.",
+        409,
+        "PRICE_REVIEW_REQUIRED",
+      );
+    }
 
     // A venue booking that exceeded capacity sits in
     // pending_provider_confirmation until the mayor approves it — see
@@ -219,6 +226,17 @@ export default class PaymentSvc {
     return prisma.$transaction(
       async (tx) => {
         await PayableRepo.lockForPayment(data.bookingId, tx);
+        const review = await tx.booking.findUnique({
+          where: { id: data.bookingId },
+          select: { supplierWithdrawalPriceReview: true },
+        });
+        if (review?.supplierWithdrawalPriceReview != null) {
+          throw new AppError(
+            "Review the updated package price before paying for this booking.",
+            409,
+            "PRICE_REVIEW_REQUIRED",
+          );
+        }
         // api#710: the policy shown now is what the customer pays under.
         await stampAgreedPolicies(data.bookingId, tx);
         const paid = await PayableRepo.paidForBooking(
@@ -725,6 +743,15 @@ export default class PaymentSvc {
       }
     }
     await this.approveBookingTransactions(bookingId);
+    if (toStripeAmount(payable.total - payable.paid, currency) <= 0) {
+      await prisma.booking.updateMany({
+        where: {
+          id: bookingId,
+          supplierWithdrawalPriceReview: { not: Prisma.DbNull },
+        },
+        data: { supplierWithdrawalPriceReview: Prisma.DbNull },
+      });
+    }
     return confirmed;
   }
 
@@ -847,7 +874,7 @@ export default class PaymentSvc {
       paidAmount: payable.paid,
       remainingBalance,
       currency,
-      payable: payable.open && due > 0,
+      payable: payable.open && due > 0 && payable.priceReview == null,
     };
   }
 

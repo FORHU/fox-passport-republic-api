@@ -10,6 +10,7 @@ import { Pool } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { S3_ENDPOINT } from "../../src/config";
 import { getGetObjectPresignedUrl, uploadToS3 } from "../../src/utils/s3";
+import { assertSeedDatabaseTarget } from "./seed-safety";
 
 /**
  * Sample reels for the Republic feed, to see the Reels view, the autoplay in
@@ -236,6 +237,7 @@ async function main() {
   }
 
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  await assertSeedDatabaseTarget(pool, "sample reels seed");
   const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
   const dir = await mkdtemp(join(tmpdir(), "seed-reels-"));
 

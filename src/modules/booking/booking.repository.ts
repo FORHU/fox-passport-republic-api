@@ -18,18 +18,40 @@ import {
 } from "../../utils/booking-status";
 
 /**
- * What a ticket needs to say where its event is: the booked venue's spot, and
- * the event template's as the fallback. `booking.place.ts` picks between them.
+ * What a ticket needs to say where its event is: the booked venue's spot,
+ * name, address and photo, and the event template's spot and photo as the
+ * fallback. `booking.place.ts` picks between them.
  */
 const PLACE_INCLUDE = {
-  event: { include: { template: { select: { lat: true, lng: true } } } },
+  event: {
+    include: {
+      template: {
+        select: {
+          lat: true,
+          lng: true,
+          images: { take: 1, select: { url: true } },
+        },
+      },
+    },
+  },
   venueTransactions: {
     where: {
       included: true,
       status: { in: [...RESERVING_TRANSACTION_STATUSES] },
     },
     orderBy: { createdAt: "asc" },
-    select: { venue: { select: { lat: true, lng: true } } },
+    select: {
+      venue: {
+        select: {
+          lat: true,
+          lng: true,
+          name: true,
+          address: true,
+          city: true,
+          images: { take: 1, select: { url: true } },
+        },
+      },
+    },
     take: 1,
   },
 } satisfies Prisma.BookingInclude;

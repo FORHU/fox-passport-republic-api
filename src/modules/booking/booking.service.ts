@@ -6,17 +6,23 @@ import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
 import {
+  bookingBasics,
+  bookingForGuest,
   bookingForViewer,
   guestTicketForBooking,
   guestForDoor,
+  venueLineForStaff,
   seesWholeBooking,
 } from "./booking.view";
-import { withPlace } from "./booking.place";
+import { withPlace, withViewerPlace } from "./booking.place";
+import PlaceAccessSvc from "../place/place-access.service";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import EventRepo from "../event/event.repository";
 import EventRequestRepo from "../event-request/event-request.repository";
 import EventRequestSvc from "../event-request/event-request.service";
-import AppointmentAccess from "../appointment/appointment.access";
+import AppointmentAccess, {
+  isVenueMayor,
+} from "../appointment/appointment.access";
 import EventTemplateSvc from "../event-template/event-template.service";
 import {
   hasLocation,
@@ -68,7 +74,6 @@ import {
   ItemBookingStatus,
   EventCategory,
   InviteStatus,
-  type MatchRequestStatus,
   PaymentStatus,
   Prisma,
   RefundStatus,
@@ -1029,11 +1034,30 @@ export default class BookingSvc {
       BOOKING_TTL,
       () => BookingRepo.findAll(where, skip, limit),
     );
-    // After the cache: whose ticket each row is depends on who asks.
+    // After the cache: what each row may say depends on who asks. A row that
+    // is here only through a Venue comes without the money (api#842).
+    const sales = await this.salesSeenBy(bookings, viewer);
     return {
-      bookings: bookings.map((b) => bookingForViewer(b, viewer)),
+      bookings: bookings.map((b) =>
+        sales.has(b.eventId) || seesWholeBooking(b, viewer)
+          ? bookingForViewer(b, viewer)
+          : bookingBasics(b),
+      ),
       total,
     };
+  }
+
+  /** Of these bookings' Events, the ones whose sales `viewer` may see. */
+  static async salesSeenBy(
+    bookings: { eventId: string }[],
+    viewer: BookingViewerContext | undefined,
+  ): Promise<Set<string>> {
+    if (!viewer?.userId || bookings.length === 0) return new Set();
+    return AppointmentAccess.eventsWhere(
+      bookings.map((b) => b.eventId),
+      viewer.userId,
+      "event:view-sales",
+    );
   }
 
   /**
@@ -1134,9 +1158,17 @@ export default class BookingSvc {
    * One booking as `viewer` may have it. The citizen who booked and a guest
    * on it also get who runs the door (api#605), so they know who may scan
    * them; staff and the venue already know.
+   *
+   * What it cost is for the citizen who booked, admins, and the Event's team
+   * with `event:view-sales`. An invited guest, the door and a Venue's staff
+   * get named fields only: no booker's email, amount, or Supplier's terms,
+   * except a Mayor their own Venue's line (api#842).
    */
   static async getBookingForViewer(id: string, viewer?: BookingViewerContext) {
-    const booking = await this.readBookingForViewer(id, viewer);
+    const [booking] = await this.withPlaces(
+      [await this.readBookingForViewer(id, viewer)],
+      viewer,
+    );
     const userId = viewer?.userId;
     const isParty =
       !!userId &&
@@ -1147,6 +1179,21 @@ export default class BookingSvc {
       ...booking,
       doorTeam: await AppointmentAccess.doorTeam(booking.eventId),
     };
+  }
+
+  /**
+   * Bookings with the private Place each event is held at, as `viewer` may see
+   * it now. Run on what comes out of the cache, never on what goes in: the
+   * answer differs by viewer and ends with their booking (api#840).
+   */
+  private static async withPlaces<
+    T extends { eventId: string; event?: { placeId?: string | null } | null },
+  >(bookings: T[], viewer: BookingViewerContext | undefined): Promise<T[]> {
+    const places = await PlaceAccessSvc.placesOf(
+      viewer,
+      bookings.filter((b) => b.event?.placeId).map((b) => b.eventId),
+    );
+    return bookings.map((b) => withViewerPlace(b, places.get(b.eventId)));
   }
 
   private static async readBookingForViewer(
@@ -1165,38 +1212,27 @@ export default class BookingSvc {
     const own = booking.attendees
       .filter((a) => a.userId === userId)
       .map((attendee) => guestTicketForBooking(booking, attendee));
-    const withGuests = (others: ReturnType<typeof guestForDoor>[]) => ({
-      ...bookingForViewer(booking, viewer),
-      attendees: [...own, ...others],
-      attendeeCount,
-    });
 
     const eventId = booking.eventId;
-    if (
-      eventId &&
-      (await AppointmentAccess.canOnEvent(eventId, userId, "booking:check-in"))
-    ) {
-      return withGuests(
-        booking.isGuestListLocked
-          ? booking.attendees
-              .filter((a) => a.userId !== userId)
-              .map(guestForDoor)
-          : [],
-      );
+    const [checksIn, seesSales] = await Promise.all([
+      AppointmentAccess.canOnEvent(eventId, userId, "booking:check-in"),
+      AppointmentAccess.canOnEvent(eventId, userId, "event:view-sales"),
+    ]);
+    const attendees = [
+      ...own,
+      ...(checksIn && booking.isGuestListLocked
+        ? booking.attendees.filter((a) => a.userId !== userId).map(guestForDoor)
+        : []),
+    ];
+    if (seesSales) {
+      return {
+        ...bookingForViewer(booking, viewer),
+        attendees,
+        attendeeCount,
+      };
     }
 
-    if (
-      own.length > 0 ||
-      (eventId &&
-        (await AppointmentAccess.canOnEvent(
-          eventId,
-          userId,
-          "event:view-sales",
-        )))
-    ) {
-      return withGuests([]);
-    }
-
+    const venueLines: ReturnType<typeof venueLineForStaff>[] = [];
     for (const tx of booking.venueTransactions ?? []) {
       if (
         await AppointmentAccess.canOnVenue(
@@ -1205,8 +1241,23 @@ export default class BookingSvc {
           "venue:view-bookings",
         )
       ) {
-        return withGuests([]);
+        venueLines.push(venueLineForStaff(tx, isVenueMayor(tx.venue, userId)));
       }
+    }
+    // The door and a Venue's staff need the event and its guests, not the
+    // money: no totals, Supplier terms or booker's email (api#842).
+    if (checksIn || venueLines.length > 0) {
+      return {
+        ...bookingBasics(booking),
+        venueTransactions: venueLines,
+        attendees,
+        attendeeCount,
+      };
+    }
+
+    // Last, so a guest who also works on the event keeps their team's view.
+    if (own.length > 0) {
+      return { ...bookingForGuest(booking, userId), attendeeCount };
     }
 
     throw notFound("Booking");
@@ -1402,10 +1453,16 @@ export default class BookingSvc {
     return InvitationSvc.respondAsAccount(attendeeId, status, userId);
   }
 
-  static async getUserBookings(userId: string, page = 1, limit = 10) {
+  /** `viewer` is who asks: the citizen who booked, or an admin. */
+  static async getUserBookings(
+    userId: string,
+    page = 1,
+    limit = 10,
+    viewer: BookingViewerContext = { userId },
+  ) {
     const skip = (page - 1) * limit;
 
-    return bookingCache.cached(
+    const { bookings, total } = await bookingCache.cached(
       `user:${userId}:${page}:${limit}`,
       BOOKING_TTL,
       async () => {
@@ -1417,12 +1474,17 @@ export default class BookingSvc {
         return { bookings: bookings.map(withPlace), total };
       },
     );
+    return { bookings: await this.withPlaces(bookings, viewer), total };
   }
 
   static async getUpcomingBookings(userId: string) {
-    return bookingCache.cached(`upcoming:${userId}`, BOOKING_TTL, async () =>
-      (await BookingRepo.findUpcomingByUserId(userId)).map(withPlace),
+    const bookings = await bookingCache.cached(
+      `upcoming:${userId}`,
+      BOOKING_TTL,
+      async () =>
+        (await BookingRepo.findUpcomingByUserId(userId)).map(withPlace),
     );
+    return this.withPlaces(bookings, { userId });
   }
 
   // The same lifecycle as gear and service bookings (utils/booking-status.ts).
@@ -1726,7 +1788,7 @@ export default class BookingSvc {
       );
     }
     const withdrawnIds = (
-      lines: { id: string; matchRequestStatus: MatchRequestStatus }[],
+      lines: { id: string; supplierWithdrawnAt?: Date | string | null }[],
     ) => lines.filter(hasWithdrawn).map((line) => line.id);
     const excludedAssetIds = [
       ...(input.excludedAssetIds ?? []),

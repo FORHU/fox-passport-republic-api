@@ -11,6 +11,7 @@ import { hashPassword, verifyPassword } from "../../utils/password";
 import OnboardingSvc from "../onboarding/onboarding.service";
 import { recordChange, type AuditActor } from "../audit/audit.service";
 import { notFound } from "../../utils/errors";
+import { joinName } from "../../utils/person-name";
 import { RoleType } from "@prisma/client";
 import ProviderSpecialtySvc from "../users/provider-specialty.service";
 import AppointmentService from "../appointment/appointment.service";
@@ -24,6 +25,16 @@ export const CREDENTIALS_ALREADY_SET =
   "Your account already has a username and password.";
 export const PASSWORD_ALREADY_SET =
   "Your account already has a password. Change it from your account settings.";
+
+/** A refused name edit, with the field it is about. */
+export class NamePartsError extends Error {
+  constructor(
+    message: string,
+    readonly field: "firstName" | "lastName",
+  ) {
+    super(message);
+  }
+}
 
 /** A refused specialty edit; the form shows it under the specialties field. */
 export class SpecialtyError extends Error {
@@ -42,12 +53,21 @@ export class CredentialSetupError extends Error {
 }
 
 /**
- * A Google account must have a username and a password before it uses the
- * app (api#419): without them it could only ever sign in with Google.
- * Email and Facebook accounts are not asked.
+ * A Google account must also have a password (api#419): without one it could
+ * only ever sign in with Google. Facebook accounts are not asked for one.
+ */
+function needsPassword(state: CredentialState): boolean {
+  return state.hasGoogle && !state.hasPassword;
+}
+
+/**
+ * Whether the apps must send the person to account setup before anything
+ * else. Every account needs a username: sign-up no longer asks for one, so
+ * it is chosen at the first sign-in (api#817). A Google account also needs
+ * a password (api#419).
  */
 export function needsCredentialSetup(state: CredentialState): boolean {
-  return state.hasGoogle && (!state.username || !state.hasPassword);
+  return !state.username || needsPassword(state);
 }
 
 export default class ProfileSvc {
@@ -83,6 +103,8 @@ export default class ProfileSvc {
       // anything else (api#419).
       hasPassword: credentials.hasPassword,
       needsCredentialSetup: needsCredentialSetup(credentials),
+      // Whether setup asks for a password too, or only a username (api#817).
+      needsPasswordSetup: needsPassword(credentials),
     };
   }
 
@@ -119,7 +141,7 @@ export default class ProfileSvc {
     if (!state.username && !input.username) {
       throw new CredentialSetupError("Choose a username", 400, "username");
     }
-    if (!state.hasPassword && !input.password) {
+    if (needsPassword(state) && !input.password) {
       throw new CredentialSetupError("Choose a password", 400, "password");
     }
 
@@ -170,6 +192,9 @@ export default class ProfileSvc {
     userId: string,
     data: {
       name?: string;
+      firstName?: string;
+      middleName?: string | null;
+      lastName?: string;
       username?: string;
       phone?: string | null;
       profileImage?: string;
@@ -199,6 +224,35 @@ export default class ProfileSvc {
       if (existingUser) {
         throw new Error(USERNAME_TAKEN);
       }
+    }
+
+    // Name parts sent: `name` is joined again from them and the ones stored.
+    if (
+      data.firstName !== undefined ||
+      data.middleName !== undefined ||
+      data.lastName !== undefined
+    ) {
+      const stored = await ProfileRepo.findNameParts(userId);
+      if (!stored) throw notFound("User");
+      const firstName = data.firstName ?? stored.firstName;
+      const lastName = data.lastName ?? stored.lastName;
+      if (!firstName || !lastName) {
+        throw new NamePartsError(
+          "Enter your first and last name.",
+          firstName ? "lastName" : "firstName",
+        );
+      }
+      const middleName =
+        data.middleName === undefined
+          ? stored.middleName
+          : data.middleName || null;
+      data = {
+        ...data,
+        firstName,
+        middleName,
+        lastName,
+        name: joinName({ firstName, middleName, lastName }),
+      };
     }
 
     const {

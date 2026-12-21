@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import PlaceSvc from "./place.service";
+import PlaceAccessSvc from "./place-access.service";
 import PlaceLocationSvc from "./place-location.service";
 import { AppError, sendAppError, sendClientError } from "../../utils/errors";
 
@@ -100,6 +101,21 @@ export default class PlaceCtrl {
     try {
       const data = await PlaceLocationSvc.acknowledge(req.user!, req.params.id);
       return res.status(200).json({ success: true, data });
+    } catch (e) {
+      return fail(res, e);
+    }
+  }
+
+  /** An admin's one-hour look at one address, for a stated purpose (api#840). */
+  static async grantAddress(req: Request, res: Response) {
+    const { error, value } = Joi.object({
+      purpose: Joi.string().trim().min(10).max(500).required(),
+      reference: Joi.string().trim().min(3).max(120).required(),
+    }).validate(req.body);
+    if (error) return sendClientError(res, error, 400, { success: true });
+    try {
+      const data = await PlaceAccessSvc.grant(req.user!, req.params.id, value);
+      return res.status(201).json({ success: true, data });
     } catch (e) {
       return fail(res, e);
     }

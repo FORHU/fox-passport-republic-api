@@ -8,6 +8,7 @@ import type { RoleType, SystemRole } from "@prisma/client";
 import app from "../src/app";
 import { createTestToken } from "./setup";
 import { prisma } from "../src/utils/prisma";
+import ConversationRepository from "../src/modules/conversations/conversation.repository";
 import { FFMPEG_PATH } from "../src/config";
 import S3Svc from "../src/modules/s3/s3.service";
 
@@ -43,7 +44,18 @@ describe("private chats between citizens (HTTP)", () => {
       .post("/api/v1/conversations")
       .set("Authorization", auth(a))
       .send({ otherUserId: b.id });
-    return res.body.data.id as string;
+    if (res.body.code !== "VOICE_REQUEST_REQUIRED") {
+      return res.body.data.id as string;
+    }
+    // Two citizens start a chat from a voice request, which these tests skip.
+    const [userAId, userBId] = a.id < b.id ? [a.id, b.id] : [b.id, a.id];
+    const chat = await ConversationRepository.create({
+      userAId,
+      userBId,
+      initiatorId: a.id,
+      status: "pending",
+    });
+    return chat.id;
   };
   const type = (u: Person, id: string, body: Record<string, unknown>) =>
     request(app)
@@ -153,6 +165,27 @@ describe("private chats between citizens (HTTP)", () => {
       lastMessage: { isVoice: true },
     });
   });
+
+  it.runIf(hasFfmpeg)(
+    "keeps the length and the bars with a voice message",
+    async () => {
+      const id = await start(ana, ben);
+      const sent = await request(app)
+        .post(`/api/v1/conversations/${id}/voice`)
+        .set("Authorization", auth(ana))
+        .field("waveform", "[0.1,0.9,2,-1]")
+        .attach("file", clip, "clip.webm");
+      expect(sent.status).toBe(200);
+      expect(sent.body.data.voiceWaveform).toEqual([0.1, 0.9, 1, 0]);
+      expect(sent.body.data.voiceDurationMs).toBeGreaterThan(800);
+      expect(sent.body.data.voiceDurationMs).toBeLessThan(1500);
+
+      // No bars sent: still saved, with the length measured here.
+      const plain = await speak(ben, id, clip);
+      expect(plain.body.data.voiceWaveform).toEqual([]);
+      expect(plain.body.data.voiceDurationMs).toBeGreaterThan(0);
+    },
+  );
 
   it("keeps an old typed message readable but not editable", async () => {
     const id = await start(ana, ben);

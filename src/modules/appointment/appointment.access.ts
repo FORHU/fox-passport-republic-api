@@ -348,6 +348,24 @@ export default class AppointmentAccess {
     };
   }
 
+  /** Of these Events, the ones `userId` may do `permission` on. */
+  static async eventsWhere(
+    eventIds: string[],
+    userId: string,
+    permission: AppointmentPermission,
+  ): Promise<Set<string>> {
+    const events = await prisma.event.findMany({
+      where: {
+        AND: [
+          { id: { in: eventIds } },
+          AppointmentAccess.eventScope(userId, permission),
+        ],
+      },
+      select: { id: true },
+    });
+    return new Set(events.map((e) => e.id));
+  }
+
   /** Every Venue `userId` may do `permission` on, as a filter. */
   static venueScope(
     userId: string,

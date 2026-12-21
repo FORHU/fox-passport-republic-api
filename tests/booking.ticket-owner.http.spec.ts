@@ -238,7 +238,7 @@ describe("a booking's ticket (HTTP)", () => {
       const res = await get(u, `/bookings/${bookingId}`);
       expect(res.status).toBe(200);
       expect(res.body.data.ticketCode).toBeNull();
-      expect(res.body.data.stripePaymentId).toBeNull();
+      expect(res.body.data.stripePaymentId ?? null).toBeNull();
       expectNoSecrets(res.body, u.email);
     }
   });

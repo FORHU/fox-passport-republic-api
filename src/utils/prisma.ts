@@ -43,14 +43,41 @@ const adapter = new PrismaPg(pool);
  * booking reads hand whole guest rows to the citizen who booked, and nothing
  * needs to read the hash back, only to look a guest up by it.
  */
-const createPrismaClient = () =>
+const createBaseClient = () =>
   new PrismaClient({
     adapter,
     omit: {
       user: { password: true },
       bookingAttendee: { invitationTokenHash: true },
+      // Says a package was at a private Place (api#840); only its host is told.
+      eventTemplate: { needsNewPin: true },
     },
   });
+
+/**
+ * A package's own map pin is public, and at a private Place it can mark that
+ * address exactly (api#840). So it reads as null while the package is at one,
+ * in every query, nested or not. The stored pin is left alone. Reading it for
+ * maintenance takes raw SQL.
+ */
+const createPrismaClient = () =>
+  createBaseClient().$extends({
+    name: "private-place-pin",
+    result: {
+      eventTemplate: {
+        lat: {
+          needs: { lat: true, placeId: true },
+          compute: (t) => (t.placeId ? null : t.lat),
+        },
+        lng: {
+          needs: { lng: true, placeId: true },
+          compute: (t) => (t.placeId ? null : t.lng),
+        },
+      },
+    },
+    // Same columns, same types, so the client keeps its own type: the extended
+    // one would not fit the repositories' `Prisma` payload types.
+  }) as unknown as ReturnType<typeof createBaseClient>;
 
 // Derived from the factory rather than written as `PrismaClient`: the omit
 // narrows the client's type, and annotating the cache with the wide type would

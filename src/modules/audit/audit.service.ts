@@ -1,4 +1,5 @@
-import { prisma } from "../../utils/prisma";
+import { AppError } from "../../utils/errors";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 
 /**
  * A durable record of security-sensitive changes.
@@ -29,19 +30,46 @@ export interface AuditEntry {
   metadata?: Record<string, unknown>;
 }
 
+const toRow = (entry: AuditEntry) => ({
+  actorId: entry.actorId,
+  actorEmail: entry.actorEmail,
+  action: entry.action,
+  targetId: entry.targetId,
+  targetEmail: entry.targetEmail ?? null,
+  outcome: entry.outcome,
+  metadata: (entry.metadata ?? undefined) as never,
+});
+
+/**
+ * `recordAudit` for what must not happen unrecorded: an admin reading a
+ * private address (api#840). It throws when the row can't be written, so the
+ * caller refuses instead of going on. Pass the transaction of the change the
+ * entry describes, when there is one.
+ */
+export async function recordAuditOrRefuse(
+  entry: AuditEntry,
+  tx: AppTransactionClient = prisma,
+): Promise<void> {
+  try {
+    await tx.auditLog.create({ data: toRow(entry) });
+  } catch (e) {
+    console.error(
+      "AUDIT WRITE FAILED, REFUSED",
+      entry.action,
+      entry.targetId,
+      e,
+    );
+    throw new AppError(
+      "This can't be opened right now, because the access couldn't be recorded.",
+      503,
+      "AUDIT_UNAVAILABLE",
+    );
+  }
+}
+
 export async function recordAudit(entry: AuditEntry): Promise<void> {
   try {
-    await prisma.auditLog.create({
-      data: {
-        actorId: entry.actorId,
-        actorEmail: entry.actorEmail,
-        action: entry.action,
-        targetId: entry.targetId,
-        targetEmail: entry.targetEmail ?? null,
-        outcome: entry.outcome,
-        metadata: (entry.metadata ?? undefined) as never,
-      },
-    });
+    await prisma.auditLog.create({ data: toRow(entry) });
   } catch (e) {
     // Loudly, because a silent audit gap is worse than a noisy one.
     console.error("AUDIT WRITE FAILED", JSON.stringify(entry), e);

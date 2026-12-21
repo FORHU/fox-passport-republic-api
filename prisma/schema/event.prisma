@@ -47,6 +47,9 @@ model EventTemplate {
   // Seeded demo/test package (api#524), set by the seeders.
   isSeed               Boolean                @default(false)
   matchRequests        MatchRequest[]
+  /// It left a private Place, whose pin went with it: its host has to choose a
+  /// public pin before it has one again (api#840).
+  needsNewPin          Boolean                @default(false)
 
   @@index([placeId])
   @@map("event_templates")
@@ -76,6 +79,9 @@ model EventTemplateAsset {
   // not answered in 3 days expires.
   requestedAt        DateTime            @default(now())
   remindedAt         DateTime?
+  // Set only when an accepted Supplier explicitly leaves this package.
+  // Declined and expired invitations remain separate, retryable outcomes.
+  supplierWithdrawnAt DateTime?
   asset              Asset?              @relation(fields: [assetId], references: [id])
   template           EventTemplate       @relation(fields: [templateId], references: [id], onDelete: Cascade)
   eventAssetBids     EventAssetBid[]
@@ -106,6 +112,9 @@ model EventTemplateService {
   // not answered in 3 days expires.
   requestedAt        DateTime            @default(now())
   remindedAt         DateTime?
+  // Set only when an accepted Supplier explicitly leaves this package.
+  // Declined and expired invitations remain separate, retryable outcomes.
+  supplierWithdrawnAt DateTime?
   service            Service?            @relation(fields: [serviceId], references: [id])
   template           EventTemplate       @relation(fields: [templateId], references: [id], onDelete: Cascade)
   eventServiceBids   EventServiceBid[]
@@ -136,6 +145,9 @@ model EventTemplateVenue {
   // not answered in 3 days expires.
   requestedAt        DateTime            @default(now())
   remindedAt         DateTime?
+  // Set only when an accepted Supplier explicitly leaves this package.
+  // Declined and expired invitations remain separate, retryable outcomes.
+  supplierWithdrawnAt DateTime?
   template           EventTemplate       @relation(fields: [templateId], references: [id], onDelete: Cascade)
   // Null only on a match request line not filled yet. A venue in a package
   // can't be deleted from under it (api#482).

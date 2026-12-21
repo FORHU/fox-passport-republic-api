@@ -9,7 +9,11 @@ import {
 } from "../../src/types/permissions";
 import { assertSchemaIsMigrated } from "../preflight";
 import { withSeedMarker } from "./seed-marker";
-import { seedPassword } from "./seed-safety";
+import {
+  assertNotProductionSeed,
+  assertSeedDatabaseTarget,
+  seedPassword,
+} from "./seed-safety";
 
 /**
  * The multi-role scenario.
@@ -44,6 +48,7 @@ const LOCAL_DB_HOSTS = new Set([
 ]);
 
 function assertSafeToSeed() {
+  assertNotProductionSeed("multirole scenario");
   if (process.env.ALLOW_SEED === "1") return;
   const url = process.env.DATABASE_URL;
   const env = process.env.NODE_ENV ?? "development";
@@ -336,6 +341,7 @@ async function seedHugoSlots(hostId: string, eventId: string, venueId: string) {
 }
 
 async function main() {
+  await assertSeedDatabaseTarget(pool, "multirole scenario");
   // Stops here, before anything is written, without a SEED_PASSWORD.
   seedPassword();
   await assertSchemaIsMigrated(pool);

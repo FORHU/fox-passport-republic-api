@@ -122,9 +122,17 @@ const ALLOW_LIST = new Set([
   // Guest list (api#550). Only the citizen who booked reopens their own list
   // (BookingSvc). Ownership, not a capability, so no permission applies.
   "booking.routes.ts POST /:id/reopen-guests",
+  // Supplier withdrawal price review (D5, api#828). Both routes act only on
+  // the Citizen's own booking; the service checks ownership and hides others.
+  "booking.routes.ts GET /:id/supplier-withdrawal-price-review",
+  "booking.routes.ts POST /:id/supplier-withdrawal-price-review/accept",
   // Guest invitations (api#569). Only the citizen who booked sends a guest a
   // new link (InvitationSvc). Ownership, not a capability.
   "booking.routes.ts POST /attendees/:id/invitation/resend",
+  // Only the citizen who booked sees and answers who may use an invitation
+  // (api#840); InvitationClaimSvc checks it.
+  "booking.routes.ts GET /:bookingId/invitation-claims",
+  "booking.routes.ts PATCH /invitation-claims/:claimId",
   // The invited guest reads their own invitation by guest id (mobile#569).
   // InvitationSvc checks the session user is that guest. Ownership, not a
   // capability.
@@ -152,6 +160,11 @@ const ALLOW_LIST = new Set([
   // not a capability, so no permission applies.
   "booking.routes.ts GET /:id/visibility",
   "booking.routes.ts PUT /:id/visibility",
+
+  // An admin's one-hour look at a private address (api#840). PlaceAccessSvc
+  // checks `places:reveal-address` against the role in the database and
+  // records the refusal, which a route guard would not.
+  "place.routes.ts POST /:id/address-grants",
 
   // Free public events (api#566). Any signed-in citizen may browse and
   // join; PublicEventSvc keeps the rules (own event, full, started, already

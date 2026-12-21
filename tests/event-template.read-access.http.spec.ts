@@ -13,6 +13,7 @@ import { signTestSession } from "./helpers/test-session";
 
 const repo = vi.hoisted(() => ({
   findTemplateById: vi.fn(),
+  needsNewPin: vi.fn(async () => false),
   findAllTemplates: vi.fn(),
 }));
 vi.mock("../src/modules/event-template/event-template.repository", () => ({

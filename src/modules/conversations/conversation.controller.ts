@@ -2,6 +2,7 @@ import { AppError, sendAppError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
 import ConversationService from "./conversation.service";
+import { parseWaveform } from "../../utils/waveform";
 
 function statusForError(err: Error): number {
   // AppError carries its own status; message matching is the fallback for
@@ -114,9 +115,11 @@ export default class ConversationController {
       res.json({ success: true, data: conversation });
     } catch (e: unknown) {
       const err = e as Error;
-      res
-        .status(statusForError(err))
-        .json({ success: false, message: err.message });
+      res.status(statusForError(err)).json({
+        success: false,
+        message: err.message,
+        code: (err as AppError).code,
+      });
     }
   }
 
@@ -267,6 +270,12 @@ export default class ConversationController {
         req.user!.userId,
         req.file.buffer,
         req.header("Idempotency-Key")?.slice(0, 100),
+        parseWaveform(
+          typeof req.body?.waveform === "string" &&
+            req.body.waveform.length <= 4000
+            ? req.body.waveform
+            : undefined,
+        ),
       );
       res.json({ success: true, data: message });
     } catch (e: unknown) {

@@ -1,17 +1,17 @@
 import type { Place } from "@prisma/client";
-import { can, type AuthorizationSubject } from "../../types/permissions";
+import type { AuthorizationSubject } from "../../types/permissions";
+import type { PlaceEventAccess } from "./place-access";
 
 /**
- * Who may see a Place's street address (api#519). Every response that carries
- * a Place goes through `placeForViewer`, so the rule lives in one place and the
- * apps never have to hide an address they were sent.
+ * What a response may say about a Place (api#519, api#840).
  *
  * Public (anyone who can see the event, pending guests, lists, cards, search,
  * stamps, profiles): name, city, province or state, country.
- * Full (street address, map pin, notes): the Place's creator, admins who
- * review packages (`queue:read`), and people taking part in an event held
- * there: a guest with a confirmed booking, the Event Owner, its Event
- * Coordinators, and Suppliers with an accepted line.
+ * Full (street address, map pin, notes): the Place's creator, and people whose
+ * part in an event held there lets them in (`place-access.ts`). An admin needs
+ * a grant (`PlaceAccessSvc`); no role opens an address by itself.
+ *
+ * The API leaves the address out, so the apps never hide one they were sent.
  */
 
 /**
@@ -30,33 +30,16 @@ export const PUBLIC_PLACE_SELECT = {
 
 export interface PlaceViewer extends AuthorizationSubject {
   userId?: string | null;
+  email?: string | null;
 }
 
-/**
- * The viewer's part in an event held at this Place. Worked out by whoever has
- * the event (phase 2); a pending booking is not a confirmed one.
- */
-export interface PlaceEventAccess {
-  confirmedGuest?: boolean;
-  eventOwner?: boolean;
-  eventCoordinator?: boolean;
-  acceptedSupplier?: boolean;
-}
+type PublicRow = Pick<Place, "id" | "name" | "city" | "state" | "country">;
 
-type PlaceRow = Pick<
-  Place,
-  | "id"
-  | "creatorId"
-  | "name"
-  | "city"
-  | "state"
-  | "country"
-  | "addressLine"
-  | "lat"
-  | "lng"
-  | "notes"
-  | "archivedAt"
->;
+type PlaceRow = PublicRow &
+  Pick<
+    Place,
+    "creatorId" | "addressLine" | "lat" | "lng" | "notes" | "archivedAt"
+  >;
 
 export interface PublicPlace {
   type: "place";
@@ -75,7 +58,7 @@ export interface FullPlace extends PublicPlace {
   archived: boolean;
 }
 
-export function publicPlace(place: PlaceRow): PublicPlace {
+export function publicPlace(place: PublicRow): PublicPlace {
   return {
     type: "place",
     id: place.id,
@@ -104,12 +87,11 @@ export function canSeePlaceAddress(
 ): boolean {
   if (!viewer?.userId) return false;
   if (viewer.userId === place.creatorId) return true;
-  if (can(viewer, "queue:read")) return true;
   return Boolean(
-    access.confirmedGuest ||
+    access.guest ||
     access.eventOwner ||
     access.eventCoordinator ||
-    access.acceptedSupplier,
+    access.supplier,
   );
 }
 
