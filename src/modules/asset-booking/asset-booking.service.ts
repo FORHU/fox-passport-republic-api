@@ -1,4 +1,3 @@
-import Stripe from "stripe";
 import {
   agreedPolicy,
   itemPolicySnapshot,
@@ -13,11 +12,11 @@ import {
   RefundStatus,
 } from "@prisma/client";
 import {
+  calculateBillingPeriods,
   calculateItemsTotal,
   formatCurrency,
-  toStripeCents,
 } from "../../utils/pricing";
-import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
+import { PLATFORM_FEE_PERCENT } from "../../config";
 import PayoutSvc from "../payout/payout.service";
 import NotificationService from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
@@ -26,6 +25,12 @@ import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
 import { AppError } from "../../utils/errors";
 import { assertQuotedTotal, itemPriceQuote } from "../pricing/price-quote";
+import { originalPriceLines } from "../pricing/booking-price-lines";
+import {
+  refundItemBooking,
+  type ItemRefund,
+} from "../refund/item-booking-refund";
+import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
@@ -33,10 +38,6 @@ import {
   announceToAdmins,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
-
-const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-08-27.basil",
-});
 
 /**
  * Both sides of an asset booking are looking at it: the person who booked, and
@@ -183,6 +184,8 @@ export default class AssetBookingSvc {
       voucherCode: voucherCodeResolved,
       platformFeeAmount,
       totalAmount,
+      feePercent: feePct,
+      fixedFee,
     };
   }
 
@@ -296,6 +299,14 @@ export default class AssetBookingSvc {
           platformFeeAmount: pricing.platformFeeAmount,
           discountAmount: pricing.discountAmount,
           voucherId: pricing.voucherId,
+          priceLines: originalPriceLines({
+            ...pricing,
+            unitPrice: asset.price,
+            billingRate: asset.billingRate,
+            units:
+              data.quantity *
+              calculateBillingPeriods(startDate, endDate, asset.billingRate),
+          }),
         },
         tx,
       );
@@ -506,58 +517,21 @@ export default class AssetBookingSvc {
       ),
     );
 
-    let refund = null;
-    if (
-      cancelled.paymentStatus === "paid" &&
-      cancelled.paymentTransactionId?.startsWith("pi_")
-    ) {
-      const estimatedRefund = booking.totalAmount.mul(refundPercent).div(100);
-
-      if (refundPercent <= 0) {
-        refund = await prisma.refund.create({
-          data: {
-            assetBookingId: id,
-            amount: 0,
-            providerReference: null,
-            status: RefundStatus.succeeded,
-            reason: policyReason,
-          },
-        });
-      } else {
-        try {
-          const sr = await stripe.refunds.create({
-            payment_intent: cancelled.paymentTransactionId,
-            amount: toStripeCents(estimatedRefund.toNumber()),
-          });
-          refund = await prisma.refund.create({
-            data: {
-              assetBookingId: id,
-              amount: estimatedRefund,
-              providerReference: sr.id,
-              status:
-                sr.status === "succeeded"
-                  ? RefundStatus.succeeded
-                  : sr.status === "failed"
-                    ? RefundStatus.failed
-                    : RefundStatus.pending,
-              reason: policyReason,
-            },
-          });
-        } catch (e: unknown) {
-          const err = e as Error;
-          console.error(`Citizen-cancel refund failed for ${id}`, err);
-          refund = await prisma.refund.create({
-            data: {
-              assetBookingId: id,
-              amount: estimatedRefund,
-              providerReference: null,
-              status: RefundStatus.failed,
-              reason: `Refund attempt failed: ${err.message}`,
-            },
-          });
-        }
-      }
+    let refund: ItemRefund | null = null;
+    if (cancelled.paymentStatus === "paid") {
+      const share = await RefundSvc.bookedShare({ assetBookingId: id });
+      refund = await refundItemBooking("asset", cancelled, {
+        amount: RefundSvc.refundFor(
+          cancelled.totalAmount,
+          undefined,
+          refundPercent,
+          share,
+        ),
+        reason: policyReason,
+        failedReason: (message) => `Refund attempt failed: ${message}`,
+      });
     }
+    await voidOpenChanges("asset", id);
 
     PromotionSvc.releaseRedemption({ assetBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),
@@ -623,40 +597,11 @@ export default class AssetBookingSvc {
     >,
     reason: string,
   ) {
-    if (
-      booking.paymentStatus === "paid" &&
-      booking.paymentTransactionId?.startsWith("pi_")
-    ) {
-      try {
-        const sr = await stripe.refunds.create({
-          payment_intent: booking.paymentTransactionId,
-          amount: toStripeCents(booking.totalAmount.toNumber()),
-        });
-        await prisma.refund.create({
-          data: {
-            assetBookingId: booking.id,
-            amount: booking.totalAmount,
-            providerReference: sr.id,
-            status:
-              sr.status === "succeeded"
-                ? RefundStatus.succeeded
-                : RefundStatus.pending,
-            reason,
-          },
-        });
-      } catch (e: unknown) {
-        const err = e as Error;
-        console.error(`Full refund failed for ${booking.id}`, err);
-        await prisma.refund.create({
-          data: {
-            assetBookingId: booking.id,
-            amount: booking.totalAmount,
-            providerReference: null,
-            status: RefundStatus.failed,
-            reason,
-          },
-        });
-      }
+    if (booking.paymentStatus === "paid") {
+      await refundItemBooking("asset", booking, {
+        amount: booking.totalAmount,
+        reason,
+      });
     }
   }
 
@@ -682,6 +627,7 @@ export default class AssetBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
     }
     await this.refundInFull(cancelled, `Provider cancelled: ${reason}`);
+    await voidOpenChanges("asset", id);
 
     PromotionSvc.releaseRedemption({ assetBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),

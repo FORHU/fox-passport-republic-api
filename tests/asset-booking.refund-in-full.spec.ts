@@ -9,6 +9,7 @@ import { Prisma } from "@prisma/client";
 
 const stripeRefund = vi.hoisted(() => vi.fn());
 const refundCreate = vi.hoisted(() => vi.fn(async () => ({})));
+const payments = vi.hoisted(() => vi.fn(async (): Promise<unknown[]> => []));
 
 vi.mock("stripe", () => ({
   default: class {
@@ -22,7 +23,10 @@ vi.mock("../src/utils/redis.util", () => ({
 
 vi.mock("../src/utils/prisma", () => ({
   connectToPrisma: vi.fn(async () => {}),
-  prisma: { refund: { create: refundCreate } },
+  prisma: {
+    refund: { create: refundCreate },
+    payment: { findMany: payments },
+  },
 }));
 
 import AssetBookingSvc from "../src/modules/asset-booking/asset-booking.service";
@@ -63,6 +67,31 @@ describe("AssetBookingSvc.refundInFull", () => {
 
     expect(refundCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({ assetBookingId: "b1", status: "failed" }),
+    });
+  });
+
+  it("refunds a paid change of a booking that was free (api#851)", async () => {
+    payments.mockResolvedValueOnce([
+      {
+        id: "pay2",
+        amount: new Prisma.Decimal(40),
+        providerReference: "pi_change",
+      },
+    ]);
+    stripeRefund.mockResolvedValue({ id: "re_2", status: "succeeded" });
+
+    await AssetBookingSvc.refundInFull(
+      {
+        ...paid,
+        paymentTransactionId: null,
+        totalAmount: new Prisma.Decimal(40),
+      } as never,
+      "why",
+    );
+
+    expect(stripeRefund).toHaveBeenCalledWith({
+      payment_intent: "pi_change",
+      amount: 4000,
     });
   });
 

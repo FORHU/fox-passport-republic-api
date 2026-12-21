@@ -10,6 +10,22 @@ export interface VenuePriceInput {
   extraGuestRate: Prisma.Decimal | null;
 }
 
+/** How many billing units a venue is charged for over [days] started days. */
+export function venuePeriods(billingRate: string, days: number): number {
+  switch (billingRate) {
+    case "hourly":
+      return days * 24;
+    case "daily":
+      return days;
+    case "weekly":
+      return Math.ceil(days / 7);
+    case "monthly":
+      return Math.ceil(days / 30);
+    default:
+      return 1;
+  }
+}
+
 /**
  * A venue's own price for the dates and guests, before any discount or fee:
  * its flat rate for up to `capacity` guests, times the billing periods the
@@ -29,16 +45,7 @@ export function venueItemsTotal(
 ): { itemsTotal: Prisma.Decimal; extraGuests: number; periods: number } {
   // Also refuses an end before the start, and over 60 days.
   const days = bookingDays(startAt, endAt);
-  const rateMultiplier =
-    venue.billingRate === "hourly"
-      ? days * 24
-      : venue.billingRate === "daily"
-        ? days
-        : venue.billingRate === "weekly"
-          ? Math.ceil(days / 7)
-          : venue.billingRate === "monthly"
-            ? Math.ceil(days / 30)
-            : 1;
+  const rateMultiplier = venuePeriods(venue.billingRate, days);
 
   const extraGuests = Math.max(0, guestCount - venue.capacity);
   if (extraGuests > 0 && !venue.extraGuestRate) {

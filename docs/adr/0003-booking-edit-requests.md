@@ -7,6 +7,11 @@ cancellation just flipped `status` to `cancelled`; no `Refund` row, no Stripe re
 call. Money was lost with zero audit trail. Provider-initiated cancellation (the
 provider can't deliver — gear broke, double-booked) had no path at all.
 
+> **Changed by api#851 (Dec 2026):** an accepted purchase is never priced again. The
+> "Repricing" and "charged or refunded" points below are replaced by
+> [Accepted prices stay](#accepted-prices-stay-api851). Direct venue bookings are
+> covered too.
+
 We decided:
 
 - **Scope: Asset & Service bookings only, not venue/event `Booking`.** The venue/event
@@ -54,3 +59,32 @@ capacity/availability for the new request — this is exactly the failure mode a
 flow for the user" is supposed to prevent); carving the price delta out of an existing
 Payment record instead of a fresh PaymentIntent/refund (would tangle the delta's
 lifecycle with the original payment's, when they're logically independent events).
+
+## Accepted prices stay (api#851)
+
+Repricing a whole booking at the listing's current price changed what the citizen had
+already agreed to and paid, dropped the discount, and left extra guests uncharged.
+
+- **Every purchase is a row.** `BookingPriceLine` holds what was bought at the price,
+  discount and fee agreed: `original` when the booking is made, `addition` and
+  `reduction` for each applied change. Rows are only ever added. The booking's own
+  amounts stay the sum of its rows, and payouts and refunds read those, so nothing
+  works out a fee from a fixed percentage any more.
+- **An addition costs today's price plus today's percentage fee.** No second fixed fee,
+  no new discount. Moving the same length of time to other dates is free.
+- **A reduction comes off the latest purchase first**, at the price paid for it less its
+  share of the discount, plus its percentage fee, times what the agreed cancellation
+  policy gives back when the change is asked for. The fixed fee stays. What the policy
+  kept is not refunded again by a later cancellation, so making a booking smaller and
+  then cancelling it never returns more than cancelling it outright.
+- **The quote is stored with the request** and the approval, the payment and the change
+  all use it. `quotedDelta` refuses a request whose price moved since it was shown.
+- **An unpaid addition changes nothing.** The change is applied when Stripe says it was
+  paid, by the app or the webhook, once. One that can no longer be made is refunded in
+  full. An approved change not paid in 48 hours ends, and the citizen can withdraw it.
+- **An unpaid booking can't be changed**, because its own payment still charges the
+  whole total. A booking has one open change at a time.
+- **Older bookings** get their rows from their stored totals on their first change;
+  when the listing's price has moved since, the unit price is an average (`estimated`).
+- **Packages are not changed here.** They keep an agreed price per Supplier line and
+  change through ADR 0010.

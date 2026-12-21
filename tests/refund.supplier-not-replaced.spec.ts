@@ -32,6 +32,9 @@ vi.mock("../src/utils/prisma", () => ({
   prisma: {
     booking: { findUnique: m.bookingFind },
     refund: { findMany: m.refunded },
+    // Never made smaller, and no change is open (api#851).
+    bookingPriceLine: { findMany: async () => [] },
+    bookingEditRequest: { findMany: async () => [] },
   },
 }));
 vi.mock("../src/modules/payment/payment.repository", () => ({

@@ -2,6 +2,7 @@ import Stripe from "stripe";
 import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { Prisma, PaymentStatus, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
+import { stillBookedShare } from "../pricing/booking-price-lines";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
 import { STRIPE_SECRET_KEY } from "../../config";
@@ -117,14 +118,47 @@ export default class RefundSvc {
     return out;
   }
 
-  /** A payment's refund at [percent], capped at what is left on it. */
+  /** A payment that still holds money: a part refund leaves the rest on it. */
+  static isRefundable(payment: { status: PaymentStatus }): boolean {
+    return (
+      payment.status === PaymentStatus.paid ||
+      payment.status === PaymentStatus.partially_refunded
+    );
+  }
+
+  /**
+   * For a booking that was made smaller (api#851), the share of its price that
+   * is still booked; null for any other. A cancellation refunds a percentage of
+   * that, not of what was first paid.
+   */
+  static async bookedShare(
+    of: Pick<
+      Prisma.BookingPriceLineWhereInput,
+      "assetBookingId" | "serviceBookingId" | "bookingId"
+    >,
+  ): Promise<Prisma.Decimal | null> {
+    const lines = await prisma.bookingPriceLine.findMany({ where: of });
+    return lines.some((l) => l.kind === "reduction")
+      ? stillBookedShare(lines)
+      : null;
+  }
+
+  /**
+   * A payment's refund at [percent], capped at what is left on it.
+   * [bookedShare]: see `bookedShare`; the percentage is then of that share of
+   * what is left.
+   */
   static refundFor(
     amount: Prisma.Decimal,
     alreadyRefunded: Prisma.Decimal | undefined,
     percent: number,
+    bookedShare: Prisma.Decimal | null = null,
   ): Prisma.Decimal {
     const left = amount.sub(alreadyRefunded ?? 0);
     if (left.lte(0)) return new Prisma.Decimal(0);
+    if (bookedShare) {
+      return left.mul(bookedShare).mul(percent).div(100).toDecimalPlaces(2);
+    }
     return Prisma.Decimal.min(amount.mul(percent).div(100), left);
   }
 
@@ -219,7 +253,7 @@ export default class RefundSvc {
     }
 
     const payments = (await PaymentRepo.getBookingPayments(bookingId)).filter(
-      (p) => p.status === PaymentStatus.paid,
+      (p) => RefundSvc.isRefundable(p),
     );
     const totalPaid = payments.reduce(
       (sum, p) => sum.add(p.amount),
@@ -229,10 +263,18 @@ export default class RefundSvc {
     const refunded = await RefundSvc.refundedByPayment(
       payments.map((p) => p.id),
     );
+    const share = fullRefund
+      ? null
+      : await RefundSvc.bookedShare({ bookingId });
     const estimatedRefund = payments.reduce(
       (sum, p) =>
         sum.add(
-          RefundSvc.refundFor(p.amount, refunded.get(p.id), refundPercent),
+          RefundSvc.refundFor(
+            p.amount,
+            refunded.get(p.id),
+            refundPercent,
+            share,
+          ),
         ),
       new Prisma.Decimal(0),
     );

@@ -2,6 +2,7 @@ import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { Prisma, ItemBookingStatus, PaymentStatus } from "@prisma/client";
 import { ARRIVABLE_STATUSES, OPEN_STATUSES } from "../../utils/booking-status";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
+import type { PriceLineTerms } from "../pricing/booking-price-lines";
 
 export default class ServiceBookingRepo {
   static async create(
@@ -18,6 +19,8 @@ export default class ServiceBookingRepo {
       discountAmount?: number;
       voucherId?: string | null;
       cancellationPolicySnapshot?: Prisma.InputJsonValue;
+      /** What was agreed, for any later change (api#851). */
+      priceLines?: PriceLineTerms[];
     },
     tx: AppTransactionClient = prisma,
   ) {
@@ -35,6 +38,7 @@ export default class ServiceBookingRepo {
         discountAmount: data.discountAmount ?? 0,
         voucherId: data.voucherId ?? null,
         cancellationPolicySnapshot: data.cancellationPolicySnapshot,
+        ...(data.priceLines && { priceLines: { create: data.priceLines } }),
       },
       include: {
         service: { include: { images: true } },

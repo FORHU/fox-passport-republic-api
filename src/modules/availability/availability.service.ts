@@ -124,6 +124,9 @@ export default class AvailabilitySvc {
         where: {
           assetId: item.itemId,
           status: { not: "cancelled" },
+          ...(item.excludeItemBookingId && {
+            id: { not: item.excludeItemBookingId },
+          }),
           startDate: { lt: end },
           endDate: { gt: start },
         },
@@ -172,6 +175,9 @@ export default class AvailabilitySvc {
         where: {
           serviceId: item.itemId,
           status: { not: "cancelled" },
+          ...(item.excludeItemBookingId && {
+            id: { not: item.excludeItemBookingId },
+          }),
           scheduledDate: { lt: end },
           OR: [
             { endDate: { gt: start } },
@@ -206,6 +212,7 @@ export default class AvailabilitySvc {
       findProviderEngagements(tx, service.ownerId, bufferedWindow(start, end), {
         excludeBookingId,
         excludeEventId: item.eventId,
+        excludeItemBookingId: item.excludeItemBookingId,
       }),
     ]);
     const clash = findScheduleConflict({ start, end }, place, engagements);

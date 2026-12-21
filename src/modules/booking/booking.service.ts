@@ -3,6 +3,8 @@ import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { bookingDays } from "../../utils/booking-days";
 import { assertQuotedTotal, buildPriceQuote } from "../pricing/price-quote";
 import { venueItemsTotal } from "../pricing/venue-price";
+import { originalPriceLines } from "../pricing/booking-price-lines";
+import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
@@ -476,6 +478,8 @@ export default class BookingSvc {
       needsApproval,
       extraGuests,
       periods,
+      feePercent: feePct,
+      fixedFee,
     };
   }
 
@@ -783,6 +787,20 @@ export default class BookingSvc {
             expiresAt,
             event: { connect: { id: event.id } },
             user: { connect: { id: userId } },
+            // What was agreed, for any later change (api#851).
+            priceLines: {
+              create: originalPriceLines({
+                ...pricing,
+                unitPrice: venue.price,
+                billingRate: venue.billingRate,
+                units: pricing.periods,
+                includedGuests: venue.capacity,
+                extraGuests: {
+                  unitPrice: venue.extraGuestRate ?? 0,
+                  units: pricing.extraGuests * pricing.periods,
+                },
+              }),
+            },
           },
           tx,
         );
@@ -2566,8 +2584,9 @@ export default class BookingSvc {
         : computed.reason;
 
     const bookingPayments = await PaymentRepo.getBookingPayments(id);
-    const completedPayments = bookingPayments.filter(
-      (p) => p.status === PaymentStatus.paid,
+    // One partly refunded by an earlier change still holds the rest.
+    const completedPayments = bookingPayments.filter((p) =>
+      RefundSvc.isRefundable(p),
     );
     const pendingPayments = bookingPayments.filter(
       (p) => p.status === PaymentStatus.pending,
@@ -2649,6 +2668,11 @@ export default class BookingSvc {
       completedPayments.map((p) => p.id),
     );
 
+    const share = fullRefund
+      ? null
+      : await RefundSvc.bookedShare({ bookingId: id });
+    await voidOpenChanges("booking", id);
+
     for (const payment of completedPayments) {
       let stripeRefundId: string | null = null;
       let refundStatus: RefundStatus = RefundStatus.pending;
@@ -2658,6 +2682,7 @@ export default class BookingSvc {
         payment.amount,
         alreadyRefunded.get(payment.id),
         refundPercent,
+        share,
       );
 
       if (refundPercent <= 0 || estimatedRefund.lte(0)) {

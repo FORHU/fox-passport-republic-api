@@ -457,6 +457,12 @@ model Refund {
   initiatedByAdmin     User?                    @relation("RefundInitiatedByAdmin", fields: [initiatedByAdminId], references: [id], onDelete: SetNull)
   initiatedByAdminId   String?
 
+  /// The booking change this refund belongs to (api#851): the price of what was
+  /// taken off, or a payment for a change that could no longer be applied.
+  editRequest   BookingEditRequest? @relation(fields: [editRequestId], references: [id], onDelete: SetNull)
+  editRequestId String?
+
+  @@index([editRequestId])
   @@map("refunds")
 }
 
