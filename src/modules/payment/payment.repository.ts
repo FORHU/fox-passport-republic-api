@@ -491,6 +491,7 @@ export default class PaymentRepo {
       where: { id: { in: bookingIds }, status: "pending" },
       select: {
         id: true,
+        userId: true,
         eventId: true,
         startAt: true,
         event: { select: { name: true } },

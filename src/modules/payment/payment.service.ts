@@ -97,8 +97,20 @@ export default class PaymentSvc {
     for (const eventId of eventIds) {
       await EventRequestSvc.syncStatusFromBookings(eventId);
     }
-    // Their guests' tickets no longer work (api#596).
     for (const b of bookings) {
+      const eventName = b.event?.name ?? "your event";
+      // The citizen who booked it (api#863): only the bookings this sweep
+      // closed, so a second sweep never tells them twice.
+      await NotificationService.create({
+        userId: b.userId,
+        type: "BOOKING_AUTO_CANCELLED",
+        title: "Booking cancelled",
+        message: `Your booking for ${eventName} was cancelled because it wasn't paid in time.`,
+        metadata: { link: bookingLink(b.id), bookingId: b.id },
+      }).catch((e) =>
+        console.error(`Failed to tell the booker of ${b.id} it lapsed`, e),
+      );
+      // Their guests' tickets no longer work (api#596).
       await tellGuestsCancelled(b.id, b.event?.name ?? "an event", b.startAt);
     }
     return cancelled;
