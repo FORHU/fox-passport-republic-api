@@ -12,6 +12,9 @@ export interface AvailabilityCheckItem {
    * known means "somewhere else", the conservative reading. */
   eventId?: string | null;
   location?: string | null;
+  /** The gear or service booking being changed, so it doesn't clash with
+   * itself. An event booking is excluded by its id in `validateForCheckout`. */
+  excludeItemBookingId?: string;
 }
 
 // Statuses that count as consuming inventory/calendar space on

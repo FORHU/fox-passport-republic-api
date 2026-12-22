@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Prisma } from "@prisma/client";
+import { refundRows } from "./helpers/refund-rows";
 
 /**
  * api#670 (audit INT-05): a paid event booking is cancelled and refunded
@@ -14,7 +15,6 @@ const m = vi.hoisted(() => ({
   fullRefundDue: vi.fn(),
   stripeRefund: vi.fn(),
   findForCancellation: vi.fn(),
-  createRefund: vi.fn(),
   cancel: vi.fn(),
   claim: vi.fn(),
   refunded: vi.fn(),
@@ -30,12 +30,18 @@ vi.mock("../src/config", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   STRIPE_SECRET_KEY: "sk_test",
 }));
-vi.mock("../src/utils/prisma", () => ({
-  prisma: {
-    booking: { findUnique: m.bookingFind },
-    refund: { findMany: m.refunded },
-  },
-}));
+vi.mock("../src/utils/prisma", async () => {
+  const { refundRows } = await import("./helpers/refund-rows");
+  return {
+    prisma: {
+      booking: { findUnique: m.bookingFind },
+      refund: { ...refundRows.table, findMany: m.refunded },
+      // Never made smaller, and no change is open (api#851).
+      bookingPriceLine: { findMany: async () => [] },
+      bookingEditRequest: { findMany: async () => [] },
+    },
+  };
+});
 vi.mock("../src/modules/payment/payment.repository", () => ({
   default: {
     getBookingPayments: m.payments,
@@ -48,7 +54,6 @@ vi.mock("../src/modules/event-transaction/event-conflict.service", () => ({
 vi.mock("../src/modules/booking/booking.repository", () => ({
   default: {
     findForCancellation: m.findForCancellation,
-    createRefund: m.createRefund,
     markPaymentCancelled: vi.fn(),
     cancel: m.cancel,
     cancelAndFreeDates: m.cancel,
@@ -69,7 +74,7 @@ vi.mock("../src/infrastructure/socket/invalidate", () => ({
   announceToAdmins: vi.fn(),
 }));
 
-import RefundSvc from "../src/modules/refund/refund.service";
+import { prisma } from "../src/utils/prisma";
 import BookingSvc from "../src/modules/booking/booking.service";
 
 const HOUR = 3_600_000;
@@ -109,7 +114,7 @@ beforeEach(() => {
   m.findForCancellation.mockResolvedValue(booking());
   m.payments.mockResolvedValue(paid);
   m.stripeRefund.mockResolvedValue({ id: "re_1", status: "succeeded" });
-  m.createRefund.mockImplementation(async (r) => r);
+  refundRows.clear();
   m.cancel.mockResolvedValue({ id: "b1", status: "cancelled" });
   m.refunded.mockResolvedValue([]);
   vi.spyOn(
@@ -129,13 +134,16 @@ beforeEach(() => {
 describe("cancelling a paid event booking once (api#670)", () => {
   beforeEach(() => {
     m.fullRefundDue.mockResolvedValue(true);
-    m.claim.mockResolvedValue({ id: "b1", status: "cancelled" });
+    m.claim.mockImplementation(async (_id, inTx) => {
+      await inTx?.(prisma);
+      return { id: "b1", status: "cancelled" };
+    });
   });
 
   it("claims the cancellation before any refund", async () => {
     await BookingSvc.cancelWithRefunds("b1", "citizen1");
 
-    expect(m.claim).toHaveBeenCalledWith("b1");
+    expect(m.claim).toHaveBeenCalledWith("b1", expect.any(Function));
     expect(m.claim.mock.invocationCallOrder[0]).toBeLessThan(
       m.stripeRefund.mock.invocationCallOrder[0],
     );
@@ -148,15 +156,32 @@ describe("cancelling a paid event booking once (api#670)", () => {
       BookingSvc.cancelWithRefunds("b1", "citizen1"),
     ).rejects.toMatchObject({ status: 409, code: "CANCEL_LOST" });
     expect(m.stripeRefund).not.toHaveBeenCalled();
-    expect(m.createRefund).not.toHaveBeenCalled();
+    expect(refundRows.rows).toEqual([]);
   });
 
   it("gives each Stripe refund a key for this booking and payment", async () => {
     await BookingSvc.cancelWithRefunds("b1", "citizen1");
 
     expect(m.stripeRefund).toHaveBeenCalledWith(
-      { payment_intent: "pi_1", amount: 100000 },
+      {
+        payment_intent: "pi_1",
+        amount: 100000,
+        metadata: { refundId: "refund-1" },
+      },
       { idempotencyKey: "booking-cancel-b1-pay1" },
+    );
+  });
+
+  it("leaves a refund Stripe didn't answer to be sent again", async () => {
+    m.stripeRefund.mockRejectedValue(new Error("socket hang up"));
+
+    const out = await BookingSvc.cancelWithRefunds("b1", "citizen1");
+
+    expect(out.refunds).toMatchObject([
+      { status: "pending", lastError: "socket hang up", attempts: 1 },
+    ]);
+    expect(refundRows.rows[0].nextAttemptAt!.getTime()).toBeGreaterThan(
+      Date.now(),
     );
   });
 

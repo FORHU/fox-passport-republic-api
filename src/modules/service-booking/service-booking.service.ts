@@ -1,4 +1,3 @@
-import Stripe from "stripe";
 import {
   agreedPolicy,
   itemPolicySnapshot,
@@ -12,11 +11,11 @@ import {
   RefundStatus,
 } from "@prisma/client";
 import {
+  calculateBillingPeriods,
   calculateItemsTotal,
   formatCurrency,
-  toStripeCents,
 } from "../../utils/pricing";
-import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
+import { PLATFORM_FEE_PERCENT } from "../../config";
 import PayoutSvc from "../payout/payout.service";
 import NotificationService from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
@@ -25,6 +24,12 @@ import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
 import { AppError } from "../../utils/errors";
 import { assertQuotedTotal, itemPriceQuote } from "../pricing/price-quote";
+import { originalPriceLines } from "../pricing/booking-price-lines";
+import {
+  cancelItemBooking,
+  refundItemBooking,
+} from "../refund/item-booking-refund";
+import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
@@ -40,10 +45,6 @@ import {
   announceToAdmins,
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
-
-const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-08-27.basil",
-});
 
 /** Mirrors `announceBookingChanged` in asset-booking.service.ts. */
 function announceBookingChanged(
@@ -220,6 +221,8 @@ export default class ServiceBookingSvc {
       voucherCode: voucherCodeResolved,
       platformFeeAmount,
       totalAmount,
+      feePercent: feePct,
+      fixedFee,
     };
   }
 
@@ -308,6 +311,16 @@ export default class ServiceBookingSvc {
           platformFeeAmount: pricing.platformFeeAmount,
           discountAmount: pricing.discountAmount,
           voucherId: pricing.voucherId,
+          priceLines: originalPriceLines({
+            ...pricing,
+            unitPrice: service.price,
+            billingRate: service.billingRate,
+            units: calculateBillingPeriods(
+              scheduledDate,
+              endDate,
+              service.billingRate,
+            ),
+          }),
         },
         tx,
       );
@@ -498,72 +511,36 @@ export default class ServiceBookingSvc {
     }
 
     // The cancellation wins before any money moves, so a second one, or a
-    // completion at the same moment, can't also refund or pay out.
-    const cancelled = await ServiceBookingRepo.cancel(id);
-    if (!cancelled) {
+    // completion at the same moment, can't also refund or pay out. Priced from
+    // the booking as it was cancelled: a change may have just been applied.
+    const done = await cancelItemBooking(
+      "service",
+      (tx) => ServiceBookingRepo.cancel(id, tx),
+      async (b, tx) => {
+        const { refundPercent, reason } = RefundSvc.computeRefund(
+          b.scheduledDate,
+          agreedPolicy(
+            b.cancellationPolicySnapshot,
+            booking.service?.cancellationPolicy ?? null,
+          ),
+        );
+        const share = await RefundSvc.bookedShare({ serviceBookingId: id }, tx);
+        return {
+          amount: RefundSvc.refundFor(
+            b.totalAmount,
+            undefined,
+            refundPercent,
+            share,
+          ),
+          reason,
+        };
+      },
+    );
+    if (!done) {
       throw new Error("Booking cannot be cancelled at this stage");
     }
-
-    const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
-      booking.scheduledDate,
-      agreedPolicy(
-        booking.cancellationPolicySnapshot,
-        booking.service?.cancellationPolicy ?? null,
-      ),
-    );
-
-    let refund = null;
-    if (
-      cancelled.paymentStatus === "paid" &&
-      cancelled.paymentTransactionId?.startsWith("pi_")
-    ) {
-      const estimatedRefund = booking.totalAmount.mul(refundPercent).div(100);
-
-      if (refundPercent <= 0) {
-        refund = await prisma.refund.create({
-          data: {
-            serviceBookingId: id,
-            amount: 0,
-            providerReference: null,
-            status: RefundStatus.succeeded,
-            reason: policyReason,
-          },
-        });
-      } else {
-        try {
-          const sr = await stripe.refunds.create({
-            payment_intent: cancelled.paymentTransactionId,
-            amount: toStripeCents(estimatedRefund.toNumber()),
-          });
-          refund = await prisma.refund.create({
-            data: {
-              serviceBookingId: id,
-              amount: estimatedRefund,
-              providerReference: sr.id,
-              status:
-                sr.status === "succeeded"
-                  ? RefundStatus.succeeded
-                  : sr.status === "failed"
-                    ? RefundStatus.failed
-                    : RefundStatus.pending,
-              reason: policyReason,
-            },
-          });
-        } catch (e: unknown) {
-          const err = e as Error;
-          console.error(`Citizen-cancel refund failed for ${id}`, err);
-          refund = await prisma.refund.create({
-            data: {
-              serviceBookingId: id,
-              amount: estimatedRefund,
-              providerReference: null,
-              status: RefundStatus.failed,
-              reason: `Refund attempt failed: ${err.message}`,
-            },
-          });
-        }
-      }
-    }
+    const { booking: cancelled, refund } = done;
+    await voidOpenChanges("service", id);
 
     PromotionSvc.releaseRedemption({ serviceBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),
@@ -619,8 +596,8 @@ export default class ServiceBookingSvc {
   /**
    * Refunds everything that was paid, through Stripe, and records it. Used when
    * the customer is not at fault: the provider cancelled, or an admin ruled for
-   * the customer on a dispute. A Stripe failure is recorded as a failed refund
-   * for the admin refunds queue rather than thrown.
+   * the customer on a dispute. A refund Stripe can't make right now is sent again
+   * later (refund-outbox.ts) rather than thrown.
    */
   static async refundInFull(
     booking: Pick<
@@ -629,40 +606,11 @@ export default class ServiceBookingSvc {
     >,
     reason: string,
   ) {
-    if (
-      booking.paymentStatus === "paid" &&
-      booking.paymentTransactionId?.startsWith("pi_")
-    ) {
-      try {
-        const sr = await stripe.refunds.create({
-          payment_intent: booking.paymentTransactionId,
-          amount: toStripeCents(booking.totalAmount.toNumber()),
-        });
-        await prisma.refund.create({
-          data: {
-            serviceBookingId: booking.id,
-            amount: booking.totalAmount,
-            providerReference: sr.id,
-            status:
-              sr.status === "succeeded"
-                ? RefundStatus.succeeded
-                : RefundStatus.pending,
-            reason,
-          },
-        });
-      } catch (e: unknown) {
-        const err = e as Error;
-        console.error(`Full refund failed for ${booking.id}`, err);
-        await prisma.refund.create({
-          data: {
-            serviceBookingId: booking.id,
-            amount: booking.totalAmount,
-            providerReference: null,
-            status: RefundStatus.failed,
-            reason,
-          },
-        });
-      }
+    if (booking.paymentStatus === "paid") {
+      await refundItemBooking("service", booking, {
+        amount: booking.totalAmount,
+        reason,
+      });
     }
   }
 
@@ -676,11 +624,19 @@ export default class ServiceBookingSvc {
       throw new Error("Booking cannot be cancelled at this stage");
 
     // Won before any money moves; see cancelWithRefund.
-    const cancelled = await ServiceBookingRepo.providerCancel(id, reason);
-    if (!cancelled) {
+    const done = await cancelItemBooking(
+      "service",
+      (tx) => ServiceBookingRepo.providerCancel(id, reason, tx),
+      async (b) => ({
+        amount: b.totalAmount,
+        reason: `Provider cancelled: ${reason}`,
+      }),
+    );
+    if (!done) {
       throw new Error("Booking cannot be cancelled at this stage");
     }
-    await this.refundInFull(cancelled, `Provider cancelled: ${reason}`);
+    const { booking: cancelled } = done;
+    await voidOpenChanges("service", id);
 
     PromotionSvc.releaseRedemption({ serviceBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),
