@@ -9,6 +9,7 @@ import { prisma } from "../../utils/prisma";
 import { toEnum } from "../../utils/enums";
 import { cityNeedle } from "../../utils/search-terms";
 import { assetCache } from "../../utils/cache-namespaces";
+import { LISTING_VIDEO } from "../../utils/listing-images";
 
 export default class AssetRepo {
   /** Retires the cached asset reads. `AdminRepo` retires the same namespace on approval. */
@@ -53,6 +54,7 @@ export default class AssetRepo {
         include: {
           owner: { select: { id: true, name: true } },
           images: true,
+          video: LISTING_VIDEO,
         },
         orderBy: { createdAt: "desc" },
         skip,
@@ -156,6 +158,7 @@ export default class AssetRepo {
       include: {
         owner: { select: { id: true, name: true } },
         images: true,
+        video: LISTING_VIDEO,
       },
       orderBy: { createdAt: "desc" },
     });
@@ -176,6 +179,7 @@ export default class AssetRepo {
     status?: AssetStatus;
     venueId?: string;
     imgIds: string[];
+    videoFileId?: string | null;
   }) {
     return this.retiring(
       prisma.asset.create({
@@ -191,6 +195,7 @@ export default class AssetRepo {
           billingRate: data.billingRate,
           condition: data.condition,
           status: data.status,
+          videoFileId: data.videoFileId ?? null,
           ...(data.imgIds &&
             data.imgIds.length > 0 && {
               images: { connect: data.imgIds.map((id) => ({ id })) },
@@ -199,6 +204,7 @@ export default class AssetRepo {
         include: {
           owner: { select: { id: true, name: true } },
           images: true,
+          video: LISTING_VIDEO,
         },
       }),
     );
@@ -211,6 +217,7 @@ export default class AssetRepo {
       include: {
         owner: { select: { id: true, name: true } },
         images: true,
+        video: LISTING_VIDEO,
       },
     });
   }
@@ -230,6 +237,7 @@ export default class AssetRepo {
       status: AssetStatus;
       venueId: string;
       imgIds: string[];
+      videoFileId: string | null;
     }>,
   ) {
     return this.retiring(
@@ -245,6 +253,8 @@ export default class AssetRepo {
           billingRate: data.billingRate ?? undefined,
           condition: data.condition ?? undefined,
           status: data.status ?? undefined,
+          // Undefined leaves the video; null removes it.
+          videoFileId: data.videoFileId,
           // `set`, not `connect`: a new image replaces the old one rather
           // than piling up next to it.
           ...(data.imgIds &&
@@ -255,6 +265,7 @@ export default class AssetRepo {
         include: {
           owner: { select: { id: true, name: true } },
           images: true,
+          video: LISTING_VIDEO,
         },
       }),
     );

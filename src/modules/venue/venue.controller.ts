@@ -48,6 +48,7 @@ interface CreateVenuePayload {
   lng?: number;
   boundary?: LngLat[];
   imgIds?: string[];
+  videoFileId?: string | null;
   spaceType?: string[];
   amenities?: string[];
   techAv?: string[];
@@ -189,6 +190,8 @@ export default class VenueCtrl {
           then: Joi.optional(),
           otherwise: Joi.array().min(1).required(),
         }),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       spaceType: Joi.array().items(Joi.string()).optional(),
       amenities: Joi.array().items(Joi.string()).optional(),
       techAv: Joi.array().items(Joi.string()).optional(),
@@ -401,6 +404,8 @@ export default class VenueCtrl {
         .max(MAX_POLYGON_VERTICES)
         .optional(),
       imgIds: Joi.array().items(Joi.string()).max(5).optional(),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       spaceType: Joi.array().items(Joi.string()).optional(),
       amenities: Joi.array().items(Joi.string()).optional(),
       techAv: Joi.array().items(Joi.string()).optional(),

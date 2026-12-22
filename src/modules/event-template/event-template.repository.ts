@@ -16,6 +16,7 @@ import {
 } from "@prisma/client";
 import { toEnum } from "../../utils/enums";
 import { cityNeedle, eventCategoriesMatching } from "../../utils/search-terms";
+import { LISTING_VIDEO } from "../../utils/listing-images";
 
 /** A package line's answer and price, with the Supplier who gives it. */
 export interface LineSupplier {
@@ -159,6 +160,7 @@ export default class EventTemplateRepo {
     category: EventCategory;
     isPublic?: boolean;
     imgIds?: string[];
+    videoFileId?: string | null;
     maxAttendees?: number;
     priorityOpenAt?: Date | null;
     publicOpenAt?: Date | null;
@@ -177,6 +179,7 @@ export default class EventTemplateRepo {
             select: { id: true, name: true, commissionPct: true },
           },
           images: true,
+          video: LISTING_VIDEO,
         },
       }),
     );
@@ -236,6 +239,7 @@ export default class EventTemplateRepo {
           },
           place: { select: PUBLIC_PLACE_SELECT },
           images: true,
+          video: LISTING_VIDEO,
         },
         orderBy: { createdAt: "desc" },
         skip,
@@ -534,6 +538,7 @@ export default class EventTemplateRepo {
         },
         place: { select: PUBLIC_PLACE_SELECT },
         images: true,
+        video: LISTING_VIDEO,
       },
     });
   }
@@ -578,6 +583,7 @@ export default class EventTemplateRepo {
           },
           place: { select: PUBLIC_PLACE_SELECT },
           images: true,
+          video: LISTING_VIDEO,
         },
       }),
     );
@@ -664,7 +670,11 @@ export default class EventTemplateRepo {
         status: AssetStatus.available,
         deletedAt: null,
       },
-      include: { owner: { select: { id: true, name: true } }, images: true },
+      include: {
+        owner: { select: { id: true, name: true } },
+        images: true,
+        video: LISTING_VIDEO,
+      },
       orderBy: { createdAt: "desc" },
     });
   }
@@ -763,7 +773,11 @@ export default class EventTemplateRepo {
         status: ServiceStatus.available,
         deletedAt: null,
       },
-      include: { owner: { select: { id: true, name: true } }, images: true },
+      include: {
+        owner: { select: { id: true, name: true } },
+        images: true,
+        video: LISTING_VIDEO,
+      },
       orderBy: { createdAt: "desc" },
     });
   }

@@ -1,4 +1,5 @@
 import { AppError, notFound } from "../../utils/errors";
+import FileSvc from "../file/file.service";
 import VenueRepo from "./venue.repository";
 import { closedDayKeys, closedWeekdays } from "../availability/blocked-days";
 import AppointmentAccess from "../appointment/appointment.access";
@@ -46,6 +47,7 @@ const VENUE_TTL = 300;
 const ORGANIZER_EDITABLE_VENUE_FIELDS = new Set<string>([
   "description",
   "imgIds",
+  "videoFileId",
   "amenities",
   "facilities",
   "parkingInformation",
@@ -222,6 +224,7 @@ export default class VenueSvc {
     lng?: number;
     boundary?: LngLat[];
     imgIds?: string[];
+    videoFileId?: string | null;
     spaceType?: string[];
     amenities?: string[];
     techAv?: string[];
@@ -304,6 +307,7 @@ export default class VenueSvc {
       lng: centroid?.lng ?? data.lng,
       boundary: boundary as unknown as Prisma.InputJsonValue | undefined,
       imgIds: data.imgIds ?? [],
+      videoFileId: await FileSvc.listingVideo(data.mayorId, data.videoFileId),
       spaceType: data.spaceType ?? [],
       amenities: data.amenities ?? [],
       techAv: data.techAv ?? [],
@@ -574,6 +578,7 @@ export default class VenueSvc {
       country: string;
       boundary: LngLat[];
       imgIds: string[];
+      videoFileId: string | null;
       spaceType: string[];
       amenities: string[];
       techAv: string[];
@@ -732,6 +737,9 @@ export default class VenueSvc {
     } = data;
     return VenueRepo.updateVenue(id, {
       ...rest,
+      ...(data.videoFileId !== undefined && {
+        videoFileId: await FileSvc.listingVideo(requesterId, data.videoFileId),
+      }),
       ...(data.staffing !== undefined && {
         staffing: sanitizeVenueStaffing(data.staffing),
       }),

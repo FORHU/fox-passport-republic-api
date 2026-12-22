@@ -2,6 +2,7 @@ import { prisma } from "../../utils/prisma";
 import { serviceCache } from "../../utils/cache-namespaces";
 import { cityNeedle } from "../../utils/search-terms";
 import { COORDINATOR_USER_SELECT } from "../../utils/partner-role-rules";
+import { LISTING_VIDEO } from "../../utils/listing-images";
 import {
   BillingRate,
   ServiceStatus,
@@ -65,6 +66,7 @@ export default class ServiceRepo {
         include: {
           owner: { select: { id: true, name: true } },
           images: true,
+          video: LISTING_VIDEO,
         },
         orderBy: { createdAt: "desc" },
         skip,
@@ -168,6 +170,7 @@ export default class ServiceRepo {
       include: {
         owner: { select: { id: true, name: true } },
         images: true,
+        video: LISTING_VIDEO,
       },
       orderBy: { createdAt: "desc" },
     });
@@ -190,6 +193,7 @@ export default class ServiceRepo {
     status?: ServiceStatus;
     venueId?: string;
     imgIds: string[];
+    videoFileId?: string | null;
   }) {
     return this.retiring(
       prisma.service.create({
@@ -208,6 +212,7 @@ export default class ServiceRepo {
           currency: data.currency,
           billingRate: data.billingRate,
           status: data.status,
+          videoFileId: data.videoFileId ?? null,
           ...(data.imgIds &&
             data.imgIds.length > 0 && {
               images: { connect: data.imgIds.map((id) => ({ id })) },
@@ -216,6 +221,7 @@ export default class ServiceRepo {
         include: {
           owner: { select: { id: true, name: true } },
           images: true,
+          video: LISTING_VIDEO,
         },
       }),
     );
@@ -227,6 +233,7 @@ export default class ServiceRepo {
       include: {
         owner: { select: { id: true, name: true } },
         images: true,
+        video: LISTING_VIDEO,
       },
     });
   }
@@ -248,6 +255,7 @@ export default class ServiceRepo {
       status: ServiceStatus;
       venueId: string;
       imgIds: string[];
+      videoFileId: string | null;
     }>,
   ) {
     return this.retiring(
@@ -266,6 +274,8 @@ export default class ServiceRepo {
           currency: data.currency ?? undefined,
           billingRate: data.billingRate ?? undefined,
           status: data.status ?? undefined,
+          // Undefined leaves the video; null removes it.
+          videoFileId: data.videoFileId,
           // `set`, not `connect`: a new image replaces the old one rather
           // than piling up next to it.
           ...(data.imgIds &&
@@ -276,6 +286,7 @@ export default class ServiceRepo {
         include: {
           owner: { select: { id: true, name: true } },
           images: true,
+          video: LISTING_VIDEO,
         },
       }),
     );

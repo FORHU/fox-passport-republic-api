@@ -15,6 +15,7 @@ import {
   assertListingPrice,
 } from "../../utils/listing-images";
 import { assertOwnerAssetMove, ownerCreateAssetStatus } from "./asset-status";
+import FileSvc from "../file/file.service";
 
 /** Five minutes, matching venues: listings are browsed far more than edited. */
 const ASSET_TTL = 300;
@@ -35,6 +36,7 @@ export default class AssetSvc {
     billingRate?: BillingRate;
     status?: AssetStatus;
     imgIds?: string[];
+    videoFileId?: string | null;
   }) {
     const normalized = {
       ...data,
@@ -61,6 +63,7 @@ export default class AssetSvc {
     const assetData = {
       ...normalized,
       imgIds,
+      videoFileId: await FileSvc.listingVideo(data.ownerId, data.videoFileId),
     };
 
     const asset = await AssetRepo.createAsset(assetData);
@@ -150,6 +153,7 @@ export default class AssetSvc {
       billingRate?: BillingRate;
       status?: AssetStatus;
       imgIds?: string[];
+      videoFileId?: string | null;
     }>,
   ) {
     const existing = await AssetRepo.findAssetById(id);
@@ -179,7 +183,10 @@ export default class AssetSvc {
       assertListingPrice(data.status ?? existing.status, data.price);
     }
 
-    const updated = await AssetRepo.updateAsset(id, data);
+    const updated = await AssetRepo.updateAsset(id, {
+      ...data,
+      videoFileId: await FileSvc.listingVideo(ownerId, data.videoFileId),
+    });
     if (
       data.status &&
       data.status !== existing.status &&
