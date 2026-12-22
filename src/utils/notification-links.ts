@@ -141,6 +141,7 @@ export function linkForNotification(
       return templateId ? packageEditLink(templateId) : null;
     case "PACKAGE_APPLICATION_ANSWERED":
     case "waitlist_spot_available":
+    case "waitlist_hold_ended":
       return templateId ? eventPageLink(templateId) : null;
     case "venue_affiliation_applied": {
       const venueId = id(m, "venueId");

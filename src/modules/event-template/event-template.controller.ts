@@ -11,6 +11,7 @@ import { totalPages } from "../../utils/pagination";
 import EventTemplateSvc from "./event-template.service";
 import { EventCategory, MatchDeclineReason, Prisma } from "@prisma/client";
 import { announceAdminQueueChanged } from "../../infrastructure/socket/invalidate";
+import WaitlistSvc from "../waitlist/waitlist.service";
 import {
   EVENT_DESCRIPTION_MAX,
   descriptionJoi,
@@ -220,7 +221,14 @@ export default class EventTemplateCtrl {
       if (!template.isPublic) {
         return res.status(404).json({ message: "Template not found" });
       }
-      return res.status(200).json({ success: true, data: template });
+      // How full it is, so the app can offer the waitlist (api#865). Spots
+      // held for the waitlist count as taken.
+      const currentAttendees = template.maxAttendees
+        ? await WaitlistSvc.takenSpots(template.id)
+        : 0;
+      return res
+        .status(200)
+        .json({ success: true, data: { ...template, currentAttendees } });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;

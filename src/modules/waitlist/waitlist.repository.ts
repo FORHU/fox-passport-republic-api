@@ -1,4 +1,4 @@
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 
 export default class WaitlistRepo {
   static async findActiveByUser(userId: string) {
@@ -9,6 +9,7 @@ export default class WaitlistRepo {
         id: true,
         templateId: true,
         createdAt: true,
+        offerExpiresAt: true,
         template: {
           select: {
             id: true,
@@ -104,5 +105,73 @@ export default class WaitlistRepo {
 
   static async countByTemplate(templateId: string) {
     return prisma.waitlist.count({ where: { templateId } });
+  }
+
+  /**
+   * Spots on [templateId] held for people in line right now, leaving out
+   * [exceptUserId]'s own (api#865).
+   */
+  static async countHeld(
+    templateId: string,
+    exceptUserId?: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    return db.waitlist.count({
+      where: {
+        templateId,
+        offerExpiresAt: { gt: new Date() },
+        ...(exceptUserId ? { userId: { not: exceptUserId } } : {}),
+      },
+    });
+  }
+
+  /** The first [take] people still only waiting in line, oldest first. */
+  static async nextWaiting(
+    templateId: string,
+    take: number,
+    db: AppTransactionClient = prisma,
+  ) {
+    return db.waitlist.findMany({
+      where: { templateId, offerExpiresAt: null },
+      orderBy: { createdAt: "asc" },
+      take,
+      include: { user: { select: { id: true, name: true, email: true } } },
+    });
+  }
+
+  static async removeForUser(templateId: string, userId: string) {
+    return prisma.waitlist.deleteMany({ where: { templateId, userId } });
+  }
+
+  static async findLapsedHolds(now: Date) {
+    return prisma.waitlist.findMany({
+      where: { offerExpiresAt: { lte: now } },
+      select: {
+        id: true,
+        userId: true,
+        templateId: true,
+        template: { select: { name: true } },
+      },
+    });
+  }
+
+  /** Removes a hold that ran out; 0 when someone else got there first. */
+  static async removeLapsed(id: string, now: Date) {
+    return prisma.waitlist.deleteMany({
+      where: { id, offerExpiresAt: { lte: now } },
+    });
+  }
+
+  /** Packages with a capacity and someone still waiting in line. */
+  static async templatesWithWaiting() {
+    const rows = await prisma.waitlist.findMany({
+      where: {
+        offerExpiresAt: null,
+        template: { maxAttendees: { not: null } },
+      },
+      distinct: ["templateId"],
+      select: { templateId: true },
+    });
+    return rows.map((r) => r.templateId);
   }
 }

@@ -352,15 +352,19 @@ model BookingPriceLine {
 }
 
 model Waitlist {
-  id         String   @id @default(uuid())
-  templateId String
-  userId     String
-  createdAt  DateTime @default(now())
+  id             String    @id @default(uuid())
+  templateId     String
+  userId         String
+  createdAt      DateTime  @default(now())
+  /// A spot that opened is held for this person until then (api#865); null
+  /// while they only wait in line.
+  offerExpiresAt DateTime?
 
   template EventTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
   user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([templateId, userId])
+  @@index([offerExpiresAt])
   @@map("waitlist")
 }
 
