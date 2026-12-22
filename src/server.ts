@@ -19,6 +19,7 @@ import { scheduleEmailOutbox } from "./jobs/email-outbox.job";
 import { scheduleEventChatSweep } from "./jobs/event-chat.job";
 import { scheduleRefundSweep } from "./jobs/refund-sweep.job";
 import { scheduleBookingChangeSweep } from "./jobs/booking-change-sweep.job";
+import { scheduleUnpaidBookingSweep } from "./jobs/unpaid-booking-sweep.job";
 import { scheduleWaitlistHoldSweep } from "./jobs/waitlist-hold.job";
 
 const httpServer = createServer(app);
@@ -44,6 +45,7 @@ scheduleEmailOutbox();
 scheduleEventChatSweep();
 scheduleRefundSweep();
 scheduleBookingChangeSweep();
+scheduleUnpaidBookingSweep();
 scheduleWaitlistHoldSweep();
 
 httpServer.listen(PORT, () => {
