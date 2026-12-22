@@ -58,10 +58,12 @@ describe("Home map pins", () => {
 
   beforeAll(async () => {
     const pro = await user("pro", ["providerFoxer"]);
+    ids.pro = pro;
     const gearPro = await user("gear", ["providerFoxer"]);
     const notPro = await user("notpro", []);
     const mayor = await user("mayor", ["venueFoxer"]);
     const host = await user("host", ["eventFoxer"]);
+    ids.host = host;
 
     const shoot = await service(pro, -40.001, -140.001);
     ids.shoot = shoot.id;
@@ -202,6 +204,7 @@ describe("Home map pins", () => {
       price: 1200,
       billingRate: "hourly",
       imageUrl: `https://example.com/${runId}.jpg`,
+      ownerId: ids.pro,
       ownerName: `pro ${runId}`,
       reelPostId: ids.shootReel,
     });
@@ -209,6 +212,7 @@ describe("Home map pins", () => {
     expect(by(ids.hall).reelPostId).toBeNull();
     expect(by(ids.party)).toMatchObject({
       category: "social",
+      ownerId: ids.host,
       ownerName: `host ${runId}`,
       reelPostId: ids.partyReel,
     });

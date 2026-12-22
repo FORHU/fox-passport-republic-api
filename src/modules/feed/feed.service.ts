@@ -278,6 +278,8 @@ export interface MapPin {
   price: number | null;
   billingRate: string | null;
   imageUrl: string | null;
+  /** Who runs it, so the app can open their profile; null when unknown. */
+  ownerId: string | null;
   ownerName: string | null;
   /** A video reel about it (or its owner's) to play; null when none. */
   reelPostId: string | null;
@@ -505,7 +507,7 @@ export default class FeedService {
         images: { url: string }[];
       },
       category: string,
-      ownerName: string | null,
+      owner: { id: string; name: string | null },
     ) => {
       if (l.lat == null || l.lng == null) return;
       pins.push({
@@ -519,7 +521,8 @@ export default class FeedService {
         price: Number(l.price),
         billingRate: l.billingRate,
         imageUrl: l.images[0]?.url ?? null,
-        ownerName,
+        ownerId: owner.id,
+        ownerName: owner.name ?? null,
         reelPostId: reels.get(`${kind}:${l.id}`) ?? null,
       });
     };
@@ -537,13 +540,14 @@ export default class FeedService {
         price: priced ? (e.price as number) : null,
         billingRate: null,
         imageUrl: e.images[0]?.url ?? null,
+        ownerId: e.owner?.id ?? null,
         ownerName: e.owner?.name ?? null,
         reelPostId: reels.get(`event:${e.id}`) ?? null,
       });
     }
-    for (const v of venues) listing("venue", v, "venues", v.mayor.name);
-    for (const v of services) listing("service", v, v.category, v.owner.name);
-    for (const v of assets) listing("asset", v, v.category, v.owner.name);
+    for (const v of venues) listing("venue", v, "venues", v.mayor);
+    for (const v of services) listing("service", v, v.category, v.owner);
+    for (const v of assets) listing("asset", v, v.category, v.owner);
     return pins;
   }
 
