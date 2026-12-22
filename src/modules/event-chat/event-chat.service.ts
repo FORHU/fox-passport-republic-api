@@ -12,6 +12,11 @@ import EventChatRepo, { type ChatBooking } from "./event-chat.repository";
  * guests on FoxPassport who joined or accepted their invitation. It takes
  * voice messages only, and goes when the event ends or is cancelled.
  *
+ * It is there from the moment the event is booked (api#877): a confirmed
+ * booking has it with the host alone, and each guest is added as they join
+ * or accept. An unpaid booking has none until a guest accepts, so a checkout
+ * left unfinished leaves no chat behind.
+ *
  * Membership follows the guest list. `sync` makes the chat match it, so every
  * change to the list ends the same way, and `sweep` (every minute) catches
  * what no request tells us about: an event ending or being cancelled.
@@ -28,7 +33,10 @@ export default class EventChatSvc {
   }
 
   static async sweep(now = new Date()) {
-    for (const booking of await EventChatRepo.findToSweep(now)) {
+    for (const booking of await EventChatRepo.findToSweep(
+      now,
+      BOOKED_STATUSES,
+    )) {
       try {
         await this.apply(booking, now);
       } catch (e) {
@@ -65,8 +73,8 @@ export default class EventChatSvc {
     const guests = booking.attendees
       .map((a) => a.userId!)
       .filter((id) => id !== booking.userId);
-    // The first guest starts the chat; the host alone has nobody to talk to.
-    if (!chat && guests.length === 0) return;
+    // Booked, the event has its chat even before anyone else is in it.
+    if (!chat && guests.length === 0 && !isBooked(booking.status)) return;
     const wanted = [...new Set([booking.userId, ...guests])];
     const name = booking.publicListing?.name ?? booking.event.name;
 
@@ -153,6 +161,16 @@ export default class EventChatSvc {
     }
     this.refresh(userIds);
   }
+}
+
+/** Paid for (or free) and not over: the event is on. */
+export const BOOKED_STATUSES: BookingStatus[] = [
+  BookingStatus.confirmed,
+  BookingStatus.active,
+];
+
+function isBooked(status: BookingStatus) {
+  return BOOKED_STATUSES.includes(status);
 }
 
 function isDuplicate(e: unknown) {
