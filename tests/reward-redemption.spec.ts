@@ -65,6 +65,10 @@ vi.mock("../src/utils/prisma", () => ({
       }),
       findMany: vi.fn(async () => []),
     },
+    // Nothing bought here; the wallet's bought Tokens are tested over HTTP in
+    // voice-shop.http.spec.ts.
+    walletPurchase: { findMany: vi.fn(async () => []) },
+    voiceRequest: { findMany: vi.fn(async () => []) },
     voucherRedemption: {
       count: vi.fn(async () => 0),
     },

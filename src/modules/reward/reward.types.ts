@@ -71,11 +71,36 @@ export interface WalletHistoryItem {
   createdAt: Date;
 }
 
+/** Bought Tokens moving: a top-up, or bought Tokens spent on voice messages. */
+export interface WalletBoughtItem {
+  id: string;
+  type: "bought";
+  /** A top-up, or what the bought Tokens paid for. */
+  boughtFor: "top_up" | "voice_package" | "voice_request";
+  /** On a voice package line: the messages it gave. */
+  messages?: number;
+  coinsDelta: number;
+  reason: string;
+  createdAt: Date;
+}
+
 export interface WalletSummary {
+  /** Earned Tokens, spendable now. */
   coins: number;
+  /**
+   * Bought Tokens, kept apart from earned ones: they pay for voice messages
+   * only, never for rewards.
+   */
+  purchasedCoins: number;
   pendingCoins: number;
   totalEarnedCoins: number;
+  /** Earned Tokens moving. */
   history: WalletHistoryItem[];
+  /**
+   * Bought Tokens moving, newest first. A list of its own, so clients that
+   * read every `history` line as earned Tokens are not misled.
+   */
+  boughtHistory: WalletBoughtItem[];
 }
 
 export interface RedeemRewardParams {

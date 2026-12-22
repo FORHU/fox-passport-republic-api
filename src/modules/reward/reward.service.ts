@@ -12,6 +12,7 @@ import {
   ReverseRewardResult,
   RewardCatalogItem,
   WalletSummary,
+  WalletBoughtItem,
   WalletHistoryItem,
   RedeemRewardParams,
   RedeemRewardResult,
@@ -293,7 +294,8 @@ export default class RewardService {
   }
 
   /**
-   * Retrieves user's wallet overview: spendable Tokens, pending Tokens and ledger history.
+   * Retrieves user's wallet overview: spendable earned Tokens, bought Tokens,
+   * pending Tokens and the history of all of them.
    */
   static async getWallet(
     userId: string,
@@ -302,8 +304,10 @@ export default class RewardService {
     const passport = await PassportRepo.findByUserId(userId);
     const coins = passport?.coins ?? 0;
 
-    const { events, lifecycles } =
-      await RewardRepo.getUserRewardHistory(userId);
+    const [{ events, lifecycles }, bought] = await Promise.all([
+      RewardRepo.getUserRewardHistory(userId),
+      RewardRepo.getBoughtTokenHistory(userId),
+    ]);
 
     const heldIds = await RewardRepo.getPendingEventIds(userId);
     const history: WalletHistoryItem[] = [];
@@ -347,13 +351,43 @@ export default class RewardService {
 
     history.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 
+    // Bought Tokens keep a list of their own: clients read every `history`
+    // line as earned Tokens. The earned part of a voice purchase is already a
+    // REDEMPTION there, so these lines carry only the bought part.
+    const boughtHistory: WalletBoughtItem[] = [
+      ...bought.purchases.map((p): WalletBoughtItem => {
+        const topUp = p.kind === "token_pack";
+        return {
+          id: p.id,
+          type: "bought",
+          boughtFor: topUp ? "top_up" : "voice_package",
+          coinsDelta: topUp ? p.tokens : -p.boughtTokensSpent,
+          ...(!topUp && { messages: p.messages }),
+          reason: topUp
+            ? `Topped up ${p.tokens} Tokens`
+            : `Bought ${p.messages} voice messages`,
+          createdAt: p.completedAt ?? p.createdAt,
+        };
+      }),
+      ...bought.requests.map((r): WalletBoughtItem => ({
+        id: r.id,
+        type: "bought",
+        boughtFor: "voice_request",
+        coinsDelta: -r.holdBought,
+        reason: "voice_request",
+        createdAt: r.answeredAt ?? r.createdAt,
+      })),
+    ].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+
     const totalEarnedCoins = events.reduce((sum, e) => sum + e.coins, 0);
 
     return {
       coins,
+      purchasedCoins: passport?.purchasedCoins ?? 0,
       pendingCoins: await RewardRepo.getPendingCoins(userId),
       totalEarnedCoins,
       history,
+      boughtHistory,
     };
   }
 
