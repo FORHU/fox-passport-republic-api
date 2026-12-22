@@ -132,6 +132,7 @@ describe("what an invited guest gets of a booking (HTTP)", () => {
         venueId,
         providerId: mayor.id,
         agreedPrice: SECRET.supplier,
+        declineReason: "other",
         declineNote: SECRET.note,
         status: "approved",
       },
@@ -407,6 +408,71 @@ describe("what an invited guest gets of a booking (HTTP)", () => {
         where: { id: bookingId },
         data: { status: "confirmed", startAt, endAt },
       });
+    });
+  });
+
+  // api#821: between the Event Foxer and that Supplier (api#476).
+  describe("why a Supplier declined", () => {
+    const line = async (u: Person, path?: string) => {
+      const { status, body } = await get(u, path);
+      expect(status).toBe(200);
+      expect(body.data.venueTransactions).toHaveLength(1);
+      return body.data.venueTransactions[0];
+    };
+
+    it.each(["booking", "event request"])(
+      "is for the event's host and an admin, on the %s",
+      async (read) => {
+        const path =
+          read === "booking" ? undefined : `/event-requests/${eventId}`;
+        const makeAdmin = (systemRole: "admin" | "user") =>
+          prisma.user.update({
+            where: { id: stranger.id },
+            data: { systemRole },
+          });
+
+        const theirs = await line(booker, path);
+        expect(theirs).not.toHaveProperty("declineReason");
+        expect(theirs).not.toHaveProperty("declineNote");
+        // The rest of the line is still the booker's to read.
+        expect(Number(theirs.agreedPrice)).toBe(SECRET.supplier);
+
+        const answer = { declineReason: "other", declineNote: SECRET.note };
+        expect(await line(host, path)).toMatchObject(answer);
+        await makeAdmin("admin");
+        try {
+          const { status, body } = await request(app)
+            .get(`/api/v1${path ?? `/bookings/${bookingId}`}`)
+            .set(
+              "Authorization",
+              `Bearer ${createTestToken(stranger.id, stranger.email, [], "admin")}`,
+            );
+          expect(status).toBe(200);
+          expect(body.data.venueTransactions[0]).toMatchObject(answer);
+        } finally {
+          await makeAdmin("user");
+        }
+      },
+    );
+
+    it("stays out of the view of a team member who sees the sales", async () => {
+      await prisma.appointment.create({
+        data: {
+          eventId,
+          userId: stranger.id,
+          appointedById: host.id,
+          kind: "organizer",
+          status: "active",
+          permissions: ["event:view-sales"],
+        },
+      });
+      try {
+        const theirs = await line(stranger);
+        expect(Number(theirs.agreedPrice)).toBe(SECRET.supplier);
+        expect(theirs).not.toHaveProperty("declineNote");
+      } finally {
+        await prisma.appointment.deleteMany({ where: { userId: stranger.id } });
+      }
     });
   });
 });

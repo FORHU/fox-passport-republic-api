@@ -1,7 +1,10 @@
 import { EventStatus } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import EventRequestRepo from "./event-request.repository";
-import { bookingForViewer } from "../booking/booking.view";
+import {
+  bookingForViewer,
+  withoutDeclineReasons,
+} from "../booking/booking.view";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import EventTemplateSvc from "../event-template/event-template.service";
 import PricingSvc from "../pricing/pricing.service";
@@ -282,7 +285,7 @@ export default class EventRequestSvc {
 
     // Each booking's ticket is its own citizen's (api#552).
     return {
-      ...request,
+      ...withoutDeclineReasons(request, request.organizerId, viewer),
       bookings: request.bookings.map((b) => bookingForViewer(b, viewer)),
     };
   }
