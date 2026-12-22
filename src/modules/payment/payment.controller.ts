@@ -3,6 +3,7 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import { PaymentStatus, Prisma } from "@prisma/client";
 import PaymentSvc from "./payment.service";
+import SavedCardsSvc from "./saved-cards.service";
 import WebhookSvc from "./webhook.service";
 import VoiceShopService from "../voice/voice-shop.service";
 import Stripe from "stripe";
@@ -210,6 +211,33 @@ export default class PaymentController {
   }
 
   // GET REMAINING BALANCE
+  /** The caller's saved cards: brand, last 4 digits and expiry (api#879). */
+  static async listCards(req: Request, res: Response) {
+    try {
+      const cards = await SavedCardsSvc.list(req.user!.userId);
+      return res.status(200).json({ success: true, data: cards });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /** Removes one of the caller's saved cards; anyone else's is not found. */
+  static async removeCard(req: Request, res: Response) {
+    try {
+      const { error, value } = Joi.object({
+        id: Joi.string()
+          .pattern(/^pm_[A-Za-z0-9_]+$/)
+          .max(255)
+          .required(),
+      }).validate(req.params);
+      if (error) return sendClientError(res, error, 400);
+      await SavedCardsSvc.remove(req.user!.userId, value.id);
+      return res.status(200).json({ success: true });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   static async getRemainingBalance(req: Request, res: Response) {
     try {
       const schema = Joi.object({
