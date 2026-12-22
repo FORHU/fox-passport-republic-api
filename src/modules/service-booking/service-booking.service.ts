@@ -22,7 +22,7 @@ import PricingSvc from "../pricing/pricing.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
-import { AppError } from "../../utils/errors";
+import { AppError, notFound } from "../../utils/errors";
 import { assertQuotedTotal, itemPriceQuote } from "../pricing/price-quote";
 import { originalPriceLines } from "../pricing/booking-price-lines";
 import {
@@ -495,6 +495,26 @@ export default class ServiceBookingSvc {
     return updated;
   }
 
+  /** What cancelling would refund, for the person who booked it (api#839). */
+  static async previewCancel(id: string, requesterId: string) {
+    const booking = await ServiceBookingRepo.findById(id);
+    if (!booking || booking.userId !== requesterId) {
+      throw notFound("Service booking");
+    }
+    return RefundSvc.itemCancelPreview("service", {
+      id,
+      status: booking.status,
+      startAt: booking.scheduledDate,
+      totalAmount: booking.totalAmount,
+      paymentStatus: booking.paymentStatus,
+      paymentTransactionId: booking.paymentTransactionId,
+      policy: agreedPolicy(
+        booking.cancellationPolicySnapshot,
+        booking.service?.cancellationPolicy ?? null,
+      ),
+    });
+  }
+
   /**
    * The citizen cancels their own booking — see AssetBookingSvc.
    * cancelWithRefund's comment for the full rationale; this mirrors it
@@ -517,23 +537,20 @@ export default class ServiceBookingSvc {
       "service",
       (tx) => ServiceBookingRepo.cancel(id, tx),
       async (b, tx) => {
-        const { refundPercent, reason } = RefundSvc.computeRefund(
-          b.scheduledDate,
-          agreedPolicy(
-            b.cancellationPolicySnapshot,
-            booking.service?.cancellationPolicy ?? null,
-          ),
+        const { refundAmount, reason } = await RefundSvc.itemCancelRefund(
+          "service",
+          {
+            id,
+            startAt: b.scheduledDate,
+            totalAmount: b.totalAmount,
+            policy: agreedPolicy(
+              b.cancellationPolicySnapshot,
+              booking.service?.cancellationPolicy ?? null,
+            ),
+          },
+          tx,
         );
-        const share = await RefundSvc.bookedShare({ serviceBookingId: id }, tx);
-        return {
-          amount: RefundSvc.refundFor(
-            b.totalAmount,
-            undefined,
-            refundPercent,
-            share,
-          ),
-          reason,
-        };
+        return { amount: refundAmount, reason };
       },
     );
     if (!done) {

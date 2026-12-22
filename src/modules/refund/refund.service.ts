@@ -1,13 +1,20 @@
 import Stripe from "stripe";
 import { agreedPolicy } from "../cancellation-policy/agreed-policy";
-import { Prisma, PaymentStatus, RefundStatus } from "@prisma/client";
+import {
+  ItemBookingStatus,
+  Prisma,
+  PaymentStatus,
+  RefundStatus,
+} from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { stillBookedShare } from "../pricing/booking-price-lines";
 import { sendRefund } from "./refund-outbox";
+import { itemPayments } from "./item-booking-refund";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { formatCurrency } from "../../utils/pricing";
+import { OPEN_STATUSES } from "../../utils/booking-status";
 import { bookingLink, invoiceRefundLink } from "../../utils/notification-links";
 import { sendRefundUpdateEmail } from "../../utils/emails/refund";
 import NotificationService from "../notifications/user-notification.service";
@@ -24,6 +31,17 @@ interface CancellationRule {
 
 interface CancellationPolicy {
   rules: CancellationRule[];
+}
+
+/** What a gear or service booking's cancellation refund depends on. */
+interface CancellableItemBooking {
+  id: string;
+  status: ItemBookingStatus;
+  startAt: Date;
+  totalAmount: Prisma.Decimal;
+  paymentStatus: PaymentStatus;
+  paymentTransactionId: string | null;
+  policy: CancellationPolicy | null | undefined;
 }
 
 export default class RefundSvc {
@@ -89,6 +107,89 @@ export default class RefundSvc {
       reason: matchedRule
         ? `${matchedRule.hoursBeforeEvent}h before = ${matchedRule.refundPercent}% refund`
         : "Too close to the start for any rule of the cancellation policy — 0% refund",
+    };
+  }
+
+  /**
+   * What the Citizen gets back for cancelling a gear or service booking: the
+   * policy's share of what is still booked. What an earlier change already gave
+   * back or kept is not refunded again (api#851). `cancelWithRefund` and its
+   * preview both ask here, so they can't disagree.
+   */
+  static async itemCancelRefund(
+    kind: "asset" | "service",
+    booking: Pick<
+      CancellableItemBooking,
+      "id" | "startAt" | "totalAmount" | "policy"
+    >,
+    db: AppTransactionClient = prisma,
+  ) {
+    const { refundPercent, hoursUntilEvent, reason } = RefundSvc.computeRefund(
+      booking.startAt,
+      booking.policy,
+    );
+    const share = await RefundSvc.bookedShare(
+      kind === "asset"
+        ? { assetBookingId: booking.id }
+        : { serviceBookingId: booking.id },
+      db,
+    );
+    return {
+      refundPercent,
+      hoursUntilStart: hoursUntilEvent,
+      reason,
+      refundAmount: RefundSvc.refundFor(
+        booking.totalAmount,
+        undefined,
+        refundPercent,
+        share,
+      ),
+      stillBooked: RefundSvc.refundFor(
+        booking.totalAmount,
+        undefined,
+        100,
+        share,
+      ),
+    };
+  }
+
+  /**
+   * What cancelling would do, without doing it (api#839). An estimate: the
+   * policy is read against the clock again when the Citizen cancels.
+   * `totalPaid` is what is paid now, less what earlier changes gave back.
+   * `stillBooked` is what the percentage is of: less than `totalPaid` once a
+   * change took something off and the policy kept part of its price.
+   */
+  static async itemCancelPreview(
+    kind: "asset" | "service",
+    booking: CancellableItemBooking,
+  ) {
+    const eligible = OPEN_STATUSES.some((s) => s === booking.status);
+    const {
+      refundPercent,
+      hoursUntilStart,
+      reason,
+      refundAmount,
+      stillBooked,
+    } = await RefundSvc.itemCancelRefund(kind, booking);
+    const isPaid =
+      booking.paymentStatus === PaymentStatus.paid &&
+      (await itemPayments(kind, booking)).length > 0;
+    return {
+      eligible,
+      message: !eligible
+        ? `This booking is ${booking.status}, so it can't be cancelled`
+        : isPaid
+          ? reason
+          : "Nothing has been paid, so there is nothing to refund",
+      refundPercent: eligible ? refundPercent : 0,
+      totalPaid: isPaid ? booking.totalAmount.toNumber() : 0,
+      stillBooked: isPaid ? stillBooked.toDecimalPlaces(2).toNumber() : 0,
+      estimatedRefund:
+        eligible && isPaid ? refundAmount.toDecimalPlaces(2).toNumber() : 0,
+      currency: "PHP",
+      startAt: booking.startAt,
+      hoursUntilStart: Math.round(hoursUntilStart * 10) / 10,
     };
   }
 
@@ -273,18 +374,15 @@ export default class RefundSvc {
     const share = fullRefund
       ? null
       : await RefundSvc.bookedShare({ bookingId });
-    const estimatedRefund = payments.reduce(
-      (sum, p) =>
-        sum.add(
-          RefundSvc.refundFor(
-            p.amount,
-            refunded.get(p.id),
-            refundPercent,
-            share,
+    const refundAt = (percent: number) =>
+      payments.reduce(
+        (sum, p) =>
+          sum.add(
+            RefundSvc.refundFor(p.amount, refunded.get(p.id), percent, share),
           ),
-        ),
-      new Prisma.Decimal(0),
-    );
+        new Prisma.Decimal(0),
+      );
+    const estimatedRefund = refundAt(refundPercent);
 
     return {
       eligible,
@@ -292,6 +390,8 @@ export default class RefundSvc {
       refundPercent,
       fullRefund,
       totalPaid,
+      // What the percentage is of, once earlier changes are taken off.
+      stillBooked: refundAt(100).toDecimalPlaces(2).toNumber(),
       estimatedRefund,
       startAt: booking.startAt,
       hoursUntilStart: Math.round(hoursUntilEvent * 10) / 10,
