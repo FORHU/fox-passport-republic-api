@@ -234,6 +234,45 @@ describe("price quotes", () => {
       );
     });
 
+    it("can't leave out a required item (api#856)", async () => {
+      const dates = { startAt: at(20, 10), endAt: at(20, 16) };
+      const before = await prisma.event.count({ where: { clientId: guest } });
+      for (const left of [{ excludedServiceIds: ids.serviceLine }]) {
+        const preview = await get(PREVIEW, {
+          templateId: ids.template,
+          ...dates,
+          ...left,
+        });
+        expect(preview.status, JSON.stringify(left)).toBe(400);
+        expect(preview.body.code).toBe("REQUIRED_ITEM_EXCLUDED");
+        const [key, id] = Object.entries(left)[0];
+        const res = await post("/bookings/from-template", {
+          templateId: ids.template,
+          guestCount: 2,
+          ...dates,
+          [key]: [id],
+        });
+        expect(res.status, JSON.stringify(res.body)).toBe(400);
+        expect(res.body).toMatchObject({
+          success: false,
+          code: "REQUIRED_ITEM_EXCLUDED",
+        });
+      }
+      expect(await prisma.event.count({ where: { clientId: guest } })).toBe(
+        before,
+      );
+      // An optional item, or an id that isn't on the package, still works.
+      expect(
+        (
+          await get(PREVIEW, {
+            templateId: ids.template,
+            ...dates,
+            excludedAssetIds: `${ids.gearLine},not-a-line`,
+          })
+        ).status,
+      ).toBe(200);
+    });
+
     it("is booked for exactly the quote", async () => {
       const dates = { startAt: at(5, 10), endAt: at(7, 16) };
       const shown = await quote(dates.startAt, dates.endAt, {
