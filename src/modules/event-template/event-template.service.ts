@@ -388,6 +388,21 @@ export default class EventTemplateSvc {
   }
 
   /**
+   * Public templates pinned inside a box, priced like the browse's cards, for
+   * the Home map (api#871).
+   */
+  static async getPublicTemplatesInBox(box: {
+    north: number;
+    south: number;
+    east: number;
+    west: number;
+    limit: number;
+  }) {
+    const templates = await EventTemplateRepo.findPublicTemplatesInBox(box);
+    return this.withBreakdownsForDisplay(templates);
+  }
+
+  /**
    * `GET /event-templates` for a signed-in [viewer]. Their own list, or any
    * list for an admin, is as stored; anyone else's is published packages
    * only, without the Suppliers' answer details (see `template-access.ts`).

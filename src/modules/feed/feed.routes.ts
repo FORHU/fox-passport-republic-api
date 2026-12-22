@@ -10,6 +10,8 @@ const router = Router();
 router.get("/", optionalAuth, FeedController.getFeed);
 // Static sub-paths before the "/:id" catch-all so they aren't swallowed by it.
 router.get("/reels", optionalAuth, FeedController.getReels);
+router.get("/providers", FeedController.getProviders);
+router.get("/map", FeedController.getMap);
 router.get("/new-count", optionalAuth, FeedController.getNewPostsCount);
 router.get("/saved", authenticate, FeedController.getSavedPosts);
 router.get("/mentions/search", authenticate, FeedController.searchMentions);
