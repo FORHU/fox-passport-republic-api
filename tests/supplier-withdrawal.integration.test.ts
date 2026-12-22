@@ -4,6 +4,7 @@ import BookingSvc from "../src/modules/booking/booking.service";
 import EventTemplateSvc from "../src/modules/event-template/event-template.service";
 import SupplierWithdrawalPriceSvc from "../src/modules/event-template/supplier-withdrawal-price.service";
 import PaymentSvc from "../src/modules/payment/payment.service";
+import EventRepo from "../src/modules/event/event.repository";
 import EventConflictSvc from "../src/modules/event-transaction/event-conflict.service";
 
 // Reward delivery is not part of what is checked here.
@@ -83,7 +84,17 @@ describe("a Supplier leaving a package (D5)", () => {
     users.foxer = (await mkUser("foxer", ["eventFoxer"])).id;
     users.mayor = (await mkUser("mayor", ["venueFoxer"])).id;
     users.provider = (await mkUser("provider", ["providerFoxer"])).id;
-    for (const c of ["ref", "unpaid", "paid", "after", "race", "req", "same"]) {
+    for (const c of [
+      "ref",
+      "unpaid",
+      "paid",
+      "after",
+      "race",
+      "req",
+      "same",
+      "first",
+      "second",
+    ]) {
       users[c] = (await mkUser(c)).id;
     }
 
@@ -594,5 +605,101 @@ describe("a Supplier leaving a package (D5)", () => {
     } else {
       expect(owed).not.toContain(booking.value.booking.id);
     }
+  });
+
+  // The two orders of that race, each forced (api#875).
+  const mkRacePackage = async (name: string) => {
+    const id = (await mkTemplate(name)).id;
+    extraTemplateIds.push(id);
+    await prisma.eventTemplateVenue.create({
+      data: {
+        templateId: id,
+        venueId,
+        matched: true,
+        matchRequestStatus: "accepted",
+      },
+    });
+    const line = await prisma.eventTemplateAsset.create({
+      data: {
+        templateId: id,
+        assetId: requiredAssetId,
+        agreedPrice: 300,
+        isOptional: true,
+        matched: true,
+        matchRequestStatus: "accepted",
+      },
+    });
+    await EventTemplateSvc.getPublicTemplateWithItemOwners(id);
+    return { id, lineId: line.id };
+  };
+
+  /** Until `work` is done, or is waiting for a row someone else holds. */
+  const doneOrWaiting = async (work: Promise<unknown>) => {
+    let done = false;
+    void work.then(
+      () => (done = true),
+      () => (done = true),
+    );
+    for (let i = 0; i < 80; i++) {
+      if (done) return "done";
+      const [{ waiting }] = await prisma.$queryRaw<{ waiting: number }[]>`
+        SELECT COUNT(*)::int AS waiting FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+      if (waiting > 0) return "waiting";
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return "neither";
+  };
+
+  it("counts a booking being made when its Supplier leaves", async () => {
+    const pack = await mkRacePackage("D5 booking first");
+    const create = EventRepo.createFromTemplate.bind(EventRepo);
+    let leaving: ReturnType<typeof EventTemplateSvc.leaveMatch> | undefined;
+    let state = "";
+    // The Supplier leaves once the booking has checked its lines and before
+    // it is saved.
+    const spy = vi
+      .spyOn(EventRepo, "createFromTemplate")
+      .mockImplementationOnce(async (...args) => {
+        leaving = EventTemplateSvc.leaveMatch({
+          matchId: pack.lineId,
+          type: "asset",
+          supplierId: users.provider,
+          reason: "other",
+          note: "booking first",
+        });
+        state = await doneOrWaiting(leaving);
+        return create(...args);
+      });
+    try {
+      const made = await book(users.first, 70, [], pack.id);
+      expect(state).toBe("waiting");
+      const owed = (await leaving!).openBookings.map((b) => b.bookingId);
+      expect(owed).toEqual([made.booking.id]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("waits for a Supplier who is leaving, then doesn't book them", async () => {
+    const pack = await mkRacePackage("D5 leaving first");
+    let booking: ReturnType<typeof book> | undefined;
+    let state = "";
+    await prisma.$transaction(async (tx) => {
+      await tx.eventTemplateAsset.update({
+        where: { id: pack.lineId },
+        data: {
+          matchRequestStatus: "declined",
+          supplierWithdrawnAt: new Date(),
+        },
+      });
+      booking = book(users.second, 74, [], pack.id);
+      state = await doneOrWaiting(booking);
+    });
+    await expect(booking).rejects.toMatchObject({
+      status: 409,
+      code: "PACKAGE_SUPPLIER_LEFT",
+    });
+    expect(state).toBe("waiting");
   });
 });

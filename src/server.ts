@@ -17,6 +17,8 @@ import { scheduleFeedResurfacingPrune } from "./jobs/feed-resurfacing-prune.job"
 import { schedulePublicAgreementSweep } from "./jobs/public-agreement-sweep.job";
 import { scheduleEmailOutbox } from "./jobs/email-outbox.job";
 import { scheduleEventChatSweep } from "./jobs/event-chat.job";
+import { scheduleRefundSweep } from "./jobs/refund-sweep.job";
+import { scheduleBookingChangeSweep } from "./jobs/booking-change-sweep.job";
 import { scheduleUnpaidBookingSweep } from "./jobs/unpaid-booking-sweep.job";
 
 const httpServer = createServer(app);
@@ -40,6 +42,8 @@ scheduleFeedResurfacingPrune();
 schedulePublicAgreementSweep();
 scheduleEmailOutbox();
 scheduleEventChatSweep();
+scheduleRefundSweep();
+scheduleBookingChangeSweep();
 scheduleUnpaidBookingSweep();
 
 httpServer.listen(PORT, () => {

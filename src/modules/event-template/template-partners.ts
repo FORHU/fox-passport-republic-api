@@ -34,29 +34,39 @@ export const PACKAGE_SUPPLIER_LEFT = "PACKAGE_SUPPLIER_LEFT";
  * booking's transaction and held (FOR SHARE) until it ends. A Supplier
  * leaving at the same moment then either waits for the booking, which counts
  * among what they still owe, or has left first and the booking sees it.
+ *
+ * Every line is held, not only those already left (api#875): a line whose
+ * Supplier is still in is the one they could leave before the booking is
+ * saved. Held in id order, so two holders can't wait on each other.
  */
 export async function countWithdrawnLocked(
   tx: AppTransactionClient,
   ids: { assets: string[]; services: string[]; venues: string[] },
 ): Promise<number> {
-  const count = async (rows: Promise<{ id: string }[]>) => (await rows).length;
-  return (
-    (ids.assets.length
-      ? await count(
-          tx.$queryRaw`SELECT id FROM "event_template_assets" WHERE id = ANY(${ids.assets}) AND "supplierWithdrawnAt" IS NOT NULL FOR SHARE`,
-        )
-      : 0) +
-    (ids.services.length
-      ? await count(
-          tx.$queryRaw`SELECT id FROM "event_template_services" WHERE id = ANY(${ids.services}) AND "supplierWithdrawnAt" IS NOT NULL FOR SHARE`,
-        )
-      : 0) +
-    (ids.venues.length
-      ? await count(
-          tx.$queryRaw`SELECT id FROM "event_template_venues" WHERE id = ANY(${ids.venues}) AND "supplierWithdrawnAt" IS NOT NULL FOR SHARE`,
-        )
-      : 0)
-  );
+  type Line = { supplierWithdrawnAt: Date | null };
+  const lines: Line[] = [];
+  if (ids.assets.length) {
+    lines.push(
+      ...(await tx.$queryRaw<
+        Line[]
+      >`SELECT "supplierWithdrawnAt" FROM "event_template_assets" WHERE id = ANY(${ids.assets}) ORDER BY id FOR SHARE`),
+    );
+  }
+  if (ids.services.length) {
+    lines.push(
+      ...(await tx.$queryRaw<
+        Line[]
+      >`SELECT "supplierWithdrawnAt" FROM "event_template_services" WHERE id = ANY(${ids.services}) ORDER BY id FOR SHARE`),
+    );
+  }
+  if (ids.venues.length) {
+    lines.push(
+      ...(await tx.$queryRaw<
+        Line[]
+      >`SELECT "supplierWithdrawnAt" FROM "event_template_venues" WHERE id = ANY(${ids.venues}) ORDER BY id FOR SHARE`),
+    );
+  }
+  return lines.filter(hasWithdrawn).length;
 }
 
 /**

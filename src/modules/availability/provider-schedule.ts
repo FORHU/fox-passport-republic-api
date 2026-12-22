@@ -114,7 +114,11 @@ export async function findProviderEngagements(
   db: AppTransactionClient | typeof prisma,
   ownerId: string,
   window: { start: Date; end: Date },
-  opts: { excludeBookingId?: string; excludeEventId?: string | null } = {},
+  opts: {
+    excludeBookingId?: string;
+    excludeEventId?: string | null;
+    excludeItemBookingId?: string;
+  } = {},
 ): Promise<ProviderEngagement[]> {
   const bookingExclusion = opts.excludeBookingId
     ? {
@@ -156,6 +160,9 @@ export async function findProviderEngagements(
       where: {
         service: { ownerId },
         status: { notIn: ["cancelled", "disputed"] },
+        ...(opts.excludeItemBookingId && {
+          id: { not: opts.excludeItemBookingId },
+        }),
         scheduledDate: { lt: window.end },
         OR: [
           { endDate: { gt: window.start } },

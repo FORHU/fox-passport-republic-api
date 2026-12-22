@@ -103,7 +103,6 @@ const bookingWrites: [string, () => Promise<unknown>][] = [
         method: "stripe",
       }),
   ],
-  ["createRefund", () => BookingRepo.createRefund({} as never)],
   ["markAttendeeCheckedIn", () => BookingRepo.markAttendeeCheckedIn("a1")],
   ["update", () => BookingRepo.update("b1", {})],
   ["addAttendees", () => BookingRepo.addAttendees("b1", [], () => {})],

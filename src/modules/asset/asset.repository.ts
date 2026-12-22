@@ -122,6 +122,10 @@ export default class AssetRepo {
           category: true,
           price: true,
           billingRate: true,
+          // Where it is, so the Home map can pin it (api#871).
+          city: true,
+          lat: true,
+          lng: true,
           images: { take: 1, select: { url: true } },
           owner: { select: { id: true, name: true } },
         },

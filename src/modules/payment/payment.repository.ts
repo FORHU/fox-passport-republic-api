@@ -426,11 +426,15 @@ export default class PaymentRepo {
    * a runaway retry loop cannot turn the booking page into a thousand-row
    * response.
    */
-  static async getBookingPayments(bookingId: string, take = PAYMENT_LIMIT) {
-    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId);
+  static async getBookingPayments(
+    bookingId: string,
+    take = PAYMENT_LIMIT,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId, tx);
     if (invoiceIds.length === 0) return [];
 
-    return prisma.payment.findMany({
+    return tx.payment.findMany({
       where: { invoiceId: { in: invoiceIds } },
       orderBy: {
         createdAt: "desc",

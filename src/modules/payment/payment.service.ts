@@ -1048,9 +1048,9 @@ export default class PaymentSvc {
    *
    * An intent with no `metadata.bookingId` is not a booking payment: Stripe
    * Checkout (Event, partnership and sponsorship checkout) creates its own
-   * intents, settled by `checkout.session.completed`, and the booking-change
-   * and event-change price differences (`bookingEditRequestId`,
-   * `eventEditProposalId`) are recorded by their own confirm calls. It is
+   * intents, settled by `checkout.session.completed`; a booking change's price
+   * difference (`bookingEditRequestId`) is settled by its own service, and an
+   * event change's (`eventEditProposalId`) by its own confirm call. It is
    * acknowledged without a lookup; looking up an undefined id throws, which
    * answered 400 and made Stripe retry the delivery for days (api#413).
    */
@@ -1058,6 +1058,29 @@ export default class PaymentSvc {
     paymentIntent: Stripe.PaymentIntent,
   ): Promise<void> {
     const bookingId = paymentIntent.metadata?.bookingId;
+
+    // The price difference of a booking change (api#851): applied here too, so
+    // a page that closed before confirming doesn't leave it paid and not made.
+    const changeId = paymentIntent.metadata?.bookingEditRequestId;
+    if (changeId) {
+      const { default: BookingEditRequestSvc } =
+        await import("../booking-edit-request/booking-edit-request.service");
+      try {
+        await BookingEditRequestSvc.settlePayment(changeId);
+      } catch (error) {
+        if (!(error instanceof AppError)) throw error;
+        console.error(
+          "[PAYMENT-ATTENTION] A booking change's payment was not applied:",
+          JSON.stringify({
+            paymentIntentId: paymentIntent.id,
+            bookingEditRequestId: changeId,
+            reason: error.message,
+            code: error.code,
+          }),
+        );
+      }
+      return;
+    }
 
     if (!bookingId) {
       console.log(

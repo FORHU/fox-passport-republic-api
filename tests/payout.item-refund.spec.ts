@@ -21,9 +21,13 @@ function setup() {
 
 it("stops an unsent service payout when a direct refund succeeds", async () => {
   const update = setup().mockResolvedValueOnce({ count: 1 });
-  vi.spyOn(prisma.refund, "aggregate").mockResolvedValue({
-    _sum: { amount },
-  } as never);
+  // No refund came from a change that made the booking smaller (api#851).
+  vi.spyOn(prisma.refund, "aggregate").mockImplementation(((args: {
+    where: { editRequestId?: unknown };
+  }) =>
+    Promise.resolve({
+      _sum: { amount: args.where.editRequestId ? null : amount },
+    })) as never);
   await PayoutSvc.reconcileItemRefund(item);
   expect(prisma.refund.aggregate).toHaveBeenCalledWith({
     where: { ...item, status: "succeeded" },
@@ -34,6 +38,15 @@ it("stops an unsent service payout when a direct refund succeeds", async () => {
     status: "failed",
     failureReason: "source_refunded",
   });
+});
+
+it("asks the provider for nothing back for a change made before the payout (api#851)", async () => {
+  const update = setup();
+  vi.spyOn(prisma.refund, "aggregate").mockResolvedValue({
+    _sum: { amount },
+  } as never);
+  await PayoutSvc.reconcileItemRefund(item);
+  expect(update).not.toHaveBeenCalled();
 });
 
 it("caps recovery at the amount transferred and preserves payment details", async () => {

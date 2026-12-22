@@ -249,6 +249,9 @@ describe("₱0 bookings confirm without a payment (api#574)", () => {
     mocks.venueFindUnique.mockResolvedValue({
       id: "venue-1",
       mayorId: "mayor-1",
+      price: new Prisma.Decimal(0),
+      billingRate: "daily",
+      capacity: 100,
       name: "Community Park",
       description: "Free public space",
       status: "available",
@@ -268,6 +271,10 @@ describe("₱0 bookings confirm without a payment (api#574)", () => {
       platformFeeAmount: 0,
       totalAmount: 0,
       needsApproval: false,
+      extraGuests: 0,
+      periods: 1,
+      feePercent: 0,
+      fixedFee: 0,
     });
     mocks.eventCreate.mockResolvedValue({ id: "ev-venue-free-1" });
     mocks.bookingCreate.mockResolvedValue({
@@ -298,6 +305,9 @@ describe("₱0 bookings confirm without a payment (api#574)", () => {
     mocks.venueFindUnique.mockResolvedValue({
       id: "venue-1",
       mayorId: "mayor-1",
+      price: new Prisma.Decimal(0),
+      billingRate: "daily",
+      capacity: 100,
       name: "Community Hall",
       description: "Capacity-checked hall",
       status: "available",
@@ -317,6 +327,10 @@ describe("₱0 bookings confirm without a payment (api#574)", () => {
       platformFeeAmount: 0,
       totalAmount: 0,
       needsApproval: true,
+      extraGuests: 0,
+      periods: 1,
+      feePercent: 0,
+      fixedFee: 0,
     });
     mocks.eventCreate.mockResolvedValue({ id: "ev-venue-free-2" });
     mocks.bookingCreate.mockResolvedValue({
@@ -347,6 +361,9 @@ describe("₱0 bookings confirm without a payment (api#574)", () => {
     mocks.venueFindUnique.mockResolvedValue({
       id: "venue-1",
       mayorId: "mayor-1",
+      price: new Prisma.Decimal(0),
+      billingRate: "daily",
+      capacity: 100,
       name: "Community Park",
       description: "Voucher-covered venue",
       status: "available",
@@ -366,6 +383,10 @@ describe("₱0 bookings confirm without a payment (api#574)", () => {
       platformFeeAmount: 0,
       totalAmount: 0,
       needsApproval: false,
+      extraGuests: 0,
+      periods: 1,
+      feePercent: 0,
+      fixedFee: 0,
     });
     mocks.eventCreate.mockResolvedValue({ id: "ev-venue-v100" });
     mocks.bookingCreate.mockResolvedValue({
