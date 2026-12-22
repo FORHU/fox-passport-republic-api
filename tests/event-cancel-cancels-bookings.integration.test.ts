@@ -7,7 +7,9 @@ import { prisma } from "../src/utils/prisma";
  * `paid` instead of `partially_refunded`. Deletes only what it creates.
  */
 
-const refundsCreate = vi.hoisted(() => vi.fn());
+const refundsCreate = vi.hoisted(() =>
+  vi.fn(async () => ({ id: "re_test", status: "succeeded" })),
+);
 vi.mock("stripe", () => ({
   default: class {
     checkout = { sessions: { create: vi.fn() } };

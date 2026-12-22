@@ -6,6 +6,8 @@ const router = Router();
 
 router.get("/", authenticate, BookingEditRequestCtrl.getForBooking);
 router.post("/", authenticate, BookingEditRequestCtrl.create);
+router.post("/preview", authenticate, BookingEditRequestCtrl.preview);
+router.get("/breakdown", authenticate, BookingEditRequestCtrl.breakdown);
 
 router.patch("/:id/approve", authenticate, BookingEditRequestCtrl.approve);
 router.patch("/:id/decline", authenticate, BookingEditRequestCtrl.decline);

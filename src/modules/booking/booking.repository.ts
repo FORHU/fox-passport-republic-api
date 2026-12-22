@@ -530,7 +530,10 @@ export default class BookingRepo {
    * and refunds nothing. A check-in after the claim can't complete it either
    * (`checkIn` needs a live status), so no payout follows a refund.
    */
-  static async claimPaidCancellation(id: string) {
+  static async claimPaidCancellation(
+    id: string,
+    claimedInTx?: (tx: AppTransactionClient) => Promise<void>,
+  ) {
     const live = [
       BookingStatus.pending,
       BookingStatus.confirmed,
@@ -564,6 +567,7 @@ export default class BookingRepo {
           });
           // Undoes the lines too.
           if (count === 0) throw lost;
+          await claimedInTx?.(tx);
           return true;
         })
         .catch((err) => {
@@ -626,10 +630,6 @@ export default class BookingRepo {
         },
       }),
     );
-  }
-
-  static async createRefund(data: Prisma.RefundUncheckedCreateInput) {
-    return this.retiring(prisma.refund.create({ data }));
   }
 
   /**

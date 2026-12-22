@@ -6,6 +6,12 @@ import {
   Prisma,
   PostVisibility,
   ReactionType,
+  AssetCategory,
+  AssetStatus,
+  ServiceCategory,
+  ServiceStatus,
+  VenueStatus,
+  RoleType,
 } from "@prisma/client";
 
 const CITY_SELECT = {
@@ -319,7 +325,154 @@ export interface FeedFilters {
   authorId?: string;
   search?: string;
   viewerId?: string;
+  /**
+   * Provider categories (api#871): only posts by someone with a live listing
+   * in one of them, or about such a listing. `venues` is any venue.
+   */
+  categories?: string[];
 }
+
+/** The categories the feed can be narrowed to: `venues`, then every service and gear category. */
+export const FEED_CATEGORIES: readonly string[] = [
+  "venues",
+  ...Object.values(ServiceCategory),
+  ...Object.values(AssetCategory),
+];
+
+/**
+ * The public listings in `categories`, one filter per kind; a kind with no
+ * category asked for is absent.
+ */
+export function listingFilters(categories: readonly string[]): {
+  venue?: Prisma.VenueWhereInput;
+  service?: Prisma.ServiceWhereInput;
+  asset?: Prisma.AssetWhereInput;
+} {
+  const services = Object.values(ServiceCategory).filter((c) =>
+    categories.includes(c),
+  );
+  const assets = Object.values(AssetCategory).filter((c) =>
+    categories.includes(c),
+  );
+  return {
+    ...(categories.includes("venues") && {
+      venue: { status: VenueStatus.available },
+    }),
+    ...(services.length > 0 && {
+      service: {
+        category: { in: services },
+        status: ServiceStatus.available,
+        deletedAt: null,
+      },
+    }),
+    ...(assets.length > 0 && {
+      asset: {
+        category: { in: assets },
+        status: { in: [AssetStatus.available, AssetStatus.reserved] },
+        deletedAt: null,
+      },
+    }),
+  };
+}
+
+/**
+ * Posts in one of [categories]: a post about a listing counts for that
+ * listing's category only; a post about no listing counts for every category
+ * its author has a live listing in. Matches nothing when none of them is a
+ * category the feed knows.
+ */
+export function categoryWhere(
+  categories: readonly string[],
+): Prisma.PostWhereInput {
+  const { venue, service, asset } = listingFilters(categories);
+  const about: Prisma.PostWhereInput[] = [];
+  const owns: Prisma.UserWhereInput[] = [];
+  if (venue) {
+    about.push({ venue });
+    owns.push({ venues: { some: venue } });
+  }
+  if (service) {
+    about.push({ service });
+    owns.push({ services: { some: service } });
+  }
+  if (asset) {
+    about.push({ asset });
+    owns.push({ assets: { some: asset } });
+  }
+  const or: Prisma.PostWhereInput[] =
+    about.length === 0
+      ? []
+      : [
+          ...about,
+          {
+            venueId: null,
+            serviceId: null,
+            assetId: null,
+            author: { OR: owns },
+          },
+        ];
+  // Nothing it knows: nothing matches, rather than everything.
+  return or.length > 0 ? { OR: or } : { id: { in: [] } };
+}
+
+/** A box on the map, in degrees. */
+export interface MapBox {
+  north: number;
+  south: number;
+  east: number;
+  west: number;
+}
+
+/** What a map pin needs from a venue, service or gear listing. */
+const MAP_LISTING_SELECT = {
+  id: true,
+  name: true,
+  city: true,
+  lat: true,
+  lng: true,
+  price: true,
+  billingRate: true,
+  images: {
+    where: { deletedAt: null, isPrivate: false },
+    take: 1,
+    orderBy: { createdAt: "asc" },
+    select: { url: true },
+  },
+} as const;
+
+/** A Foxer with a listing in a category and no reel yet, as Home shows them. */
+export interface ProviderCard {
+  foxer: {
+    id: string;
+    name: string;
+    image: string | null;
+    city: string | null;
+  };
+  listing: {
+    kind: "venue" | "service" | "asset";
+    id: string;
+    name: string;
+    category: string;
+    city: string | null;
+    price: string;
+    billingRate: string;
+    imageUrl: string | null;
+  };
+}
+
+const CARD_LISTING_SELECT = {
+  id: true,
+  name: true,
+  city: true,
+  price: true,
+  billingRate: true,
+  images: {
+    where: { deletedAt: null, isPrivate: false },
+    take: 1,
+    orderBy: { createdAt: "asc" },
+    select: { url: true },
+  },
+} as const;
 
 export interface QueryFeedOptions extends FeedFilters {
   limit?: number;
@@ -357,10 +510,13 @@ export default class FeedRepo {
     filters: FeedFilters,
     followingIds: Set<string>,
   ): Prisma.PostWhereInput {
-    const { tab, type, authorId, search, viewerId } = filters;
+    const { tab, type, authorId, search, viewerId, categories } = filters;
 
     const andClauses: Prisma.PostWhereInput[] = [{ isArchived: false }];
     if (tab) andClauses.push({ tab });
+    if (categories && categories.length > 0) {
+      andClauses.push(categoryWhere(categories));
+    }
     if (type) andClauses.push({ type });
     if (authorId) andClauses.push({ authorId });
 
@@ -460,6 +616,246 @@ export default class FeedRepo {
       if (location) found.set(row.id, location);
     }
     return found;
+  }
+
+  /**
+   * Public listings pinned inside `box` for the Home map (api#871): venues
+   * when asked, and Provider Foxers' services and gear in `categories` (all
+   * of them when `categories` is null), newest first, at most `limit` each.
+   */
+  static async findMapListings(
+    box: MapBox,
+    categories: readonly string[] | null,
+    limit: number,
+  ) {
+    const inBox = {
+      lat: { gte: box.south, lte: box.north },
+      lng: { gte: box.west, lte: box.east },
+    };
+    const provider: Prisma.UserWhereInput = {
+      roleType: { has: RoleType.providerFoxer },
+      deletedAt: null,
+    };
+    const all = categories === null;
+    const { venue, service, asset } = all
+      ? {
+          venue: { status: VenueStatus.available },
+          service: { status: ServiceStatus.available, deletedAt: null },
+          asset: {
+            status: { in: [AssetStatus.available, AssetStatus.reserved] },
+            deletedAt: null,
+          },
+        }
+      : listingFilters(categories);
+    const owner = { select: { id: true, name: true } } as const;
+    const newest = { createdAt: "desc" } as const;
+    const [venues, services, assets] = await Promise.all([
+      venue
+        ? prisma.venue.findMany({
+            where: { ...venue, ...inBox },
+            select: { ...MAP_LISTING_SELECT, mayor: owner },
+            orderBy: newest,
+            take: limit,
+          })
+        : [],
+      service
+        ? prisma.service.findMany({
+            where: { ...service, ...inBox, owner: provider },
+            select: { ...MAP_LISTING_SELECT, category: true, owner },
+            orderBy: newest,
+            take: limit,
+          })
+        : [],
+      asset
+        ? prisma.asset.findMany({
+            where: { ...asset, ...inBox, owner: provider },
+            select: { ...MAP_LISTING_SELECT, category: true, owner },
+            orderBy: newest,
+            take: limit,
+          })
+        : [],
+    ]);
+    return { venues, services, assets };
+  }
+
+  /**
+   * The newest public video reel for each listing and event template given:
+   * one about it, else (listings only) one of its owner's about nothing in
+   * particular. Keys are `venue:<id>`, `service:<id>`, `asset:<id>` and
+   * `event:<templateId>`.
+   */
+  static async findMapReels(ids: {
+    venues: string[];
+    services: string[];
+    assets: string[];
+    templates: string[];
+    owners: {
+      kind: "venue" | "service" | "asset";
+      id: string;
+      ownerId: string;
+    }[];
+  }) {
+    const owners = [...new Set(ids.owners.map((o) => o.ownerId))];
+    const rows = await prisma.$queryRaw<
+      {
+        id: string;
+        venueId: string | null;
+        serviceId: string | null;
+        assetId: string | null;
+        authorId: string;
+        templateId: string | null;
+        loose: boolean;
+      }[]
+    >`
+      SELECT p."id", p."venueId", p."serviceId", p."assetId", p."authorId",
+        e."templateId",
+        (p."venueId" IS NULL AND p."serviceId" IS NULL AND p."assetId" IS NULL
+          AND p."eventId" IS NULL) AS "loose"
+      FROM "feed_posts" p
+      LEFT JOIN "events" e ON e."id" = p."eventId"
+      WHERE p."isArchived" = false
+        AND p."visibility" = 'public'
+        AND (
+          p."venueId" = ANY(${ids.venues})
+          OR p."serviceId" = ANY(${ids.services})
+          OR p."assetId" = ANY(${ids.assets})
+          OR e."templateId" = ANY(${ids.templates})
+          OR p."authorId" = ANY(${owners})
+        )
+        AND EXISTS (
+          SELECT 1 FROM unnest(p."mediaUrls") AS url
+          WHERE split_part(url, '?', 1) ~* '\\.(mp4|mov|webm|m4v)$'
+        )
+      ORDER BY p."createdAt" DESC, p."id" DESC`;
+    const reels = new Map<string, string>();
+    const loose = new Map<string, string>();
+    const keep = (key: string, id: string) => {
+      if (!reels.has(key)) reels.set(key, id);
+    };
+    for (const r of rows) {
+      if (r.venueId) keep(`venue:${r.venueId}`, r.id);
+      if (r.serviceId) keep(`service:${r.serviceId}`, r.id);
+      if (r.assetId) keep(`asset:${r.assetId}`, r.id);
+      if (r.templateId) keep(`event:${r.templateId}`, r.id);
+      if (r.loose && !loose.has(r.authorId)) loose.set(r.authorId, r.id);
+    }
+    for (const o of ids.owners) {
+      const own = loose.get(o.ownerId);
+      if (own) keep(`${o.kind}:${o.id}`, own);
+    }
+    return reels;
+  }
+
+  /**
+   * Foxers with a public listing in one of `categories` who have no public
+   * video reel yet, newest account first, each with one such listing (a
+   * service or gear first, then a venue). Services and gear count only for
+   * Provider Foxers, as in the public browse.
+   */
+  static async findProvidersWithoutReels(options: {
+    categories: readonly string[];
+    limit: number;
+    cursor?: string;
+  }): Promise<{ items: ProviderCard[]; nextCursor: string | null }> {
+    const { limit, cursor } = options;
+    const { venue, service, asset } = listingFilters(options.categories);
+    const provider: Prisma.UserWhereInput = {
+      roleType: { has: RoleType.providerFoxer },
+    };
+    const owns: Prisma.UserWhereInput[] = [
+      ...(venue ? [{ venues: { some: venue } }] : []),
+      ...(service ? [{ ...provider, services: { some: service } }] : []),
+      ...(asset ? [{ ...provider, assets: { some: asset } }] : []),
+    ];
+    if (owns.length === 0) return { items: [], nextCursor: null };
+
+    const withReels = await prisma.$queryRaw<{ authorId: string }[]>`
+      SELECT DISTINCT "authorId" FROM "feed_posts"
+      WHERE "isArchived" = false
+        AND "visibility" = 'public'
+        AND EXISTS (
+          SELECT 1 FROM unnest("mediaUrls") AS url
+          WHERE split_part(url, '?', 1) ~* '\\.(mp4|mov|webm|m4v)$'
+        )`;
+    const none = { id: { in: [] as string[] } };
+    const newest = { createdAt: "desc" } as const;
+    const users = await prisma.user.findMany({
+      where: {
+        deletedAt: null,
+        id: { notIn: withReels.map((r) => r.authorId) },
+        OR: owns,
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: limit + 1,
+      skip: cursor ? 1 : 0,
+      cursor: cursor ? { id: cursor } : undefined,
+      select: {
+        id: true,
+        name: true,
+        image: true,
+        city: true,
+        roleType: true,
+        venues: {
+          where: venue ?? none,
+          take: 1,
+          orderBy: newest,
+          select: CARD_LISTING_SELECT,
+        },
+        services: {
+          where: service ?? none,
+          take: 1,
+          orderBy: newest,
+          select: { ...CARD_LISTING_SELECT, category: true },
+        },
+        assets: {
+          where: asset ?? none,
+          take: 1,
+          orderBy: newest,
+          select: { ...CARD_LISTING_SELECT, category: true },
+        },
+      },
+    });
+
+    const hasNextPage = users.length > limit;
+    const page = hasNextPage ? users.slice(0, limit) : users;
+    const items: ProviderCard[] = [];
+    for (const u of page) {
+      const isProvider = u.roleType.includes(RoleType.providerFoxer);
+      const listed =
+        (isProvider &&
+          u.services[0] && {
+            kind: "service" as const,
+            ...u.services[0],
+          }) ||
+        (isProvider &&
+          u.assets[0] && {
+            kind: "asset" as const,
+            ...u.assets[0],
+          }) ||
+        (u.venues[0] && {
+          kind: "venue" as const,
+          ...u.venues[0],
+          category: "venues",
+        });
+      if (!listed) continue;
+      items.push({
+        foxer: { id: u.id, name: u.name, image: u.image, city: u.city },
+        listing: {
+          kind: listed.kind,
+          id: listed.id,
+          name: listed.name,
+          category: listed.category,
+          city: listed.city ?? null,
+          price: listed.price.toString(),
+          billingRate: listed.billingRate,
+          imageUrl: listed.images[0]?.url ?? null,
+        },
+      });
+    }
+    return {
+      items,
+      nextCursor: hasNextPage ? page[page.length - 1].id : null,
+    };
   }
 
   /**

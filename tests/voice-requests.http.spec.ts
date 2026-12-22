@@ -132,6 +132,25 @@ describe.skipIf(!hasFfmpeg)("voice requests (HTTP)", () => {
       hello: { waveform: [0.2, 0.8], transcript: null },
     });
 
+    const outbox = await request(app)
+      .get("/api/v1/voice-requests?box=out")
+      .set("Authorization", auth(ana));
+    expect(outbox.body.data).toHaveLength(1);
+    expect(outbox.body.data[0]).toMatchObject({
+      id: sent.body.data.id,
+      toId: ben.id,
+      status: "pending",
+      to: { id: ben.id, name: "ben" },
+    });
+    expect(Date.parse(outbox.body.data[0].expiresAt)).toBeGreaterThan(
+      Date.now(),
+    );
+    // Only my own requests are in my list.
+    const benOut = await request(app)
+      .get("/api/v1/voice-requests?box=out")
+      .set("Authorization", auth(ben));
+    expect(benOut.body.data).toEqual([]);
+
     const id = sent.body.data.id;
     expect((await answer(ana, id, "accept")).status).toBe(404);
     const accepted = await answer(ben, id, "accept");

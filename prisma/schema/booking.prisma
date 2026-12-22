@@ -45,6 +45,7 @@ model Booking {
   reviews                    Review[]
   refunds                    Refund[]
   editRequests               BookingEditRequest[]
+  priceLines BookingPriceLine[]
   publicAgreements           PublicEventAgreement[]
   publicDepartures           PublicEventDeparture[]
   eventEditProposals         EventEditProposal[]
@@ -173,6 +174,7 @@ model ServiceBooking {
   service                    Service              @relation(fields: [serviceId], references: [id])
   user                       User                 @relation(fields: [userId], references: [id])
   editRequests               BookingEditRequest[]
+  priceLines BookingPriceLine[]
   payments                   Payment[]
   refunds                    Refund[]
   voucherRedemption          VoucherRedemption?
@@ -211,6 +213,7 @@ model AssetBooking {
   asset                      Asset                @relation(fields: [assetId], references: [id])
   user                       User                 @relation(fields: [userId], references: [id])
   editRequests               BookingEditRequest[]
+  priceLines BookingPriceLine[]
   payments                   Payment[]
   refunds                    Refund[]
   voucherRedemption          VoucherRedemption?
@@ -266,6 +269,11 @@ model BookingEditRequest {
   deltaPaymentIntentId String?
   deltaRefundId        String?
 
+  /// The price of this change as it was quoted (api#851). Approval, payment and
+  /// the change itself all read this, never the listing. Null on requests made
+  /// before it existed.
+  priceQuote Json?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -273,8 +281,74 @@ model BookingEditRequest {
   serviceBooking ServiceBooking? @relation(fields: [serviceBookingId], references: [id])
   booking        Booking?        @relation(fields: [bookingId], references: [id])
   requestedBy    User            @relation(fields: [requestedById], references: [id])
+  priceLines     BookingPriceLine[]
+  refunds        Refund[]
 
   @@map("booking_edit_requests")
+}
+
+enum BookingPriceLineKind {
+  original
+  addition
+  reduction
+}
+
+enum BookingPriceLineItem {
+  /// The listing itself: its unit price × units (periods × quantity).
+  base
+  /// A venue's guests over capacity: its extra-guest rate × units (guests × periods).
+  extra_guest
+}
+
+/// What was agreed for a gear, service or direct venue booking, one row per
+/// purchase (api#851). Append only: a later change adds rows and never edits
+/// one, so what was accepted keeps its price. A `reduction` carries negative
+/// amounts and names the row it gives back. The rows of a booking add up to its
+/// totals. Exactly one of assetBookingId/serviceBookingId/bookingId is set.
+model BookingPriceLine {
+  id                String               @id @default(uuid())
+  assetBookingId    String?
+  serviceBookingId  String?
+  bookingId         String?
+  /// The change that added this row; null on the original purchase.
+  editRequestId     String?
+  kind              BookingPriceLineKind
+  item              BookingPriceLineItem
+  /// Reductions only: the purchase row it gives back.
+  reversesId        String?
+  units             Decimal              @db.Decimal(14, 4)
+  unitPrice         Decimal              @db.Decimal(12, 2)
+  billingRate       String
+  /// Venues: how many guests the price covers before extra guests are charged.
+  includedGuests    Int?
+  itemsAmount       Decimal              @db.Decimal(12, 2)
+  discountAmount    Decimal              @default(0) @db.Decimal(12, 2)
+  feePercent        Decimal              @db.Decimal(7, 4)
+  /// Part of platformFeeAmount. Charged once per booking, never on an addition.
+  fixedFeeAmount    Decimal              @default(0) @db.Decimal(12, 2)
+  platformFeeAmount Decimal              @db.Decimal(12, 2)
+  /// itemsAmount - discountAmount + platformFeeAmount
+  totalAmount       Decimal              @db.Decimal(12, 2)
+  /// Reductions only: the cancellation policy's percentage that was given back.
+  refundPercent     Decimal?             @db.Decimal(5, 2)
+  /// Worked out from the stored totals of a booking made before this table: the
+  /// totals are exact, the unit price is an average.
+  estimated         Boolean              @default(false)
+  createdAt         DateTime             @default(now())
+
+  assetBooking   AssetBooking?       @relation(fields: [assetBookingId], references: [id], onDelete: Cascade)
+  serviceBooking ServiceBooking?     @relation(fields: [serviceBookingId], references: [id], onDelete: Cascade)
+  booking        Booking?            @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  editRequest    BookingEditRequest? @relation(fields: [editRequestId], references: [id], onDelete: SetNull)
+  reverses       BookingPriceLine?   @relation("PriceLineReversal", fields: [reversesId], references: [id], onDelete: Cascade)
+  reversals      BookingPriceLine[]  @relation("PriceLineReversal")
+
+  @@index([assetBookingId])
+  @@index([serviceBookingId])
+  @@index([bookingId])
+  @@index([editRequestId])
+  @@index([reversesId])
+  @@map("booking_price_lines")
 }
 
 model Waitlist {

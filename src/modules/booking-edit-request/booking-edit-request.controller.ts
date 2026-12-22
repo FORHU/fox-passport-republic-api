@@ -4,17 +4,59 @@ import Joi from "joi";
 import BookingEditRequestSvc from "./booking-edit-request.service";
 import { can } from "../../types/permissions";
 
+const change = {
+  bookingKind: Joi.string().valid("asset", "service", "booking").required(),
+  bookingId: Joi.string().required(),
+  proposedQuantity: Joi.number().integer().min(1).optional(),
+  proposedGuestCount: Joi.number().integer().min(1).optional(),
+  proposedStartDate: Joi.string().isoDate().optional(),
+  proposedEndDate: Joi.string().isoDate().optional(),
+};
+
 export default class BookingEditRequestCtrl {
+  // POST /booking-edit-requests/preview
+  static async preview(req: Request, res: Response) {
+    const { error, value } = Joi.object(change).validate(req.body);
+    if (error) return sendClientError(res, error, 400, { success: true });
+
+    try {
+      const quote = await BookingEditRequestSvc.preview({
+        ...value,
+        requestedById: req.user!.userId,
+      });
+      return res.status(200).json({ success: true, data: quote });
+    } catch (e: unknown) {
+      return sendClientError(res, e as Error, 400, { success: true });
+    }
+  }
+
+  // GET /booking-edit-requests/breakdown?bookingKind=&bookingId=
+  static async breakdown(req: Request, res: Response) {
+    const { error, value } = Joi.object({
+      bookingKind: change.bookingKind,
+      bookingId: change.bookingId,
+    }).validate(req.query);
+    if (error) return sendClientError(res, error, 400, { success: true });
+
+    try {
+      const data = await BookingEditRequestSvc.breakdown(
+        value.bookingKind,
+        value.bookingId,
+        req.user!.userId,
+        can(req.user!, "bookings:read:all"),
+      );
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendClientError(res, e as Error, 400, { success: true });
+    }
+  }
+
   // POST /booking-edit-requests
   static async create(req: Request, res: Response) {
     const schema = Joi.object({
-      bookingKind: Joi.string().valid("asset", "service", "booking").required(),
-      bookingId: Joi.string().required(),
-      proposedQuantity: Joi.number().integer().min(1).optional(),
-      proposedGuestCount: Joi.number().integer().min(1).optional(),
-      proposedStartDate: Joi.string().isoDate().optional(),
-      proposedEndDate: Joi.string().isoDate().optional(),
+      ...change,
       reason: Joi.string().allow("").optional(),
+      quotedDelta: Joi.number().optional(),
     });
 
     const { error, value } = schema.validate(req.body);

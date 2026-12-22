@@ -1,7 +1,11 @@
 import EventChatSvc from "../event-chat/event-chat.service";
 import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { bookingDays } from "../../utils/booking-days";
+import { assertQuotedTotal, buildPriceQuote } from "../pricing/price-quote";
 import { venueItemsTotal } from "../pricing/venue-price";
+import { originalPriceLines } from "../pricing/booking-price-lines";
+import { voidOpenChanges } from "../booking-edit-request/open-changes";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
@@ -37,6 +41,8 @@ import PricingSvc from "../pricing/pricing.service";
 import {
   breakdownTotals,
   commissionPctOf,
+  EVENT_CURRENCY,
+  type EventBreakdown,
   lineSnapshot,
 } from "../pricing/event-breakdown";
 import PromotionSvc from "../promotion/promotion.service";
@@ -49,7 +55,7 @@ import {
   PLATFORM_FEE_PERCENT,
   STRIPE_SECRET_KEY,
 } from "../../config";
-import { toStripeCents, formatCurrency } from "../../utils/pricing";
+import { formatCurrency } from "../../utils/pricing";
 import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
@@ -100,6 +106,17 @@ import {
   PACKAGE_SUPPLIER_LEFT,
 } from "../event-template/template-partners";
 import InvitationSvc from "../invitation/invitation.service";
+
+type PublicTemplateWithOwners = NonNullable<
+  Awaited<ReturnType<typeof EventTemplateSvc.getPublicTemplateWithItemOwners>>
+>;
+
+/** The optional lines of a package a person left out, by package line id. */
+interface PackageChoices {
+  excludedAssetIds?: string[];
+  excludedServiceIds?: string[];
+  excludedVenueIds?: string[];
+}
 
 /*
  * Every cached booking read hangs off one version counter, and every write
@@ -159,6 +176,9 @@ function announceBookingChanged(
  * phone. Mapping them from message text would have been the alternative, and
  * that is how `checkInBooking` used to do it. Mirrors `RoleAssignmentError`.
  */
+/** The code a package booking is refused with when it leaves out a required item (api#856). */
+export const REQUIRED_ITEM_EXCLUDED = "REQUIRED_ITEM_EXCLUDED";
+
 export class BookingError extends AppError {
   constructor(message: string, status: number, code?: string) {
     super(message, status, code);
@@ -281,6 +301,8 @@ export interface CreateBookingInput {
   attendees?: AttendeeInput[];
   /** Direct venue booking only — see the `venueId && !eventId` branch. */
   voucherCode?: string;
+  /** Direct venue booking only: the total the person was shown. */
+  quotedTotal?: number;
 }
 
 /** Caller identity used for role-based visibility filtering. */
@@ -398,7 +420,7 @@ export default class BookingSvc {
   ) {
     // The venue's own price for the dates and guests: the one rule a
     // quotation's venue line uses too (api#526).
-    const { itemsTotal, extraGuests } = venueItemsTotal(
+    const { itemsTotal, extraGuests, periods } = venueItemsTotal(
       venue,
       startAt,
       endAt,
@@ -459,6 +481,36 @@ export default class BookingSvc {
       totalAmount,
       needsApproval,
       extraGuests,
+      periods,
+      feePercent: feePct,
+      fixedFee,
+    };
+  }
+
+  private static venueQuote(
+    venue: { price: Prisma.Decimal; billingRate: string },
+    pricing: Awaited<ReturnType<typeof BookingSvc.priceVenueBooking>>,
+    startAt: Date,
+    endAt: Date,
+  ) {
+    return {
+      ...buildPriceQuote({
+        pricing,
+        // A venue has no currency of its own; its booking is charged in pesos.
+        currency: EVENT_CURRENCY,
+        billingRate: venue.billingRate,
+        unitPrice: venue.price,
+        periods: pricing.periods,
+        startAt,
+        endAt,
+      }),
+      needsApproval: pricing.needsApproval,
+      extraGuests: pricing.extraGuests,
+      /** The part of `itemsTotal` for guests over the venue's capacity. */
+      extraGuestsAmount: pricing.itemsTotal
+        .minus(venue.price.mul(pricing.periods))
+        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+        .toNumber(),
     };
   }
 
@@ -476,24 +528,17 @@ export default class BookingSvc {
     });
     if (!venue) throw notFound("Venue");
 
+    const startAt = new Date(data.startDate);
+    const endAt = new Date(data.endDate);
     const pricing = await this.priceVenueBooking(
       venue,
-      new Date(data.startDate),
-      new Date(data.endDate),
+      startAt,
+      endAt,
       data.userId,
       data.guestCount,
       data.voucherCode,
     );
-    return {
-      itemsTotal: pricing.itemsTotal.toNumber(),
-      discountAmount: pricing.discountAmount.toNumber(),
-      voucherId: pricing.voucherId,
-      voucherCode: pricing.voucherCode,
-      platformFeeAmount: pricing.platformFeeAmount.toNumber(),
-      totalAmount: pricing.totalAmount.toNumber(),
-      needsApproval: pricing.needsApproval,
-      extraGuests: pricing.extraGuests,
-    };
+    return this.venueQuote(venue, pricing, startAt, endAt);
   }
 
   /**
@@ -631,6 +676,7 @@ export default class BookingSvc {
       endDate,
       userId,
       voucherCode: _voucherCode,
+      quotedTotal,
       ...rest
     } = data;
 
@@ -674,6 +720,9 @@ export default class BookingSvc {
         userId,
         data.guestCount || 1,
         data.voucherCode,
+      );
+      assertQuotedTotal(quotedTotal, () =>
+        this.venueQuote(venue, pricing, startAt, endAt),
       );
       const itemsTotal = pricing.itemsTotal;
       const discountAmount = pricing.discountAmount;
@@ -742,6 +791,20 @@ export default class BookingSvc {
             expiresAt,
             event: { connect: { id: event.id } },
             user: { connect: { id: userId } },
+            // What was agreed, for any later change (api#851).
+            priceLines: {
+              create: originalPriceLines({
+                ...pricing,
+                unitPrice: venue.price,
+                billingRate: venue.billingRate,
+                units: pricing.periods,
+                includedGuests: venue.capacity,
+                extraGuests: {
+                  unitPrice: venue.extraGuestRate ?? 0,
+                  units: pricing.extraGuests * pricing.periods,
+                },
+              }),
+            },
           },
           tx,
         );
@@ -1747,29 +1810,14 @@ export default class BookingSvc {
   // behaviour - see `docs/REDIS-PLAN.md` §0b.
 
   /**
-   * Book directly from an approved template: create the event, the booking, and
-   * one escrow row per included item.
-   *
-   * `totalAmount` is never taken from the client - it is computed from the
-   * template's items, the host markup and the platform fee. See
-   * `docs/adr/0001-host-markup-and-server-computed-event-total.md`.
+   * Which of a package's lines one booking leaves out: what the person chose,
+   * and what a departed Supplier took away. Shared by the price and the
+   * booking, so both count the same lines.
    */
-  static async bookFromTemplate(input: {
-    userId: string;
-    templateId: string;
-    guestCount: number;
-    startAt: Date;
-    endAt: Date;
-    excludedAssetIds?: string[];
-    excludedServiceIds?: string[];
-    excludedVenueIds?: string[];
-  }) {
-    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
-      input.templateId,
-    );
-    if (!template) {
-      throw new BookingError("Template not found or not approved", 404);
-    }
+  private static packageExclusions(
+    template: PublicTemplateWithOwners,
+    input: PackageChoices,
+  ) {
     // D5 (DEC-006): a line whose Supplier left takes no new booking. A
     // required one means the package can't be booked as advertised; an
     // optional one is left out, of the booking and of its price.
@@ -1787,6 +1835,27 @@ export default class BookingSvc {
         PACKAGE_SUPPLIER_LEFT,
       );
     }
+    // B9 (api#856): only optional gear and service lines can be left out.
+    // Venue lines are alternatives the person chooses between; leaving out
+    // every one is refused by the location check (VENUE_REQUIRED). Ids that
+    // aren't lines of this package are ignored, as before.
+    const required = (
+      lines: { id: string; isOptional?: boolean }[],
+      excluded: string[] | undefined,
+    ) =>
+      (excluded ?? []).some((id) =>
+        lines.some((line) => line.id === id && !line.isOptional),
+      );
+    if (
+      required(template.templateAssets, input.excludedAssetIds) ||
+      required(template.templateServices, input.excludedServiceIds)
+    ) {
+      throw new BookingError(
+        "This package can't be booked without its required items. Only optional items can be left out.",
+        400,
+        REQUIRED_ITEM_EXCLUDED,
+      );
+    }
     const withdrawnIds = (
       lines: { id: string; supplierWithdrawnAt?: Date | string | null }[],
     ) => lines.filter(hasWithdrawn).map((line) => line.id);
@@ -1802,6 +1871,137 @@ export default class BookingSvc {
       ...(input.excludedVenueIds ?? []),
       ...withdrawnIds(template.templateVenues),
     ];
+    return { excludedAssetIds, excludedServiceIds, excludedVenueIds };
+  }
+
+  /**
+   * What a package costs for these dates and choices. The price of a package
+   * is per day, so it counts once for each day (`bookingDays`).
+   */
+  private static async pricePackage(
+    template: PublicTemplateWithOwners,
+    exclusions: Required<PackageChoices>,
+    startAt: Date,
+    endAt: Date,
+  ) {
+    const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
+    const days = bookingDays(startAt, endAt);
+    const breakdown = await PricingSvc.calculateEventBreakdown(
+      template,
+      commissionPct,
+      exclusions,
+      { eventFoxerId: template.ownerId, days },
+    );
+    return { breakdown, commissionPct, days };
+  }
+
+  /** The quote for a package: the same lines and total its booking stores. */
+  private static packageQuote(
+    breakdown: EventBreakdown,
+    days: number,
+    startAt: Date,
+    endAt: Date,
+  ) {
+    const totals = breakdownTotals(breakdown);
+    const subtotal = new Prisma.Decimal(totals.totalAmount).minus(
+      totals.platformFeeAmount,
+    );
+    return {
+      ...buildPriceQuote({
+        pricing: {
+          itemsTotal: totals.itemsTotal,
+          discountAmount: 0,
+          voucherId: null,
+          voucherCode: null,
+          platformFeeAmount: totals.platformFeeAmount,
+          totalAmount: totals.totalAmount,
+        },
+        currency: breakdown.currency,
+        billingRate: "daily",
+        // Every line is a whole number of days, so this divides evenly
+        // unless commission was rounded on the whole stay; it is for
+        // display, and the totals are never rebuilt from it.
+        unitPrice: subtotal.dividedBy(days),
+        periods: days,
+        startAt,
+        endAt,
+      }),
+      hostMarkupAmount: totals.hostMarkupAmount,
+      processingFeeAmount: totals.processingFeeAmount,
+    };
+  }
+
+  /**
+   * The price of a package for these dates and choices, before booking it
+   * (api#850). `optionalItems` is what each optional line adds to the total
+   * for the whole stay, fees included, so an app can show what leaving one
+   * out saves. It answers the price only: whether the dates are free, the
+   * booking window and the capacity are checked when booking.
+   */
+  static async previewPackagePrice(
+    input: PackageChoices & { templateId: string; startAt: Date; endAt: Date },
+  ) {
+    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
+      input.templateId,
+    );
+    if (!template) {
+      throw new BookingError("Template not found or not approved", 404);
+    }
+    const { startAt, endAt } = input;
+    const chosen = this.packageExclusions(template, input);
+    const everything = this.packageExclusions(template, {});
+    const [now, full] = await Promise.all([
+      this.pricePackage(template, chosen, startAt, endAt),
+      this.pricePackage(template, everything, startAt, endAt),
+    ]);
+    const optional = new Set(
+      [...template.templateAssets, ...template.templateServices]
+        .filter((line) => line.isOptional)
+        .map((line) => line.id),
+    );
+    const left = new Set(Object.values(chosen).flat());
+    return {
+      ...this.packageQuote(now.breakdown, now.days, startAt, endAt),
+      fullTotalAmount: full.breakdown.total,
+      optionalItems: full.breakdown.lines
+        .filter((line) => line.itemId && optional.has(line.itemId))
+        .map((line) => ({
+          id: line.itemId!,
+          kind: line.kind,
+          totalAmount: line.lineTotal,
+          included: !left.has(line.itemId!),
+        })),
+    };
+  }
+
+  /**
+   * Book directly from an approved template: create the event, the booking, and
+   * one escrow row per included item.
+   *
+   * `totalAmount` is never taken from the client - it is computed from the
+   * template's items, the host markup and the platform fee. See
+   * `docs/adr/0001-host-markup-and-server-computed-event-total.md`.
+   */
+  static async bookFromTemplate(input: {
+    userId: string;
+    templateId: string;
+    guestCount: number;
+    startAt: Date;
+    endAt: Date;
+    excludedAssetIds?: string[];
+    excludedServiceIds?: string[];
+    excludedVenueIds?: string[];
+    /** The total the person was shown; refused when it is no longer right. */
+    quotedTotal?: number;
+  }) {
+    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
+      input.templateId,
+    );
+    if (!template) {
+      throw new BookingError("Template not found or not approved", 404);
+    }
+    const { excludedAssetIds, excludedServiceIds, excludedVenueIds } =
+      this.packageExclusions(template, input);
     // Before anything is created or reserved (api#675): a booking refused
     // for its window leaves no Event, reservation or payment behind.
     await this.assertBookingWindow(input.userId, template);
@@ -1849,16 +2049,15 @@ export default class BookingSvc {
     // commission + the FoxPassport fee per category + the processing fee.
     // The rate used is stored on the Event (T8.2), so this Event's price
     // never moves when the EventFoxer later changes their rate.
-    const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
     // A package booked over several days costs its price for each day.
-    const breakdown = await PricingSvc.calculateEventBreakdown(
+    const { breakdown, commissionPct, days } = await this.pricePackage(
       template,
-      commissionPct,
       { excludedAssetIds, excludedServiceIds, excludedVenueIds },
-      {
-        eventFoxerId: template.ownerId,
-        days: bookingDays(input.startAt, input.endAt),
-      },
+      input.startAt,
+      input.endAt,
+    );
+    assertQuotedTotal(input.quotedTotal, () =>
+      this.packageQuote(breakdown, days, input.startAt, input.endAt),
     );
     const {
       itemsTotal,
@@ -2419,8 +2618,9 @@ export default class BookingSvc {
         : computed.reason;
 
     const bookingPayments = await PaymentRepo.getBookingPayments(id);
-    const completedPayments = bookingPayments.filter(
-      (p) => p.status === PaymentStatus.paid,
+    // One partly refunded by an earlier change still holds the rest.
+    const completedPayments = bookingPayments.filter((p) =>
+      RefundSvc.isRefundable(p),
     );
     const pendingPayments = bookingPayments.filter(
       (p) => p.status === PaymentStatus.pending,
@@ -2486,8 +2686,61 @@ export default class BookingSvc {
 
     // The cancellation wins before any money moves, as for gear and services:
     // a second cancel at the same moment, or a check-in that completed the
-    // booking, loses here and refunds nothing (api#670, audit INT-05).
-    const updated = await BookingRepo.claimPaidCancellation(id);
+    // booking, loses here and refunds nothing (api#670, audit INT-05). What is
+    // owed is recorded in the same transaction, from the payments as they are
+    // once the booking is held: a change may have just been applied (api#851).
+    const owed: Refund[] = [];
+    let paidPayments = completedPayments;
+    const updated = await BookingRepo.claimPaidCancellation(id, async (tx) => {
+      paidPayments = (
+        await PaymentRepo.getBookingPayments(id, undefined, tx)
+      ).filter((p) => RefundSvc.isRefundable(p));
+      // What already went back (a change's difference) is not refunded twice.
+      const alreadyRefunded = await RefundSvc.refundedByPayment(
+        paidPayments.map((p) => p.id),
+        tx,
+      );
+      const share = fullRefund
+        ? null
+        : await RefundSvc.bookedShare({ bookingId: id }, tx);
+      for (const payment of paidPayments) {
+        const amount = RefundSvc.refundFor(
+          payment.amount,
+          alreadyRefunded.get(payment.id),
+          refundPercent,
+          share,
+        );
+        const intent = payment.providerReference;
+        if (amount.gt(0) && intent?.startsWith("pi_")) {
+          owed.push(
+            await queueRefund(tx, {
+              target: { bookingId: id },
+              paymentId: payment.id,
+              intent,
+              amount,
+              reason: matchedRuleInfo,
+              // One cancellation refunds a payment once (api#670).
+              sendKey: `booking-cancel-${id}-${payment.id}`,
+            }),
+          );
+          continue;
+        }
+        owed.push(
+          await tx.refund.create({
+            data: {
+              bookingId: id,
+              paymentId: payment.id,
+              amount,
+              reason: matchedRuleInfo,
+              // Money that didn't come through Stripe is given back by hand.
+              status: amount.gt(0)
+                ? RefundStatus.pending
+                : RefundStatus.succeeded,
+            },
+          }),
+        );
+      }
+    });
     if (!updated) {
       throw new AppError(
         "This booking was already cancelled or completed.",
@@ -2495,92 +2748,9 @@ export default class BookingSvc {
         "CANCEL_LOST",
       );
     }
-
-    const refunds: Refund[] = [];
-    // What already went back (a change's difference) is not refunded twice.
-    const alreadyRefunded = await RefundSvc.refundedByPayment(
-      completedPayments.map((p) => p.id),
-    );
-
-    for (const payment of completedPayments) {
-      let stripeRefundId: string | null = null;
-      let refundStatus: RefundStatus = RefundStatus.pending;
-      let failureReason: string | null = null;
-
-      const estimatedRefund = RefundSvc.refundFor(
-        payment.amount,
-        alreadyRefunded.get(payment.id),
-        refundPercent,
-      );
-
-      if (refundPercent <= 0 || estimatedRefund.lte(0)) {
-        refunds.push(
-          await BookingRepo.createRefund({
-            bookingId: id,
-            paymentId: payment.id,
-            amount: 0,
-            providerReference: null,
-            status: RefundStatus.succeeded,
-            reason: matchedRuleInfo,
-          }),
-        );
-        continue;
-      }
-
-      if (payment.providerReference?.startsWith("pi_")) {
-        try {
-          // One cancellation refunds a payment once, even if the request
-          // is retried (api#670).
-          const refund = await stripe.refunds.create(
-            {
-              payment_intent: payment.providerReference,
-              amount: toStripeCents(estimatedRefund.toNumber()),
-            },
-            { idempotencyKey: `booking-cancel-${id}-${payment.id}` },
-          );
-          stripeRefundId = refund.id;
-          refundStatus =
-            refund.status === "succeeded"
-              ? RefundStatus.succeeded
-              : RefundStatus.pending;
-          if (refund.status === "failed") {
-            failureReason = refund.failure_reason ?? "Unknown Stripe error";
-            refundStatus = RefundStatus.failed;
-          }
-        } catch (e: unknown) {
-          const err = e as Error;
-          stripeRefundId = null;
-          refundStatus = RefundStatus.failed;
-          failureReason = err.message ?? "Stripe refund failed";
-        }
-      }
-
-      // No `failureReason`/`initiatedBy` columns on `Refund` any more —
-      // logged for the record, not persisted; `reason` carries the policy
-      // explanation, the one piece worth keeping on the row itself.
-      if (failureReason) {
-        console.error(
-          `Refund failed for payment ${payment.id} (booking ${id}, requested by ${requesterId}): ${failureReason}`,
-        );
-      }
-
-      const refund = await BookingRepo.createRefund({
-        bookingId: id,
-        paymentId: payment.id,
-        amount: estimatedRefund,
-        providerReference: stripeRefundId,
-        status: refundStatus,
-        reason: matchedRuleInfo,
-      });
-
-      // By amount: a policy refund below 100% leaves the payment
-      // `partially_refunded`, not `refunded` (api#362).
-      if (refundStatus === "succeeded") {
-        await PaymentRepo.markRefundStatusFromRefunds(payment.id);
-      }
-
-      refunds.push(refund);
-    }
+    await voidOpenChanges("booking", id);
+    const refunds = await sendRefunds(owed);
+    await bookingCache.invalidateAll();
 
     // Its venue, gear and service dates opened again with the claim above
     // (api#545).
@@ -2598,7 +2768,7 @@ export default class BookingSvc {
       ),
     );
 
-    const totalPaid = completedPayments.reduce(
+    const totalPaid = paidPayments.reduce(
       (sum, p) => sum.add(p.amount),
       new Prisma.Decimal(0),
     );
@@ -2617,7 +2787,9 @@ export default class BookingSvc {
         refundAmount: formatCurrency(totalRefunded),
         refundStatus: refunds.some((r) => r.status === RefundStatus.failed)
           ? "Some refunds failed — contact support"
-          : "Processed successfully",
+          : refunds.some((r) => r.status === RefundStatus.pending)
+            ? "On its way"
+            : "Processed successfully",
       });
     }
 
