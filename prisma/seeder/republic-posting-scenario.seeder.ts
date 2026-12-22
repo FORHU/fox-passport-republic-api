@@ -12,13 +12,13 @@ import {
 } from "./seed-safety";
 
 /**
- * Who can post on Republic (api#644).
+ * Who can post on Republic, and with how much (api#644, then api#882).
  *
- * - Cora (Citizen) has two posts made before the rule: they stay, and she can
- *   still edit or delete them. A new post or a repost is refused.
+ * - Cora (Citizen) has two posts, which she can edit or delete. She can post
+ *   and repost, with up to 4 photos or one video in a post.
  * - Vince (Venue), Paula (Provider), Erin (Event) and Pia (Partner) are
- *   Foxers: each can post and repost, and each has a post for Cora to react
- *   to, comment on and try to repost.
+ *   Foxers: each can post up to 10 photos or videos, and repost. Each has a
+ *   post for Cora to react to, comment on and repost.
  *
  * Standalone and additive: it never touches the main seed's data, and running
  * it again resets these accounts' posts.
