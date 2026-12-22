@@ -25,6 +25,7 @@ import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
 import { AppError } from "../../utils/errors";
+import { assertQuotedTotal, itemPriceQuote } from "../pricing/price-quote";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
@@ -204,14 +205,17 @@ export default class AssetBookingSvc {
       throw new Error(`Only ${asset.quantity} unit(s) available`);
     }
 
-    return this.priceAssetBooking(
+    const startDate = new Date(data.startDate);
+    const endDate = new Date(data.endDate);
+    const pricing = await this.priceAssetBooking(
       asset,
       data.quantity,
-      new Date(data.startDate),
-      new Date(data.endDate),
+      startDate,
+      endDate,
       data.userId,
       data.voucherCode,
     );
+    return itemPriceQuote(asset, pricing, startDate, endDate, data.quantity);
   }
 
   // NOTE: totalAmount is never accepted from the client — always computed
@@ -227,6 +231,8 @@ export default class AssetBookingSvc {
     deliveryAddress?: string;
     notes?: string;
     voucherCode?: string;
+    /** The total the person was shown; refused when it is no longer right. */
+    quotedTotal?: number;
   }) {
     await this.requireVerifiedIdentity(data.userId);
 
@@ -251,6 +257,9 @@ export default class AssetBookingSvc {
       endDate,
       data.userId,
       data.voucherCode,
+    );
+    assertQuotedTotal(data.quotedTotal, () =>
+      itemPriceQuote(asset, pricing, startDate, endDate, data.quantity),
     );
 
     // The lock-then-check-then-insert sequence must be one transaction: see

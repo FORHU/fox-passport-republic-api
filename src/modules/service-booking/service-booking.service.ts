@@ -24,6 +24,7 @@ import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
 import { AppError } from "../../utils/errors";
+import { assertQuotedTotal, itemPriceQuote } from "../pricing/price-quote";
 import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
@@ -235,13 +236,14 @@ export default class ServiceBookingSvc {
     const scheduledDate = new Date(data.scheduledDate);
     const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;
 
-    return this.priceServiceBooking(
+    const pricing = await this.priceServiceBooking(
       service,
       scheduledDate,
       endDate,
       data.userId,
       data.voucherCode,
     );
+    return itemPriceQuote(service, pricing, scheduledDate, endDate);
   }
 
   // NOTE: totalAmount is never accepted from the client — always computed
@@ -256,6 +258,8 @@ export default class ServiceBookingSvc {
     location: string;
     notes?: string;
     voucherCode?: string;
+    /** The total the person was shown; refused when it is no longer right. */
+    quotedTotal?: number;
   }) {
     await this.requireVerifiedIdentity(data.userId);
 
@@ -270,6 +274,9 @@ export default class ServiceBookingSvc {
       endDate,
       data.userId,
       data.voucherCode,
+    );
+    assertQuotedTotal(data.quotedTotal, () =>
+      itemPriceQuote(service, pricing, scheduledDate, endDate),
     );
 
     const booking = await prisma.$transaction(async (tx) => {

@@ -1,6 +1,7 @@
 import EventChatSvc from "../event-chat/event-chat.service";
 import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { bookingDays } from "../../utils/booking-days";
+import { assertQuotedTotal, buildPriceQuote } from "../pricing/price-quote";
 import { venueItemsTotal } from "../pricing/venue-price";
 import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
@@ -37,6 +38,8 @@ import PricingSvc from "../pricing/pricing.service";
 import {
   breakdownTotals,
   commissionPctOf,
+  EVENT_CURRENCY,
+  type EventBreakdown,
   lineSnapshot,
 } from "../pricing/event-breakdown";
 import PromotionSvc from "../promotion/promotion.service";
@@ -100,6 +103,17 @@ import {
   PACKAGE_SUPPLIER_LEFT,
 } from "../event-template/template-partners";
 import InvitationSvc from "../invitation/invitation.service";
+
+type PublicTemplateWithOwners = NonNullable<
+  Awaited<ReturnType<typeof EventTemplateSvc.getPublicTemplateWithItemOwners>>
+>;
+
+/** The optional lines of a package a person left out, by package line id. */
+interface PackageChoices {
+  excludedAssetIds?: string[];
+  excludedServiceIds?: string[];
+  excludedVenueIds?: string[];
+}
 
 /*
  * Every cached booking read hangs off one version counter, and every write
@@ -281,6 +295,8 @@ export interface CreateBookingInput {
   attendees?: AttendeeInput[];
   /** Direct venue booking only — see the `venueId && !eventId` branch. */
   voucherCode?: string;
+  /** Direct venue booking only: the total the person was shown. */
+  quotedTotal?: number;
 }
 
 /** Caller identity used for role-based visibility filtering. */
@@ -398,7 +414,7 @@ export default class BookingSvc {
   ) {
     // The venue's own price for the dates and guests: the one rule a
     // quotation's venue line uses too (api#526).
-    const { itemsTotal, extraGuests } = venueItemsTotal(
+    const { itemsTotal, extraGuests, periods } = venueItemsTotal(
       venue,
       startAt,
       endAt,
@@ -459,6 +475,34 @@ export default class BookingSvc {
       totalAmount,
       needsApproval,
       extraGuests,
+      periods,
+    };
+  }
+
+  private static venueQuote(
+    venue: { price: Prisma.Decimal; billingRate: string },
+    pricing: Awaited<ReturnType<typeof BookingSvc.priceVenueBooking>>,
+    startAt: Date,
+    endAt: Date,
+  ) {
+    return {
+      ...buildPriceQuote({
+        pricing,
+        // A venue has no currency of its own; its booking is charged in pesos.
+        currency: EVENT_CURRENCY,
+        billingRate: venue.billingRate,
+        unitPrice: venue.price,
+        periods: pricing.periods,
+        startAt,
+        endAt,
+      }),
+      needsApproval: pricing.needsApproval,
+      extraGuests: pricing.extraGuests,
+      /** The part of `itemsTotal` for guests over the venue's capacity. */
+      extraGuestsAmount: pricing.itemsTotal
+        .minus(venue.price.mul(pricing.periods))
+        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+        .toNumber(),
     };
   }
 
@@ -476,24 +520,17 @@ export default class BookingSvc {
     });
     if (!venue) throw notFound("Venue");
 
+    const startAt = new Date(data.startDate);
+    const endAt = new Date(data.endDate);
     const pricing = await this.priceVenueBooking(
       venue,
-      new Date(data.startDate),
-      new Date(data.endDate),
+      startAt,
+      endAt,
       data.userId,
       data.guestCount,
       data.voucherCode,
     );
-    return {
-      itemsTotal: pricing.itemsTotal.toNumber(),
-      discountAmount: pricing.discountAmount.toNumber(),
-      voucherId: pricing.voucherId,
-      voucherCode: pricing.voucherCode,
-      platformFeeAmount: pricing.platformFeeAmount.toNumber(),
-      totalAmount: pricing.totalAmount.toNumber(),
-      needsApproval: pricing.needsApproval,
-      extraGuests: pricing.extraGuests,
-    };
+    return this.venueQuote(venue, pricing, startAt, endAt);
   }
 
   /**
@@ -631,6 +668,7 @@ export default class BookingSvc {
       endDate,
       userId,
       voucherCode: _voucherCode,
+      quotedTotal,
       ...rest
     } = data;
 
@@ -674,6 +712,9 @@ export default class BookingSvc {
         userId,
         data.guestCount || 1,
         data.voucherCode,
+      );
+      assertQuotedTotal(quotedTotal, () =>
+        this.venueQuote(venue, pricing, startAt, endAt),
       );
       const itemsTotal = pricing.itemsTotal;
       const discountAmount = pricing.discountAmount;
@@ -1747,29 +1788,14 @@ export default class BookingSvc {
   // behaviour - see `docs/REDIS-PLAN.md` §0b.
 
   /**
-   * Book directly from an approved template: create the event, the booking, and
-   * one escrow row per included item.
-   *
-   * `totalAmount` is never taken from the client - it is computed from the
-   * template's items, the host markup and the platform fee. See
-   * `docs/adr/0001-host-markup-and-server-computed-event-total.md`.
+   * Which of a package's lines one booking leaves out: what the person chose,
+   * and what a departed Supplier took away. Shared by the price and the
+   * booking, so both count the same lines.
    */
-  static async bookFromTemplate(input: {
-    userId: string;
-    templateId: string;
-    guestCount: number;
-    startAt: Date;
-    endAt: Date;
-    excludedAssetIds?: string[];
-    excludedServiceIds?: string[];
-    excludedVenueIds?: string[];
-  }) {
-    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
-      input.templateId,
-    );
-    if (!template) {
-      throw new BookingError("Template not found or not approved", 404);
-    }
+  private static packageExclusions(
+    template: PublicTemplateWithOwners,
+    input: PackageChoices,
+  ) {
     // D5 (DEC-006): a line whose Supplier left takes no new booking. A
     // required one means the package can't be booked as advertised; an
     // optional one is left out, of the booking and of its price.
@@ -1802,6 +1828,137 @@ export default class BookingSvc {
       ...(input.excludedVenueIds ?? []),
       ...withdrawnIds(template.templateVenues),
     ];
+    return { excludedAssetIds, excludedServiceIds, excludedVenueIds };
+  }
+
+  /**
+   * What a package costs for these dates and choices. The price of a package
+   * is per day, so it counts once for each day (`bookingDays`).
+   */
+  private static async pricePackage(
+    template: PublicTemplateWithOwners,
+    exclusions: Required<PackageChoices>,
+    startAt: Date,
+    endAt: Date,
+  ) {
+    const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
+    const days = bookingDays(startAt, endAt);
+    const breakdown = await PricingSvc.calculateEventBreakdown(
+      template,
+      commissionPct,
+      exclusions,
+      { eventFoxerId: template.ownerId, days },
+    );
+    return { breakdown, commissionPct, days };
+  }
+
+  /** The quote for a package: the same lines and total its booking stores. */
+  private static packageQuote(
+    breakdown: EventBreakdown,
+    days: number,
+    startAt: Date,
+    endAt: Date,
+  ) {
+    const totals = breakdownTotals(breakdown);
+    const subtotal = new Prisma.Decimal(totals.totalAmount).minus(
+      totals.platformFeeAmount,
+    );
+    return {
+      ...buildPriceQuote({
+        pricing: {
+          itemsTotal: totals.itemsTotal,
+          discountAmount: 0,
+          voucherId: null,
+          voucherCode: null,
+          platformFeeAmount: totals.platformFeeAmount,
+          totalAmount: totals.totalAmount,
+        },
+        currency: breakdown.currency,
+        billingRate: "daily",
+        // Every line is a whole number of days, so this divides evenly
+        // unless commission was rounded on the whole stay; it is for
+        // display, and the totals are never rebuilt from it.
+        unitPrice: subtotal.dividedBy(days),
+        periods: days,
+        startAt,
+        endAt,
+      }),
+      hostMarkupAmount: totals.hostMarkupAmount,
+      processingFeeAmount: totals.processingFeeAmount,
+    };
+  }
+
+  /**
+   * The price of a package for these dates and choices, before booking it
+   * (api#850). `optionalItems` is what each optional line adds to the total
+   * for the whole stay, fees included, so an app can show what leaving one
+   * out saves. It answers the price only: whether the dates are free, the
+   * booking window and the capacity are checked when booking.
+   */
+  static async previewPackagePrice(
+    input: PackageChoices & { templateId: string; startAt: Date; endAt: Date },
+  ) {
+    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
+      input.templateId,
+    );
+    if (!template) {
+      throw new BookingError("Template not found or not approved", 404);
+    }
+    const { startAt, endAt } = input;
+    const chosen = this.packageExclusions(template, input);
+    const everything = this.packageExclusions(template, {});
+    const [now, full] = await Promise.all([
+      this.pricePackage(template, chosen, startAt, endAt),
+      this.pricePackage(template, everything, startAt, endAt),
+    ]);
+    const optional = new Set(
+      [...template.templateAssets, ...template.templateServices]
+        .filter((line) => line.isOptional)
+        .map((line) => line.id),
+    );
+    const left = new Set(Object.values(chosen).flat());
+    return {
+      ...this.packageQuote(now.breakdown, now.days, startAt, endAt),
+      fullTotalAmount: full.breakdown.total,
+      optionalItems: full.breakdown.lines
+        .filter((line) => line.itemId && optional.has(line.itemId))
+        .map((line) => ({
+          id: line.itemId!,
+          kind: line.kind,
+          totalAmount: line.lineTotal,
+          included: !left.has(line.itemId!),
+        })),
+    };
+  }
+
+  /**
+   * Book directly from an approved template: create the event, the booking, and
+   * one escrow row per included item.
+   *
+   * `totalAmount` is never taken from the client - it is computed from the
+   * template's items, the host markup and the platform fee. See
+   * `docs/adr/0001-host-markup-and-server-computed-event-total.md`.
+   */
+  static async bookFromTemplate(input: {
+    userId: string;
+    templateId: string;
+    guestCount: number;
+    startAt: Date;
+    endAt: Date;
+    excludedAssetIds?: string[];
+    excludedServiceIds?: string[];
+    excludedVenueIds?: string[];
+    /** The total the person was shown; refused when it is no longer right. */
+    quotedTotal?: number;
+  }) {
+    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
+      input.templateId,
+    );
+    if (!template) {
+      throw new BookingError("Template not found or not approved", 404);
+    }
+    const { excludedAssetIds, excludedServiceIds, excludedVenueIds } =
+      this.packageExclusions(template, input);
     // Before anything is created or reserved (api#675): a booking refused
     // for its window leaves no Event, reservation or payment behind.
     await this.assertBookingWindow(input.userId, template);
@@ -1845,16 +2002,15 @@ export default class BookingSvc {
     // commission + the FoxPassport fee per category + the processing fee.
     // The rate used is stored on the Event (T8.2), so this Event's price
     // never moves when the EventFoxer later changes their rate.
-    const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
     // A package booked over several days costs its price for each day.
-    const breakdown = await PricingSvc.calculateEventBreakdown(
+    const { breakdown, commissionPct, days } = await this.pricePackage(
       template,
-      commissionPct,
       { excludedAssetIds, excludedServiceIds, excludedVenueIds },
-      {
-        eventFoxerId: template.ownerId,
-        days: bookingDays(input.startAt, input.endAt),
-      },
+      input.startAt,
+      input.endAt,
+    );
+    assertQuotedTotal(input.quotedTotal, () =>
+      this.packageQuote(breakdown, days, input.startAt, input.endAt),
     );
     const {
       itemsTotal,
