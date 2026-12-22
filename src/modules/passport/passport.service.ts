@@ -9,6 +9,8 @@ import { passportCache, PASSPORT_TTL } from "../../utils/cache-namespaces";
 import PassportRepo from "./passport.repository";
 import RewardRepo from "../reward/reward.repository";
 import SeedRepo from "../seed/seed.repository";
+import NotificationService from "../notifications/user-notification.service";
+import { passportLink } from "../../utils/notification-links";
 
 /**
  * Badges the rewards revision hands out for one-time actions. Their rows come
@@ -431,10 +433,41 @@ export default class PassportSvc {
         ) {
           continue;
         }
-        await PassportSvc.createStampFor(booking, passport.id, guest.id);
+        const stamped = await PassportSvc.createStampFor(
+          booking,
+          passport.id,
+          guest.id,
+        );
+        if (stamped) await PassportSvc.tellGuestStamped(userId, booking);
       }
     } catch (err) {
       console.error(`[PassportSvc] Guest stamps failed: ${bookingId}`, err);
+    }
+  }
+
+  /**
+   * Tells a guest about the stamp just written for them (api#572). Once per
+   * stamp, since only the write that created it gets here. A failure is logged
+   * and never stops the next guest's stamp.
+   */
+  private static async tellGuestStamped(
+    userId: string,
+    booking: { id: string; eventId: string; event: { name: string } | null },
+  ) {
+    try {
+      await NotificationService.create({
+        userId,
+        type: "PASSPORT_STAMP_EARNED",
+        title: "You earned a stamp",
+        message: `Your stamp for ${booking.event?.name ?? "the event"} is in your passport.`,
+        metadata: {
+          bookingId: booking.id,
+          eventId: booking.eventId,
+          link: passportLink(),
+        },
+      });
+    } catch (err) {
+      console.error(`[PassportSvc] Stamp notice failed: ${booking.id}`, err);
     }
   }
 
@@ -444,7 +477,7 @@ export default class PassportSvc {
    * The Venue must be the one actually confirmed for THIS booking; the
    * scoping that guarantees that is in the repository, with the reason it
    * matters. With no Venue, the event's Place. The name and city are copied
-   * onto the stamp, never an address.
+   * onto the stamp, never an address. True when this call wrote the stamp.
    */
   private static async createStampFor(
     booking: NonNullable<
@@ -452,7 +485,7 @@ export default class PassportSvc {
     >,
     passportId: string,
     attendeeId?: string,
-  ) {
+  ): Promise<boolean> {
     const venueTx =
       (await PassportRepo.findApprovedVenueForBooking(booking.id)) ??
       (await PassportRepo.findVenueForEvent(booking.eventId));
@@ -478,7 +511,7 @@ export default class PassportSvc {
         : null;
     if (!at) {
       console.warn(`[PassportSvc] No Venue or Place, no stamp: ${booking.id}`);
-      return;
+      return false;
     }
     const { country, ...where } = at;
 
@@ -497,6 +530,7 @@ export default class PassportSvc {
         xpEarned: attendeeId ? 0 : XP_REWARDS.attendEvent,
         ...(attendeeId ? { attendeeId, forGuest: true } : {}),
       });
+      return true;
     } catch (err) {
       // Two check-ins at once: the unique (passport, event) or booking key
       // already holds the stamp, which is the outcome wanted.
@@ -504,7 +538,7 @@ export default class PassportSvc {
         err instanceof Prisma.PrismaClientKnownRequestError &&
         err.code === "P2002"
       ) {
-        return;
+        return false;
       }
       throw err;
     }
