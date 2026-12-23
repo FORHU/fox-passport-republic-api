@@ -27,6 +27,11 @@ router.patch("/:id/name", authenticate, ConversationController.renameGroup);
 router.patch("/:id/photo", authenticate, ConversationController.setGroupPhoto);
 router.patch("/:id/mute", authenticate, ConversationController.setMuted);
 router.patch("/:id/pin", authenticate, ConversationController.setPinned);
+router.patch(
+  "/:id/admins-only",
+  authenticate,
+  ConversationController.setAdminsOnly,
+);
 router.post(
   "/:id/participants",
   authenticate,

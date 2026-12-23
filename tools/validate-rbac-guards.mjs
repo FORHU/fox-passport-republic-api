@@ -239,6 +239,10 @@ const ALLOW_LIST = new Set([
   // is in it; EventChatSvc.forBooking answers 404 to anyone who isn't. No
   // global permission describes that set.
   "conversation.routes.ts POST /:id/voice",
+  // "Only admins can send" in an event's group chat (api#888): the chat's own
+  // owner and admins, read from its participant roles in
+  // ConversationService.setAdminsOnly. No global permission describes them.
+  "conversation.routes.ts PATCH /:id/admins-only",
   "booking.routes.ts GET /:id/chat",
   // Check-in: authorized per Event by AppointmentAccess.canOnEvent inside
   // BookingSvc — Owner, Organizers, Check-in Helpers, and the staff of the

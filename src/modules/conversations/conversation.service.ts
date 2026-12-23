@@ -8,7 +8,13 @@ import BlockRepo from "../block/block.repository";
 import ConversationRepository from "./conversation.repository";
 import VoiceRequestRepo from "../voice-requests/voice-request.repository";
 import AppointmentAccess from "../appointment/appointment.access";
-import type { InboxCounterpart, RoleType, SystemRole } from "@prisma/client";
+import EventChatSvc, { isChatAdmin } from "../event-chat/event-chat.service";
+import type {
+  ConversationRole,
+  InboxCounterpart,
+  RoleType,
+  SystemRole,
+} from "@prisma/client";
 import type { AppointmentPermission } from "../../types/permissions";
 import {
   CreateGroupInput,
@@ -148,6 +154,51 @@ async function voiceOnlyReason(conversation: {
 
 function voiceOnly(reason: string) {
   return new AppError(reason, 403, "VOICE_ONLY");
+}
+
+/** One of the Foxers who run an event's group chat (api#888). */
+function isEventChatAdmin(
+  conversation: {
+    bookingId: string | null;
+    participants: { userId: string; role: ConversationRole }[];
+  },
+  userId: string,
+) {
+  if (!conversation.bookingId) return false;
+  const me = conversation.participants.find((p) => p.userId === userId);
+  return isChatAdmin(me?.role);
+}
+
+/**
+ * Why this sender may not type here, or null. An event's group chat is voice
+ * only for its citizens; its Foxers type and send photos too (api#888).
+ */
+async function typingRefusal(
+  conversation: Parameters<typeof voiceOnlyReason>[0] &
+    Parameters<typeof isEventChatAdmin>[0],
+  senderId: string,
+) {
+  const reason = await voiceOnlyReason(conversation);
+  if (reason === GROUP_VOICE_ONLY && isEventChatAdmin(conversation, senderId)) {
+    return null;
+  }
+  return reason;
+}
+
+/** With "only admins can send" on, a citizen sends nothing (api#888). */
+function assertMaySend(
+  conversation: Parameters<typeof isEventChatAdmin>[0] & {
+    adminsOnly: boolean;
+  },
+  senderId: string,
+) {
+  if (conversation.adminsOnly && !isEventChatAdmin(conversation, senderId)) {
+    throw new AppError(
+      "Only the event's Foxers can send right now.",
+      403,
+      "CHAT_ADMINS_ONLY",
+    );
+  }
 }
 
 function assertNotEventChat({ bookingId }: { bookingId: string | null }) {
@@ -384,7 +435,9 @@ export default class ConversationService {
       userB?: ChatPerson | null;
       participants?: {
         user: { id: string; name: string; imgId: string | null };
+        role?: ConversationRole;
       }[];
+      adminsOnly?: boolean;
       messages?: {
         content: string;
         senderId: string;
@@ -467,13 +520,21 @@ export default class ConversationService {
     }
 
     if (c.isGroup) {
-      const members = (c.participants ?? [])
-        .map((p) => p.user)
-        .filter((u) => u.id !== userId);
+      const everyone = c.participants ?? [];
+      const members = everyone
+        .filter((p) => p.user.id !== userId)
+        .map((p) => ({ ...p.user, role: p.role ?? "member" }));
+      const myRole =
+        everyone.find((p) => p.user.id === userId)?.role ?? "member";
       return {
         ...base,
+        // An event's group chat (api#888): voice only for its citizens; its
+        // Foxers (owner, admins) type, send photos and run it.
+        voiceOnly: !!c.bookingId && !isChatAdmin(myRole),
+        myRole,
+        adminsOnly: c.adminsOnly ?? false,
         isGroup: true as const,
-        // Set on an event's group chat, which takes voice messages only.
+        // Set on an event's group chat.
         bookingId: c.bookingId ?? null,
         name: c.name ?? members.map((m) => m.name).join(", "),
         imgId: c.imgId ?? null,
@@ -826,7 +887,15 @@ export default class ConversationService {
       conversationId,
       requesterId,
     );
-    assertNotEventChat(conversation);
+    // An event chat follows its guest list; its Foxers can still take a
+    // citizen out of it (api#888).
+    if (conversation.bookingId) {
+      return EventChatSvc.removeCitizen(
+        conversation.bookingId,
+        requesterId,
+        targetUserId,
+      );
+    }
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
@@ -996,6 +1065,7 @@ export default class ConversationService {
     if (!reason) {
       throw new AppError("This chat doesn't take voice messages", 400);
     }
+    assertMaySend(conversation, senderId);
     // Refused before the clip is converted and stored.
     if (!conversation.isGroup) {
       const otherId =
@@ -1124,7 +1194,8 @@ export default class ConversationService {
       conversationId,
       senderId,
     );
-    const reason = voice ? null : await voiceOnlyReason(conversation);
+    assertMaySend(conversation, senderId);
+    const reason = voice ? null : await typingRefusal(conversation, senderId);
     // A Republic post sent on its own is not typing, so citizens can still
     // share one with each other.
     const postAlone =
@@ -1292,7 +1363,7 @@ export default class ConversationService {
     );
 
     // Rewording an old message is typing too.
-    const reason = await voiceOnlyReason(conversation);
+    const reason = await typingRefusal(conversation, userId);
     if (reason) throw voiceOnly(reason);
 
     const existing = await ConversationRepository.findMessageById(messageId);
@@ -1325,6 +1396,42 @@ export default class ConversationService {
   // Anyone in the thread can pin/unpin — same "shared, not per-user" model
   // as a Messenger pinned message, unlike conversation mute/pin which are
   // each viewer's own setting.
+  /** "Only admins can send" in an event's group chat (api#888). */
+  static async setAdminsOnly(
+    conversationId: string,
+    userId: string,
+    on: boolean,
+  ) {
+    const conversation = await ConversationService.assertParticipant(
+      conversationId,
+      userId,
+    );
+    if (!conversation.bookingId) {
+      throw new AppError("Only an event's group chat has this.", 400);
+    }
+    if (!isEventChatAdmin(conversation, userId)) {
+      throw new AppError("Only the event's Foxers can change this.", 403);
+    }
+    if (conversation.adminsOnly === on) return { adminsOnly: on };
+
+    await ConversationRepository.setAdminsOnly(conversationId, on);
+    const notice = await ConversationRepository.createSystemMessage(
+      conversationId,
+      userId,
+      on
+        ? "Only the event's Foxers can send messages"
+        : "Everyone can send messages again",
+    );
+    await ConversationRepository.touchLastMessage(conversationId, new Date());
+    for (const id of ConversationService.getMemberIds(conversation)) {
+      emitToUser(io, id, SOCKET_EVENTS.NEW_MESSAGE, notice);
+      emitToUser(io, id, SOCKET_EVENTS.DATA_INVALIDATE, {
+        queryKey: ["conversations"],
+      });
+    }
+    return { adminsOnly: on };
+  }
+
   static async setPinnedMessage(
     conversationId: string,
     messageId: string,
@@ -1342,6 +1449,10 @@ export default class ConversationService {
     }
     if (message.type === "system") {
       throw new AppError("Cannot pin a system message", 400);
+    }
+    // In an event's group chat only its Foxers pin (api#888).
+    if (conversation.bookingId && !isEventChatAdmin(conversation, userId)) {
+      throw new AppError("Only the event's Foxers can pin here.", 403);
     }
 
     const updated = await ConversationRepository.setPinnedMessage(
@@ -1443,13 +1554,17 @@ export default class ConversationService {
     if (!message || message.conversationId !== conversationId) {
       throw notFound("Message");
     }
-    if (message.senderId !== userId) {
+    // An event chat's Foxers may take down anyone's message (api#888).
+    if (
+      message.senderId !== userId &&
+      !isEventChatAdmin(conversation, userId)
+    ) {
       throw new AppError("Unauthorized", 403);
     }
 
     const result = await ConversationRepository.deleteMessage(
       messageId,
-      userId,
+      message.senderId,
     );
     if (result.count === 0) throw notFound("Message");
 

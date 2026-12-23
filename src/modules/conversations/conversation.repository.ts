@@ -393,6 +393,10 @@ export default class ConversationRepository {
   // Group-membership notices ("X left the group", "X added Y") — attributed
   // to the acting user as senderId, but rendered client-side as a centered
   // notice rather than a bubble (see Message.type).
+  static setAdminsOnly(id: string, adminsOnly: boolean) {
+    return prisma.conversation.update({ where: { id }, data: { adminsOnly } });
+  }
+
   static async createSystemMessage(
     conversationId: string,
     senderId: string,
