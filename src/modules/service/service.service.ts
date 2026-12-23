@@ -15,6 +15,7 @@ import {
   ownerCreateStatus,
 } from "./service-status";
 import { forbidden } from "../../utils/errors";
+import FileSvc from "../file/file.service";
 import {
   COORDINATOR_NOT_APPROVED,
   EVENT_COORDINATOR_SPECIALTY,
@@ -58,6 +59,7 @@ export default class ServiceSvc {
     currency?: string;
     billingRate?: BillingRate;
     imgIds?: string[];
+    videoFileId?: string | null;
     status?: ServiceStatus;
   }) {
     const normalized = {
@@ -90,6 +92,7 @@ export default class ServiceSvc {
     const serviceData = {
       ...normalized,
       imgIds,
+      videoFileId: await FileSvc.listingVideo(data.ownerId, data.videoFileId),
     };
 
     return ServiceRepo.createService(serviceData);
@@ -185,6 +188,7 @@ export default class ServiceSvc {
       billingRate: BillingRate;
       status: ServiceStatus;
       imgIds?: string[];
+      videoFileId?: string | null;
     }>,
   ) {
     const existing = await ServiceRepo.getServiceById(id);
@@ -229,7 +233,10 @@ export default class ServiceSvc {
       assertListingPrice(data.status ?? existing.status, data.price);
     }
 
-    const updated = await ServiceRepo.updateService(id, data);
+    const updated = await ServiceRepo.updateService(id, {
+      ...data,
+      videoFileId: await FileSvc.listingVideo(ownerId, data.videoFileId),
+    });
     // Taking a booked service off the market is allowed; the Event Foxers it
     // is booked for are told so they can replace it.
     if (

@@ -29,6 +29,7 @@ import {
 } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import EventTemplateRepo from "./event-template.repository";
+import FileSvc from "../file/file.service";
 import { listAuditForTarget, recordChangeBy } from "../audit/audit.service";
 import { providerRequestsLink } from "../../utils/notification-links";
 import {
@@ -135,6 +136,7 @@ export default class EventTemplateSvc {
     category: EventCategory;
     isPublic?: boolean;
     imgIds?: string[];
+    videoFileId?: string | null;
     targetCity?: string;
     targetState?: string;
     targetCountry?: string;
@@ -149,6 +151,7 @@ export default class EventTemplateSvc {
     // recommends one), but the column is required: store it empty.
     const template = await EventTemplateRepo.createTemplate({
       ...data,
+      videoFileId: await FileSvc.listingVideo(data.ownerId, data.videoFileId),
       // A new package is a draft; an admin's approval makes it public.
       isPublic: false,
       description: data.description ?? "",
@@ -165,6 +168,7 @@ export default class EventTemplateSvc {
       category: EventCategory;
       isPublic: boolean;
       imgIds: string[];
+      videoFileId: string | null;
       targetCity?: string;
       targetState?: string;
       targetCountry?: string;
@@ -212,6 +216,9 @@ export default class EventTemplateSvc {
         publicOpenAt:
           "publicOpenAt" in data ? data.publicOpenAt : existing.publicOpenAt,
       });
+    }
+    if (data.videoFileId !== undefined) {
+      data.videoFileId = await FileSvc.listingVideo(ownerId, data.videoFileId);
     }
     const template = await EventTemplateRepo.updateTemplate(id, data);
     // Booking reads the package through the cache (`getPublicTemplateWithItemOwners`):

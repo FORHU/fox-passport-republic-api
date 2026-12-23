@@ -37,6 +37,8 @@ export default class EventTemplateCtrl {
         .required(),
       isPublic: Joi.boolean().optional(),
       imgIds: Joi.array().items(Joi.string().uuid()).max(5).optional(),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       targetCity: Joi.string().optional(),
       targetState: Joi.string().optional(),
       targetCountry: Joi.string().optional(),
@@ -85,6 +87,8 @@ export default class EventTemplateCtrl {
         .optional(),
       isPublic: Joi.boolean().optional(),
       imgIds: Joi.array().items(Joi.string().uuid()).max(5).optional(),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       targetCity: Joi.string().optional(),
       targetState: Joi.string().optional(),
       targetCountry: Joi.string().optional(),

@@ -1,6 +1,13 @@
 /** The most images a Gear or Talent listing may carry. */
 export const MAX_LISTING_IMAGES = 5;
 
+/**
+ * A listing's one optional video (Venue, Gear, Talent, event package), as
+ * read back to clients: enough to play it. Its poster sits beside it at the
+ * same key with `.jpg`, as for feed videos.
+ */
+export const LISTING_VIDEO = { select: { id: true, url: true } } as const;
+
 export const PUBLISH_NEEDS_IMAGE = "Add at least one image before publishing";
 
 /**

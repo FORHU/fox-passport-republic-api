@@ -22,7 +22,10 @@ model Asset {
   updatedAt            DateTime                @updatedAt
   deletedAt            DateTime?
   transactions         EventAssetTransaction[]
-  images               File[]
+  images               File[]                  @relation("AssetImages")
+  /// One optional video beside the photos; the cover stays a photo.
+  videoFileId          String?
+  video                File?                   @relation("AssetVideo", fields: [videoFileId], references: [id], onDelete: SetNull)
   bookings             AssetBooking[]
   owner                User                    @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   templateAssets       EventTemplateAsset[]
@@ -58,7 +61,10 @@ model Service {
   updatedAt            DateTime                  @updatedAt
   deletedAt            DateTime?
   transactions         EventServiceTransaction[]
-  images               File[]
+  images               File[]                    @relation("ServiceImages")
+  /// One optional video beside the photos; the cover stays a photo.
+  videoFileId          String?
+  video                File?                     @relation("ServiceVideo", fields: [videoFileId], references: [id], onDelete: SetNull)
   templateServices     EventTemplateService[]
   bookings             ServiceBooking[]
   owner                User                      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
@@ -118,7 +124,10 @@ model Venue {
   createdAt            DateTime                @default(now())
   updatedAt            DateTime                @updatedAt
   transactions         EventVenueTransaction[]
-  images               File[]
+  images               File[]                  @relation("VenueImages")
+  /// One optional video beside the photos; the cover stays a photo.
+  videoFileId          String?
+  video                File?                   @relation("VenueVideo", fields: [videoFileId], references: [id], onDelete: SetNull)
   templateVenues       EventTemplateVenue[]
   mayor                User                    @relation(fields: [mayorId], references: [id], onDelete: Cascade)
   cancellationPolicyId String?
