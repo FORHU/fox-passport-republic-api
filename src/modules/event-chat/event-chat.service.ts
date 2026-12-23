@@ -1,8 +1,13 @@
-import { BookingStatus, EventStatus, Prisma } from "@prisma/client";
+import {
+  BookingStatus,
+  ConversationRole,
+  EventStatus,
+  Prisma,
+} from "@prisma/client";
 import { io } from "../../infrastructure/socket/socket.server";
 import { SOCKET_EVENTS } from "../../infrastructure/socket/socket.constants";
 import { emitToUser } from "../../infrastructure/socket/socket.utils";
-import { notFound } from "../../utils/errors";
+import { badRequest, forbidden, notFound } from "../../utils/errors";
 import { bookingLink } from "../../utils/notification-links";
 import NotificationService from "../notifications/user-notification.service";
 import EventChatRepo, { type ChatBooking } from "./event-chat.repository";
@@ -16,6 +21,15 @@ import EventChatRepo, { type ChatBooking } from "./event-chat.repository";
  * booking has it with the host alone, and each guest is added as they join
  * or accept. An unpaid booking has none until a guest accepts, so a checkout
  * left unfinished leaves no chat behind.
+ *
+ * Its Foxers run it (api#888): the event's organizer is its owner; the
+ * organizer team, the venue and the suppliers on the event are admins. They
+ * can type, send photos, pin, delete any message, take a citizen out and let
+ * only admins send. Citizens are members and send voice messages.
+ *
+ * shortcut: a Foxer joining or leaving the event (team, supplier lines)
+ * reaches the chat on the next sweep (within a minute); call `sync` from the
+ * appointment and transaction services if that is ever too slow.
  *
  * Membership follows the guest list. `sync` makes the chat match it, so every
  * change to the list ends the same way, and `sweep` (every minute) catches
@@ -55,9 +69,38 @@ export default class EventChatSvc {
     return { conversationId: chat.id };
   }
 
+  /**
+   * An admin takes a citizen out of the chat (api#888). They stay on the guest
+   * list and are not put back by the next sync.
+   */
+  static async removeCitizen(
+    bookingId: string,
+    adminId: string,
+    targetId: string,
+  ) {
+    const booking = await EventChatRepo.find(bookingId);
+    const people = booking?.groupChat?.participants ?? [];
+    const roleOf = (id: string) => people.find((p) => p.userId === id)?.role;
+    if (!booking || !isChatAdmin(roleOf(adminId))) {
+      throw forbidden("Only the event's Foxers can take someone out.");
+    }
+    if (roleOf(targetId) !== ConversationRole.member) {
+      throw badRequest("Only a citizen going to the event can be taken out.");
+    }
+    if (targetId === booking.userId) {
+      throw badRequest("The citizen who booked stays in their event's chat.");
+    }
+    await EventChatRepo.addRemoval(bookingId, targetId, adminId);
+    const again = await EventChatRepo.find(bookingId);
+    if (again) await this.apply(again, new Date());
+    return { success: true as const };
+  }
+
   private static async apply(booking: ChatBooking, now: Date): Promise<void> {
     const chat = booking.groupChat;
-    const current = chat?.participants.map((p) => p.userId) ?? [];
+    const current = new Map(
+      (chat?.participants ?? []).map((p) => [p.userId, p.role]),
+    );
 
     const over =
       booking.status === BookingStatus.cancelled ||
@@ -66,7 +109,7 @@ export default class EventChatSvc {
     if (over) {
       if (!chat) return;
       await EventChatRepo.delete(chat.id);
-      this.tellRemoved(chat.id, current);
+      this.tellRemoved(chat.id, [...current.keys()]);
       return;
     }
 
@@ -75,7 +118,8 @@ export default class EventChatSvc {
       .filter((id) => id !== booking.userId);
     // Booked, the event has its chat even before anyone else is in it.
     if (!chat && guests.length === 0 && !isBooked(booking.status)) return;
-    const wanted = [...new Set([booking.userId, ...guests])];
+    const wanted = chatMembers(booking);
+    const ids = [...wanted.keys()];
     const name = booking.publicListing?.name ?? booking.event.name;
 
     if (!chat) {
@@ -83,11 +127,11 @@ export default class EventChatSvc {
         const made = await EventChatRepo.create(
           booking.id,
           name,
-          booking.userId,
+          booking.event.organizerId,
           wanted,
         );
-        this.refresh(wanted);
-        await this.tellBlockers(booking.id, made.id, name, wanted, wanted);
+        this.refresh(ids);
+        await this.tellBlockers(booking.id, made.id, name, ids, ids);
       } catch (e) {
         if (!isDuplicate(e)) throw e;
         // Someone else joined at the same moment and made it: join theirs.
@@ -97,20 +141,26 @@ export default class EventChatSvc {
       return;
     }
 
-    const removed = current.filter((id) => !wanted.includes(id));
-    const missing = wanted.filter((id) => !current.includes(id));
-    if (removed.length === 0 && missing.length === 0) return;
+    const removed = [...current.keys()].filter((id) => !wanted.has(id));
+    const missing = [...wanted].filter(([id]) => !current.has(id));
+    const changed = [...wanted].filter(
+      ([id, role]) => current.has(id) && current.get(id) !== role,
+    );
+    if (!removed.length && !missing.length && !changed.length) return;
 
     if (removed.length) {
       await EventChatRepo.remove(chat.id, removed);
       this.tellRemoved(chat.id, removed);
     }
+    for (const [id, role] of changed) {
+      await EventChatRepo.setRole(chat.id, id, role);
+    }
     const added = missing.length
       ? await EventChatRepo.add(chat.id, missing)
       : [];
-    this.refresh(wanted);
+    this.refresh(ids);
     if (added.length) {
-      await this.tellBlockers(booking.id, chat.id, name, wanted, added);
+      await this.tellBlockers(booking.id, chat.id, name, ids, added);
     }
   }
 
@@ -171,6 +221,34 @@ export const BOOKED_STATUSES: BookingStatus[] = [
 
 function isBooked(status: BookingStatus) {
   return BOOKED_STATUSES.includes(status);
+}
+
+/** Owner and admins: the event's Foxers. */
+export function isChatAdmin(role: ConversationRole | null | undefined) {
+  return role === ConversationRole.owner || role === ConversationRole.admin;
+}
+
+/**
+ * Who belongs in the chat, with their role: the citizens going (minus those
+ * an admin took out) as members, the event's team, venue and suppliers as
+ * admins, its organizer as owner. A Foxer's role wins over a citizen's.
+ */
+function chatMembers(b: ChatBooking): Map<string, ConversationRole> {
+  const out = new Set(b.chatRemovals.map((r) => r.userId));
+  const roles = new Map<string, ConversationRole>();
+  for (const id of [b.userId, ...b.attendees.map((a) => a.userId!)]) {
+    if (!out.has(id)) roles.set(id, ConversationRole.member);
+  }
+  const e = b.event;
+  const admins = [
+    ...e.appointments.map((a) => a.userId),
+    ...e.venueTransactions.map((t) => t.providerId),
+    ...e.serviceTransactions.map((t) => t.providerId),
+    ...e.assetTransactions.map((t) => t.providerId),
+  ];
+  for (const id of admins) roles.set(id, ConversationRole.admin);
+  roles.set(e.organizerId, ConversationRole.owner);
+  return roles;
 }
 
 function isDuplicate(e: unknown) {

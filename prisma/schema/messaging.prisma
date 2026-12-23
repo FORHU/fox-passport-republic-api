@@ -76,6 +76,8 @@ model Conversation {
   // (api#658). Empty means whoever started it.
   voicePayerId         String?
   voicePayingStoppedAt DateTime?
+  // An event's group chat (api#888): only its Foxers can send while this is on.
+  adminsOnly           Boolean                   @default(false)
   booking              Booking?                  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
   userA                User?                     @relation("ConversationUserA", fields: [userAId], references: [id], onDelete: Cascade)
   userB                User?                     @relation("ConversationUserB", fields: [userBId], references: [id], onDelete: Cascade)
@@ -102,7 +104,10 @@ model Conversation {
 model ConversationParticipant {
   conversationId String
   userId         String
-  joinedAt       DateTime @default(now())
+  joinedAt       DateTime         @default(now())
+  // In an event's group chat (api#888): its Foxers are owner and admins, the
+  // citizens going are members. Other groups leave everyone a member.
+  role           ConversationRole @default(member)
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -276,4 +281,25 @@ model VoiceRequest {
   @@index([status, expiresAt])
   @@index([conversationId])
   @@map("voice_requests")
+}
+
+enum ConversationRole {
+  owner
+  admin
+  member
+}
+
+/// A citizen an admin took out of an event's group chat (api#888). Kept per
+/// booking, so the chat's sync never puts them back; they stay on the guest
+/// list.
+model EventChatRemoval {
+  bookingId   String
+  userId      String
+  removedById String
+  createdAt   DateTime @default(now())
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@id([bookingId, userId])
+  @@map("event_chat_removals")
 }
