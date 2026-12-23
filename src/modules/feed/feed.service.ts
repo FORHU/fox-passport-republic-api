@@ -419,8 +419,9 @@ export default class FeedService {
 
   /**
    * The Home map's pins (api#871). With `categories`, the listings in them
-   * (venues when `venues` is one); without, everything: events, venues, and
-   * Provider Foxers' services and gear.
+   * (venues when `venues` is one, public event packages when `events` is,
+   * api#890); without, everything: events, venues, and Provider Foxers'
+   * services and gear.
    *
    * Inside `box`; or, from `near`, the nearest ones, nearest first: boxes
    * around the point grow until enough are found, so the map always opens on
@@ -464,7 +465,8 @@ export default class FeedService {
       await import("../event-template/event-template.service");
     const [listings, events] = await Promise.all([
       FeedRepo.findMapListings(box, categories, limit),
-      categories === null
+      // Everything, or Events chosen (api#890): the public packages too.
+      categories === null || categories.includes("events")
         ? EventTemplateSvc.getPublicTemplatesInBox({ ...box, limit })
         : Promise.resolve([]),
     ]);
