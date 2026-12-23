@@ -21,6 +21,8 @@ export default class ReviewCtrl {
       const review = await ReviewSvc.createReview({
         userId: req.user!.userId,
         bookingId: req.body.bookingId,
+        assetBookingId: req.body.assetBookingId,
+        serviceBookingId: req.body.serviceBookingId,
         entityId: req.body.targetId || req.body.entityId,
         entityType: req.body.targetType || req.body.type || req.body.entityType,
         rating: req.body.rating,

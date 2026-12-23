@@ -71,6 +71,8 @@ export default class AssetBookingRepo {
       include: {
         asset: { include: { images: true } },
         user: { select: { id: true, name: true, email: true } },
+        // api#886: whether the citizen has reviewed it (hides "Rate it").
+        review: { select: { id: true, rating: true } },
       },
       orderBy: { createdAt: "desc" },
     });
@@ -88,6 +90,8 @@ export default class AssetBookingRepo {
           },
         },
         user: { select: { id: true, name: true, email: true } },
+        // api#886: whether the citizen has reviewed it (hides "Rate it").
+        review: { select: { id: true, rating: true } },
         payments: {
           orderBy: { createdAt: "desc" },
         },

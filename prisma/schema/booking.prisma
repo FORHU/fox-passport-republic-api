@@ -181,6 +181,8 @@ model ServiceBooking {
   voucherRedemption          VoucherRedemption?
   /// api#710: the cancellation policy agreed at booking ({ name, rules }).
   cancellationPolicySnapshot Json?
+  /// api#886: the citizen's review of it, once they leave one.
+  review                     Review?
 
   @@map("service_bookings")
 }
@@ -220,6 +222,8 @@ model AssetBooking {
   voucherRedemption          VoucherRedemption?
   /// api#710: the cancellation policy agreed at booking ({ name, rules }).
   cancellationPolicySnapshot Json?
+  /// api#886: the citizen's review of it, once they leave one.
+  review                     Review?
 
   @@map("asset_bookings")
 }
