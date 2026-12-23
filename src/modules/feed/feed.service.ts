@@ -217,7 +217,7 @@ function broadcastCommentsCount(postId: string): void {
     .catch(() => {});
 }
 
-/** The marketplace roles that may post on Republic (api#644). */
+/** The marketplace roles whose posts take the full media allowance. */
 const POSTING_ROLES: RoleType[] = [
   RoleType.venueFoxer,
   RoleType.providerFoxer,
@@ -225,15 +225,34 @@ const POSTING_ROLES: RoleType[] = [
   RoleType.investor,
 ];
 
+/** How many photos a citizen's post holds; a video stands alone (api#882). */
+export const CITIZEN_MAX_PHOTOS = 4;
+
+/** A video, told by its file the way the feed's Videos query tells it. */
+const VIDEO_FILE = /\.(mp4|mov|webm|m4v)$/i;
+const isVideoUrl = (url: string) => VIDEO_FILE.test(url.split("?")[0]);
+
 /**
- * Only Foxers, and admins, write posts and reposts (api#644). Reading,
- * reacting, commenting, saving and sharing stay open to everyone, and posts
- * made before this stay with their authors.
+ * Everyone posts and reposts on Republic (api#882, after api#644 had kept it
+ * to Foxers). Foxers, Partners and admins keep the request's limit of 10
+ * photos or videos; anyone else's post holds up to CITIZEN_MAX_PHOTOS photos,
+ * or one video. Every video is held to 30 seconds when it is uploaded.
  */
-function assertCanPost(user: AuthenticatedUser) {
+function assertMediaAllowed(user: AuthenticatedUser, mediaUrls: string[]) {
   if (can(user, "feed:post-for-anyone")) return;
   if (user.roleType.some((r) => POSTING_ROLES.includes(r))) return;
-  throw new AppError("Only Foxers can post on Republic.", 403, "FOXERS_ONLY");
+  const videos = mediaUrls.filter(isVideoUrl).length;
+  const fits =
+    videos === 0
+      ? mediaUrls.length <= CITIZEN_MAX_PHOTOS
+      : mediaUrls.length === 1;
+  if (!fits) {
+    throw new AppError(
+      `A post can have up to ${CITIZEN_MAX_PHOTOS} photos, or one video.`,
+      400,
+      "CITIZEN_MEDIA_LIMIT",
+    );
+  }
 }
 
 const VOICE_COMMENT_MAX_SECONDS = 60;
@@ -658,7 +677,6 @@ export default class FeedService {
   }
 
   static async createPost(user: AuthenticatedUser, input: CreatePostInput) {
-    assertCanPost(user);
     const {
       type,
       content,
@@ -683,6 +701,7 @@ export default class FeedService {
     if (!content.trim() && mediaUrls.length === 0) {
       throw new AppError("Post must include text or media", 400);
     }
+    assertMediaAllowed(user, mediaUrls);
 
     if (mediaTags && mediaTags.length > 0) {
       await validateMediaTags(mediaTags, mediaUrls);
@@ -1016,6 +1035,10 @@ export default class FeedService {
     if (input.content !== undefined && input.content.trim().length === 0) {
       throw new AppError("Post content cannot be empty", 400);
     }
+    // An edit can't take a citizen's post past what a new one may hold.
+    if (input.mediaUrls !== undefined) {
+      assertMediaAllowed(user, input.mediaUrls);
+    }
     return FeedRepo.updatePost(postId, {
       ...(input.content !== undefined ? { content: input.content.trim() } : {}),
       ...(input.mediaUrls !== undefined ? { mediaUrls: input.mediaUrls } : {}),
@@ -1033,7 +1056,6 @@ export default class FeedService {
     user: AuthenticatedUser,
     caption: string,
   ) {
-    assertCanPost(user);
     const original = await FeedRepo.findPostById(postId, user.userId);
     if (!original) {
       throw notFound("Post");
