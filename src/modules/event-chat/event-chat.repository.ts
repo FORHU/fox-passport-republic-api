@@ -34,17 +34,23 @@ export default class EventChatRepo {
 
   /**
    * Every booking whose chat may need work: those with a chat, and those still
-   * to come that have a guest on FoxPassport but no chat yet.
+   * to come with no chat yet that should have one: booked (api#877), or with
+   * a guest on FoxPassport.
    */
-  static findToSweep(now: Date) {
+  static findToSweep(now: Date, booked: BookingStatus[]) {
+    const upcoming = {
+      groupChat: { is: null },
+      endAt: { gt: now },
+      event: { eventStatus: { not: EventStatus.cancelled } },
+    } satisfies Prisma.BookingWhereInput;
     return prisma.booking.findMany({
       where: {
         OR: [
           { groupChat: { isNot: null } },
+          { ...upcoming, status: { in: booked } },
           {
+            ...upcoming,
             status: { not: BookingStatus.cancelled },
-            endAt: { gt: now },
-            event: { eventStatus: { not: EventStatus.cancelled } },
             attendees: {
               some: {
                 inviteStatus: InviteStatus.accepted,

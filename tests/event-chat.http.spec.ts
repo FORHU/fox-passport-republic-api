@@ -19,10 +19,17 @@ import { prisma } from "../src/utils/prisma";
 import { FFMPEG_PATH } from "../src/config";
 import S3Svc from "../src/modules/s3/s3.service";
 import EventChatSvc from "../src/modules/event-chat/event-chat.service";
+import PaymentSvc from "../src/modules/payment/payment.service";
+
+// Confirming a booking emails the booker; nothing to send from a test.
+vi.mock("../src/utils/emails/confirmation", () => ({
+  sendBookingConfirmationEmail: vi.fn(async () => true),
+}));
 
 /**
- * The group chat of an event (api#645): made by the first guest, follows the
- * guest list, voice messages only, gone when the event is over.
+ * The group chat of an event (api#645): there from the moment the event is
+ * booked (api#877), follows the guest list, voice messages only, gone when
+ * the event is over.
  */
 describe("event group chat (HTTP)", () => {
   const run = Math.random().toString(36).slice(2, 8);
@@ -181,7 +188,9 @@ describe("event group chat (HTTP)", () => {
         },
       });
       await EventChatSvc.sync(bookingId);
-      expect(await chat()).toBeNull();
+      // Booked, the chat is there with the host; not with someone who has
+      // not answered yet.
+      expect(await members()).toEqual(ids(host));
 
       await prisma.bookingAttendee.update({
         where: { id: guest.id },
@@ -213,6 +222,73 @@ describe("event group chat (HTTP)", () => {
       });
       expect(told.map((n) => n.userId)).toEqual([ana.id]);
       expect(told[0].message).toContain("ben is also in the group chat");
+    });
+  });
+
+  describe("from the moment it is booked (api#877)", () => {
+    it("a confirmed booking has its chat with the host alone, before anyone joins", async () => {
+      await EventChatSvc.sync(bookingId);
+      const made = await chat();
+      expect(made?.name).toBe(`Open night ${run}`);
+      expect(await members()).toEqual(ids(host));
+      expect((await openChat(host)).status).toBe(200);
+
+      await join(ana);
+      expect((await chat())?.id).toBe(made?.id);
+      expect(await members()).toEqual(ids(host, ana));
+    });
+
+    it("an unpaid booking has none until it is confirmed, then the sweep makes it", async () => {
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { status: "pending" },
+      });
+      await EventChatSvc.sync(bookingId);
+      expect(await chat()).toBeNull();
+      expect((await openChat(host)).status).toBe(404);
+
+      await prisma.booking.update({
+        where: { id: bookingId },
+        data: { status: "confirmed" },
+      });
+      await EventChatSvc.sweep();
+      expect(await members()).toEqual(ids(host));
+    });
+
+    it("a free booking has it as soon as it is settled", async () => {
+      // Only the badge is left out: it is not this test's, and the rows it
+      // writes would outlive the cleanup.
+      const badge = vi
+        .spyOn(
+          PaymentSvc as unknown as {
+            awardFirstBookingBadge: () => Promise<void>;
+          },
+          "awardFirstBookingBadge",
+        )
+        .mockResolvedValue(undefined);
+      const free = await prisma.booking.create({
+        data: {
+          eventId,
+          userId: host.id,
+          guestCount: 1,
+          totalAmount: 0,
+          status: "pending",
+          startAt,
+          endAt,
+        },
+      });
+      try {
+        expect(await PaymentSvc.settleBooking(free.id)).toBe(true);
+        const made = await prisma.conversation.findUnique({
+          where: { bookingId: free.id },
+          include: { participants: true },
+        });
+        expect(made?.name).toBe(`Chat night ${run}`);
+        expect(made?.participants.map((p) => p.userId)).toEqual([host.id]);
+      } finally {
+        await prisma.booking.delete({ where: { id: free.id } });
+        badge.mockRestore();
+      }
     });
   });
 

@@ -8,6 +8,7 @@ import { bookingLink } from "../../utils/notification-links";
 import { formatCurrency } from "../../utils/pricing";
 import NotificationService from "../notifications/user-notification.service";
 import EventRequestSvc from "../event-request/event-request.service";
+import EventChatSvc from "../event-chat/event-chat.service";
 import { recordChangeBy } from "../audit/audit.service";
 import AppointmentAccess from "../appointment/appointment.access";
 import { can } from "../../types/permissions";
@@ -749,6 +750,9 @@ export default class PaymentSvc {
         );
         await this.awardFirstBookingBadge(bookingId);
         await this.sendGuestInvitations(bookingId);
+        // The event's group chat, with the host, from the moment it is booked
+        // (api#877). Never throws: the minute sweep makes it otherwise.
+        await EventChatSvc.sync(bookingId);
         announceToUser(booking.userId, "bookings");
         announceToUser(booking.event?.organizerId, "bookings");
         announceToAdmins("bookings");
