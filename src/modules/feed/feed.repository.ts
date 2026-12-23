@@ -8,6 +8,7 @@ import {
   ReactionType,
   AssetCategory,
   AssetStatus,
+  EventTemplateStatus,
   ServiceCategory,
   ServiceStatus,
   VenueStatus,
@@ -327,14 +328,19 @@ export interface FeedFilters {
   viewerId?: string;
   /**
    * Provider categories (api#871): only posts by someone with a live listing
-   * in one of them, or about such a listing. `venues` is any venue.
+   * in one of them, or about such a listing. `venues` is any venue; `events`
+   * is any public, published event package (api#890).
    */
   categories?: string[];
 }
 
-/** The categories the feed can be narrowed to: `venues`, then every service and gear category. */
+/**
+ * The categories the feed can be narrowed to: `venues`, `events` (event
+ * packages, api#890), then every service and gear category.
+ */
 export const FEED_CATEGORIES: readonly string[] = [
   "venues",
+  "events",
   ...Object.values(ServiceCategory),
   ...Object.values(AssetCategory),
 ];
@@ -347,6 +353,7 @@ export function listingFilters(categories: readonly string[]): {
   venue?: Prisma.VenueWhereInput;
   service?: Prisma.ServiceWhereInput;
   asset?: Prisma.AssetWhereInput;
+  template?: Prisma.EventTemplateWhereInput;
 } {
   const services = Object.values(ServiceCategory).filter((c) =>
     categories.includes(c),
@@ -357,6 +364,10 @@ export function listingFilters(categories: readonly string[]): {
   return {
     ...(categories.includes("venues") && {
       venue: { status: VenueStatus.available },
+    }),
+    // The packages anyone can book, as on the map (api#890).
+    ...(categories.includes("events") && {
+      template: { isPublic: true, status: EventTemplateStatus.published },
     }),
     ...(services.length > 0 && {
       service: {
@@ -384,7 +395,7 @@ export function listingFilters(categories: readonly string[]): {
 export function categoryWhere(
   categories: readonly string[],
 ): Prisma.PostWhereInput {
-  const { venue, service, asset } = listingFilters(categories);
+  const { venue, service, asset, template } = listingFilters(categories);
   const about: Prisma.PostWhereInput[] = [];
   const owns: Prisma.UserWhereInput[] = [];
   if (venue) {
@@ -398,6 +409,11 @@ export function categoryWhere(
   if (asset) {
     about.push({ asset });
     owns.push({ assets: { some: asset } });
+  }
+  // A post about an event made from such a package, or its owner's own.
+  if (template) {
+    about.push({ event: { template } });
+    owns.push({ eventTemplates: { some: template } });
   }
   const or: Prisma.PostWhereInput[] =
     about.length === 0
