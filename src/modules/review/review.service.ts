@@ -76,7 +76,11 @@ export default class ReviewSvc {
    */
   static async createReview(data: {
     userId: string;
-    bookingId: string;
+    bookingId?: string;
+    /** api#886: a gear booking made straight from its listing. */
+    assetBookingId?: string;
+    /** api#886: a service booking made straight from its listing. */
+    serviceBookingId?: string;
     entityId: string;
     entityType: string;
     rating: number;
@@ -87,13 +91,23 @@ export default class ReviewSvc {
     punctuality?: number | null;
   }) {
     const bookingId = data.bookingId;
+    const assetBookingId = data.assetBookingId;
+    const serviceBookingId = data.serviceBookingId;
 
-    // Checked at runtime as well as in the type: the controller reads this
-    // straight off `req.body`, where it is whatever the client sent.
-    if (!bookingId) {
+    // Checked at runtime as well as in the type: the controller reads these
+    // straight off `req.body`, where they are whatever the client sent.
+    // api#886: one of three, a booking of an event or venue, of gear or of a
+    // service, and never more than one.
+    const named = [bookingId, assetBookingId, serviceBookingId].filter(
+      (id) => id,
+    ).length;
+    if (named === 0) {
       throw new Error(
         "A review must name the booking it is about (bookingId is required).",
       );
+    }
+    if (named > 1) {
+      throw new Error("A review is about one booking only");
     }
 
     // api#719: the main rating is a whole number from 1 to 5, like the
@@ -114,7 +128,13 @@ export default class ReviewSvc {
       }
     }
 
-    {
+    if (assetBookingId || serviceBookingId) {
+      await ReviewSvc.checkItemBooking(
+        data,
+        assetBookingId ? "asset" : "service",
+        String(assetBookingId || serviceBookingId),
+      );
+    } else {
       const booking = await prisma.booking.findUnique({
         where: { id: String(bookingId) },
         include: {
@@ -191,6 +211,8 @@ export default class ReviewSvc {
       ...data,
       ...validatedSubRatings,
       bookingId,
+      assetBookingId,
+      serviceBookingId,
     });
     // Before the XP and notification side effects below, which are
     // fire-and-forget: a caller that reads straight back must not be told the
@@ -282,6 +304,102 @@ export default class ReviewSvc {
       .catch(() => {});
 
     return review;
+  }
+
+  /**
+   * api#886: the rules for a gear or service booking, as for an event's. It
+   * is the reviewer's own; it is over (the citizen said it arrived, or its
+   * last day has passed) and was not cancelled, disputed or left unpaid; it
+   * has no review yet; and the review is about its listing or the listing's
+   * Provider. With no target named, the listing is the target.
+   */
+  private static async checkItemBooking(
+    data: { userId: string; entityId: string; entityType: string },
+    kind: "asset" | "service",
+    id: string,
+  ) {
+    const item =
+      kind === "asset"
+        ? await prisma.assetBooking
+            .findUnique({
+              where: { id },
+              select: {
+                userId: true,
+                status: true,
+                endDate: true,
+                asset: { select: { id: true, ownerId: true } },
+              },
+            })
+            .then(
+              (b) =>
+                b && {
+                  userId: b.userId,
+                  status: b.status,
+                  end: b.endDate,
+                  listingId: b.asset.id,
+                  ownerId: b.asset.ownerId,
+                },
+            )
+        : await prisma.serviceBooking
+            .findUnique({
+              where: { id },
+              select: {
+                userId: true,
+                status: true,
+                scheduledDate: true,
+                endDate: true,
+                service: { select: { id: true, ownerId: true } },
+              },
+            })
+            .then(
+              (b) =>
+                b && {
+                  userId: b.userId,
+                  status: b.status,
+                  end: b.endDate ?? b.scheduledDate,
+                  listingId: b.service.id,
+                  ownerId: b.service.ownerId,
+                },
+            );
+    if (!item) throw new Error("Booking not found");
+    if (item.userId !== String(data.userId))
+      throw new Error("This booking does not belong to you");
+    if (
+      item.status === "pending" ||
+      item.status === "cancelled" ||
+      item.status === "disputed"
+    ) {
+      throw new Error(
+        "Cannot review a booking that is pending, cancelled or disputed",
+      );
+    }
+    const over =
+      item.status === "completed" || (item.end && item.end <= new Date());
+    if (!over) {
+      throw new Error(
+        "Reviews are only allowed after a booking has been completed or attended",
+      );
+    }
+    const existing = await prisma.review.findFirst({
+      where:
+        kind === "asset" ? { assetBookingId: id } : { serviceBookingId: id },
+    });
+    if (existing) throw new Error("A review for this booking already exists");
+
+    if (!data.entityId) {
+      data.entityId = item.listingId;
+      data.entityType = kind;
+      return;
+    }
+    const allowed: Record<string, string[]> = {
+      [kind]: [item.listingId],
+      foxer: item.ownerId ? [item.ownerId] : [],
+    };
+    if (!allowed[String(data.entityType)]?.includes(String(data.entityId))) {
+      throw new Error(
+        "You can only review the listing or the Provider of this booking",
+      );
+    }
   }
 
   static async getAllReviews(includeReplies = false, sort?: string) {

@@ -201,7 +201,9 @@ export default class ReviewRepo {
   // CREATE
   static async createReview(data: {
     userId: string;
-    bookingId: string;
+    bookingId?: string;
+    assetBookingId?: string;
+    serviceBookingId?: string;
     entityId: string;
     entityType: string;
     rating: number;
@@ -214,7 +216,14 @@ export default class ReviewRepo {
     return prisma.review.create({
       data: {
         userId: String(data.userId),
-        bookingId: String(data.bookingId),
+        // api#886: exactly one of the three is set; the service checks it.
+        bookingId: data.bookingId ? String(data.bookingId) : null,
+        assetBookingId: data.assetBookingId
+          ? String(data.assetBookingId)
+          : null,
+        serviceBookingId: data.serviceBookingId
+          ? String(data.serviceBookingId)
+          : null,
         entityId: String(data.entityId),
         entityType: String(data.entityType),
         rating: data.rating,
