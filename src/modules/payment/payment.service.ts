@@ -64,6 +64,7 @@ import ServiceBookingSvc from "../service-booking/service-booking.service";
 import PaymentAttemptSvc from "./payment-attempt.service";
 import RefundSvc from "../refund/refund.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
+import SavedCardsSvc from "./saved-cards.service";
 import PayoutSvc from "../payout/payout.service";
 import PaymentDisputeSvc from "./payment-dispute.service";
 import {
@@ -228,7 +229,8 @@ export default class PaymentSvc {
         currency,
         data,
       );
-      const intent = await this.makeIntent(data, due, currency);
+      const customer = await SavedCardsSvc.customerFor(viewer.userId);
+      const intent = await this.makeIntent(data, due, currency, customer);
       return this.intentResult(intent, due, currency);
     }
 
@@ -266,7 +268,12 @@ export default class PaymentSvc {
             intent.currency === currency.toLowerCase() &&
             intent.metadata?.bookingId === data.bookingId,
         );
-        const intent = kept ?? (await this.makeIntent(data, due, currency));
+        // The payer's Stripe customer, so the card can be saved, or a saved
+        // one used (api#879).
+        const customer = await SavedCardsSvc.customerFor(viewer.userId);
+        const intent = kept
+          ? await SavedCardsSvc.withCustomer(kept, customer)
+          : await this.makeIntent(data, due, currency, customer);
         if (!kept) {
           await PayableRepo.setOpenPaymentIntent(data.bookingId, intent.id, tx);
         }
@@ -332,11 +339,15 @@ export default class PaymentSvc {
    * status in it is the one the intent had when it was made, not now: a
    * replay is read again before its status is trusted. Found in the app
    * test of api#587: Pay after Pay Now handed back the cancelled intent.
+   *
+   * With the payer's Stripe [customer], the app can save the card or pay
+   * with a saved one (api#879); without one it pays as before.
    */
   private static async makeIntent(
     data: { bookingId: string; description?: string },
     due: number,
     currency: string,
+    customer: string | null = null,
   ): Promise<Stripe.PaymentIntent> {
     const params = {
       amount: due,
@@ -348,6 +359,7 @@ export default class PaymentSvc {
       automatic_payment_methods: {
         enabled: true,
       },
+      ...(customer ? { customer } : {}),
     };
     // The same booking, amount and wording: the intent already made.
     let idempotencyKey = `booking-pay:${crypto

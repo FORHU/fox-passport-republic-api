@@ -23,6 +23,7 @@ import EventConflictSvc, {
 } from "./event-conflict.service";
 import { acceptedMatchListings } from "../event-template/template-partners";
 import EventRescheduleSvc from "./event-reschedule.service";
+import SavedCardsSvc from "../payment/saved-cards.service";
 
 /**
  * Replacing a Supplier on a booked event (ADR 0010). The Event Foxer proposes
@@ -938,7 +939,7 @@ export default class EventEditSvc {
     }
     const delta = p.priceDelta;
 
-    if (paid && delta.gt(0)) return this.startPayment(p, delta);
+    if (paid && delta.gt(0)) return this.startPayment(citizenId, p, delta);
 
     const applied = await this.apply(p, prepared, delta, now);
     if (paid && delta.lt(0)) await this.refundDifference(p, delta.abs());
@@ -950,12 +951,19 @@ export default class EventEditSvc {
    * again (the app was closed mid-payment) resumes the same one.
    */
   private static async startPayment(
+    citizenId: string,
     p: { id: string; deltaPaymentIntentId: string | null },
     delta: Prisma.Decimal,
   ) {
     const amount = toStripeCents(delta.toNumber());
+    // The citizen's Stripe customer: they can save the card or pay with a
+    // saved one (api#879).
+    const customer = await SavedCardsSvc.customerFor(citizenId);
     if (p.deltaPaymentIntentId) {
-      const pi = await stripe().paymentIntents.retrieve(p.deltaPaymentIntentId);
+      const pi = await SavedCardsSvc.withCustomer(
+        await stripe().paymentIntents.retrieve(p.deltaPaymentIntentId),
+        customer,
+      );
       if (pi.status !== "canceled") {
         return {
           proposalId: p.id,
@@ -974,6 +982,7 @@ export default class EventEditSvc {
       metadata: { eventEditProposalId: p.id },
       description: "Event change — price difference",
       automatic_payment_methods: { enabled: true },
+      ...(customer ? { customer } : {}),
     });
     await prisma.eventEditProposal.update({
       where: { id: p.id },

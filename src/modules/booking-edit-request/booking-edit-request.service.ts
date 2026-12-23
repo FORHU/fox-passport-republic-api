@@ -42,6 +42,7 @@ import { AppError } from "../../utils/errors";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { currencyForCountry, toStripeAmount } from "../../utils/currency";
 import NotificationService from "../notifications/user-notification.service";
+import SavedCardsSvc from "../payment/saved-cards.service";
 import { tellGuestsNewDate } from "../booking/booking-guest-notice";
 import { isOnList } from "../booking/attendee.where";
 import {
@@ -878,6 +879,9 @@ export default class BookingEditRequestSvc {
       const expiresAt = this.answerBy(booking, proposed);
       // Nothing about the booking changes until this is paid. Two approvals at
       // once get the same payment, by its key, and one of them wins below.
+      // The citizen pays it, so it is made for their Stripe customer: they can
+      // save the card or pay with a saved one (api#879).
+      const customer = await SavedCardsSvc.customerFor(citizenId);
       const paymentIntent = await stripe.paymentIntents.create(
         {
           amount: toStripeAmount(priceDelta.toNumber(), currency),
@@ -885,6 +889,7 @@ export default class BookingEditRequestSvc {
           metadata: { bookingEditRequestId: id },
           description: "Booking change — price difference",
           automatic_payment_methods: { enabled: true },
+          ...(customer ? { customer } : {}),
         },
         { idempotencyKey: `booking-edit-delta-${id}` },
       );

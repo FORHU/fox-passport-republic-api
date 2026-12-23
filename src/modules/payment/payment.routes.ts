@@ -14,6 +14,9 @@ router.post("/webhook", asyncHandler(PaymentCtrl.handleWebhook));
 
 // Authenticated
 router.post("/create-intent", authenticate, PaymentCtrl.createPaymentIntent);
+// The caller's own saved cards (api#879): list, and remove one.
+router.get("/cards", authenticate, PaymentCtrl.listCards);
+router.delete("/cards/:id", authenticate, PaymentCtrl.removeCard);
 router.get(
   "/transaction/:transactionId",
   authenticate,

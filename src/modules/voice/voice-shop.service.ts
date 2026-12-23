@@ -11,6 +11,7 @@ import RewardSettingsService from "../reward-settings/reward-settings.service";
 import VoiceRepo from "./voice.repository";
 import VoiceShopRepo from "./voice-shop.repository";
 import VoiceService from "./voice.service";
+import SavedCardsSvc from "../payment/saved-cards.service";
 
 const stripeAdapter = new StripeAdapter();
 
@@ -176,6 +177,7 @@ export default class VoiceShopService {
         pricePhp: Number(purchase.pricePhp),
         successUrl: `${FRONTEND_URL}/messages?purchase=${purchase.id}`,
         cancelUrl: `${FRONTEND_URL}/messages?purchase=cancelled`,
+        customer: await SavedCardsSvc.customerFor(userId),
       });
     } catch (e) {
       console.error("Wallet checkout could not be started:", e);
@@ -250,6 +252,7 @@ export default class VoiceShopService {
         id: purchase.id,
         name: messages ? `${messages} voice messages` : `${tokens} Tokens`,
         pricePhp: Number(purchase.pricePhp),
+        customer: await SavedCardsSvc.customerFor(userId),
       });
       const saved = await VoiceShopRepo.setIntent(
         purchase.id,

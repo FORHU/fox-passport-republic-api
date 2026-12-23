@@ -123,6 +123,12 @@ const ALLOW_LIST = new Set([
   "voice.routes.ts POST /packages/:id/pay",
   "voice.routes.ts POST /token-packs/:id/pay",
   "voice.routes.ts GET /purchases",
+  // Saved cards (api#879): the caller's own cards only, found through the
+  // Stripe customer stored on the session user; anyone else's card answers
+  // 404 (SavedCardsService.remove). Self-service, so no capability permission
+  // applies.
+  "payment.routes.ts GET /cards",
+  "payment.routes.ts DELETE /cards/:id",
 
   // Guest list (api#550). Only the citizen who booked reopens their own list
   // (BookingSvc). Ownership, not a capability, so no permission applies.
