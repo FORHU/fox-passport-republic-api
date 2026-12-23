@@ -284,6 +284,65 @@ describe("buying voice messages and Tokens (HTTP)", () => {
     await prisma.coinReward.delete({ where: { id: reward.id } });
   });
 
+  it("shows bought Tokens in the wallet, with where they came from and went (api#880)", async () => {
+    const ana = await person(500, 60);
+    const ben = await person();
+
+    // 60 bought Tokens and 190 earned ones pay for the package.
+    await buy(ana, "tokens");
+    // A top-up shows once Stripe says it was paid; an unpaid one never does.
+    const { id: paid } = (await topUp(ana)).body.data;
+    await deliver(paid);
+    await topUp(ana);
+    // A voice request ben accepted spent 40 bought Tokens; a declined one gave
+    // its hold back, so it spent nothing.
+    const hello = {
+      fromId: ana.id,
+      toId: ben.id,
+      helloUrl: "voice/hello.m4a",
+      helloDurationMs: 1000,
+      holdEarned: 0,
+      expiresAt: new Date(Date.now() + 86_400_000),
+      answeredAt: new Date(),
+    };
+    const accepted = await prisma.voiceRequest.create({
+      data: { ...hello, holdBought: 40, status: "accepted" },
+    });
+    await prisma.voiceRequest.create({
+      data: { ...hello, holdBought: 30, status: "declined" },
+    });
+
+    const { data } = (
+      await request(app)
+        .get("/api/v1/rewards/me")
+        .set("Authorization", auth(ana))
+    ).body;
+
+    // Earned Tokens stay apart, so rewards still see only those.
+    expect(data).toMatchObject({ coins: 310, purchasedCoins: 250 });
+    // Bought Tokens have their own list, newest first; `history`, which
+    // clients read as earned Tokens, gets none of it.
+    expect(data.boughtHistory).toEqual([
+      expect.objectContaining({
+        id: accepted.id,
+        type: "bought",
+        boughtFor: "voice_request",
+        coinsDelta: -40,
+      }),
+      expect.objectContaining({
+        id: paid,
+        boughtFor: "top_up",
+        coinsDelta: 250,
+      }),
+      expect.objectContaining({
+        boughtFor: "voice_package",
+        coinsDelta: -60,
+        messages: 25,
+      }),
+    ]);
+    expect(data.history).toEqual([]);
+  });
+
   it("lets only an admin change prices", async () => {
     const ana = await person();
     const admin = await person(0, 0, "admin");

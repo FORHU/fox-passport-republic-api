@@ -439,6 +439,47 @@ export default class RewardRepo {
   }
 
   /**
+   * Bought Tokens moving, for wallet history: completed top-ups, and the
+   * bought part of what paid for voice messages (a package bought with
+   * Tokens, an accepted voice request). The earned part of those is already a
+   * REDEMPTION lifecycle, so it isn't read here.
+   */
+  static async getBoughtTokenHistory(userId: string) {
+    const [purchases, requests] = await Promise.all([
+      prisma.walletPurchase.findMany({
+        where: {
+          userId,
+          status: "completed",
+          OR: [{ kind: "token_pack" }, { boughtTokensSpent: { gt: 0 } }],
+        },
+        orderBy: { createdAt: "desc" },
+        take: 50,
+        select: {
+          id: true,
+          kind: true,
+          messages: true,
+          tokens: true,
+          boughtTokensSpent: true,
+          createdAt: true,
+          completedAt: true,
+        },
+      }),
+      prisma.voiceRequest.findMany({
+        where: { fromId: userId, status: "accepted", holdBought: { gt: 0 } },
+        orderBy: { createdAt: "desc" },
+        take: 50,
+        select: {
+          id: true,
+          holdBought: true,
+          createdAt: true,
+          answeredAt: true,
+        },
+      }),
+    ]);
+    return { purchases, requests };
+  }
+
+  /**
    * Token vouchers past their expiry that were never used and whose Tokens
    * have not been returned yet. A voucher counts as used while it has a
    * VoucherRedemption row; cancelling the booking deletes that row and frees
