@@ -153,8 +153,9 @@ async function seedVenue(mayorId: string) {
   const data = {
     mayorId,
     category: "indoor",
-    name: "Paper Lantern Hall (Public Test)",
-    description: "A hall for testing public events.",
+    name: "Paper Lantern Hall",
+    description:
+      "A hall of paper lanterns and string lights, with a small stage and a garden terrace.",
     capacity: 120,
     price: 6000,
     billingRate: "daily" as const,
@@ -180,8 +181,9 @@ async function seedVenue(mayorId: string) {
 async function seedPackage(foxerId: string) {
   const data = {
     ownerId: foxerId,
-    name: "Lantern Party Package (Public Test)",
-    description: "A package for testing the Event Foxer's agreement.",
+    name: "Lantern Party Package",
+    description:
+      "A lantern-lit party: the hall, the lights and a host to run the evening.",
     category: "social" as const,
   };
   const existing = await prisma.eventTemplate.findFirst({
@@ -193,6 +195,19 @@ async function seedPackage(foxerId: string) {
     : await prisma.eventTemplate.create({ data });
   return template.id;
 }
+
+/** When each listed event starts, in Manila time. */
+const START_HOUR: Record<string, number> = {
+  "Rooftop Acoustic Night": 19,
+  "Board Games Afternoon": 14,
+  "Lantern Making Workshop": 15,
+  "Poetry Open Mic": 19,
+  "Lantern Party": 18,
+  "Salsa Social": 20,
+  "Sunset Picnic": 16,
+  "Karaoke Night": 20,
+  "Film Screening": 19,
+};
 
 type Listing = {
   name: string;
@@ -233,13 +248,19 @@ async function booking(
   },
 ) {
   const now = Date.now();
-  const startAt = new Date(now + spec.onDay * DAY);
+  // On the day, at an hour people go out (Manila time), not at the minute the
+  // seed ran (api#892).
+  const day = new Date(now + spec.onDay * DAY);
+  const startAt = new Date(
+    Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate()) +
+      ((START_HOUR[spec.eventName] ?? 18) - 8) * HOUR,
+  );
   const endAt = new Date(startAt.getTime() + 5 * HOUR);
   const userId = u[spec.host];
 
   const eventFields = {
     name: spec.eventName,
-    description: `${spec.eventName}, seeded by the Public Events scenario.`,
+    description: `${spec.eventName}.`,
     eventCategory: "social" as const,
     requestStatus: "approved" as const,
     eventStatus: "pending" as const,
@@ -386,7 +407,7 @@ async function main() {
   await booking(u, venueId, {
     host: "hana",
     code: "PUBTEST-HANA",
-    eventName: "Rooftop Acoustic Night (Public Test)",
+    eventName: "Rooftop Acoustic Night",
     onDay: 8,
     paid: true,
     listing: { ...terms("Rooftop Acoustic Night", 5), agreed: true },
@@ -396,7 +417,7 @@ async function main() {
   await booking(u, venueId, {
     host: "ivo",
     code: "PUBTEST-IVO",
-    eventName: "Board Games Afternoon (Public Test)",
+    eventName: "Board Games Afternoon",
     onDay: 9,
     paid: true,
     listing: { ...terms("Board Games Afternoon", 1), agreed: true },
@@ -405,7 +426,7 @@ async function main() {
   await booking(u, venueId, {
     host: "fay",
     code: "PUBTEST-FAY",
-    eventName: "Lantern Making Workshop (Public Test)",
+    eventName: "Lantern Making Workshop",
     onDay: 10,
     paid: true,
     listing: { ...terms("Lantern Making Workshop", 0), agreed: true },
@@ -417,7 +438,7 @@ async function main() {
   await booking(u, venueId, {
     host: "cara",
     code: "PUBTEST-CARA",
-    eventName: "Poetry Open Mic (Public Test)",
+    eventName: "Poetry Open Mic",
     onDay: 12,
     paid: false,
     listing: terms("Poetry Open Mic", 6),
@@ -426,7 +447,7 @@ async function main() {
   await booking(u, venueId, {
     host: "pia",
     code: "PUBTEST-PIA",
-    eventName: "Lantern Party (Public Test)",
+    eventName: "Lantern Party",
     onDay: 13,
     paid: false,
     templateId,
@@ -439,7 +460,7 @@ async function main() {
   await booking(u, venueId, {
     host: "cole",
     code: "PUBTEST-COLE",
-    eventName: "Salsa Social (Public Test)",
+    eventName: "Salsa Social",
     onDay: 14,
     paid: false,
     listing: terms("Salsa Social", 6),
@@ -453,7 +474,7 @@ async function main() {
   await booking(u, venueId, {
     host: "aga",
     code: "PUBTEST-AGA",
-    eventName: "Sunset Picnic (Public Test)",
+    eventName: "Sunset Picnic",
     onDay: 15,
     paid: false,
     listing: {
@@ -466,7 +487,7 @@ async function main() {
   await booking(u, venueId, {
     host: "dee",
     code: "PUBTEST-DEE",
-    eventName: "Karaoke Night (Public Test)",
+    eventName: "Karaoke Night",
     onDay: 16,
     paid: false,
     listing: null,
@@ -475,7 +496,7 @@ async function main() {
   await booking(u, venueId, {
     host: "nora",
     code: "PUBTEST-NORA",
-    eventName: "Film Screening (Public Test)",
+    eventName: "Film Screening",
     onDay: 17,
     paid: false,
     listing: null,
