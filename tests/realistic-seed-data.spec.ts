@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { CITY_COORDS } from "../prisma/seeder/city-coords";
+import { BULK_EVENT_VENUES } from "../prisma/seeder/event-venues";
 import {
+  BULK_EVENT_VENUE_INDEX,
   bulkEventText,
   bulkEventTimes,
   bulkVenue,
+  bulkVenueId,
 } from "../prisma/seeder/realistic-data";
 
 // What a citizen sees must not read like a test fixture (api#892).
@@ -83,6 +86,27 @@ describe("bulk seed events", () => {
       const hour = (e.startAt.getUTCHours() + 8) % 24;
       expect(hour).toBeGreaterThanOrEqual(10);
       expect(hour).toBeLessThanOrEqual(19);
+    }
+  });
+});
+
+describe("the venues the bulk events sit at", () => {
+  const cities = Object.keys(CITY_COORDS);
+
+  it("are bulk venues the venue seeder writes, in their own city", () => {
+    for (const [city, id] of Object.entries(BULK_EVENT_VENUES)) {
+      const i = BULK_EVENT_VENUE_INDEX[city];
+      expect(cities[i % cities.length]).toBe(city);
+      expect(id).toBe(bulkVenueId(i));
+      // The id the venue seeder derives from the name.
+      const used = new Set<string>();
+      let name = "";
+      for (let k = 0; k <= i; k++) {
+        name = bulkVenue(k, cities[k % cities.length], used).name;
+      }
+      expect(id).toBe(
+        `seed-venue-${name.trim().toLowerCase().replace(/\s+/g, "-")}`,
+      );
     }
   });
 });

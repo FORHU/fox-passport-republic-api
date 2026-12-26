@@ -1,4 +1,5 @@
 import { BillingRate, VenueCategory } from "@prisma/client";
+import { CITY_COORDS } from "./city-coords";
 
 /**
  * Names, places and times for the bulk seed rows, so a freshly seeded
@@ -303,15 +304,15 @@ export function bulkVenue(i: number, city: string, used: Set<string>) {
     : HIGHLAND.has(city)
       ? HIGHLANDS
       : URBAN;
-  let name = "";
+  // Another style of the same place before a numeral: "Manila Rooftop Lounge",
+  // not "Manila Function Hall II".
   let s = group[i % group.length];
-  for (let k = 0; k < group.length + 8; k++) {
+  let name = `${city} ${s.name}`;
+  for (let k = 1; used.has(name) && k < group.length; k++) {
     s = group[(i + k) % group.length];
     name = `${city} ${s.name}`;
-    if (!used.has(name)) break;
-    name = `${city} ${s.name} ${["II", "III", "IV", "V", "VI", "VII", "VIII"][k] ?? k}`;
-    if (!used.has(name)) break;
   }
+  for (let n = 2; used.has(name); n++) name = `${city} ${s.name} ${n}`;
   used.add(name);
   // A little spread, so two venues of one style don't read as copies.
   const bump = 1 + ((i * 7) % 5) / 10;
@@ -464,3 +465,24 @@ export function bulkEventTimes(i: number, now: Date, durationHours: number) {
     endAt: new Date(startMs + durationHours * 3600000),
   };
 }
+
+/**
+ * The id the venue seeder gives the `i`-th bulk venue (`seed-venue-` and its
+ * name), for the seeds that point at one: the bulk events' venue lines
+ * (event-venues.ts) must name a venue that exists.
+ */
+export function bulkVenueId(i: number) {
+  const cities = Object.keys(CITY_COORDS);
+  const used = new Set<string>();
+  let name = "";
+  for (let k = 0; k <= i; k++) {
+    name = bulkVenue(k, cities[k % cities.length], used).name;
+  }
+  return `seed-venue-${name.trim().toLowerCase().replace(/\s+/g, "-")}`;
+}
+
+/** The bulk venue in each city that carries the bulk events. */
+export const BULK_EVENT_VENUE_INDEX: Record<string, number> = {
+  Manila: 32,
+  Taguig: 33,
+};
