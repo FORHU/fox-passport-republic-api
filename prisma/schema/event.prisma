@@ -569,6 +569,9 @@ model EventEditProposal {
   deltaPaymentIntentId  String?                 @unique
   /// A paid booking whose total goes down: the refund of the difference.
   deltaRefundId         String?
+  /// api#873: the sweep found nothing left to do for its payment (applied,
+  /// refunded or cancelled), so it isn't looked at again.
+  settleCheckedAt       DateTime?
   createdAt             DateTime                @default(now())
   updatedAt             DateTime                @updatedAt
 

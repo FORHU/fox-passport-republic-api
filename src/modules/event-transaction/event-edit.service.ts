@@ -54,6 +54,9 @@ const CONFIRM_HOURS = 24;
 const LIVE = ["pending", "pending_provider_confirmation", "approved"];
 /** Bookings a Supplier can still be replaced on: unpaid, or paid and to come. */
 const EDITABLE = ["pending", "confirmed"];
+/** The sweep of paid, unsettled changes reads at most this many rows a run. */
+const SETTLE_SWEEP_PAGE_SIZE = 50;
+const SETTLE_SWEEP_PAGES = 20;
 
 let stripeClient: Stripe | null = null;
 const stripe = () =>
@@ -1062,7 +1065,17 @@ export default class EventEditSvc {
     }
     const delta = p.priceDelta;
     if (pi.amount !== toStripeCents(delta.toNumber())) {
-      throw new AppError("The payment doesn't match this change", 409);
+      // Never kept: what was taken is given back, whatever it was.
+      await this.refundUnapplied(
+        p,
+        pi.id,
+        new Prisma.Decimal(pi.amount).div(100),
+      );
+      throw new AppError(
+        "The payment doesn't match this change. It was refunded.",
+        409,
+        "PAYMENT_MISMATCH",
+      );
     }
 
     // Paid in time even if the proposal lapsed while the card was charged.
@@ -1213,36 +1226,60 @@ export default class EventEditSvc {
   static async settleUnsettledPaid(now: Date = new Date()): Promise<number> {
     const quiet = new Date(now.getTime() - 10 * 60_000);
     const since = new Date(now.getTime() - 30 * 86_400_000);
-    const rows = await prisma.eventEditProposal.findMany({
-      where: {
-        type: { not: "reschedule" },
-        deltaPaymentIntentId: { not: null },
-        appliedTransactionId: null,
-        status: { in: ["pending", "expired", "declined", "withdrawn"] },
-        updatedAt: { lte: quiet, gte: since },
-      },
-      orderBy: { updatedAt: "asc" },
-      take: 20,
-      select: { id: true, deltaPaymentIntentId: true },
-    });
-    for (const row of rows) {
-      const given = await prisma.refund.findFirst({
-        where: { providerIntent: row.deltaPaymentIntentId },
-        select: { id: true },
+    // A row with nothing left to do is marked and drops out, and the rest are
+    // read page by page, so old rows can never hide newer ones (api#873).
+    const done = (id: string) =>
+      prisma.eventEditProposal
+        .update({ where: { id }, data: { settleCheckedAt: now } })
+        .catch((e) => console.error(`Proposal ${id}: not marked checked`, e));
+    let looked = 0;
+    let after: string | undefined;
+    for (let page = 0; page < SETTLE_SWEEP_PAGES; page++) {
+      const rows = await prisma.eventEditProposal.findMany({
+        where: {
+          type: { not: "reschedule" },
+          deltaPaymentIntentId: { not: null },
+          appliedTransactionId: null,
+          settleCheckedAt: null,
+          status: { in: ["pending", "expired", "declined", "withdrawn"] },
+          updatedAt: { lte: quiet, gte: since },
+          // After the last page, not a cursor: a row marked on its page
+          // no longer matches, and a cursor on it would skip the next one.
+          ...(after && { id: { gt: after } }),
+        },
+        orderBy: { id: "asc" },
+
+        take: SETTLE_SWEEP_PAGE_SIZE,
+        select: { id: true, deltaPaymentIntentId: true },
       });
-      if (given) continue;
-      try {
-        const pi = await stripe().paymentIntents.retrieve(
-          row.deltaPaymentIntentId!,
-        );
-        if (pi.status !== "succeeded") continue;
-        await this.settlePayment(row.id, now);
-      } catch (e) {
-        if (e instanceof AppError) continue; // refunded, or nothing to do
-        console.error(`Proposal ${row.id} couldn't be settled`, e);
+      if (rows.length === 0) break;
+      after = rows[rows.length - 1].id;
+      looked += rows.length;
+      for (const row of rows) {
+        const given = await prisma.refund.findFirst({
+          where: { providerIntent: row.deltaPaymentIntentId },
+          select: { id: true },
+        });
+        if (given) {
+          await done(row.id);
+          continue;
+        }
+        try {
+          const pi = await stripe().paymentIntents.retrieve(
+            row.deltaPaymentIntentId!,
+          );
+          // Cancelled: never charged, nothing to give back.
+          if (pi.status === "canceled") await done(row.id);
+          if (pi.status !== "succeeded") continue;
+          await this.settlePayment(row.id, now);
+        } catch (e) {
+          if (e instanceof AppError) continue; // refunded, or nothing to do
+          console.error(`Proposal ${row.id} couldn't be settled`, e);
+        }
       }
+      if (rows.length < SETTLE_SWEEP_PAGE_SIZE) break;
     }
-    return rows.length;
+    return looked;
   }
 
   /**
@@ -1300,6 +1337,20 @@ export default class EventEditSvc {
             select: { id: true },
           });
           if (undone) throw new AppError("This change was not made.", 409);
+        }
+        // The booking may have been cancelled since it was read: checked
+        // under its row lock, so a change never lands on a cancelled booking.
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${p.bookingId} FOR UPDATE`;
+        const current = await tx.booking.findUnique({
+          where: { id: p.bookingId },
+          select: { status: true },
+        });
+        if (!current || !EDITABLE.includes(current.status)) {
+          throw new AppError(
+            "This booking can no longer be changed.",
+            409,
+            "BOOKING_NOT_EDITABLE",
+          );
         }
         // Taken first, so two answers to the same proposal apply once.
         const claimed = await tx.eventEditProposal.updateMany({

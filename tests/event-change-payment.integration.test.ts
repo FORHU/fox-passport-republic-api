@@ -389,4 +389,104 @@ describe("an event change's paid difference (api#873)", () => {
     expect(s.refunds).toHaveLength(1);
     expect(stripeState.refunds).toHaveLength(1);
   });
+
+  it("refunds a payment that doesn't match the change, and makes no change", async () => {
+    const c = await proposed();
+    c.pi.amount += 1; // a cent more than the difference
+
+    await webhook(c.pi);
+    await webhook(c.pi);
+
+    const s = await state(c.proposal.id, c.intent);
+    expect(s.proposal.appliedTransactionId).toBeNull();
+    expect(s.payments).toBe(0);
+    expect(s.refunds).toHaveLength(1);
+    expect(s.refunds[0].amount.toString()).toBe(
+      new Prisma.Decimal(c.pi.amount).div(100).toString(),
+    );
+    expect(stripeState.refunds).toHaveLength(1);
+  });
+
+  it("refunds instead of changing a booking cancelled while it was settled", async () => {
+    const c = await proposed();
+    const svc = EventEditSvc as unknown as {
+      prepare: (...a: unknown[]) => Promise<unknown>;
+    };
+    const original = svc.prepare.bind(EventEditSvc);
+    const spy = vi.spyOn(svc, "prepare").mockImplementation(async (...a) => {
+      const prepared = await original(...a);
+      // The citizen cancels after the booking was read, before the change.
+      await prisma.booking.update({
+        where: { id: c.booking.id },
+        data: { status: "cancelled" },
+      });
+      return prepared;
+    });
+    try {
+      await webhook(c.pi);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const s = await state(c.proposal.id, c.intent);
+    expect(s.proposal.appliedTransactionId).toBeNull();
+    expect(s.payments).toBe(0);
+    expect(s.refunds).toHaveLength(1);
+    expect(
+      await prisma.eventAssetTransaction.count({
+        where: { eventId: c.event.id, assetId: c.replacement },
+      }),
+    ).toBe(0);
+  });
+
+  it("reaches a newer paid change behind many that have nothing left to do", async () => {
+    const base = await proposed();
+    // 55 older changes whose payments were never taken (cancelled intents).
+    for (let i = 0; i < 55; i++) {
+      const intent = `pi_873_${run}_dead_${i}`;
+      stripeState.intents.set(intent, {
+        id: intent,
+        amount: 1,
+        status: "canceled",
+        metadata: {},
+      });
+      await prisma.eventEditProposal.create({
+        data: {
+          eventId: base.event.id,
+          bookingId: base.booking.id,
+          proposedById: host,
+          type: "swap",
+          kind: "asset",
+          replacesTransactionId: base.proposal.replacesTransactionId,
+          itemId: base.replacement,
+          quantity: 1,
+          currentPrice: new Prisma.Decimal(0.01),
+          proposedPrice: new Prisma.Decimal(0.02),
+          priceDelta: new Prisma.Decimal(0.01),
+          expiresAt: new Date(Date.now() - 3_600_000),
+          status: "expired",
+          deltaPaymentIntentId: intent,
+        },
+      });
+    }
+    // The base change was withdrawn as it was paid; it sorts after the rest.
+    await prisma.eventEditProposal.update({
+      where: { id: base.proposal.id },
+      data: { status: "withdrawn" },
+    });
+
+    await EventEditSvc.settleUnsettledPaid(new Date(Date.now() + 15 * 60_000));
+
+    const s = await state(base.proposal.id, base.intent);
+    expect(s.refunds).toHaveLength(1);
+    expect(
+      await prisma.eventEditProposal.count({
+        where: {
+          eventId: base.event.id,
+          status: "expired",
+          settleCheckedAt: { not: null },
+        },
+      }),
+    ).toBe(55);
+  });
 });
