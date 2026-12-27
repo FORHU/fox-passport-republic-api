@@ -232,7 +232,7 @@ describe("service booking sessions", () => {
     expect(stored.sessions[0].endAt.toISOString()).toBe(at(61, 12));
   });
 
-  it("refuses a change to a booking of several sessions", async () => {
+  it("refuses one start and end for a booking of several sessions", async () => {
     const serviceId = await makeService("hourly");
     const booked = await book({
       serviceId,
@@ -244,7 +244,7 @@ describe("service booking sessions", () => {
         bookingKind: "service",
         bookingId: booked.body.data.id,
         requestedById: guest,
-        proposedGuestCount: 3,
+        proposedStartDate: at(71, 18),
       }),
     ).rejects.toMatchObject({ code: "SESSIONS_CHANGE_UNSUPPORTED" });
 
@@ -255,7 +255,7 @@ describe("service booking sessions", () => {
       .send({
         bookingKind: "service",
         bookingId: booked.body.data.id,
-        proposedGuestCount: 3,
+        proposedStartDate: at(71, 18),
       });
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({
