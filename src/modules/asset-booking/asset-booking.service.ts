@@ -12,6 +12,7 @@ import {
   RefundStatus,
 } from "@prisma/client";
 import {
+  billedQuantity,
   calculateBillingPeriods,
   calculateItemsTotal,
   formatCurrency,
@@ -328,7 +329,7 @@ export default class AssetBookingSvc {
             unitPrice: asset.price,
             billingRate: asset.billingRate,
             units:
-              data.quantity *
+              billedQuantity(asset.billingRate, data.quantity) *
               calculateBillingPeriods(startDate, endDate, asset.billingRate),
           }),
         },

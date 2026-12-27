@@ -37,6 +37,7 @@ import RefundSvc from "../refund/refund.service";
 import { RESCHEDULE_MIN_LEAD_HOURS } from "../event-transaction/event-reschedule.service";
 import PricingSvc from "../pricing/pricing.service";
 import { PRICE_CHANGED } from "../pricing/price-quote";
+import { billedQuantity } from "../../utils/pricing";
 import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
 import { AppError } from "../../utils/errors";
 import { bookingCache } from "../../utils/cache-namespaces";
@@ -402,7 +403,8 @@ export default class BookingEditRequestSvc {
     const net = b.total.minus(b.platformFee);
     const items = net.plus(b.discount);
     const units =
-      billedPeriods(priced, b.offer.billingRate, b.scope) * b.scope.quantity;
+      billedPeriods(priced, b.offer.billingRate, b.scope) *
+      billedQuantity(b.offer.billingRate, b.scope.quantity);
     const capacity = b.offer.capacity ?? 0;
     const extraRate = b.offer.extraGuestRate ?? D(0);
     const extraUnits =

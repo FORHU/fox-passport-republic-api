@@ -397,12 +397,15 @@ describe("price quotes", () => {
   });
 
   describe("gear", () => {
+    // [rate, periods, units charged]: flat is one price for the booking,
+    // whatever the quantity (api#859); one_time is still per unit.
     it.each([
-      ["one_time", 1],
-      ["hourly", 48],
-      ["daily", 2],
-      ["weekly", 1],
-    ])("%s is booked for its quote", async (rate, periods) => {
+      ["one_time", 1, 3],
+      ["flat", 1, 1],
+      ["hourly", 48, 3],
+      ["daily", 2, 3],
+      ["weekly", 1, 3],
+    ])("%s is booked for its quote", async (rate, periods, units) => {
       const assetId = await makeAsset(rate, 33.35);
       const body = {
         assetId,
@@ -418,7 +421,7 @@ describe("price quotes", () => {
         unitPrice: 33.35,
         periods,
         quantity: 3,
-        itemsTotal: Math.round(3335 * 3 * periods) / 100,
+        itemsTotal: Math.round(3335 * units * periods) / 100,
       });
       addsUp(shown);
       const wrong = await post("/asset/bookings", {
@@ -437,6 +440,12 @@ describe("price quotes", () => {
         where: { assetId },
       });
       expect(Number(stored.totalAmount)).toBe(shown.totalAmount);
+      // Three units are still reserved, whatever was charged.
+      expect(stored.quantity).toBe(3);
+      const lines = await prisma.bookingPriceLine.findMany({
+        where: { assetBookingId: stored.id },
+      });
+      expect(lines.map((l) => Number(l.units))).toEqual([units * periods]);
     });
   });
 
