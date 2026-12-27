@@ -79,11 +79,14 @@ export default class CalendarSvc {
       sessions: { startAt: Date; endAt: Date }[];
     }) =>
       s.sessions.length > 1
-        ? s.sessions.map((x, i) => ({
-            suffix: `:session-${i + 1}`,
-            start: x.startAt,
-            end: x.endAt,
-          }))
+        ? s.sessions
+            .map((x, i) => ({
+              suffix: `:session-${i + 1}`,
+              start: x.startAt,
+              end: x.endAt,
+            }))
+            // Only the sessions inside the range asked for.
+            .filter((x) => x.start < to && x.end > from)
         : [
             {
               suffix: "",

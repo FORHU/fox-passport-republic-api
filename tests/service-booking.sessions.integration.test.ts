@@ -4,6 +4,7 @@ import app from "../src/app";
 import { prisma } from "../src/utils/prisma";
 import BookingEditRequestSvc from "../src/modules/booking-edit-request/booking-edit-request.service";
 import CalendarSvc from "../src/modules/calendar/calendar.service";
+import BookingSvc from "../src/modules/booking/booking.service";
 import { createTestToken } from "./setup";
 
 /**
@@ -246,5 +247,46 @@ describe("service booking sessions", () => {
         proposedGuestCount: 3,
       }),
     ).rejects.toMatchObject({ code: "SESSIONS_CHANGE_UNSUPPORTED" });
+  });
+
+  it("warns of a clash only on a session's own time, and shows only that session", async () => {
+    const serviceId = await makeService("hourly");
+    const booked = await book({
+      serviceId,
+      sessions: [session(80, 18, 22), session(84, 18, 22)],
+    });
+    expect(booked.status, JSON.stringify(booked.body)).toBe(201);
+    const id = booked.body.data.id;
+
+    const between = await BookingSvc.getScheduleConflicts(
+      guest,
+      new Date(at(82, 10)),
+      new Date(at(82, 14)),
+    );
+    expect(between.filter((c) => c.id === id)).toEqual([]);
+
+    const onSecond = await BookingSvc.getScheduleConflicts(
+      guest,
+      new Date(at(84, 19)),
+      new Date(at(84, 20)),
+    );
+    expect(onSecond.filter((c) => c.id === id)).toEqual([
+      expect.objectContaining({
+        startDate: at(84, 18),
+        endDate: at(84, 22),
+      }),
+    ]);
+
+    // A calendar window holding only the second session shows only it.
+    const calendar = await CalendarSvc.forViewer(
+      guest,
+      new Date(at(83)),
+      new Date(at(86)),
+    );
+    expect(
+      calendar
+        .filter((e) => e.id.startsWith(`service-booking:${id}`))
+        .map((e) => e.id),
+    ).toEqual([`service-booking:${id}:session-2`]);
   });
 });
