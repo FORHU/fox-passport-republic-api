@@ -64,19 +64,54 @@ export function sessionSpan(sessions: ServiceSession[]): ServiceSession {
   };
 }
 
+const DAY_MS = 86_400_000;
+
+/** A weekly or longer rate's period, as `calculateBillingPeriods` counts it. */
+const SHARED_PERIOD_MS: Partial<Record<BillingRate, number>> = {
+  [BillingRate.weekly]: 7 * DAY_MS,
+  [BillingRate.monthly]: 30 * DAY_MS,
+  [BillingRate.yearly]: 365 * DAY_MS,
+};
+
 /**
- * How many `rate` units the sessions cover, added up session by session. A
- * one-time service is one price for the booking, whatever its sessions (B2).
+ * How many `rate` units the sessions cover. A one-time service is one price
+ * for the booking, whatever its sessions (B2).
+ *
+ * Hourly and daily rates count each session on its own. Weekly and longer
+ * rates count the fewest whole periods that cover all of the sessions' time
+ * (api#916): the first period starts at the first session's start, and each
+ * later one where the earliest booked time it doesn't cover starts. So three
+ * evenings in one week are one week. The provider is still reserved for the
+ * sessions only (`serviceBookingOverlaps`), not for the periods.
  */
 export function sessionPeriods(
   sessions: ServiceSession[],
   rate: BillingRate,
 ): number {
   if (rate === BillingRate.one_time) return 1;
-  return sessions.reduce(
-    (sum, s) => sum + calculateBillingPeriods(s.startAt, s.endAt, rate),
-    0,
+  const length = SHARED_PERIOD_MS[rate];
+  if (!length) {
+    return sessions.reduce(
+      (sum, s) => sum + calculateBillingPeriods(s.startAt, s.endAt, rate),
+      0,
+    );
+  }
+  const sorted = [...sessions].sort(
+    (a, b) => a.startAt.getTime() - b.startAt.getTime(),
   );
+  let count = 0;
+  let coveredTo = -Infinity;
+  for (const s of sorted) {
+    const start = s.startAt.getTime();
+    const end = Math.max(start, s.endAt.getTime());
+    const from = Math.max(start, coveredTo);
+    if (end < coveredTo || (end === coveredTo && start < coveredTo)) continue;
+    // A session of no length still needs the period it falls in.
+    const periods = Math.max(1, Math.ceil((end - from) / length));
+    count += periods;
+    coveredTo = from + periods * length;
+  }
+  return Math.max(1, count);
 }
 
 /** Prisma filter: a booking that reserves some time between `start` and `end`. */

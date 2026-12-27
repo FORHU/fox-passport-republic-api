@@ -141,6 +141,42 @@ describe("service booking sessions", () => {
     expect(o.body.data).toMatchObject({ periods: 1, itemsTotal: 500 });
   });
 
+  it("charges weekly sessions in the same week as one week (api#916)", async () => {
+    const weekly = await makeService("weekly", 7000);
+    const sameWeek = JSON.stringify([
+      session(100, 18, 20),
+      session(102, 18, 20),
+      session(105, 18, 20),
+    ]);
+    const one = await preview({ serviceId: weekly, sessions: sameWeek });
+    expect(one.body.data).toMatchObject({ periods: 1, itemsTotal: 7000 });
+    const twoWeeks = JSON.stringify([
+      session(100, 18, 20),
+      session(110, 18, 20),
+    ]);
+    const two = await preview({ serviceId: weekly, sessions: twoWeeks });
+    expect(two.body.data).toMatchObject({ periods: 2, itemsTotal: 14000 });
+
+    // Booked the same way, and stored as one period.
+    const booked = await book({
+      serviceId: weekly,
+      sessions: JSON.parse(sameWeek),
+    });
+    expect(booked.status, JSON.stringify(booked.body)).toBe(201);
+    const row = await prisma.serviceBooking.findUniqueOrThrow({
+      where: { id: booked.body.data.id },
+      include: { priceLines: true, sessions: true },
+    });
+    expect(Number(row.priceLines[0].units)).toBe(1);
+    // Still reserved for the sessions only: the days between stay free.
+    expect(row.sessions).toHaveLength(3);
+    const between = await book({
+      serviceId: await makeService("hourly"),
+      sessions: [session(101, 18, 20)],
+    });
+    expect(between.status, JSON.stringify(between.body)).toBe(201);
+  });
+
   it("leaves the provider free between sessions, and busy on them", async () => {
     const first = await makeService("hourly");
     const other = await makeService("hourly");
