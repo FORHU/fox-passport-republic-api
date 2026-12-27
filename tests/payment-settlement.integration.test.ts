@@ -585,8 +585,9 @@ describe("one balance: paid once, by either way", () => {
 
   it("only the booker can pay, either way", async () => {
     const { eventId, bookingId } = await book();
+    // api#899: a stranger's intent is refused as if the booking didn't exist.
     await expect(startIntent(bookingId, stranger)).rejects.toMatchObject({
-      status: 403,
+      status: 404,
     });
     await expect(startPayNow(eventId, stranger)).rejects.toMatchObject({
       status: 403,

@@ -78,6 +78,25 @@ function assertAssetBookable(status: AssetStatus) {
     );
 }
 
+/**
+ * The booking, for someone who has a part in it: the person who booked or the
+ * asset's owner. Anyone else gets the same error as a missing booking, as
+ * GET /:id answers, so these routes can't confirm that an id exists
+ * (api#899). Each method still checks which of the two may act.
+ */
+function forParty<
+  T extends {
+    userId: string;
+    asset?: { ownerId?: string | null; owner?: { id: string } | null } | null;
+  },
+>(booking: T | null, userId: string): T {
+  const ownerId = booking?.asset?.ownerId ?? booking?.asset?.owner?.id;
+  if (!booking || (booking.userId !== userId && ownerId !== userId)) {
+    throw new Error("Asset booking not found");
+  }
+  return booking;
+}
+
 export default class AssetBookingSvc {
   private static async requireVerifiedIdentity(userId: string) {
     const user = await prisma.user.findUnique({
@@ -355,6 +374,9 @@ export default class AssetBookingSvc {
   ) {
     const booking = await AssetBookingRepo.findById(id);
     if (!booking) throw new Error("Asset booking not found");
+    // Stripe's webhook (null) may settle any booking; a person must have a
+    // part in it first (api#899).
+    if (requesterId !== null) forParty(booking, requesterId);
     if (requesterId !== null && booking.userId !== requesterId)
       throw new Error("Unauthorized");
     // Charged for a cancelled booking: a person decides (refund or
@@ -452,8 +474,7 @@ export default class AssetBookingSvc {
    * `providerCancel`.
    */
   static async updateStatus(id: string, status: string, requesterId: string) {
-    const booking = await AssetBookingRepo.findById(id);
-    if (!booking) throw new Error("Asset booking not found");
+    const booking = forParty(await AssetBookingRepo.findById(id), requesterId);
 
     const isOwner = booking.asset?.owner?.id === requesterId;
     const isBooker = booking.userId === requesterId;
@@ -519,8 +540,7 @@ export default class AssetBookingSvc {
    * trail, nothing.
    */
   static async cancelWithRefund(id: string, requesterId: string) {
-    const booking = await AssetBookingRepo.findById(id);
-    if (!booking) throw new Error("Asset booking not found");
+    const booking = forParty(await AssetBookingRepo.findById(id), requesterId);
     if (booking.userId !== requesterId) {
       throw new Error("Only the person who booked this can cancel it");
     }
@@ -584,8 +604,7 @@ export default class AssetBookingSvc {
   }
 
   static async confirmArrival(id: string, requesterId: string) {
-    const booking = await AssetBookingRepo.findById(id);
-    if (!booking) throw new Error("Asset booking not found");
+    const booking = forParty(await AssetBookingRepo.findById(id), requesterId);
     if (booking.userId !== requesterId)
       throw new Error("Only the client can confirm arrival");
     const confirmed = await AssetBookingRepo.confirmArrival(id);
@@ -597,8 +616,7 @@ export default class AssetBookingSvc {
   }
 
   static async dispute(id: string, requesterId: string, reason?: string) {
-    const booking = await AssetBookingRepo.findById(id);
-    if (!booking) throw new Error("Asset booking not found");
+    const booking = forParty(await AssetBookingRepo.findById(id), requesterId);
     if (booking.userId !== requesterId)
       throw new Error("Only the client can report a dispute");
     if (["completed", "cancelled", "disputed"].includes(booking.status))
@@ -641,8 +659,7 @@ export default class AssetBookingSvc {
    * venue/event Booking flow (see booking.service.ts's cancelWithRefunds).
    */
   static async providerCancel(id: string, providerId: string, reason: string) {
-    const booking = await AssetBookingRepo.findById(id);
-    if (!booking) throw new Error("Asset booking not found");
+    const booking = forParty(await AssetBookingRepo.findById(id), providerId);
     if (booking.asset?.ownerId !== providerId)
       throw new Error("Only the owner can cancel this booking");
     if (["completed", "cancelled", "disputed"].includes(booking.status))

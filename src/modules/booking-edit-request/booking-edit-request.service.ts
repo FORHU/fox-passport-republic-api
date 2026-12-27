@@ -184,13 +184,27 @@ const endOf = (
 };
 
 export default class BookingEditRequestSvc {
+  /**
+   * The booking an edit request is about. Given a `viewer`, someone who is
+   * neither its citizen, its provider nor an admin gets the same error as a
+   * missing booking, before any other check, so these routes can't confirm
+   * that an id exists (api#899).
+   */
   private static async load(
     kind: BookingKind,
     id: string,
+    viewer?: { userId: string; canReadAll?: boolean },
   ): Promise<LoadedBooking> {
+    const hidden = (citizenId: string, ownerIds: (string | null)[]) =>
+      !!viewer &&
+      !viewer.canReadAll &&
+      citizenId !== viewer.userId &&
+      !ownerIds.includes(viewer.userId);
     if (kind === "asset") {
       const b = await AssetBookingRepo.findById(id);
-      if (!b) throw new Error("Asset booking not found");
+      if (!b || hidden(b.userId, [b.asset.ownerId])) {
+        throw new Error("Asset booking not found");
+      }
       return {
         kind,
         id,
@@ -226,7 +240,9 @@ export default class BookingEditRequestSvc {
 
     if (kind === "service") {
       const b = await ServiceBookingRepo.findById(id);
-      if (!b) throw new Error("Service booking not found");
+      if (!b || hidden(b.userId, [b.service.ownerId])) {
+        throw new Error("Service booking not found");
+      }
       return {
         kind,
         id,
@@ -261,7 +277,15 @@ export default class BookingEditRequestSvc {
     }
 
     const b = await BookingRepo.findById(id);
-    if (!b) throw new Error("Booking not found");
+    if (
+      !b ||
+      hidden(
+        b.userId,
+        (b.venueTransactions ?? []).map((t) => t.providerId),
+      )
+    ) {
+      throw new Error("Booking not found");
+    }
     const line = b.venueTransactions?.[0];
     if (
       !line ||
@@ -503,7 +527,9 @@ export default class BookingEditRequestSvc {
   /** The checks and the price of a change, the same for a preview and a request. */
   private static async priceChange(input: ChangeInput) {
     const { bookingKind: kind, proposedGuestCount } = input;
-    const b = await this.load(kind, input.bookingId);
+    const b = await this.load(kind, input.bookingId, {
+      userId: input.requestedById,
+    });
     if (b.citizenId !== input.requestedById) throw new Error("Unauthorized");
     if (!isActive(b.status))
       throw new Error("This booking can no longer be edited");
@@ -845,7 +871,13 @@ export default class BookingEditRequestSvc {
 
     const { bookingKind, booking, ownerId, citizenId } =
       await this.loadBookingAndOwner(request);
-    if (ownerId !== respondedById) throw new Error("Unauthorized");
+    if (ownerId !== respondedById) {
+      // Neither side of the booking: the same answer as a missing request
+      // (api#899).
+      throw new Error(
+        citizenId === respondedById ? "Unauthorized" : "Edit request not found",
+      );
+    }
 
     // The booking may have been cancelled (by either party, with its own
     // refund already fired) after this request was submitted — approving it
@@ -991,7 +1023,13 @@ export default class BookingEditRequestSvc {
     if (!request) throw new Error("Edit request not found");
     const { bookingKind, ownerId, citizenId } =
       await this.loadBookingAndOwner(request);
-    if (ownerId !== respondedById) throw new Error("Unauthorized");
+    if (ownerId !== respondedById) {
+      // Neither side of the booking: the same answer as a missing request
+      // (api#899).
+      throw new Error(
+        citizenId === respondedById ? "Unauthorized" : "Edit request not found",
+      );
+    }
     if (request.status !== BookingEditRequestStatus.pending)
       throw new Error("This edit request is no longer pending");
 
@@ -1020,8 +1058,14 @@ export default class BookingEditRequestSvc {
   static async withdraw(id: string, requesterId: string) {
     const request = await BookingEditRequestRepo.findById(id);
     if (!request) throw new Error("Edit request not found");
-    const { citizenId } = await this.loadBookingAndOwner(request);
-    if (citizenId !== requesterId) throw new Error("Unauthorized");
+    const { citizenId, ownerId } = await this.loadBookingAndOwner(request);
+    if (citizenId !== requesterId) {
+      // Neither side of the booking: the same answer as a missing request
+      // (api#899).
+      throw new Error(
+        ownerId === requesterId ? "Unauthorized" : "Edit request not found",
+      );
+    }
     const unpaid = this.awaitsPayment(request);
     if (request.status !== BookingEditRequestStatus.pending && !unpaid)
       throw new Error("This edit request is no longer pending");
@@ -1416,8 +1460,14 @@ export default class BookingEditRequestSvc {
   static async confirmDeltaPayment(id: string, requesterId: string) {
     const request = await BookingEditRequestRepo.findById(id);
     if (!request) throw new Error("Edit request not found");
-    const { citizenId } = await this.loadBookingAndOwner(request);
-    if (citizenId !== requesterId) throw new Error("Unauthorized");
+    const { citizenId, ownerId } = await this.loadBookingAndOwner(request);
+    if (citizenId !== requesterId) {
+      // Neither side of the booking: the same answer as a missing request
+      // (api#899).
+      throw new Error(
+        ownerId === requesterId ? "Unauthorized" : "Edit request not found",
+      );
+    }
     return this.settlePayment(id);
   }
 
@@ -1485,7 +1535,10 @@ export default class BookingEditRequestSvc {
     viewerId: string,
     canReadAll = false,
   ) {
-    const b = await this.load(kind, bookingId);
+    const b = await this.load(kind, bookingId, {
+      userId: viewerId,
+      canReadAll,
+    });
     const isOwner = viewerId === b.ownerId;
     if (!isOwner && viewerId !== b.citizenId && !canReadAll) {
       throw new Error("Booking not found");

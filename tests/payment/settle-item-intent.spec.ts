@@ -206,12 +206,13 @@ describe.each([
       expect(m.upsert).not.toHaveBeenCalled();
     });
 
+    // api#899: someone else is answered as if the booking didn't exist.
     it("still refuses someone else on the success page", async () => {
       vi.spyOn(Repo, "findById").mockResolvedValue(itemBooking() as never);
 
       await expect(
         Svc.confirmPayment("item_1", "pi_item_1", "stripe", "someone-else"),
-      ).rejects.toThrow("Unauthorized");
+      ).rejects.toThrow(/booking not found/);
     });
   },
 );

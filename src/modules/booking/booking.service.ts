@@ -1189,9 +1189,10 @@ export default class BookingSvc {
    * admin - the key cannot depend on who is asking without multiplying the
    * entries by the audience.
    */
-  static async getBookingById(id: string) {
-    // Lazy cleanup
-    await PaymentSvc.sweepExpiredPayments();
+  static async getBookingById(id: string, { sweep = true } = {}) {
+    // Lazy cleanup. Skipped by a check made before acting on the booking:
+    // it could cancel a booking whose payment is about to be confirmed.
+    if (sweep) await PaymentSvc.sweepExpiredPayments();
     const booking = await bookingCache.cached(`byId:${id}`, BOOKING_TTL, () =>
       BookingRepo.findById(id),
     );
@@ -1259,11 +1260,22 @@ export default class BookingSvc {
     return bookings.map((b) => withViewerPlace(b, places.get(b.eventId)));
   }
 
+  /**
+   * Throws the same 404 as a missing booking unless `viewer` may see this one
+   * (GET /bookings/:id's rule). Run before the routes that act on a booking,
+   * so their own "only the client may…" answers can't confirm to a stranger
+   * that an id exists (api#899).
+   */
+  static async assertCanSee(id: string, viewer?: BookingViewerContext) {
+    await this.readBookingForViewer(id, viewer, { sweep: false });
+  }
+
   private static async readBookingForViewer(
     id: string,
     viewer?: BookingViewerContext,
+    opts: { sweep?: boolean } = {},
   ) {
-    const booking = await this.getBookingById(id);
+    const booking = await this.getBookingById(id, opts);
     const userId = viewer?.userId;
     if (!userId) throw notFound("Booking");
     const attendeeCount = booking.attendees.length;
@@ -1434,7 +1446,23 @@ export default class BookingSvc {
     }
 
     const booking = attendee.booking;
-    if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
+    if (booking.userId !== userId) {
+      // Someone who can see the booking (the guest, the event's team) hears
+      // they can't; anyone else hears what a missing guest answers (api#899).
+      const seesIt =
+        attendee.userId === userId ||
+        (await this.readBookingForViewer(
+          booking.id,
+          { userId },
+          {
+            sweep: false,
+          },
+        ).then(
+          () => true,
+          () => false,
+        ));
+      throw seesIt ? new AppError("Unauthorized", 403) : notFound("Attendee");
+    }
     if (booking.isGuestListLocked)
       throw new AppError("Guest list is locked", 409);
     // The door team works from this list once the event is on (api#590).
