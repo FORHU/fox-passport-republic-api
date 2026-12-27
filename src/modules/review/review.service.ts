@@ -147,9 +147,9 @@ export default class ReviewSvc {
           },
         },
       });
-      if (!booking) throw new Error("Booking not found");
-      if (booking.userId !== String(data.userId))
-        throw new Error("This booking does not belong to you");
+      // Someone else's booking answers like a missing one (api#899).
+      if (!booking || booking.userId !== String(data.userId))
+        throw new Error("Booking not found");
       if (booking.status === "cancelled" || booking.status === "pending") {
         throw new Error("Cannot review a booking that is pending or cancelled");
       }
@@ -361,9 +361,9 @@ export default class ReviewSvc {
                   ownerId: b.service.ownerId,
                 },
             );
-    if (!item) throw new Error("Booking not found");
-    if (item.userId !== String(data.userId))
-      throw new Error("This booking does not belong to you");
+    // Someone else's booking answers like a missing one (api#899).
+    if (!item || item.userId !== String(data.userId))
+      throw new Error("Booking not found");
     if (
       item.status === "pending" ||
       item.status === "cancelled" ||

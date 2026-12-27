@@ -313,13 +313,17 @@ describe("guest list views (HTTP)", () => {
     });
 
     it("is the citizen's alone", async () => {
-      for (const u of [host, door, guest, stranger, admin]) {
-        expect((await act(u, "finalize")).status).toBe(403);
+      // api#899: a stranger is told the booking doesn't exist; anyone who
+      // can see it is still told no.
+      for (const u of [host, door, guest, admin]) {
+        expect((await act(u, "finalize")).status, u.email).toBe(403);
       }
+      expect((await act(stranger, "finalize")).status).toBe(404);
       await set({ isGuestListLocked: true });
-      for (const u of [host, door, guest, stranger, admin]) {
-        expect((await act(u, "reopen-guests")).status).toBe(403);
+      for (const u of [host, door, guest, admin]) {
+        expect((await act(u, "reopen-guests")).status, u.email).toBe(403);
       }
+      expect((await act(stranger, "reopen-guests")).status).toBe(404);
       expect(await isLocked()).toBe(true);
     });
 

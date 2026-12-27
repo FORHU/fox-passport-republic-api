@@ -29,12 +29,19 @@ describe("event bookings and guests can't be probed (api#899)", () => {
   let client = "";
   let stranger = "";
   let guestUser = "";
+  let host = "";
+  let admin = "";
   let eventId = "";
   let bookingId = "";
   let attendeeId = "";
 
   const auth = (userId: string) =>
-    `Bearer ${createTestToken(userId, `${userId}@example.com`)}`;
+    `Bearer ${createTestToken(
+      userId,
+      `${userId}@example.com`,
+      [],
+      userId === admin ? "admin" : "user",
+    )}`;
 
   const call = (
     method: "get" | "post" | "put" | "patch" | "delete",
@@ -49,8 +56,8 @@ describe("event bookings and guests can't be probed (api#899)", () => {
       .send(body);
 
   beforeAll(async () => {
-    [client, stranger, guestUser] = await Promise.all(
-      ["client", "stranger", "guest"].map(async (name) => {
+    [client, stranger, guestUser, host, admin] = await Promise.all(
+      ["client", "stranger", "guest", "host", "admin"].map(async (name) => {
         const u = await prisma.user.create({
           data: {
             email: `${runId}-${name}@example.com`,
@@ -66,7 +73,8 @@ describe("event bookings and guests can't be probed (api#899)", () => {
     const event = await prisma.event.create({
       data: {
         clientId: client,
-        organizerId: client,
+        // The host runs the event but didn't book it.
+        organizerId: host,
         name: "Existence test event",
         description: "desc",
         eventCategory: "corporate",
@@ -107,7 +115,7 @@ describe("event bookings and guests can't be probed (api#899)", () => {
     await prisma.booking.deleteMany({ where: { id: bookingId } });
     await prisma.event.deleteMany({ where: { id: eventId } });
     await prisma.user.deleteMany({
-      where: { id: { in: [client, stranger, guestUser] } },
+      where: { id: { in: [client, stranger, guestUser, host, admin] } },
     });
   });
 
@@ -202,4 +210,92 @@ describe("event bookings and guests can't be probed (api#899)", () => {
       expect(res.status).toBe(403);
     },
   );
+
+  it("lets the event's host, who didn't book it, through to decline", async () => {
+    const res = await call(
+      "post",
+      `/api/v1/bookings/${bookingId}/decline`,
+      host,
+    );
+    expect(res.status).not.toBe(404);
+  });
+
+  it("lets an admin through to confirm a payment", async () => {
+    const res = await call(
+      "post",
+      `/api/v1/bookings/${bookingId}/confirm`,
+      admin,
+      {
+        amount: 100,
+        transactionId: "pi_899",
+        method: "card",
+      },
+    );
+    expect(res.status).not.toBe(404);
+  });
+
+  it("tells the event's host, who can see the guest, they can't remove one", async () => {
+    const res = await call(
+      "delete",
+      `/api/v1/bookings/attendees/${attendeeId}`,
+      host,
+    );
+    expect(res.status).toBe(403);
+    expect(
+      await prisma.bookingAttendee.findUnique({ where: { id: attendeeId } }),
+    ).toMatchObject({ inviteStatus: "pending" });
+  });
+
+  it.each([
+    [
+      "post",
+      "/api/v1/payments/create-intent",
+      (id: string) => ({ bookingId: id, amount: 100 }),
+    ],
+    [
+      "post",
+      "/api/v1/reviews/create",
+      (id: string) => ({ bookingId: id, rating: 5, comment: "Lovely evening" }),
+    ],
+    [
+      "post",
+      "/api/v1/booking-edit-requests/preview",
+      (id: string) => ({
+        bookingKind: "booking",
+        bookingId: id,
+        proposedGuestCount: 5,
+      }),
+    ],
+    [
+      "post",
+      "/api/v1/booking-edit-requests",
+      (id: string) => ({
+        bookingKind: "booking",
+        bookingId: id,
+        proposedGuestCount: 5,
+      }),
+    ],
+  ] as const)(
+    "answers a stranger as if the booking didn't exist: %s %s",
+    async (method, url, body) => {
+      const missing = await call(method, url, stranger, body(MISSING));
+      expect(missing.status).toBeGreaterThanOrEqual(400);
+      const res = await call(method, url, stranger, body(bookingId));
+      expect(res.status).toBe(missing.status);
+      expect(res.body).toEqual(missing.body);
+    },
+  );
+
+  it("answers a stranger's breakdown as if the booking didn't exist", async () => {
+    const ask = (id: string) =>
+      call(
+        "get",
+        `/api/v1/booking-edit-requests/breakdown?bookingKind=booking&bookingId=${id}`,
+        stranger,
+      );
+    const missing = await ask(MISSING);
+    const res = await ask(bookingId);
+    expect(res.status).toBe(missing.status);
+    expect(res.body).toEqual(missing.body);
+  });
 });

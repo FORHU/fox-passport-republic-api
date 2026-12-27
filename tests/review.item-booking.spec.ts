@@ -119,10 +119,11 @@ describe("reviewing gear", () => {
     expect(repo.createReview).not.toHaveBeenCalled();
   });
 
-  it("refuses someone else's booking", async () => {
+  // api#899: answered like an unknown booking, so it reveals nothing.
+  it("refuses someone else's booking as if it didn't exist", async () => {
     db.assetBooking.findUnique.mockResolvedValue(gear({ userId: "u2" }));
     await expect(ReviewSvc.createReview({ ...GEAR })).rejects.toThrow(
-      /does not belong to you/,
+      /^Booking not found$/,
     );
   });
 

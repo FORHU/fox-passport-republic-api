@@ -140,9 +140,10 @@ export default class PaymentSvc {
     viewer: { userId: string },
   ) {
     const payable = await PayableRepo.find(data.bookingId);
-    if (!payable) throw notFound("Booking");
-    if (payable.userId !== viewer.userId) {
-      throw new AppError("You can only pay for your own booking.", 403);
+    // Someone else's booking answers like a missing one, so paying can't
+    // confirm that an id exists (api#899).
+    if (!payable || payable.userId !== viewer.userId) {
+      throw notFound("Booking");
     }
     if (!payable.open) {
       throw new AppError("This booking can't be paid now.", 409, "NOT_PAYABLE");
