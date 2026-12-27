@@ -191,7 +191,7 @@ model ServiceBooking {
 
 /// api#857: one stretch of time a service booking reserves. A booking made
 /// since sessions exist has one or more; an older booking has none and
-/// reserves its whole `scheduledDate`–`endDate` span.
+/// reserves its whole `scheduledDate`â€“`endDate` span.
 model ServiceBookingSession {
   id        String         @id @default(uuid())
   bookingId String
