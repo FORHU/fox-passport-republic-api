@@ -183,9 +183,28 @@ model ServiceBooking {
   cancellationPolicySnapshot Json?
   /// api#886: the citizen's review of it, once they leave one.
   review                     Review?
+  /// api#857: the times reserved, when the booking has separate sessions.
+  sessions                   ServiceBookingSession[]
 
   @@map("service_bookings")
 }
+
+/// api#857: one stretch of time a service booking reserves. A booking made
+/// since sessions exist has one or more; an older booking has none and
+/// reserves its whole `scheduledDate`–`endDate` span.
+model ServiceBookingSession {
+  id        String         @id @default(uuid())
+  bookingId String
+  position  Int
+  startAt   DateTime
+  endAt     DateTime
+  booking   ServiceBooking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@unique([bookingId, position])
+  @@index([startAt, endAt])
+  @@map("service_booking_sessions")
+}
+
 
 model AssetBooking {
   id                         String               @id @default(uuid())

@@ -4,6 +4,12 @@ import { ARRIVABLE_STATUSES, OPEN_STATUSES } from "../../utils/booking-status";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import type { PriceLineTerms } from "../pricing/booking-price-lines";
 
+/** api#857: a booking's sessions, in order. */
+const SESSIONS = {
+  select: { startAt: true, endAt: true },
+  orderBy: { position: "asc" as const },
+};
+
 export default class ServiceBookingRepo {
   static async create(
     data: {
@@ -21,6 +27,8 @@ export default class ServiceBookingRepo {
       cancellationPolicySnapshot?: Prisma.InputJsonValue;
       /** What was agreed, for any later change (api#851). */
       priceLines?: PriceLineTerms[];
+      /** api#857: the times reserved, in order. */
+      sessions?: { startAt: Date; endAt: Date }[];
     },
     tx: AppTransactionClient = prisma,
   ) {
@@ -39,8 +47,14 @@ export default class ServiceBookingRepo {
         voucherId: data.voucherId ?? null,
         cancellationPolicySnapshot: data.cancellationPolicySnapshot,
         ...(data.priceLines && { priceLines: { create: data.priceLines } }),
+        ...(data.sessions && {
+          sessions: {
+            create: data.sessions.map((s, position) => ({ ...s, position })),
+          },
+        }),
       },
       include: {
+        sessions: SESSIONS,
         service: { include: { images: true } },
         user: { select: { id: true, name: true, email: true } },
       },
@@ -67,6 +81,7 @@ export default class ServiceBookingRepo {
         ...(filters?.status && { status: filters.status }),
       },
       include: {
+        sessions: SESSIONS,
         service: { include: { images: true } },
         user: { select: { id: true, name: true, email: true } },
         // api#886: whether the citizen has reviewed it (hides "Rate it").
@@ -80,6 +95,7 @@ export default class ServiceBookingRepo {
     return prisma.serviceBooking.findUnique({
       where: { id },
       include: {
+        sessions: SESSIONS,
         service: {
           include: {
             images: true,
@@ -181,7 +197,11 @@ export default class ServiceBookingRepo {
             { endDate: null, scheduledDate: { gte: now } },
           ],
         },
-        select: { scheduledDate: true, endDate: true },
+        select: {
+          scheduledDate: true,
+          endDate: true,
+          sessions: { select: { startAt: true, endAt: true } },
+        },
       }),
       prisma.eventServiceTransaction.findMany({
         where: {
@@ -206,7 +226,10 @@ export default class ServiceBookingRepo {
     };
 
     for (const b of directBookings) {
-      addRange(b.scheduledDate, b.endDate ?? b.scheduledDate);
+      if (b.sessions.length === 0)
+        addRange(b.scheduledDate, b.endDate ?? b.scheduledDate);
+      for (const session of b.sessions)
+        addRange(session.startAt, session.endAt);
     }
     for (const r of templateReservations) {
       addRange(r.event.startAt, r.event.endAt);

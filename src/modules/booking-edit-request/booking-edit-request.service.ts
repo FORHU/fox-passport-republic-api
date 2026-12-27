@@ -533,6 +533,20 @@ export default class BookingEditRequestSvc {
     if (b.citizenId !== input.requestedById) throw new Error("Unauthorized");
     if (!isActive(b.status))
       throw new Error("This booking can no longer be edited");
+    // api#857: a change is priced over one start and end, which would charge
+    // a booking of separate sessions for the gaps between them.
+    if (
+      kind === "service" &&
+      (await prisma.serviceBookingSession.count({
+        where: { bookingId: b.id },
+      })) > 1
+    ) {
+      throw new AppError(
+        "A booking with separate sessions can't be changed here yet. Message the provider, or cancel and book again.",
+        409,
+        "SESSIONS_CHANGE_UNSUPPORTED",
+      );
+    }
     if (kind === "booking" && proposedGuestCount != null) {
       const [booking, visibility] = await Promise.all([
         BookingRepo.findById(b.id),
@@ -1233,6 +1247,11 @@ export default class BookingEditRequestSvc {
           },
         }),
       );
+      // api#857: its one session moves with it (several are refused above).
+      await tx.serviceBookingSession.updateMany({
+        where: { bookingId: b.id },
+        data: { startAt: to.startAt, endAt: to.endAt },
+      });
       return;
     }
 

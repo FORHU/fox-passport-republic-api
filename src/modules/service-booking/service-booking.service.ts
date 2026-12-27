@@ -5,16 +5,19 @@ import {
 import ServiceBookingRepo from "./service-booking.repository";
 import { prisma } from "../../utils/prisma";
 import {
+  Prisma,
   ServiceBooking,
   BillingRate,
   ItemBookingStatus,
   RefundStatus,
 } from "@prisma/client";
+import { formatCurrency } from "../../utils/pricing";
 import {
-  calculateBillingPeriods,
-  calculateItemsTotal,
-  formatCurrency,
-} from "../../utils/pricing";
+  readSessions,
+  sessionPeriods,
+  sessionSpan,
+  type ServiceSession,
+} from "./service-sessions";
 import { PLATFORM_FEE_PERCENT } from "../../config";
 import PayoutSvc from "../payout/payout.service";
 import NotificationService from "../notifications/user-notification.service";
@@ -23,7 +26,11 @@ import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
 import { AppError, notFound } from "../../utils/errors";
-import { assertQuotedTotal, itemPriceQuote } from "../pricing/price-quote";
+import {
+  assertQuotedTotal,
+  buildPriceQuote,
+  type PriceQuote,
+} from "../pricing/price-quote";
 import { originalPriceLines } from "../pricing/booking-price-lines";
 import {
   cancelItemBooking,
@@ -78,6 +85,37 @@ function forParty<
     throw new Error("Service booking not found");
   }
   return booking;
+}
+
+/**
+ * The quote for a service booking: its periods are the sessions' added up,
+ * and it lists the sessions (api#857). One session is the quote it always was.
+ */
+function sessionsQuote(
+  service: {
+    price: Prisma.Decimal;
+    billingRate: BillingRate;
+    currency: string;
+  },
+  pricing: Parameters<typeof buildPriceQuote>[0]["pricing"],
+  sessions: ServiceSession[],
+): PriceQuote & { sessions: { startAt: string; endAt: string }[] } {
+  const span = sessionSpan(sessions);
+  return {
+    ...buildPriceQuote({
+      pricing,
+      currency: service.currency,
+      billingRate: service.billingRate,
+      unitPrice: service.price,
+      periods: sessionPeriods(sessions, service.billingRate),
+      startAt: span.startAt,
+      endAt: span.endAt,
+    }),
+    sessions: sessions.map((s) => ({
+      startAt: s.startAt.toISOString(),
+      endAt: s.endAt.toISOString(),
+    })),
+  };
 }
 
 export default class ServiceBookingSvc {
@@ -174,18 +212,13 @@ export default class ServiceBookingSvc {
       ownerId: string;
       category: string;
     },
-    startDate: Date,
-    endDate: Date,
+    sessions: ServiceSession[],
     userId: string,
     voucherCode?: string,
   ) {
-    const itemsTotal = calculateItemsTotal({
-      price: service.price.toNumber(),
-      quantity: 1,
-      startDate,
-      endDate,
-      billingRate: service.billingRate,
-    });
+    // api#857: the sessions' periods added up, not the gaps between them.
+    const itemsTotal =
+      service.price.toNumber() * sessionPeriods(sessions, service.billingRate);
 
     let discountAmount = 0;
     let voucherId: string | null = null;
@@ -254,23 +287,21 @@ export default class ServiceBookingSvc {
   static async previewPrice(data: {
     serviceId: string;
     userId: string;
-    scheduledDate: string;
+    scheduledDate?: string;
     endDate?: string;
+    sessions?: { startAt: string; endAt: string }[];
     voucherCode?: string;
   }) {
     const service = await this.findBookableService(data.serviceId);
-
-    const scheduledDate = new Date(data.scheduledDate);
-    const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;
+    const sessions = readSessions(data);
 
     const pricing = await this.priceServiceBooking(
       service,
-      scheduledDate,
-      endDate,
+      sessions,
       data.userId,
       data.voucherCode,
     );
-    return itemPriceQuote(service, pricing, scheduledDate, endDate);
+    return sessionsQuote(service, pricing, sessions);
   }
 
   // NOTE: totalAmount is never accepted from the client — always computed
@@ -279,8 +310,10 @@ export default class ServiceBookingSvc {
   static async create(data: {
     serviceId: string;
     userId: string;
-    scheduledDate: string;
+    scheduledDate?: string;
     endDate?: string;
+    /** api#857: separate sessions, in place of one scheduledDate–endDate. */
+    sessions?: { startAt: string; endAt: string }[];
     guestCount?: number;
     location: string;
     notes?: string;
@@ -291,30 +324,31 @@ export default class ServiceBookingSvc {
     await this.requireVerifiedIdentity(data.userId);
 
     const service = await this.findBookableService(data.serviceId);
-
-    const scheduledDate = new Date(data.scheduledDate);
-    const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;
+    const sessions = readSessions(data);
+    const { startAt: scheduledDate, endAt: endDate } = sessionSpan(sessions);
 
     const pricing = await this.priceServiceBooking(
       service,
-      scheduledDate,
-      endDate,
+      sessions,
       data.userId,
       data.voucherCode,
     );
     assertQuotedTotal(data.quotedTotal, () =>
-      itemPriceQuote(service, pricing, scheduledDate, endDate),
+      sessionsQuote(service, pricing, sessions),
     );
 
     const booking = await prisma.$transaction(async (tx) => {
-      await AvailabilitySvc.reserve(tx, [
-        {
-          kind: "service",
+      // api#857: each session is checked on its own, so the provider is
+      // only reserved for the sessions.
+      await AvailabilitySvc.reserve(
+        tx,
+        sessions.map((s) => ({
+          kind: "service" as const,
           itemId: data.serviceId,
-          dateRange: { start: scheduledDate, end: endDate },
+          dateRange: { start: s.startAt, end: s.endAt },
           location: data.location,
-        },
-      ]);
+        })),
+      );
 
       return ServiceBookingRepo.create(
         {
@@ -327,7 +361,9 @@ export default class ServiceBookingSvc {
           ),
           userId: data.userId,
           scheduledDate,
-          endDate: data.endDate ? endDate : undefined,
+          // An older app's same-day booking keeps no end, as before.
+          endDate: data.sessions || data.endDate ? endDate : undefined,
+          sessions,
           guestCount: data.guestCount,
           location: data.location,
           notes: data.notes,
@@ -339,11 +375,7 @@ export default class ServiceBookingSvc {
             ...pricing,
             unitPrice: service.price,
             billingRate: service.billingRate,
-            units: calculateBillingPeriods(
-              scheduledDate,
-              endDate,
-              service.billingRate,
-            ),
+            units: sessionPeriods(sessions, service.billingRate),
           }),
         },
         tx,
