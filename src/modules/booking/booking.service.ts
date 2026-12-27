@@ -73,6 +73,7 @@ import {
   type BookingWindow,
 } from "./booking-window";
 import AvailabilitySvc from "../availability/availability.service";
+import { serviceBookingOverlaps } from "../service-booking/service-sessions";
 import {
   AvailabilityConflictError,
   type AvailabilityCheckItem,
@@ -620,20 +621,21 @@ export default class BookingSvc {
           asset: { select: { name: true } },
         },
       }),
+      // api#857: a booking of separate sessions clashes only on a session.
       prisma.serviceBooking.findMany({
         where: {
           userId,
           status: { not: "cancelled" },
-          scheduledDate: { lt: end },
-          OR: [
-            { endDate: { gt: start } },
-            { endDate: null, scheduledDate: { gt: start } },
-          ],
+          ...serviceBookingOverlaps(start, end),
         },
         select: {
           id: true,
           scheduledDate: true,
           endDate: true,
+          sessions: {
+            select: { startAt: true, endAt: true },
+            orderBy: { position: "asc" },
+          },
           service: { select: { name: true } },
         },
       }),
@@ -658,13 +660,18 @@ export default class BookingSvc {
         startDate: b.startDate.toISOString(),
         endDate: b.endDate.toISOString(),
       })),
-      ...serviceBookings.map((b) => ({
-        id: b.id,
-        type: "service" as const,
-        title: b.service?.name ?? "Service",
-        startDate: b.scheduledDate.toISOString(),
-        endDate: (b.endDate ?? b.scheduledDate).toISOString(),
-      })),
+      ...serviceBookings.flatMap((b) =>
+        (b.sessions.length > 0
+          ? b.sessions.filter((s) => s.startAt < end && s.endAt > start)
+          : [{ startAt: b.scheduledDate, endAt: b.endDate ?? b.scheduledDate }]
+        ).map((s) => ({
+          id: b.id,
+          type: "service" as const,
+          title: b.service?.name ?? "Service",
+          startDate: s.startAt.toISOString(),
+          endDate: s.endAt.toISOString(),
+        })),
+      ),
     ];
   }
 

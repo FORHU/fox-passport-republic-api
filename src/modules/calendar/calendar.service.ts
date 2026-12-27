@@ -44,6 +44,12 @@ const EVENT_ROLE_RANK: Record<CalendarRole, number> = {
  * Scoping mirrors the booking list (`BookingSvc.getAllBookings`): a viewer
  * only ever sees rows they are party to.
  */
+/** api#857: a service booking's sessions, in order. */
+const SESSIONS = {
+  select: { startAt: true, endAt: true },
+  orderBy: { position: "asc" as const },
+};
+
 export default class CalendarSvc {
   static async forViewer(
     userId: string,
@@ -65,6 +71,29 @@ export default class CalendarSvc {
         { endDate: null, scheduledDate: { gte: from } },
       ],
     };
+    // api#857: a booking of separate sessions shows each one, not the gaps.
+    const sessionSpans = (s: {
+      id: string;
+      scheduledDate: Date;
+      endDate: Date | null;
+      sessions: { startAt: Date; endAt: Date }[];
+    }) =>
+      s.sessions.length > 1
+        ? s.sessions
+            .map((x, i) => ({
+              suffix: `:session-${i + 1}`,
+              start: x.startAt,
+              end: x.endAt,
+            }))
+            // Only the sessions inside the range asked for.
+            .filter((x) => x.start < to && x.end > from)
+        : [
+            {
+              suffix: "",
+              start: s.scheduledDate,
+              end: s.endDate ?? s.scheduledDate,
+            },
+          ];
     const assetOverlap = { startDate: { lt: to }, endDate: { gt: from } };
 
     const [
@@ -167,6 +196,7 @@ export default class CalendarSvc {
           status: true,
           scheduledDate: true,
           endDate: true,
+          sessions: SESSIONS,
           service: { select: { name: true } },
         },
       }),
@@ -181,6 +211,7 @@ export default class CalendarSvc {
           status: true,
           scheduledDate: true,
           endDate: true,
+          sessions: SESSIONS,
           service: { select: { name: true } },
         },
       }),
@@ -292,28 +323,32 @@ export default class CalendarSvc {
       });
     }
     for (const s of bookedServices) {
-      entries.push({
-        id: `service-booking:${s.id}`,
-        kind: "service",
-        role: "guest",
-        title: s.service.name,
-        start: s.scheduledDate,
-        end: s.endDate ?? s.scheduledDate,
-        status: s.status,
-        href: `/booking/fulfillment/service/${s.id}`,
-      });
+      for (const span of sessionSpans(s)) {
+        entries.push({
+          id: `service-booking:${s.id}${span.suffix}`,
+          kind: "service",
+          role: "guest",
+          title: s.service.name,
+          start: span.start,
+          end: span.end,
+          status: s.status,
+          href: `/booking/fulfillment/service/${s.id}`,
+        });
+      }
     }
     for (const s of suppliedServices) {
-      entries.push({
-        id: `service-booking:${s.id}:owner`,
-        kind: "service",
-        role: "supplier",
-        title: s.service.name,
-        start: s.scheduledDate,
-        end: s.endDate ?? s.scheduledDate,
-        status: s.status,
-        href: `/booking/fulfillment/service/${s.id}`,
-      });
+      for (const span of sessionSpans(s)) {
+        entries.push({
+          id: `service-booking:${s.id}:owner${span.suffix}`,
+          kind: "service",
+          role: "supplier",
+          title: s.service.name,
+          start: span.start,
+          end: span.end,
+          status: s.status,
+          href: `/booking/fulfillment/service/${s.id}`,
+        });
+      }
     }
     for (const t of eventServiceSupplies) {
       entries.push({

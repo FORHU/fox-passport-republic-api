@@ -10,6 +10,7 @@ import {
   closedWeekdays,
 } from "./blocked-days";
 import { findBlockedRanges } from "./foxer-unavailability";
+import { serviceBookingOverlaps } from "../service-booking/service-sessions";
 import {
   bufferedWindow,
   findProviderEngagements,
@@ -169,8 +170,8 @@ export default class AvailabilitySvc {
         },
         select: { id: true },
       }),
-      // ServiceBooking.endDate is nullable — a null end is treated as a
-      // same-day service, so its effective end is its own scheduledDate.
+      // api#857: a booking's sessions, or for an older one its whole span
+      // (a null endDate is a same-day service).
       tx.serviceBooking.findFirst({
         where: {
           serviceId: item.itemId,
@@ -178,11 +179,7 @@ export default class AvailabilitySvc {
           ...(item.excludeItemBookingId && {
             id: { not: item.excludeItemBookingId },
           }),
-          scheduledDate: { lt: end },
-          OR: [
-            { endDate: { gt: start } },
-            { endDate: null, scheduledDate: { gt: start } },
-          ],
+          ...serviceBookingOverlaps(start, end),
         },
         select: { id: true },
       }),
