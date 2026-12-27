@@ -67,6 +67,7 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
     paid = true,
     policy = tiers as typeof tiers | { name: null; rules: [] },
     total = 1001.01,
+    noEnd = false,
   } = {}) => {
     const shared = {
       userId: citizen,
@@ -96,6 +97,9 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
               ...shared,
               serviceId: listingId,
               scheduledDate: inHours(hours),
+              // Like gear, a service ends a day after it starts, unless the
+              // test wants one with no end, which is over once it starts.
+              ...(!noEnd && { endDate: inHours(hours + 24) }),
               location: "Somewhere",
             },
           });
@@ -300,6 +304,55 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
     },
   );
 
+  // api#894: once its last day has passed, a booking is over. It can't be
+  // cancelled, whatever its status still says; the Citizen reports a problem.
+  it.each([
+    ["confirmed and paid", { hours: -72 }],
+    ["still pending", { hours: -72, status: "pending" as const, paid: false }],
+    ["active", { hours: -72, status: "active" as const }],
+  ])("says a booking that is over can't be cancelled: %s", async (_n, b) => {
+    const id = await book(b);
+    const before = await statusOf(id);
+    const { status: code, body } = await preview(id);
+    expect(code).toBe(200);
+    expect(body.data).toMatchObject({
+      eligible: false,
+      refundPercent: 0,
+      estimatedRefund: 0,
+    });
+    expect(body.data.message).toMatch(/over/i);
+
+    const res = await cancel(id);
+    expect(res.status).toBe(400);
+    expect(res.body.message).toMatch(/over/i);
+    expect(await statusOf(id)).toBe(before);
+    expect(await refundsOf(id)).toEqual([]);
+    expect(refundsCreate).not.toHaveBeenCalled();
+  });
+
+  it("can still be cancelled once started, until it is over", async () => {
+    // Started an hour ago, ends in 23 hours: not over yet.
+    const id = await book({ hours: -1, policy: { name: null, rules: [] } });
+    expect((await preview(id)).body.data.eligible).toBe(true);
+    expect((await cancel(id)).status).toBe(200);
+    expect(await statusOf(id)).toBe("cancelled");
+  });
+
+  it("re-checks the end in the same write as the cancel", async () => {
+    // A request that read the booking before it ended still can't cancel it:
+    // the write itself refuses once the end has passed.
+    const id = await book({ hours: 1 });
+    const later = new Date(Date.now() + 30 * 3_600_000);
+    const { default: Repo } =
+      kind === "asset"
+        ? await import("../src/modules/asset-booking/asset-booking.repository")
+        : await import("../src/modules/service-booking/service-booking.repository");
+    expect(await Repo.cancel(id, prisma, later)).toBeNull();
+    expect(await statusOf(id)).toBe("confirmed");
+    expect(await Repo.cancel(id, prisma)).not.toBeNull();
+    expect(await statusOf(id)).toBe("cancelled");
+  });
+
   it("is only for the person who booked", async () => {
     const id = await book();
     for (const other of [owner, stranger]) {
@@ -312,4 +365,14 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
     );
     expect(signedOut.status).toBe(401);
   });
+
+  it.runIf(kind === "service")(
+    "treats a service with no end as over once it has started",
+    async () => {
+      const id = await book({ hours: -2, noEnd: true });
+      expect((await preview(id)).body.data.eligible).toBe(false);
+      expect((await cancel(id)).status).toBe(400);
+      expect(await statusOf(id)).toBe("confirmed");
+    },
+  );
 });

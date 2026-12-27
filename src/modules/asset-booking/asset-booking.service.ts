@@ -31,7 +31,12 @@ import {
   refundItemBooking,
 } from "../refund/item-booking-refund";
 import { voidOpenChanges } from "../booking-edit-request/open-changes";
-import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
+import {
+  cannotChangeTo,
+  ITEM_OVER_CANCEL_MESSAGE,
+  itemBookingIsOver,
+  statusesBefore,
+} from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import {
@@ -493,6 +498,7 @@ export default class AssetBookingSvc {
       id,
       status: booking.status,
       startAt: booking.startDate,
+      endAt: booking.endDate,
       totalAmount: booking.totalAmount,
       paymentStatus: booking.paymentStatus,
       paymentTransactionId: booking.paymentTransactionId,
@@ -520,6 +526,9 @@ export default class AssetBookingSvc {
     }
     if (["completed", "cancelled", "disputed"].includes(booking.status)) {
       throw new Error("Booking cannot be cancelled at this stage");
+    }
+    if (itemBookingIsOver(booking.endDate)) {
+      throw new Error(ITEM_OVER_CANCEL_MESSAGE);
     }
 
     // The cancellation wins before any money moves, so a second one, or a

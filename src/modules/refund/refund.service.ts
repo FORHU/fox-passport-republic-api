@@ -14,7 +14,11 @@ import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { formatCurrency } from "../../utils/pricing";
-import { OPEN_STATUSES } from "../../utils/booking-status";
+import {
+  ITEM_OVER_CANCEL_MESSAGE,
+  itemBookingIsOver,
+  OPEN_STATUSES,
+} from "../../utils/booking-status";
 import { bookingLink, invoiceRefundLink } from "../../utils/notification-links";
 import { sendRefundUpdateEmail } from "../../utils/emails/refund";
 import NotificationService from "../notifications/user-notification.service";
@@ -38,6 +42,8 @@ interface CancellableItemBooking {
   id: string;
   status: ItemBookingStatus;
   startAt: Date;
+  /** When the booking ends; once passed it can't be cancelled (api#894). */
+  endAt?: Date | null;
   totalAmount: Prisma.Decimal;
   paymentStatus: PaymentStatus;
   paymentTransactionId: string | null;
@@ -164,7 +170,9 @@ export default class RefundSvc {
     kind: "asset" | "service",
     booking: CancellableItemBooking,
   ) {
-    const eligible = OPEN_STATUSES.some((s) => s === booking.status);
+    const open = OPEN_STATUSES.some((s) => s === booking.status);
+    const over = open && itemBookingIsOver(booking.endAt);
+    const eligible = open && !over;
     const {
       refundPercent,
       hoursUntilStart,
@@ -177,11 +185,13 @@ export default class RefundSvc {
       (await itemPayments(kind, booking)).length > 0;
     return {
       eligible,
-      message: !eligible
-        ? `This booking is ${booking.status}, so it can't be cancelled`
-        : isPaid
-          ? reason
-          : "Nothing has been paid, so there is nothing to refund",
+      message: over
+        ? ITEM_OVER_CANCEL_MESSAGE
+        : !eligible
+          ? `This booking is ${booking.status}, so it can't be cancelled`
+          : isPaid
+            ? reason
+            : "Nothing has been paid, so there is nothing to refund",
       refundPercent: eligible ? refundPercent : 0,
       totalPaid: isPaid ? booking.totalAmount.toNumber() : 0,
       stillBooked: isPaid ? stillBooked.toDecimalPlaces(2).toNumber() : 0,

@@ -109,9 +109,10 @@ export default class ServiceBookingRepo {
     from: readonly ItemBookingStatus[],
     data: Prisma.ServiceBookingUncheckedUpdateManyInput,
     tx: AppTransactionClient = prisma,
+    also: Prisma.ServiceBookingWhereInput = {},
   ) {
     const { count } = await tx.serviceBooking.updateMany({
-      where: { id, status: { in: [...from] } },
+      where: { ...also, id, status: { in: [...from] } },
       data,
     });
     return count === 1;
@@ -285,7 +286,16 @@ export default class ServiceBookingRepo {
   }
 
   /** The citizen's own cancellation — see ServiceBookingSvc.cancelWithRefund. */
-  static async cancel(id: string, tx: AppTransactionClient = prisma) {
+  /**
+   * The citizen's cancel. Only while the booking isn't over: the end date is in
+   * the same write as the status, so a booking can't end between the check and
+   * the change (api#894).
+   */
+  static async cancel(
+    id: string,
+    tx: AppTransactionClient = prisma,
+    now: Date = new Date(),
+  ) {
     const changed = await this.changeFrom(
       id,
       OPEN_STATUSES,
@@ -293,6 +303,12 @@ export default class ServiceBookingRepo {
         status: ItemBookingStatus.cancelled,
       },
       tx,
+      {
+        OR: [
+          { endDate: { gt: now } },
+          { endDate: null, scheduledDate: { gt: now } },
+        ],
+      },
     );
     if (!changed) return null;
     return tx.serviceBooking.findUniqueOrThrow({
