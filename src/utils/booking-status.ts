@@ -9,6 +9,22 @@ import { AppError } from "./errors";
 /** Not finished yet. A completed or cancelled booking never changes again. */
 export const OPEN_STATUSES = ["pending", "confirmed", "active"] as const;
 
+/**
+ * A gear or service booking whose last day has passed is over, whatever its
+ * status still says: the citizen reports a problem instead of cancelling it
+ * (api#894). `end` is the booking's `endDate`, or a service's `scheduledDate`
+ * when it has none. This is the same "over" that lets the citizen review it.
+ */
+export function itemBookingIsOver(
+  end: Date | null | undefined,
+  now: Date = new Date(),
+): boolean {
+  return !!end && end.getTime() <= now.getTime();
+}
+
+export const ITEM_OVER_CANCEL_MESSAGE =
+  "This booking is over, so it can't be cancelled. Report a problem instead if something went wrong.";
+
 /** Paid, so it may be completed, which releases its payouts. */
 export const COMPLETABLE_STATUSES = ["confirmed", "active"] as const;
 

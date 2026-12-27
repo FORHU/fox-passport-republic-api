@@ -111,9 +111,10 @@ export default class AssetBookingRepo {
     from: readonly ItemBookingStatus[],
     data: Prisma.AssetBookingUncheckedUpdateManyInput,
     tx: AppTransactionClient = prisma,
+    also: Prisma.AssetBookingWhereInput = {},
   ) {
     const { count } = await tx.assetBooking.updateMany({
-      where: { id, status: { in: [...from] } },
+      where: { ...also, id, status: { in: [...from] } },
       data,
     });
     return count === 1;
@@ -285,7 +286,16 @@ export default class AssetBookingRepo {
   }
 
   /** The citizen's own cancellation — see AssetBookingSvc.cancelWithRefund. */
-  static async cancel(id: string, tx: AppTransactionClient = prisma) {
+  /**
+   * The citizen's cancel. Only while the booking isn't over: the end date is in
+   * the same write as the status, so a booking can't end between the check and
+   * the change (api#894).
+   */
+  static async cancel(
+    id: string,
+    tx: AppTransactionClient = prisma,
+    now: Date = new Date(),
+  ) {
     const changed = await this.changeFrom(
       id,
       OPEN_STATUSES,
@@ -293,6 +303,7 @@ export default class AssetBookingRepo {
         status: ItemBookingStatus.cancelled,
       },
       tx,
+      { endDate: { gt: now } },
     );
     if (!changed) return null;
     return tx.assetBooking.findUniqueOrThrow({
