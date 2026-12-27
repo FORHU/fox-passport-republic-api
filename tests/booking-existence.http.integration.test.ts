@@ -34,6 +34,9 @@ describe("event bookings and guests can't be probed (api#899)", () => {
   let eventId = "";
   let bookingId = "";
   let attendeeId = "";
+  let editRequestId = "";
+  let assetId = "";
+  let assetBookingId = "";
 
   const auth = (userId: string) =>
     `Bearer ${createTestToken(
@@ -108,9 +111,47 @@ describe("event bookings and guests can't be probed (api#899)", () => {
       },
     });
     attendeeId = attendee.id;
+    // A change request as the app makes them: on a gear booking.
+    const asset = await prisma.asset.create({
+      data: {
+        ownerId: host,
+        category: "lighting",
+        name: "Existence test light",
+        description: "desc",
+        price: 100,
+        billingRate: "daily",
+        status: "available",
+      },
+    });
+    assetId = asset.id;
+    const assetBooking = await prisma.assetBooking.create({
+      data: {
+        assetId,
+        userId: client,
+        startDate: start,
+        endDate: end,
+        totalAmount: 100,
+      },
+    });
+    assetBookingId = assetBooking.id;
+    const editRequest = await prisma.bookingEditRequest.create({
+      data: {
+        assetBookingId,
+        requestedById: client,
+        proposedQuantity: 2,
+        currentTotalAmount: 0,
+        proposedTotalAmount: 0,
+        priceDelta: 0,
+        expiresAt: new Date(Date.now() + 24 * 3_600_000),
+      },
+    });
+    editRequestId = editRequest.id;
   });
 
   afterAll(async () => {
+    await prisma.bookingEditRequest.deleteMany({ where: { assetBookingId } });
+    await prisma.assetBooking.deleteMany({ where: { id: assetBookingId } });
+    await prisma.asset.deleteMany({ where: { id: assetId } });
     await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
     await prisma.booking.deleteMany({ where: { id: bookingId } });
     await prisma.event.deleteMany({ where: { id: eventId } });
@@ -283,6 +324,32 @@ describe("event bookings and guests can't be probed (api#899)", () => {
       const res = await call(method, url, stranger, body(bookingId));
       expect(res.status).toBe(missing.status);
       expect(res.body).toEqual(missing.body);
+    },
+  );
+
+  // The change-request routes send a failure's own status and code (api#912),
+  // so the side check must come before anything that could raise one.
+  it.each([
+    ["patch", "approve"],
+    ["patch", "decline"],
+    ["patch", "withdraw"],
+    ["post", "confirm-delta-payment"],
+  ] as const)(
+    "answers a stranger as if the change request didn't exist: %s %s",
+    async (method, action) => {
+      const ask = (id: string) =>
+        call(method, `/api/v1/booking-edit-requests/${id}/${action}`, stranger);
+      const missing = await ask(MISSING);
+      expect(missing.status).toBeGreaterThanOrEqual(400);
+      const res = await ask(editRequestId);
+      expect(res.status).toBe(missing.status);
+      expect(res.body).toEqual(missing.body);
+      // Nothing about the request changed.
+      expect(
+        await prisma.bookingEditRequest.findUnique({
+          where: { id: editRequestId },
+        }),
+      ).toMatchObject({ status: "pending", respondedAt: null });
     },
   );
 
