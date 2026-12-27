@@ -1,0 +1,205 @@
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import request from "supertest";
+import { prisma } from "../src/utils/prisma";
+import { createTestToken } from "./setup";
+import app from "../src/app";
+
+/**
+ * api#899: someone with no part in an event booking can't tell it from a
+ * missing one on the routes that act on it, nor a guest on its list. The
+ * booker and the guest themself still get each route's own answer. Real
+ * database; Stripe and notifications are mocked.
+ */
+
+vi.mock("stripe", () => ({
+  default: class {
+    refunds = { create: vi.fn() };
+    paymentIntents = { retrieve: vi.fn(), cancel: vi.fn() };
+    transfers = { createReversal: vi.fn() };
+  },
+}));
+vi.mock("../src/modules/notifications/user-notification.service", () => ({
+  default: { create: vi.fn().mockResolvedValue({}) },
+}));
+
+const runId = `exist899-${Date.now()}`;
+const MISSING = "00000000-0000-4000-8000-000000000899";
+
+describe("event bookings and guests can't be probed (api#899)", () => {
+  let client = "";
+  let stranger = "";
+  let guestUser = "";
+  let eventId = "";
+  let bookingId = "";
+  let attendeeId = "";
+
+  const auth = (userId: string) =>
+    `Bearer ${createTestToken(userId, `${userId}@example.com`)}`;
+
+  const call = (
+    method: "get" | "post" | "put" | "patch" | "delete",
+    url: string,
+    as: string,
+    body: object = {},
+  ) =>
+    request(app)
+      [method](url)
+      .set("Authorization", auth(as))
+      .set("Idempotency-Key", `${runId}-${Math.random()}`)
+      .send(body);
+
+  beforeAll(async () => {
+    [client, stranger, guestUser] = await Promise.all(
+      ["client", "stranger", "guest"].map(async (name) => {
+        const u = await prisma.user.create({
+          data: {
+            email: `${runId}-${name}@example.com`,
+            password: "pw",
+            name,
+          },
+        });
+        return u.id;
+      }),
+    );
+    const start = new Date(Date.now() + 72 * 3_600_000);
+    const end = new Date(Date.now() + 76 * 3_600_000);
+    const event = await prisma.event.create({
+      data: {
+        clientId: client,
+        organizerId: client,
+        name: "Existence test event",
+        description: "desc",
+        eventCategory: "corporate",
+        startAt: start,
+        endAt: end,
+        guestCount: 10,
+        totalAmount: 0,
+      },
+    });
+    eventId = event.id;
+    const booking = await prisma.booking.create({
+      data: {
+        eventId,
+        userId: client,
+        guestCount: 10,
+        totalAmount: 0,
+        status: "pending",
+        startAt: start,
+        endAt: end,
+      },
+    });
+    bookingId = booking.id;
+    const attendee = await prisma.bookingAttendee.create({
+      data: {
+        bookingId,
+        userId: guestUser,
+        firstName: "Gia",
+        lastName: "Guest",
+        email: `${runId}-guest@example.com`,
+        invitedAt: new Date(),
+      },
+    });
+    attendeeId = attendee.id;
+  });
+
+  afterAll(async () => {
+    await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
+    await prisma.booking.deleteMany({ where: { id: bookingId } });
+    await prisma.event.deleteMany({ where: { id: eventId } });
+    await prisma.user.deleteMany({
+      where: { id: { in: [client, stranger, guestUser] } },
+    });
+  });
+
+  const guest = {
+    firstName: "Paz",
+    lastName: "Probe",
+    email: `${runId}-probe@example.com`,
+  };
+
+  it.each([
+    ["post", "/cancel/check", {}],
+    ["post", "/cancel", {}],
+    ["post", "/decline", {}],
+    ["post", "/finalize", {}],
+    ["post", "/reopen-guests", {}],
+    ["post", "/attendees", guest],
+    ["put", "/attendees", { attendees: [guest] }],
+    [
+      "post",
+      "/confirm",
+      { amount: 100, transactionId: "pi_899", method: "card" },
+    ],
+    ["post", "/items", { kind: "asset", assetId: "x", quantity: 1 }],
+    ["patch", "/status", { status: "completed" }],
+    ["patch", "/confirm-arrival", {}],
+  ] as const)(
+    "answers a stranger as if the booking didn't exist: %s %s",
+    async (method, path, body) => {
+      const missing = await call(
+        method,
+        `/api/v1/bookings/${MISSING}${path}`,
+        stranger,
+        body,
+      );
+      expect(missing.status).toBe(404);
+      const res = await call(
+        method,
+        `/api/v1/bookings/${bookingId}${path}`,
+        stranger,
+        body,
+      );
+      expect(res.status).toBe(missing.status);
+      expect(res.body).toEqual(missing.body);
+    },
+  );
+
+  it("lets the booker through to the route's own answer", async () => {
+    const res = await call(
+      "post",
+      `/api/v1/bookings/${bookingId}/cancel/check`,
+      client,
+    );
+    expect(res.status).not.toBe(404);
+  });
+
+  it.each([
+    ["delete", ""],
+    ["post", "/invitation/resend"],
+  ] as const)(
+    "answers a stranger as if the guest didn't exist: %s attendees/:id%s",
+    async (method, path) => {
+      const missing = await call(
+        method,
+        `/api/v1/bookings/attendees/${MISSING}${path}`,
+        stranger,
+      );
+      expect(missing.status).toBe(404);
+      const res = await call(
+        method,
+        `/api/v1/bookings/attendees/${attendeeId}${path}`,
+        stranger,
+      );
+      expect(res.status).toBe(missing.status);
+      expect(res.body).toEqual(missing.body);
+      expect(
+        await prisma.bookingAttendee.findUnique({ where: { id: attendeeId } }),
+      ).toMatchObject({ inviteStatus: "pending" });
+    },
+  );
+
+  it.each([
+    ["delete", ""],
+    ["post", "/invitation/resend"],
+  ] as const)(
+    "still tells the guest themself they can't: %s attendees/:id%s",
+    async (method, path) => {
+      const res = await call(
+        method,
+        `/api/v1/bookings/attendees/${attendeeId}${path}`,
+        guestUser,
+      );
+      expect(res.status).toBe(403);
+    },
+  );
+});

@@ -61,6 +61,25 @@ function announceBookingChanged(
   announceToAdmins("bookings");
 }
 
+/**
+ * The booking, for someone who has a part in it: the person who booked or the
+ * service's owner. Anyone else gets the same error as a missing booking, as
+ * GET /:id answers, so these routes can't confirm that an id exists
+ * (api#899). Each method still checks which of the two may act.
+ */
+function forParty<
+  T extends {
+    userId: string;
+    service?: { ownerId?: string | null; owner?: { id: string } | null } | null;
+  },
+>(booking: T | null, userId: string): T {
+  const ownerId = booking?.service?.ownerId ?? booking?.service?.owner?.id;
+  if (!booking || (booking.userId !== userId && ownerId !== userId)) {
+    throw new Error("Service booking not found");
+  }
+  return booking;
+}
+
 export default class ServiceBookingSvc {
   private static async requireVerifiedIdentity(userId: string) {
     const user = await prisma.user.findUnique({
@@ -369,6 +388,9 @@ export default class ServiceBookingSvc {
   ) {
     const booking = await ServiceBookingRepo.findById(id);
     if (!booking) throw new Error("Service booking not found");
+    // Stripe's webhook (null) may settle any booking; a person must have a
+    // part in it first (api#899).
+    if (requesterId !== null) forParty(booking, requesterId);
     if (requesterId !== null && booking.userId !== requesterId)
       throw new Error("Unauthorized");
     // Charged for a cancelled booking: a person decides (refund or
@@ -463,8 +485,10 @@ export default class ServiceBookingSvc {
    * `providerCancel`.
    */
   static async updateStatus(id: string, status: string, requesterId: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(
+      await ServiceBookingRepo.findById(id),
+      requesterId,
+    );
 
     const isOwner = booking.service?.owner?.id === requesterId;
     const isBooker = booking.userId === requesterId;
@@ -527,11 +551,12 @@ export default class ServiceBookingSvc {
    * exactly, keyed off `scheduledDate` instead of `startDate`.
    */
   static async cancelWithRefund(id: string, requesterId: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    // Someone else's booking is answered like a missing one, as the read
-    // routes do, so cancelling can't confirm that an id exists (api#899).
-    if (!booking || booking.userId !== requesterId) {
-      throw new Error("Service booking not found");
+    const booking = forParty(
+      await ServiceBookingRepo.findById(id),
+      requesterId,
+    );
+    if (booking.userId !== requesterId) {
+      throw new Error("Only the person who booked this can cancel it");
     }
     if (["completed", "cancelled", "disputed"].includes(booking.status)) {
       throw new Error("Booking cannot be cancelled at this stage");
@@ -593,8 +618,10 @@ export default class ServiceBookingSvc {
   }
 
   static async confirmArrival(id: string, requesterId: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(
+      await ServiceBookingRepo.findById(id),
+      requesterId,
+    );
     if (booking.userId !== requesterId)
       throw new Error("Only the client can confirm arrival");
     const confirmed = await ServiceBookingRepo.confirmArrival(id);
@@ -606,8 +633,10 @@ export default class ServiceBookingSvc {
   }
 
   static async dispute(id: string, requesterId: string, reason?: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(
+      await ServiceBookingRepo.findById(id),
+      requesterId,
+    );
     if (booking.userId !== requesterId)
       throw new Error("Only the client can report a dispute");
     if (["completed", "cancelled", "disputed"].includes(booking.status))
@@ -643,8 +672,7 @@ export default class ServiceBookingSvc {
 
   /** Mirrors AssetBookingSvc.providerCancel exactly — see its comment. */
   static async providerCancel(id: string, providerId: string, reason: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(await ServiceBookingRepo.findById(id), providerId);
     if (booking.service?.ownerId !== providerId)
       throw new Error("Only the owner can cancel this booking");
     if (["completed", "cancelled", "disputed"].includes(booking.status))

@@ -1259,6 +1259,16 @@ export default class BookingSvc {
     return bookings.map((b) => withViewerPlace(b, places.get(b.eventId)));
   }
 
+  /**
+   * Throws the same 404 as a missing booking unless `viewer` may see this one
+   * (GET /bookings/:id's rule). Run before the routes that act on a booking,
+   * so their own "only the client may…" answers can't confirm to a stranger
+   * that an id exists (api#899).
+   */
+  static async assertCanSee(id: string, viewer?: BookingViewerContext) {
+    await this.readBookingForViewer(id, viewer);
+  }
+
   private static async readBookingForViewer(
     id: string,
     viewer?: BookingViewerContext,
@@ -1434,7 +1444,13 @@ export default class BookingSvc {
     }
 
     const booking = attendee.booking;
-    if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
+    if (booking.userId !== userId) {
+      // The guest knows the invitation exists; anyone else hears what a
+      // missing one answers (api#899).
+      throw attendee.userId === userId
+        ? new AppError("Unauthorized", 403)
+        : notFound("Attendee");
+    }
     if (booking.isGuestListLocked)
       throw new AppError("Guest list is locked", 409);
     // The door team works from this list once the event is on (api#590).

@@ -366,19 +366,48 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
     expect(signedOut.status).toBe(401);
   });
 
-  // api#899: cancelling someone else's booking answers like a missing one,
-  // so the cancel route can't confirm that an id exists.
-  it("answers others as if the booking didn't exist", async () => {
-    const id = await book();
-    const missing = await cancel("00000000-0000-4000-8000-000000000000");
-    expect(missing.status).toBeGreaterThanOrEqual(400);
-    for (const other of [owner, stranger]) {
-      const res = await cancel(id, other);
+  // api#899: a stranger can't tell someone else's booking from a missing one
+  // on any route that acts on it. The listing's owner, who has a part in the
+  // booking, still hears why they can't cancel it.
+  it.each([
+    ["DELETE", "", undefined],
+    ["PATCH", "/status", { status: "completed" }],
+    ["PATCH", "/confirm-arrival", {}],
+    ["PATCH", "/dispute", { reason: "Nothing arrived at all" }],
+    ["PATCH", "/provider-cancel", { reason: "Can no longer supply it" }],
+    ["POST", "/confirm", { transactionId: "pi_test_899", method: "card" }],
+  ] as const)(
+    "answers a stranger as if the booking didn't exist: %s %s",
+    async (method, path, body) => {
+      const id = await book();
+      const call = (bookingId: string) => {
+        const url = `/api/v1/${kind}/bookings/${bookingId}${path}`;
+        const r =
+          method === "DELETE"
+            ? request(app).delete(url)
+            : method === "PATCH"
+              ? request(app).patch(url)
+              : request(app).post(url);
+        return r.set("Authorization", auth(stranger)).send(body ?? {});
+      };
+      const missing = await call("00000000-0000-4000-8000-000000000000");
+      expect(missing.status).toBeGreaterThanOrEqual(400);
+      const res = await call(id);
       expect(res.status).toBe(missing.status);
       expect(res.body).toEqual(missing.body);
-    }
+      expect(await statusOf(id)).toBe("confirmed");
+      expect(await refundsOf(id)).toEqual([]);
+    },
+  );
+
+  it("tells the listing's owner only the person who booked can cancel", async () => {
+    const id = await book();
+    const res = await cancel(id, owner);
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe(
+      "Only the person who booked this can cancel it",
+    );
     expect(await statusOf(id)).toBe("confirmed");
-    expect(await refundsOf(id)).toEqual([]);
   });
 
   it.runIf(kind === "service")(
