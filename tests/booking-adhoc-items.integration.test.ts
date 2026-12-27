@@ -361,4 +361,36 @@ describe("BookingSvc.addAdHocItem — ad-hoc marketplace item add, authorization
     expect(Number(row.agreedPrice)).toBe(2400);
     expect(row).toMatchObject({ billingRate: "hourly", periods: 24 });
   });
+
+  it("refuses an added item whose price over the event is more than a line can hold", async () => {
+    const { booking } = await makeBooking({ days: 30 });
+    const asset = await prisma.asset.create({
+      data: {
+        ownerId: providerId,
+        category: "equipment",
+        name: `Ad-hoc huge asset ${Math.random().toString(36).slice(2)}`,
+        description: "desc",
+        quantity: 5000,
+        price: 9_999_999.99,
+        billingRate: "hourly",
+        status: "available",
+      },
+    });
+    assetIds.push(asset.id);
+    await expect(
+      BookingSvc.addAdHocItem({
+        bookingId: booking.id,
+        userId: ownerId,
+        kind: "asset",
+        itemId: asset.id,
+        quantity: 5000,
+        idempotencyKey: `huge-${Math.random()}`,
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "LINE_TOO_LARGE" });
+    expect(
+      await prisma.eventAssetTransaction.count({
+        where: { bookingId: booking.id },
+      }),
+    ).toBe(0);
+  });
 });

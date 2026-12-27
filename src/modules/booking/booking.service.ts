@@ -315,6 +315,23 @@ export interface BookingViewerContext {
   systemRole?: string;
 }
 
+/** The most one booking line can hold (its `Decimal(12, 2)` column). */
+const LINE_AMOUNT_MAX = 9_999_999_999.99;
+
+/**
+ * An added item priced by its rate over a long event can come to more than
+ * a line can hold: refused plainly, not with a database error (api#860).
+ */
+function assertLineFits(amount: number) {
+  if (amount > LINE_AMOUNT_MAX) {
+    throw new BookingError(
+      "This item costs too much over the event's time to add. Choose fewer pieces or a different rate.",
+      400,
+      "LINE_TOO_LARGE",
+    );
+  }
+}
+
 export default class BookingSvc {
   /**
    * A package's booking windows (api#675): before `publicOpenAt`, only a
@@ -2540,6 +2557,11 @@ export default class BookingSvc {
             booking.event.endAt,
             asset.billingRate,
           );
+          assertLineFits(
+            asset.price.toNumber() *
+              billedQuantity(asset.billingRate, quantity) *
+              periods,
+          );
           return tx.eventAssetTransaction.create({
             data: {
               eventId: booking.eventId,
@@ -2591,6 +2613,7 @@ export default class BookingSvc {
           booking.event.endAt,
           service.billingRate,
         );
+        assertLineFits(service.price.toNumber() * periods);
         return tx.eventServiceTransaction.create({
           data: {
             eventId: booking.eventId,
