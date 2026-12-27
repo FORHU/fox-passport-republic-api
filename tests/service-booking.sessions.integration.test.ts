@@ -168,6 +168,9 @@ describe("service booking sessions", () => {
       include: { priceLines: true, sessions: true },
     });
     expect(Number(row.priceLines[0].units)).toBe(1);
+    // The stored charge is the one week the citizen was quoted.
+    expect(Number(row.totalAmount)).toBe(Number(one.body.data.totalAmount));
+    expect(Number(row.totalAmount)).toBeLessThan(14000);
     // Still reserved for the sessions only: the days between stay free.
     expect(row.sessions).toHaveLength(3);
     const between = await book({

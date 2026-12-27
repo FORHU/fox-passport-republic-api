@@ -42,6 +42,25 @@ describe("sessionPeriods", () => {
     ).toBe(1);
   });
 
+  it("carries on from the covered end, not from an overlapping session's start", () => {
+    // Week 1 ends at day 7, 18:00; the long session's rest (to day 10) takes
+    // week 2, to day 14, which covers day 12. Restarting at day 4 would give 3.
+    expect(
+      sessionPeriods([s(0, 2), s(4, 6 * 24), s(12, 2)], BillingRate.weekly),
+    ).toBe(2);
+  });
+
+  it("puts a session of no length in the period it falls in", () => {
+    expect(sessionPeriods([s(0, 2), s(3, 0)], BillingRate.weekly)).toBe(1);
+    // Exactly at the week's end: that instant belongs to the next week.
+    expect(
+      sessionPeriods(
+        [s(0, 2), { startAt: s(7, 0).startAt, endAt: s(7, 0).startAt }],
+        BillingRate.weekly,
+      ),
+    ).toBe(2);
+  });
+
   it("orders the sessions itself", () => {
     expect(
       sessionPeriods([s(15, 2), s(0, 2), s(10, 2)], BillingRate.weekly),

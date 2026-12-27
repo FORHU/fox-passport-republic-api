@@ -89,6 +89,8 @@ export function sessionPeriods(
   rate: BillingRate,
 ): number {
   if (rate === BillingRate.one_time) return 1;
+  // No sessions, no time to bill (callers always pass at least one).
+  if (sessions.length === 0) return 0;
   const length = SHARED_PERIOD_MS[rate];
   if (!length) {
     return sessions.reduce(
