@@ -42,6 +42,7 @@ import {
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
 import { recordAudit } from "../audit/audit.service";
+import { roleLabel } from "../../utils/role-labels";
 
 // Maps multer field names → application DB column names
 const FILE_FIELD_TO_DB_COLUMN: Record<string, string> = {
@@ -628,7 +629,7 @@ export default class RoleRequestController {
 
       return res.status(201).json({
         success: true,
-        message: `Application for ${roleType} submitted successfully`,
+        message: `Application for ${roleLabel(String(roleType))} submitted successfully`,
         data: application,
       });
     } catch (e: unknown) {

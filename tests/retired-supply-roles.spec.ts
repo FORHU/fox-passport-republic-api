@@ -55,14 +55,14 @@ describe("retired supply roles", () => {
   it.each(RETIRED)(
     "refuses a %s application with a pointer to providerFoxer",
     async (roleType) => {
-      expect(retiredRoleError(roleType)).toMatch(/providerFoxer/);
+      expect(retiredRoleError(roleType)).toMatch(/Provider Foxer/);
       await expect(
         RoleRequestService.submitApplication(
           "user-1",
           roleType as RoleType,
           {},
         ),
-      ).rejects.toThrow(/providerFoxer/);
+      ).rejects.toThrow(/Provider Foxer/);
       expect(findUserById).not.toHaveBeenCalled();
       expect(createRequest).not.toHaveBeenCalled();
     },

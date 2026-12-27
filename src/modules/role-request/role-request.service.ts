@@ -3,6 +3,7 @@ import RoleRequestRepo, {
 } from "./role-request.repository";
 import UsersRepo from "../users/users.repository";
 import { RoleType, RequestStatus } from "@prisma/client";
+import { roleLabel } from "../../utils/role-labels";
 import { prisma } from "../../utils/prisma";
 import {
   acceptedMimeTypes,
@@ -64,7 +65,7 @@ export const RETIRED_APPLICATION_ROLES: readonly string[] = [
 export function retiredRoleError(roleType: unknown): string | null {
   return typeof roleType === "string" &&
     RETIRED_APPLICATION_ROLES.includes(roleType)
-    ? `New ${roleType} applications are closed. Apply for providerFoxer (Provider) instead.`
+    ? `New ${roleLabel(roleType)} applications are closed. Apply for Provider Foxer instead.`
     : null;
 }
 
@@ -226,7 +227,7 @@ export default class RoleRequestService {
     // `organizer` role (api#614), and a legacy holder without an approved
     // clearance may still apply.
     if (roleType !== RoleType.organizer && user.roleType.includes(roleType)) {
-      return `User already has the ${roleType} role`;
+      return `You already have the ${roleLabel(roleType)} role`;
     }
 
     // Partner role rules (api#537): an Investor must already be a Provider,
@@ -277,8 +278,8 @@ export default class RoleRequestService {
     if (pending) {
       throw new Error(
         pending.status === RequestStatus.revision_requested
-          ? `Your application for the ${roleType} role was sent back for document fixes. Resubmit those documents or withdraw it before applying again`
-          : `An application for the ${roleType} role is already pending`,
+          ? `Your application for the ${roleLabel(roleType)} role was sent back for document fixes. Resubmit those documents or withdraw it before applying again`
+          : `An application for the ${roleLabel(roleType)} role is already pending`,
       );
     }
 
@@ -501,17 +502,17 @@ export default class RoleRequestService {
       [RequestStatus.approved]: {
         type: "role_request_approved",
         title: "Application approved",
-        message: `Your ${result.roleType} application has been approved!`,
+        message: `Your ${roleLabel(result.roleType)} application has been approved!`,
       },
       [RequestStatus.rejected]: {
         type: "role_request_rejected",
         title: "Application rejected",
-        message: `Your ${result.roleType} application was rejected.${reason ? ` Reason: ${reason}` : ""}`,
+        message: `Your ${roleLabel(result.roleType)} application was rejected.${reason ? ` Reason: ${reason}` : ""}`,
       },
       [RequestStatus.revision_requested]: {
         type: "role_request_revision_requested",
         title: "Documents need a fix",
-        message: `Your ${result.roleType} application needs revised documents before it can be approved.${revisionNote ? ` Note: ${revisionNote}` : ""}`,
+        message: `Your ${roleLabel(result.roleType)} application needs revised documents before it can be approved.${revisionNote ? ` Note: ${revisionNote}` : ""}`,
       },
     } as const;
     const notification =

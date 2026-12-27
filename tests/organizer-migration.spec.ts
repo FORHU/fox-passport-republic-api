@@ -222,6 +222,6 @@ describe("applying to be an Event Coordinator", () => {
     findUserById.mockResolvedValue({ id: "user-1", roleType: ["eventFoxer"] });
     await expect(
       RoleRequestService.whyCannotApply("user-1", RoleType.eventFoxer),
-    ).resolves.toMatch(/already has the eventFoxer role/);
+    ).resolves.toMatch(/already have the Event Foxer role/);
   });
 });
