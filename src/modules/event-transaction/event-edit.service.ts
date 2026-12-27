@@ -1,14 +1,18 @@
 import PlaceAccessSvc from "../place/place-access.service";
 import Stripe from "stripe";
 import { stampEventLinePolicies } from "../cancellation-policy/agreed-policy";
-import { PaymentStatus, Prisma, Refund } from "@prisma/client";
+import { BillingRate, PaymentStatus, Prisma, Refund } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import {
   bookingLink,
   providerRequestsLink,
 } from "../../utils/notification-links";
 import { STRIPE_SECRET_KEY } from "../../config";
-import { billedQuantity, toStripeCents } from "../../utils/pricing";
+import {
+  billedQuantity,
+  calculateBillingPeriods,
+  toStripeCents,
+} from "../../utils/pricing";
 import PaymentRepo from "../payment/payment.repository";
 import RefundSvc from "../refund/refund.service";
 import { queueRefund, sendRefunds } from "../refund/refund-outbox";
@@ -83,6 +87,12 @@ export interface ReplacementCandidate {
   /** The Supplier's price for the line (before the host's commission and fees). */
   price: Prisma.Decimal;
   /**
+   * Set when the line replaced is an item added to a booking (api#911): the
+   * replacement is priced by its own rate over the event's time, as adding it
+   * would be (api#860), and its line keeps this rate and these periods.
+   */
+  billing?: { billingRate: BillingRate; periods: number };
+  /**
    * The Supplier already works with this Event Foxer: a venue affiliation
    * its Mayor approved, or a template match the Supplier accepted. Listed
    * first, and booked without asking the Supplier to confirm.
@@ -122,6 +132,8 @@ interface LineRow {
   bookingId: string | null;
   status: string;
   quantity: number;
+  /** The periods an added item was charged for (api#860); null otherwise. */
+  periods: number | null;
   /** The line's full charge as booked: the Supplier's price plus fees. */
   charge: Prisma.Decimal;
   listingId: string;
@@ -214,6 +226,7 @@ export default class EventEditSvc {
           bookingId: true,
           status: true,
           quantity: true,
+          periods: true,
           ...PRICED,
           asset: { select: { id: true, category: true, name: true } },
           event: EVENT_FIELDS,
@@ -236,6 +249,7 @@ export default class EventEditSvc {
           eventId: true,
           bookingId: true,
           status: true,
+          periods: true,
           ...PRICED,
           service: { select: { id: true, category: true, name: true } },
           event: EVENT_FIELDS,
@@ -268,6 +282,7 @@ export default class EventEditSvc {
         row = {
           ...t,
           quantity: 1,
+          periods: null,
           charge: chargeOf(t),
           listingId: t.venue.id,
           category: t.venue.category,
@@ -388,6 +403,25 @@ export default class EventEditSvc {
     return null;
   }
 
+  /**
+   * A candidate's price for the line. A package's own item keeps its price as
+   * listed; an item added to the booking (it stores periods) is priced by the
+   * candidate's own rate over the event's time (api#911).
+   */
+  private static ownRate(
+    row: LineRow,
+    billingRate: BillingRate,
+    price: Prisma.Decimal,
+  ): Pick<ReplacementCandidate, "price" | "billing"> {
+    if (row.periods == null) return { price };
+    const periods = calculateBillingPeriods(
+      row.event.startAt,
+      row.event.endAt,
+      billingRate,
+    );
+    return { price: price.mul(periods), billing: { billingRate, periods } };
+  }
+
   private static async listingsLike(
     kind: ConflictKind,
     row: LineRow,
@@ -426,8 +460,12 @@ export default class EventEditSvc {
           name: r.name,
           supplierName: r.owner.name,
           category: r.category,
-          // Flat-rate gear is one price whatever the quantity (api#859).
-          price: r.price.mul(billedQuantity(r.billingRate, row.quantity || 1)),
+          ...this.ownRate(
+            row,
+            r.billingRate,
+            // Flat-rate gear is one price whatever the quantity (api#859).
+            r.price.mul(billedQuantity(r.billingRate, row.quantity || 1)),
+          ),
           partner: matched.has(r.id),
           lat: r.lat,
           lng: r.lng,
@@ -449,6 +487,7 @@ export default class EventEditSvc {
           name: true,
           category: true,
           price: true,
+          billingRate: true,
           lat: true,
           lng: true,
           owner: { select: { name: true } },
@@ -465,7 +504,7 @@ export default class EventEditSvc {
           name: r.name,
           supplierName: r.owner.name,
           category: r.category,
-          price: r.price,
+          ...this.ownRate(row, r.billingRate, r.price),
           partner: matched.has(r.id),
           lat: r.lat,
           lng: r.lng,
@@ -563,7 +602,7 @@ export default class EventEditSvc {
     if (row.event.commissionPct == null) {
       // An Event booked before per-line pricing: checkout prices the line.
       return {
-        snapshot: { agreedPrice: candidate.price },
+        snapshot: { agreedPrice: candidate.price, ...candidate.billing },
         charge: candidate.price,
       };
     }
@@ -580,7 +619,11 @@ export default class EventEditSvc {
       ],
       commissionPctOf(row.event.commissionPct),
     );
-    const snapshot = lineSnapshot(breakdown.lines[0]);
+    const snapshot = {
+      ...lineSnapshot(breakdown.lines[0]),
+      // An added item's replacement keeps its rate and periods (api#911).
+      ...candidate.billing,
+    };
     return { snapshot, charge: chargeOf(snapshot) };
   }
 
