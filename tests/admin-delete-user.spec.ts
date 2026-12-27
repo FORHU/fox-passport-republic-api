@@ -98,6 +98,7 @@ vi.mock("../src/modules/account-deletion/account-deletion.service", () => ({
         documentsLeftInStorage: 0,
         listingsArchived: 0,
         referralsVoided: 0,
+        facebookDisconnected: false,
       };
     }),
   },

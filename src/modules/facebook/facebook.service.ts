@@ -291,23 +291,30 @@ export default class FacebookService {
    */
   static async disconnect(userId: string) {
     const connection = await FacebookRepository.findConnection(userId);
-    if (connection && FACEBOOK_TOKEN_ENCRYPTION_KEY && sharingApp().secret) {
-      try {
-        await FacebookGraphService.revokePermissions(
-          decryptToken(
-            connection.userAccessTokenEnc,
-            FACEBOOK_TOKEN_ENCRYPTION_KEY,
-          ),
-        );
-      } catch (err) {
-        console.warn("[facebook] revoke on disconnect failed", {
-          userId,
-          code: (err as AppError)?.code,
-        });
-      }
+    if (connection) {
+      await FacebookService.revokeGrant(userId, connection.userAccessTokenEnc);
     }
     await FacebookRepository.deleteConnection(userId);
     return connectionView(null);
+  }
+
+  /**
+   * Asks Meta to withdraw the person's grant, best effort: a token that is
+   * already dead, or a key that changed, is logged and never thrown, so the
+   * caller can still delete the row. Also used by account deletion (api#901).
+   */
+  static async revokeGrant(userId: string, userAccessTokenEnc: string) {
+    if (!FACEBOOK_TOKEN_ENCRYPTION_KEY || !sharingApp().secret) return;
+    try {
+      await FacebookGraphService.revokePermissions(
+        decryptToken(userAccessTokenEnc, FACEBOOK_TOKEN_ENCRYPTION_KEY),
+      );
+    } catch (err) {
+      console.warn("[facebook] revoke failed", {
+        userId,
+        code: (err as AppError)?.code,
+      });
+    }
   }
 
   /**
