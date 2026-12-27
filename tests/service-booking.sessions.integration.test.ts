@@ -247,6 +247,32 @@ describe("service booking sessions", () => {
         proposedGuestCount: 3,
       }),
     ).rejects.toMatchObject({ code: "SESSIONS_CHANGE_UNSUPPORTED" });
+
+    // Over HTTP the refusal keeps its status and code (api#912).
+    const res = await request(app)
+      .post(api("/booking-edit-requests/preview"))
+      .set("Authorization", `Bearer ${token}`)
+      .send({
+        bookingKind: "service",
+        bookingId: booked.body.data.id,
+        proposedGuestCount: 3,
+      });
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({
+      success: false,
+      code: "SESSIONS_CHANGE_UNSUPPORTED",
+    });
+    // A plain refusal keeps its 400, with no code.
+    const other = await request(app)
+      .post(api("/booking-edit-requests/preview"))
+      .set("Authorization", `Bearer ${token}`)
+      .send({
+        bookingKind: "service",
+        bookingId: "00000000-0000-4000-8000-000000000912",
+        proposedGuestCount: 3,
+      });
+    expect(other.status).toBe(400);
+    expect(other.body.code).toBeUndefined();
   });
 
   it("warns of a clash only on a session's own time, and shows only that session", async () => {
