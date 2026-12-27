@@ -9,7 +9,12 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import { totalPages } from "../../utils/pagination";
 import EventTemplateSvc from "./event-template.service";
-import { EventCategory, MatchDeclineReason, Prisma } from "@prisma/client";
+import {
+  EventCategory,
+  MatchDeclineReason,
+  PackageBilling,
+  Prisma,
+} from "@prisma/client";
 import { announceAdminQueueChanged } from "../../infrastructure/socket/invalidate";
 import WaitlistSvc from "../waitlist/waitlist.service";
 import {
@@ -49,6 +54,10 @@ export default class EventTemplateCtrl {
       // 400, but dropped here and never saved.
       hostMarkupPct: Joi.number().min(0).max(100).optional().strip(),
       maxAttendees: quantityJoi().optional(),
+      // Per day (the default) or once for the whole event (api#858).
+      billing: Joi.string()
+        .valid(...Object.values(PackageBilling))
+        .optional(),
       // Booking windows (api#675), ISO dates in UTC; the service checks them
       // as a pair.
       priorityOpenAt: Joi.date().iso().allow(null).optional(),
@@ -102,6 +111,9 @@ export default class EventTemplateCtrl {
       // 400, but dropped here and never saved.
       hostMarkupPct: Joi.number().min(0).max(100).optional().strip(),
       maxAttendees: quantityJoi().allow(null).optional(),
+      billing: Joi.string()
+        .valid(...Object.values(PackageBilling))
+        .optional(),
       // Booking windows (api#675); null clears one. The service checks the
       // pair the package will hold after the save.
       priorityOpenAt: Joi.date().iso().allow(null).optional(),

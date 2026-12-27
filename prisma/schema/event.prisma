@@ -22,6 +22,9 @@ model EventTemplate {
   // every reader has moved over; dropped in a later migration.
   platformFeePct       Float                  @default(0.05)
   maxAttendees         Int?
+  /// How the package's price is charged (api#858, B1): for each day booked
+  /// (today's behaviour) or once for the whole event.
+  billing              PackageBilling         @default(per_day)
   /// Booking windows (api#675), in UTC: Citizens with a verified identity
   /// book from priorityOpenAt, everyone from publicOpenAt. Neither set: open
   /// to all. priorityOpenAt needs a later publicOpenAt (check constraint
@@ -180,6 +183,10 @@ model Event {
   // booking; every later booking on the Event uses it. Null until then, and
   // for Events priced before per-EventFoxer commission existed.
   commissionPct            Decimal?                  @db.Decimal(5, 2)
+  /// The package's billing when it was booked (api#858), so changing the
+  /// package later never reprices this Event. Null: not a package booking,
+  /// or booked before it was recorded (priced per day).
+  packageBilling           PackageBilling?
   // Only ever set by the direct-venue-booking path (BookingSvc.createBooking's
   // `venueId && !eventId` branch). A template-based Event's discount lives
   // per line item instead — InvoiceItem.discountAmount, via
@@ -592,4 +599,12 @@ enum EventEditProposalStatus {
   declined
   withdrawn
   expired
+}
+
+/// How a package's price is charged (api#858).
+enum PackageBilling {
+  /// The package price for each day of the booking.
+  per_day
+  /// One price for the whole event, whatever the number of days.
+  per_event
 }

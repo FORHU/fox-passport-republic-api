@@ -26,6 +26,7 @@ import {
   MatchRequestStatus,
   Prisma,
   VenueStatus,
+  type PackageBilling,
 } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import EventTemplateRepo from "./event-template.repository";
@@ -48,6 +49,7 @@ const HISTORY_FIELDS = [
   "targetState",
   "targetCountry",
   "maxAttendees",
+  "billing",
   "priorityOpenAt",
   "publicOpenAt",
 ] as const;
@@ -143,6 +145,7 @@ export default class EventTemplateSvc {
     lat?: number;
     lng?: number;
     maxAttendees?: number;
+    billing?: PackageBilling;
     priorityOpenAt?: Date | null;
     publicOpenAt?: Date | null;
   }) {
@@ -177,6 +180,7 @@ export default class EventTemplateSvc {
       confirmPin?: boolean;
       needsNewPin?: boolean;
       maxAttendees: number | null;
+      billing: PackageBilling;
       priorityOpenAt: Date | null;
       publicOpenAt: Date | null;
     }>;
@@ -1646,6 +1650,7 @@ export default class EventTemplateSvc {
         country: pkg.targetCountry,
         placeName: pkg.place?.name ?? null,
         maxAttendees: pkg.maxAttendees,
+        billing: pkg.billing,
         images: pkg.images.map((i) => i.url),
         cancellationPolicy: pkg.cancellationPolicy,
         host: pkg.owner,

@@ -84,6 +84,7 @@ import {
   Prisma,
   RefundStatus,
   TransactionStatus,
+  type PackageBilling,
   type Refund,
 } from "@prisma/client";
 import { can } from "../../types/permissions";
@@ -1903,8 +1904,10 @@ export default class BookingSvc {
   }
 
   /**
-   * What a package costs for these dates and choices. The price of a package
-   * is per day, so it counts once for each day (`bookingDays`).
+   * What a package costs for these dates and choices. A `per_day` package
+   * (the default) costs its price for each day (`bookingDays`); a
+   * `per_event` one costs it once, whatever the number of days (api#858).
+   * `days` is how many times the price is charged.
    */
   private static async pricePackage(
     template: PublicTemplateWithOwners,
@@ -1913,7 +1916,10 @@ export default class BookingSvc {
     endAt: Date,
   ) {
     const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
-    const days = bookingDays(startAt, endAt);
+    // Always counted: it also refuses dates the wrong way round and stays
+    // over MAX_BOOKING_DAYS, for a per-event package too.
+    const bookedDays = bookingDays(startAt, endAt);
+    const days = template.billing === "per_event" ? 1 : bookedDays;
     const breakdown = await PricingSvc.calculateEventBreakdown(
       template,
       commissionPct,
@@ -1929,6 +1935,7 @@ export default class BookingSvc {
     days: number,
     startAt: Date,
     endAt: Date,
+    billing: PackageBilling = "per_day",
   ) {
     const totals = breakdownTotals(breakdown);
     const subtotal = new Prisma.Decimal(totals.totalAmount).minus(
@@ -1945,7 +1952,8 @@ export default class BookingSvc {
           totalAmount: totals.totalAmount,
         },
         currency: breakdown.currency,
-        billingRate: "daily",
+        // A per-event package is charged once, like a one-time rate.
+        billingRate: billing === "per_event" ? "one_time" : "daily",
         // Every line is a whole number of days, so this divides evenly
         // unless commission was rounded on the whole stay; it is for
         // display, and the totals are never rebuilt from it.
@@ -1989,7 +1997,13 @@ export default class BookingSvc {
     );
     const left = new Set(Object.values(chosen).flat());
     return {
-      ...this.packageQuote(now.breakdown, now.days, startAt, endAt),
+      ...this.packageQuote(
+        now.breakdown,
+        now.days,
+        startAt,
+        endAt,
+        template.billing,
+      ),
       fullTotalAmount: full.breakdown.total,
       optionalItems: full.breakdown.lines
         .filter((line) => line.itemId && optional.has(line.itemId))
@@ -2077,7 +2091,8 @@ export default class BookingSvc {
     // commission + the FoxPassport fee per category + the processing fee.
     // The rate used is stored on the Event (T8.2), so this Event's price
     // never moves when the EventFoxer later changes their rate.
-    // A package booked over several days costs its price for each day.
+    // A per-day package booked over several days costs its price for each
+    // day; a per-event package costs it once (api#858).
     const { breakdown, commissionPct, days } = await this.pricePackage(
       template,
       { excludedAssetIds, excludedServiceIds, excludedVenueIds },
@@ -2085,7 +2100,13 @@ export default class BookingSvc {
       input.endAt,
     );
     assertQuotedTotal(input.quotedTotal, () =>
-      this.packageQuote(breakdown, days, input.startAt, input.endAt),
+      this.packageQuote(
+        breakdown,
+        days,
+        input.startAt,
+        input.endAt,
+        template.billing,
+      ),
     );
     const {
       itemsTotal,
@@ -2161,6 +2182,9 @@ export default class BookingSvc {
             platformFeeAmount,
             processingFeeAmount,
             commissionPct,
+            // Kept with the Event, so changing the package later never
+            // reprices it (api#858).
+            packageBilling: template.billing,
             requestStatus: "approved",
             eventStatus: "pending",
             targetCity: template.targetCity ?? undefined,

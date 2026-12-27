@@ -13,6 +13,7 @@ import {
   VenueStatus,
   BookingStatus,
   TransactionStatus,
+  type PackageBilling,
 } from "@prisma/client";
 import { toEnum } from "../../utils/enums";
 import { cityNeedle, eventCategoriesMatching } from "../../utils/search-terms";
@@ -86,6 +87,8 @@ const PUBLIC_TEMPLATE_LITE_SELECT = {
   lat: true,
   lng: true,
   images: { take: 1, select: { url: true } },
+  // Per day or per event (api#858): cards show it beside the price.
+  billing: true,
   // Every item, with what the price breakdown needs (#264 T6): the
   // card's price is the whole Event's, not the first venue's alone.
   // The venue's `city` is still selected for the card's location.
@@ -162,6 +165,7 @@ export default class EventTemplateRepo {
     imgIds?: string[];
     videoFileId?: string | null;
     maxAttendees?: number;
+    billing?: PackageBilling;
     priorityOpenAt?: Date | null;
     publicOpenAt?: Date | null;
   }) {
@@ -1033,6 +1037,8 @@ export default class EventTemplateRepo {
         targetState: true,
         targetCountry: true,
         maxAttendees: true,
+        // Per day or per event (api#858), shown beside the price.
+        billing: true,
         // Private documents keep `url` empty; only pictures are shown.
         images: { where: { url: { not: "" } }, select: { url: true }, take: 6 },
         owner: { select: { id: true, name: true, imgId: true } },
