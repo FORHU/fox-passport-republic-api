@@ -51,6 +51,10 @@ describe("BookingSvc.addAdHocItem — ad-hoc marketplace item add, authorization
     await prisma.eventAssetTransaction.deleteMany({
       where: { eventId: { in: eventIds } },
     });
+    await prisma.eventServiceTransaction.deleteMany({
+      where: { eventId: { in: eventIds } },
+    });
+    await prisma.service.deleteMany({ where: { ownerId: providerId } });
     await prisma.booking.deleteMany({ where: { id: { in: bookingIds } } });
     await prisma.event.deleteMany({ where: { id: { in: eventIds } } });
     await prisma.asset.deleteMany({ where: { id: { in: assetIds } } });
@@ -59,10 +63,16 @@ describe("BookingSvc.addAdHocItem — ad-hoc marketplace item add, authorization
   });
 
   async function makeBooking(
-    opts: { status?: "pending" | "cancelled"; expiresAt?: Date } = {},
+    opts: {
+      status?: "pending" | "cancelled";
+      expiresAt?: Date;
+      days?: number;
+    } = {},
   ) {
     const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    const end = new Date(Date.now() + 48 * 60 * 60 * 1000);
+    const end = new Date(
+      start.getTime() + (opts.days ?? 1) * 24 * 60 * 60 * 1000,
+    );
     const event = await prisma.event.create({
       data: {
         clientId: ownerId,
@@ -93,7 +103,10 @@ describe("BookingSvc.addAdHocItem — ad-hoc marketplace item add, authorization
     return { event, booking };
   }
 
-  async function makeAsset(quantity = 5) {
+  async function makeAsset(
+    quantity = 5,
+    billingRate: "daily" | "flat" | "one_time" = "daily",
+  ) {
     const asset = await prisma.asset.create({
       data: {
         ownerId: providerId,
@@ -102,7 +115,7 @@ describe("BookingSvc.addAdHocItem — ad-hoc marketplace item add, authorization
         description: "desc",
         quantity,
         price: 200,
-        billingRate: "daily",
+        billingRate,
         status: "available",
       },
     });
@@ -298,5 +311,54 @@ describe("BookingSvc.addAdHocItem — ad-hoc marketplace item add, authorization
       }),
     );
     expect((cancelled as any).status).toBe("cancelled");
+  });
+
+  // api#860, B8: an added item follows its own rate over the time it is
+  // reserved, not the package's days and not once whatever its rate.
+  it.each([
+    ["daily gear × 2 over 3 days", "daily", 2, 3, 1200],
+    ["one-time gear × 2, once", "one_time", 2, 1, 400],
+    ["flat gear × 2, once in all", "flat", 2, 1, 200],
+  ] as const)(
+    "prices %s by its own rate, and stores the rate and periods",
+    async (_label, rate, quantity, periods, price) => {
+      const { booking } = await makeBooking({ days: 3 });
+      const asset = await makeAsset(5, rate);
+      const row: any = await BookingSvc.addAdHocItem({
+        bookingId: booking.id,
+        userId: ownerId,
+        kind: "asset",
+        itemId: asset.id,
+        quantity,
+        idempotencyKey: `key-${Math.random()}`,
+      });
+      expect(Number(row.agreedPrice)).toBe(price);
+      expect(row.billingRate).toBe(rate);
+      expect(row.periods).toBe(periods);
+    },
+  );
+
+  it("prices an hourly service by the hours it is booked for", async () => {
+    const { booking } = await makeBooking({ days: 1 });
+    const service = await prisma.service.create({
+      data: {
+        ownerId: providerId,
+        category: "catering",
+        name: `Ad-hoc test service ${runId}`,
+        description: "desc",
+        price: 100,
+        billingRate: "hourly",
+        status: "available",
+      },
+    });
+    const row: any = await BookingSvc.addAdHocItem({
+      bookingId: booking.id,
+      userId: ownerId,
+      kind: "service",
+      itemId: service.id,
+      idempotencyKey: `key-${Math.random()}`,
+    });
+    expect(Number(row.agreedPrice)).toBe(2400);
+    expect(row).toMatchObject({ billingRate: "hourly", periods: 24 });
   });
 });

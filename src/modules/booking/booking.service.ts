@@ -55,7 +55,11 @@ import {
   PLATFORM_FEE_PERCENT,
   STRIPE_SECRET_KEY,
 } from "../../config";
-import { billedQuantity, formatCurrency } from "../../utils/pricing";
+import {
+  billedQuantity,
+  calculateBillingPeriods,
+  formatCurrency,
+} from "../../utils/pricing";
 import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
@@ -2529,6 +2533,13 @@ export default class BookingSvc {
             );
           }
           const quantity = input.quantity ?? 1;
+          // Its own rate over the event's dates (api#860, B8): hourly by
+          // hours, daily by days, one-time once; flat gear once in all.
+          const periods = calculateBillingPeriods(
+            booking.event.startAt,
+            booking.event.endAt,
+            asset.billingRate,
+          );
           return tx.eventAssetTransaction.create({
             data: {
               eventId: booking.eventId,
@@ -2539,12 +2550,16 @@ export default class BookingSvc {
               // Flat-rate gear is one price whatever the quantity (api#859).
               agreedPrice:
                 asset.price.toNumber() *
-                billedQuantity(asset.billingRate, quantity),
+                billedQuantity(asset.billingRate, quantity) *
+                periods,
+              billingRate: asset.billingRate,
+              periods,
               ...(await this.adHocSnapshot(booking.event.commissionPct, {
                 kind: "asset",
                 listingId: asset.id,
                 category: asset.category,
-                unitPrice: asset.price,
+                // The fees are on the whole line, over its periods.
+                unitPrice: asset.price.mul(periods),
                 quantity,
                 billingRate: asset.billingRate,
               })),
@@ -2570,18 +2585,27 @@ export default class BookingSvc {
             "LISTING_UNAVAILABLE",
           );
         }
+        // Its own rate over the event's dates (api#860, B8).
+        const periods = calculateBillingPeriods(
+          booking.event.startAt,
+          booking.event.endAt,
+          service.billingRate,
+        );
         return tx.eventServiceTransaction.create({
           data: {
             eventId: booking.eventId,
             bookingId: booking.id,
             serviceId: service.id,
             providerId: service.ownerId,
-            agreedPrice: service.price,
+            agreedPrice: service.price.mul(periods),
+            billingRate: service.billingRate,
+            periods,
             ...(await this.adHocSnapshot(booking.event.commissionPct, {
               kind: "service",
               listingId: service.id,
               category: service.category,
-              unitPrice: service.price,
+              unitPrice: service.price.mul(periods),
+              billingRate: service.billingRate,
             })),
             currency: service.currency,
             status: "pending_provider_confirmation",
