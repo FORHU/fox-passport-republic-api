@@ -215,6 +215,13 @@ export function priceBookingChange(input: {
     billedQuantity(agreedRate, proposed.quantity),
   );
   const offerUnits = billedQuantity(offer.billingRate, proposed.quantity);
+  // What is already covered, counted in today's units: flat-rate gear
+  // covered every piece booked, so a listing that changed from flat to
+  // daily doesn't charge again for the pieces already held.
+  const keptInOfferUnits = billedQuantity(
+    offer.billingRate,
+    Math.min(current.quantity, proposed.quantity),
+  );
 
   // Added time and units, counted in today's billing unit. When the listing
   // changed its unit since, only the time beyond what is booked is counted.
@@ -228,7 +235,7 @@ export function priceBookingChange(input: {
     : periodsOf(kind, offer.billingRate, Math.min(span, newSpan));
   const addedBase =
     addedPeriods * offerUnits +
-    keptInOffer * Math.max(0, offerUnits - keptQuantity);
+    keptInOffer * Math.max(0, offerUnits - keptInOfferUnits);
 
   const unitsLeft = (item: PriceLineItem) =>
     purchases
