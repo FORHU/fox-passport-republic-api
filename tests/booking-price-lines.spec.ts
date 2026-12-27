@@ -194,6 +194,27 @@ describe("priceBookingChange: gear and services", () => {
     }
   });
 
+  it("doesn't charge again for flat-rate pieces when the listing became daily (api#859)", () => {
+    const lines = gear({ billingRate: "flat", units: 1, unitPrice: 4000 });
+    // The same two pieces for the same two days: nothing to pay.
+    const same = change(
+      lines,
+      two,
+      scope(2, { quantity: 2 }),
+      offer(500, "daily"),
+    );
+    expect(same.delta.toNumber()).toBe(0);
+    // Three more pieces: only those, for the two days, at today's rate.
+    const more = change(
+      lines,
+      two,
+      scope(2, { quantity: 5 }),
+      offer(500, "daily"),
+    );
+    expect(more.lines[0].units.toNumber()).toBe(6);
+    expect(more.lines[0].billingRate).toBe("daily");
+  });
+
   it("counts only the added time when the listing changed its billing unit", () => {
     // Bought per day, now per hour: one more day is 24 hours × 2 units.
     const out = change(
