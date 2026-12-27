@@ -1,4 +1,5 @@
 import { AppError, badRequest, conflict, notFound } from "../../utils/errors";
+import { billedQuantity } from "../../utils/pricing";
 import {
   canReadTemplate,
   redactForViewer,
@@ -717,10 +718,12 @@ export default class EventTemplateSvc {
       this.validateMatchData(true, description, matchedAt);
     }
 
-    // The Foxer's own listing price (* quantity), never one the EventFoxer
-    // sends (#264 D1, C6): _agreedPrice is accepted for older callers and
-    // ignored. Pricing reads the listing itself; this keeps the row honest.
-    const finalAgreedPrice = asset.price.toNumber() * quantity;
+    // The Foxer's own listing price (* quantity, or once for flat-rate gear,
+    // api#859), never one the EventFoxer sends (#264 D1, C6): _agreedPrice is
+    // accepted for older callers and ignored. Pricing reads the listing
+    // itself; this keeps the row honest.
+    const finalAgreedPrice =
+      asset.price.toNumber() * billedQuantity(asset.billingRate, quantity);
 
     const request = await this.newLineRequest(
       "asset",

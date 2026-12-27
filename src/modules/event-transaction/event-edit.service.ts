@@ -8,7 +8,7 @@ import {
   providerRequestsLink,
 } from "../../utils/notification-links";
 import { STRIPE_SECRET_KEY } from "../../config";
-import { toStripeCents } from "../../utils/pricing";
+import { billedQuantity, toStripeCents } from "../../utils/pricing";
 import PaymentRepo from "../payment/payment.repository";
 import RefundSvc from "../refund/refund.service";
 import { AppError, notFound } from "../../utils/errors";
@@ -397,6 +397,7 @@ export default class EventEditSvc {
           name: true,
           category: true,
           price: true,
+          billingRate: true,
           lat: true,
           lng: true,
           owner: { select: { name: true } },
@@ -413,7 +414,8 @@ export default class EventEditSvc {
           name: r.name,
           supplierName: r.owner.name,
           category: r.category,
-          price: r.price.mul(row.quantity || 1),
+          // Flat-rate gear is one price whatever the quantity (api#859).
+          price: r.price.mul(billedQuantity(r.billingRate, row.quantity || 1)),
           partner: matched.has(r.id),
           lat: r.lat,
           lng: r.lng,
@@ -553,15 +555,15 @@ export default class EventEditSvc {
         charge: candidate.price,
       };
     }
-    const quantity = kind === "asset" ? row.quantity || 1 : 1;
+    // `candidate.price` is already the whole line (per unit × quantity, or
+    // once for flat-rate gear), so it is priced as one line.
     const breakdown = await PricingSvc.calculateEventBreakdownForLines(
       [
         {
           kind,
           listingId: candidate.itemId,
           category: candidate.category,
-          unitPrice: candidate.price.div(quantity),
-          quantity,
+          unitPrice: candidate.price,
         },
       ],
       commissionPctOf(row.event.commissionPct),

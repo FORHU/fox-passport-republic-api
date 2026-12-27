@@ -1,7 +1,7 @@
 import { BillingRate, Prisma } from "@prisma/client";
 import { AppError } from "../../utils/errors";
 import { bookingDays } from "../../utils/booking-days";
-import { calculateBillingPeriods } from "../../utils/pricing";
+import { billedQuantity, calculateBillingPeriods } from "../../utils/pricing";
 import { venuePeriods } from "./venue-price";
 
 /**
@@ -208,7 +208,13 @@ export function priceBookingChange(input: {
   const periods = periodsOf(kind, agreedRate, span);
   const newPeriods = periodsOf(kind, agreedRate, newSpan);
   const keptPeriods = Math.min(periods, newPeriods);
-  const keptQuantity = Math.min(current.quantity, proposed.quantity);
+  // Units charged: flat-rate gear is one, whatever the quantity (api#859).
+  const bookedUnits = billedQuantity(agreedRate, current.quantity);
+  const keptQuantity = Math.min(
+    bookedUnits,
+    billedQuantity(agreedRate, proposed.quantity),
+  );
+  const offerUnits = billedQuantity(offer.billingRate, proposed.quantity);
 
   // Added time and units, counted in today's billing unit. When the listing
   // changed its unit since, only the time beyond what is booked is counted.
@@ -221,8 +227,8 @@ export function priceBookingChange(input: {
     ? keptPeriods
     : periodsOf(kind, offer.billingRate, Math.min(span, newSpan));
   const addedBase =
-    addedPeriods * proposed.quantity +
-    keptInOffer * (proposed.quantity - keptQuantity);
+    addedPeriods * offerUnits +
+    keptInOffer * Math.max(0, offerUnits - keptQuantity);
 
   const unitsLeft = (item: PriceLineItem) =>
     purchases
@@ -269,7 +275,7 @@ export function priceBookingChange(input: {
     ).toDecimalPlaces(4);
   }
 
-  const removedBase = periods * current.quantity - keptPeriods * keptQuantity;
+  const removedBase = periods * bookedUnits - keptPeriods * keptQuantity;
   if (!oneRate && (removedBase > 0 || removedExtra.gt(0))) {
     throw new AppError(
       "This booking was bought under two different billing units, so it can't be made smaller here. Contact support to change it.",

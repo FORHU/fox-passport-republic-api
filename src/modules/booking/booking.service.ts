@@ -55,7 +55,7 @@ import {
   PLATFORM_FEE_PERCENT,
   STRIPE_SECRET_KEY,
 } from "../../config";
-import { formatCurrency } from "../../utils/pricing";
+import { billedQuantity, formatCurrency } from "../../utils/pricing";
 import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
@@ -2536,13 +2536,17 @@ export default class BookingSvc {
               assetId: asset.id,
               providerId: asset.ownerId,
               quantity,
-              agreedPrice: asset.price.toNumber() * quantity,
+              // Flat-rate gear is one price whatever the quantity (api#859).
+              agreedPrice:
+                asset.price.toNumber() *
+                billedQuantity(asset.billingRate, quantity),
               ...(await this.adHocSnapshot(booking.event.commissionPct, {
                 kind: "asset",
                 listingId: asset.id,
                 category: asset.category,
                 unitPrice: asset.price,
                 quantity,
+                billingRate: asset.billingRate,
               })),
               currency: asset.currency,
               status: "pending_provider_confirmation",
