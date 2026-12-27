@@ -1512,6 +1512,7 @@ export default class AdminSvc {
         documentsLeftInStorage: deletion.documentsLeftInStorage,
         listingsArchived: deletion.listingsArchived,
         referralsVoided: deletion.referralsVoided,
+        facebookDisconnected: deletion.facebookDisconnected,
         ...(reason ? { reason } : {}),
       },
     });
