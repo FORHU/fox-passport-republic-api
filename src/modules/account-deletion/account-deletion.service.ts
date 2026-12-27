@@ -141,8 +141,19 @@ export default class AccountDeletionSvc {
         }),
       ]).then(([a, b, c]) => a + b + c),
       prisma.appointment.count({ where: { userId, status: "active" } }),
+      // Owed to the person through any booking or payment of theirs (api#902):
+      // gear and service refunds carry only their own booking, and checkout
+      // refunds only the payment.
       prisma.refund.count({
-        where: { status: "pending", booking: { userId } },
+        where: {
+          status: "pending",
+          OR: [
+            { booking: { userId } },
+            { assetBooking: { userId } },
+            { serviceBooking: { userId } },
+            { payment: { invoice: { payerId: userId } } },
+          ],
+        },
       }),
       prisma.payout.count({ where: { providerId: userId, status: "pending" } }),
       prisma.partnerInvestment.count({
