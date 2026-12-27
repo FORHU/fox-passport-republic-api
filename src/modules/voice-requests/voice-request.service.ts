@@ -1,4 +1,5 @@
 import type { VoiceRequest, VoiceRequestAudience } from "@prisma/client";
+import { ROLE_LABELS } from "../../utils/role-labels";
 import { AppError, notFound } from "../../utils/errors";
 import { isFoxer } from "../../utils/foxers";
 import { convertVoice } from "../../utils/voice";
@@ -17,13 +18,6 @@ export const VOICE_REQUESTS_PER_DAY = 10;
 export const VOICE_HELLO_MAX_SECONDS = 30;
 const TTL_MS = 48 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
-
-const ROLE_LABELS: Record<string, string> = {
-  venueFoxer: "Venue Foxer",
-  providerFoxer: "Provider Foxer",
-  eventFoxer: "Event Foxer",
-  investor: "Partner",
-};
 
 const closed = () =>
   new AppError(
@@ -66,7 +60,11 @@ function view(r: VoiceRequest) {
 }
 
 function person(p: VoicePerson) {
-  const roles = p.roleType.map((r) => ROLE_LABELS[r]).filter(Boolean);
+  // Event Coordinator isn't shown on a Voice card, as before (api#897).
+  const roles = p.roleType
+    .filter((r) => r !== "organizer")
+    .map((r) => ROLE_LABELS[r])
+    .filter(Boolean);
   return {
     id: p.id,
     name: p.name,
