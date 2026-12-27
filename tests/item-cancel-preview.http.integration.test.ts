@@ -112,10 +112,10 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
     request(app)
       .get(`/api/v1/${kind}/bookings/${id}/cancel-preview`)
       .set("Authorization", auth(as));
-  const cancel = (id: string) =>
+  const cancel = (id: string, as = citizen) =>
     request(app)
       .delete(`/api/v1/${kind}/bookings/${id}`)
-      .set("Authorization", auth(citizen));
+      .set("Authorization", auth(as));
   const refundsOf = (id: string) =>
     prisma.refund.findMany({
       where:
@@ -364,6 +364,21 @@ describe.each(["asset", "service"] as const)("%s cancel preview", (kind) => {
       `/api/v1/${kind}/bookings/${id}/cancel-preview`,
     );
     expect(signedOut.status).toBe(401);
+  });
+
+  // api#899: cancelling someone else's booking answers like a missing one,
+  // so the cancel route can't confirm that an id exists.
+  it("answers others as if the booking didn't exist", async () => {
+    const id = await book();
+    const missing = await cancel("00000000-0000-4000-8000-000000000000");
+    expect(missing.status).toBeGreaterThanOrEqual(400);
+    for (const other of [owner, stranger]) {
+      const res = await cancel(id, other);
+      expect(res.status).toBe(missing.status);
+      expect(res.body).toEqual(missing.body);
+    }
+    expect(await statusOf(id)).toBe("confirmed");
+    expect(await refundsOf(id)).toEqual([]);
   });
 
   it.runIf(kind === "service")(

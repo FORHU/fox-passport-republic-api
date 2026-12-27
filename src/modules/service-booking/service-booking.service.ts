@@ -528,9 +528,10 @@ export default class ServiceBookingSvc {
    */
   static async cancelWithRefund(id: string, requesterId: string) {
     const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
-    if (booking.userId !== requesterId) {
-      throw new Error("Only the person who booked this can cancel it");
+    // Someone else's booking is answered like a missing one, as the read
+    // routes do, so cancelling can't confirm that an id exists (api#899).
+    if (!booking || booking.userId !== requesterId) {
+      throw new Error("Service booking not found");
     }
     if (["completed", "cancelled", "disputed"].includes(booking.status)) {
       throw new Error("Booking cannot be cancelled at this stage");
