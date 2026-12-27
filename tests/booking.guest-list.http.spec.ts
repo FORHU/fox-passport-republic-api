@@ -152,10 +152,12 @@ describe("booking guest list (HTTP)", () => {
     });
 
     it("refuses anyone else, the host included", async () => {
-      for (const u of [other, host]) {
-        expect((await add(u, person("A"))).status).toBe(403);
-        expect((await addMany(u, [person("A")])).status).toBe(403);
-      }
+      // api#899: a stranger is told the booking doesn't exist; anyone who
+      // can see it is still told no.
+      expect((await add(host, person("A"))).status).toBe(403);
+      expect((await addMany(host, [person("A")])).status).toBe(403);
+      expect((await add(other, person("A"))).status).toBe(404);
+      expect((await addMany(other, [person("A")])).status).toBe(404);
       expect((await add(null, person("A"))).status).toBe(401);
       expect(await list()).toHaveLength(0);
     });
@@ -225,7 +227,8 @@ describe("booking guest list (HTTP)", () => {
       request(app)
         .delete(`/api/v1/bookings/attendees/${a.id}`)
         .set("Authorization", auth(u));
-    expect((await remove(other)).status).toBe(403);
+    // api#899: a stranger can't tell the guest exists.
+    expect((await remove(other)).status).toBe(404);
     expect((await remove(owner)).status).toBe(200);
     expect(await list()).toHaveLength(0);
   });

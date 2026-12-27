@@ -274,9 +274,14 @@ describe("booking status rules (HTTP)", () => {
     });
 
     it("are completed by the host or a helper, not by who booked", async () => {
-      for (const u of [client, stranger]) {
+      // api#899: a stranger is told the booking doesn't exist; anyone who
+      // can see it is still told no.
+      for (const [u, status] of [
+        [client, 403],
+        [stranger, 404],
+      ] as const) {
         await setEvent("confirmed");
-        expect((await askEvent(u, "completed")).status).toBe(403);
+        expect((await askEvent(u, "completed")).status, u.email).toBe(status);
         expect(await eventStatus()).toBe("confirmed");
       }
       expect(payout.event).not.toHaveBeenCalled();
@@ -295,9 +300,12 @@ describe("booking status rules (HTTP)", () => {
         expect((await askEvent(u, "active")).status).toBe(200);
         expect(await eventStatus()).toBe("active");
       }
-      for (const u of [door, stranger]) {
+      for (const [u, status] of [
+        [door, 403],
+        [stranger, 404],
+      ] as const) {
         await setEvent("confirmed");
-        expect((await askEvent(u, "active")).status).toBe(403);
+        expect((await askEvent(u, "active")).status, u.email).toBe(status);
       }
       const arrival = await call(
         "patch",
@@ -393,9 +401,17 @@ describe("booking status rules (HTTP)", () => {
 
     it("are completed by the owner, not by who booked, and once", async () => {
       await setItem(k, { status: "confirmed" });
-      for (const u of [client, stranger]) {
-        expect((await ask(u, "completed")).status).toBe(403);
-      }
+      // api#899: a stranger is answered like a missing booking.
+      expect((await ask(client, "completed")).status).toBe(403);
+      const missing = await call(
+        "patch",
+        stranger,
+        `/${k}/bookings/00000000-0000-4000-8000-000000000000/status`,
+        { status: "completed" },
+      );
+      const strangers = await ask(stranger, "completed");
+      expect(strangers.status).toBe(missing.status);
+      expect(strangers.body).toEqual(missing.body);
       expect(payout[k]).not.toHaveBeenCalled();
       const all = await Promise.all(
         [1, 2, 3].map(() => ask(host, "completed")),

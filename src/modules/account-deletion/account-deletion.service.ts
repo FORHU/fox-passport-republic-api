@@ -19,6 +19,7 @@ import {
   userCache,
 } from "../../utils/cache-namespaces";
 import ReferralRepo from "../referral/referral.repository";
+import FacebookService from "../facebook/facebook.service";
 
 /** What `anonymize` did, for the audit log and the caller. */
 export interface AnonymizeResult {
@@ -28,6 +29,8 @@ export interface AnonymizeResult {
   listingsArchived: number;
   /** Pending referrals that could no longer be earned (api#794). */
   referralsVoided: number;
+  /** A Facebook connection was removed and its grant revoked (api#901). */
+  facebookDisconnected: boolean;
 }
 
 /** The address a deleted account is left with: unique, and never deliverable. */
@@ -223,7 +226,7 @@ export default class AccountDeletionSvc {
     await this.assertDeletable(userId);
 
     const now = new Date();
-    const { sessionsRevoked, keys, listingsArchived, referralsVoided } =
+    const { sessionsRevoked, keys, listingsArchived, referralsVoided, fb } =
       await prisma.$transaction(async (tx) => {
         const files = await tx.file.findMany({
           where: { uploadedBy: userId, isPrivate: true, deletedAt: null },
@@ -247,6 +250,13 @@ export default class AccountDeletionSvc {
           where: { OR: [{ blockerId: userId }, { blockedId: userId }] },
         });
         await tx.favorite.deleteMany({ where: { userId } });
+        // A third-party grant is a sign-in too (api#901): the row and its
+        // tokens go with the account; Meta is asked to revoke after commit.
+        const facebook = await tx.facebookConnection.findUnique({
+          where: { userId },
+          select: { userAccessTokenEnc: true },
+        });
+        await tx.facebookConnection.deleteMany({ where: { userId } });
         await tx.notification.deleteMany({ where: { userId } });
         // Mail not yet sent would go out to a deleted person; what was sent
         // stays as the record, without the address.
@@ -345,6 +355,7 @@ export default class AccountDeletionSvc {
             .filter((k): k is string => Boolean(k)),
           listingsArchived: archived.reduce((n, r) => n + r.count, 0),
           referralsVoided,
+          fb: facebook?.userAccessTokenEnc ?? null,
         };
       });
 
@@ -356,6 +367,8 @@ export default class AccountDeletionSvc {
     // Storage is not part of the database transaction: an object that could
     // not be removed is logged for a person, never left silently.
     const left = await this.removeStoredDocuments(userId, keys);
+    // Best effort and never thrown: the row is already gone either way.
+    if (fb) await FacebookService.revokeGrant(userId, fb);
 
     return {
       sessionsRevoked,
@@ -363,6 +376,7 @@ export default class AccountDeletionSvc {
       documentsLeftInStorage: left,
       listingsArchived,
       referralsVoided,
+      facebookDisconnected: Boolean(fb),
     };
   }
 

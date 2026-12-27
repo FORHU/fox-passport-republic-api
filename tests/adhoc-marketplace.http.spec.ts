@@ -132,13 +132,14 @@ describe("Ad-hoc marketplace HTTP endpoints — authorization", () => {
       expect(res.status).toBe(400);
     });
 
-    it("403s (via BookingError status) for someone who is not the booking owner", async () => {
+    // api#899: a stranger can't tell the booking exists.
+    it("404s for someone who is not the booking owner", async () => {
       const res = await request(app)
         .post(`/api/v1/bookings/${bookingId}/items`)
         .set("Authorization", `Bearer ${strangerToken}`)
         .set("Idempotency-Key", `stranger-${Math.random()}`)
         .send({ kind: "asset", itemId: assetId, quantity: 1 });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(404);
     });
 
     it("201s for the booking owner and returns a pending_provider_confirmation item", async () => {

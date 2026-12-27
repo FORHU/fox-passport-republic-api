@@ -304,8 +304,9 @@ describe("booking payments follow the total (HTTP)", () => {
 
   describe("starting a payment", () => {
     it("is refused for someone else's booking", async () => {
+      // api#899: answered as if the booking didn't exist.
       const res = await startPay(stranger, { bookingId: bk.ph, amount: 100 });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(404);
       expect(stripeApi.create).not.toHaveBeenCalled();
     });
 
@@ -430,7 +431,7 @@ describe("booking payments follow the total (HTTP)", () => {
       for (const id of [items.asset, items.service]) {
         expect(
           (await startPay(stranger, { bookingId: id, amount: 100 })).status,
-        ).toBe(403);
+        ).toBe(404);
         expect(
           (await startPay(client, { bookingId: id, amount: 5 })).status,
         ).toBe(409);
