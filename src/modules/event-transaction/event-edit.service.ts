@@ -91,7 +91,7 @@ export interface ReplacementCandidate {
    * replacement is priced by its own rate over the event's time, as adding it
    * would be (api#860), and its line keeps this rate and these periods.
    */
-  billing?: { billingRate: string; periods: number };
+  billing?: { billingRate: BillingRate; periods: number };
   /**
    * The Supplier already works with this Event Foxer: a venue affiliation
    * its Mayor approved, or a template match the Supplier accepted. Listed

@@ -14,6 +14,10 @@ vi.mock("../src/modules/notifications/user-notification.service", () => ({
 const EventEditSvc = (
   await import("../src/modules/event-transaction/event-edit.service")
 ).default;
+const PricingSvc = (await import("../src/modules/pricing/pricing.service"))
+  .default;
+const { commissionPctOf, lineSnapshot } =
+  await import("../src/modules/pricing/event-breakdown");
 
 describe("a replacement's price (api#911)", () => {
   const run = Math.random().toString(36).slice(2, 8);
@@ -70,8 +74,12 @@ describe("a replacement's price (api#911)", () => {
     return s.id;
   };
 
-  /** An unpaid 8-hour event whose supplier for one line declined. */
-  const event = async () => {
+  /**
+   * An unpaid 8-hour event whose supplier for one line declined. With
+   * `commissionPct`, lines carry the host's commission and fees, as every
+   * event booked today does.
+   */
+  const event = async (commissionPct?: number) => {
     const startAt = new Date(Date.now() + 86_400_000 * (200 + ++n * 3));
     const endAt = new Date(startAt.getTime() + 8 * 3_600_000);
     const e = await prisma.event.create({
@@ -85,6 +93,9 @@ describe("a replacement's price (api#911)", () => {
         endAt,
         guestCount: 10,
         totalAmount: 1000,
+        ...(commissionPct != null && {
+          commissionPct: new Prisma.Decimal(commissionPct),
+        }),
       },
     });
     const booking = await prisma.booking.create({
@@ -177,7 +188,71 @@ describe("a replacement's price (api#911)", () => {
     expect(line.agreedPrice.toString()).toBe("96");
     expect(line.billingRate).toBe("hourly");
     expect(line.periods).toBe(8);
-    expect(proposal.proposedPrice.gte(96)).toBe(true);
+    // No commission on this older event: the citizen pays the line itself.
+    expect(proposal.proposedPrice.toString()).toBe("96");
+    expect(proposal.priceDelta.toString()).toBe("16");
+  });
+
+  it("charges the same fees as adding the item would, on an event with commission", async () => {
+    const { event: e, booking } = await event(10);
+    const old = await prisma.eventAssetTransaction.create({
+      data: {
+        eventId: e.id,
+        bookingId: booking.id,
+        assetId: await gear(10),
+        providerId: supplier,
+        quantity: 1,
+        agreedPrice: new Prisma.Decimal(80),
+        billingRate: "hourly",
+        periods: 8,
+        status: "rejected",
+        rejectionReason: "supplier_declined",
+      },
+    });
+    const replacement = await gear(12);
+    const proposal = await swap("asset", old.id, replacement);
+    const line = await prisma.eventAssetTransaction.findFirstOrThrow({
+      where: { eventId: e.id, assetId: replacement },
+    });
+
+    // What adding this item to the booking stores (booking.service.ts,
+    // adHocSnapshot): its rate over the event's time, then the fees.
+    const added = lineSnapshot(
+      (
+        await PricingSvc.calculateEventBreakdownForLines(
+          [
+            {
+              kind: "asset",
+              listingId: replacement,
+              category: gearCategory,
+              unitPrice: new Prisma.Decimal(12).mul(8),
+              quantity: 1,
+              billingRate: "hourly",
+            },
+          ],
+          commissionPctOf(new Prisma.Decimal(10)),
+        )
+      ).lines[0],
+    );
+    const money = (v: Prisma.Decimal.Value | null | undefined) =>
+      v == null ? null : new Prisma.Decimal(v).toFixed(2);
+    expect(money(line.agreedPrice)).toBe("96.00");
+    expect(money(line.agreedPrice)).toBe(money(added.agreedPrice));
+    expect(line.commissionAmount).not.toBeNull();
+    expect(money(line.commissionAmount)).toBe(money(added.commissionAmount));
+    expect(money(line.platformFeeAmount)).toBe(money(added.platformFeeAmount));
+    expect(money(line.processingFeeAmount)).toBe(
+      money(added.processingFeeAmount),
+    );
+    expect(line.billingRate).toBe("hourly");
+    expect(line.periods).toBe(8);
+    // The citizen agreed to, and is charged, the line with its fees.
+    const charge = new Prisma.Decimal(line.agreedPrice)
+      .add(line.commissionAmount ?? 0)
+      .add(line.platformFeeAmount ?? 0)
+      .add(line.processingFeeAmount ?? 0);
+    expect(money(proposal.proposedPrice)).toBe(money(charge));
+    expect(charge.gt(96)).toBe(true);
   });
 
   it("does the same for an added service", async () => {
@@ -186,21 +261,25 @@ describe("a replacement's price (api#911)", () => {
       data: {
         eventId: e.id,
         bookingId: booking.id,
-        serviceId: await service(20),
+        serviceId: await service(0.25),
         providerId: supplier,
-        agreedPrice: new Prisma.Decimal(160),
+        agreedPrice: new Prisma.Decimal(2),
         billingRate: "hourly",
         periods: 8,
         status: "rejected",
         rejectionReason: "supplier_declined",
       },
     });
-    const replacement = await service(25);
-    await swap("service", old.id, replacement);
+    // Photography is shared with every other test and seed listing; these
+    // are cheaper than any of them, so they are among the cheapest offered.
+    const replacement = await service(0.5);
+    const proposal = await swap("service", old.id, replacement);
     const line = await prisma.eventServiceTransaction.findFirstOrThrow({
       where: { eventId: e.id, serviceId: replacement },
     });
-    expect(line.agreedPrice.toString()).toBe("200");
+    // 0.50 an hour × 8 hours.
+    expect(line.agreedPrice.toString()).toBe("4");
+    expect(proposal.proposedPrice.toString()).toBe("4");
     expect(line.billingRate).toBe("hourly");
     expect(line.periods).toBe(8);
   });
