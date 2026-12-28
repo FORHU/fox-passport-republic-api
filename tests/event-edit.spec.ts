@@ -72,7 +72,24 @@ vi.mock("../src/utils/prisma", () => {
       update: db.assetTxUpdate,
     },
     asset: {
-      findMany: db.assetFindMany,
+      // Rows as the database would filter them: per billing rate and id, as
+      // replacements ask for them (api#914). A row with no rate is hourly.
+      findMany: async (args: {
+        where?: {
+          billingRate?: string;
+          id?: { not?: string; equals?: string };
+        };
+      }) => {
+        const rows = (await db.assetFindMany(args)) as
+          { id: string; billingRate?: string }[] | undefined;
+        const w = args?.where ?? {};
+        return (rows ?? []).filter(
+          (r) =>
+            (!w.billingRate || (r.billingRate ?? "hourly") === w.billingRate) &&
+            (w.id?.equals === undefined || r.id === w.id.equals) &&
+            (w.id?.not === undefined || r.id !== w.id.not),
+        );
+      },
       findUnique: db.assetFindOne,
       findUniqueOrThrow: db.assetFindOne,
     },

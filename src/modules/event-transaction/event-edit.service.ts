@@ -422,33 +422,46 @@ export default class EventEditSvc {
     return { price: price.mul(periods), billing: { billingRate, periods } };
   }
 
+  /**
+   * Same-category listings that could replace `row`, partners first, then by
+   * what each would cost for this event, cut to `take` after that (api#914).
+   * With `itemId`, just that listing, if it qualifies: propose and accept
+   * find any listing the host was shown, not only the cheapest few.
+   */
   private static async listingsLike(
     kind: ConflictKind,
     row: LineRow,
     hostId: string,
     take = 20,
+    itemId?: string,
   ): Promise<ReplacementCandidate[]> {
+    const id = itemId
+      ? { not: row.listingId, equals: itemId }
+      : { not: row.listingId };
     if (kind === "asset") {
-      const rows = await prisma.asset.findMany({
-        where: {
-          category: row.category,
-          status: "available",
-          deletedAt: null,
-          id: { not: row.listingId },
-        },
-        orderBy: { price: "asc" },
-        take,
-        select: {
-          id: true,
-          name: true,
-          category: true,
-          price: true,
-          billingRate: true,
-          lat: true,
-          lng: true,
-          owner: { select: { name: true } },
-        },
-      });
+      const rows = await this.cheapestPerRate(take, itemId, (rate, n) =>
+        prisma.asset.findMany({
+          where: {
+            category: row.category,
+            status: "available",
+            deletedAt: null,
+            id,
+            ...(rate ? { billingRate: rate } : {}),
+          },
+          orderBy: [{ price: "asc" }, { id: "asc" }],
+          take: n,
+          select: {
+            id: true,
+            name: true,
+            category: true,
+            price: true,
+            billingRate: true,
+            lat: true,
+            lng: true,
+            owner: { select: { name: true } },
+          },
+        }),
+      );
       const matched = await this.acceptedMatches(
         hostId,
         "asset",
@@ -470,29 +483,34 @@ export default class EventEditSvc {
           lat: r.lat,
           lng: r.lng,
         }))
-        .sort(partnersFirst);
+        .sort(partnersFirst)
+        .slice(0, take);
     }
     if (kind === "service") {
-      const rows = await prisma.service.findMany({
-        where: {
-          category: row.category as Prisma.EnumServiceCategoryFilter["equals"],
-          status: "available",
-          deletedAt: null,
-          id: { not: row.listingId },
-        },
-        orderBy: { price: "asc" },
-        take,
-        select: {
-          id: true,
-          name: true,
-          category: true,
-          price: true,
-          billingRate: true,
-          lat: true,
-          lng: true,
-          owner: { select: { name: true } },
-        },
-      });
+      const rows = await this.cheapestPerRate(take, itemId, (rate, n) =>
+        prisma.service.findMany({
+          where: {
+            category:
+              row.category as Prisma.EnumServiceCategoryFilter["equals"],
+            status: "available",
+            deletedAt: null,
+            id,
+            ...(rate ? { billingRate: rate } : {}),
+          },
+          orderBy: [{ price: "asc" }, { id: "asc" }],
+          take: n,
+          select: {
+            id: true,
+            name: true,
+            category: true,
+            price: true,
+            billingRate: true,
+            lat: true,
+            lng: true,
+            owner: { select: { name: true } },
+          },
+        }),
+      );
       const matched = await this.acceptedMatches(
         hostId,
         "service",
@@ -509,16 +527,18 @@ export default class EventEditSvc {
           lat: r.lat,
           lng: r.lng,
         }))
-        .sort(partnersFirst);
+        .sort(partnersFirst)
+        .slice(0, take);
     }
+    // A venue's line cost is its (agreed) price, so the price order holds.
     const rows = await prisma.venue.findMany({
       where: {
         category: row.category,
         status: "available",
-        id: { not: row.listingId },
+        id,
       },
-      orderBy: { price: "asc" },
-      take,
+      orderBy: [{ price: "asc" }, { id: "asc" }],
+      take: itemId ? 1 : take,
       select: {
         id: true,
         name: true,
@@ -551,6 +571,22 @@ export default class EventEditSvc {
         };
       })
       .sort(partnersFirst);
+  }
+
+  /**
+   * The cheapest `take` listings of each billing rate. Within one rate the
+   * unit price orders the lines as their cost for the event does; across
+   * rates it doesn't (a daily 3,000 can cost less than an hourly 500), so
+   * the caller prices them all before it sorts and cuts (api#914).
+   */
+  private static async cheapestPerRate<T>(
+    take: number,
+    itemId: string | undefined,
+    find: (rate: BillingRate | null, take: number) => Promise<T[]>,
+  ): Promise<T[]> {
+    if (itemId) return find(null, 1);
+    const rates = Object.values(BillingRate);
+    return (await Promise.all(rates.map((rate) => find(rate, take)))).flat();
   }
 
   /**
@@ -679,8 +715,12 @@ export default class EventEditSvc {
       );
     }
 
-    const candidate = (await this.listingsLike(input.kind, row, hostId)).find(
-      (c) => c.itemId === input.itemId,
+    const [candidate] = await this.listingsLike(
+      input.kind,
+      row,
+      hostId,
+      1,
+      input.itemId,
     );
     if (!candidate) {
       throw new AppError(
@@ -943,9 +983,9 @@ export default class EventEditSvc {
     const p = swapOf(proposal);
     const kind = p.kind as ConflictKind;
     const row = await this.line(kind, p.replacesTransactionId, p.proposedById);
-    const candidate = (await this.listingsLike(kind, row, p.proposedById)).find(
-      (c) => c.itemId === p.itemId,
-    );
+    const [candidate] = p.itemId
+      ? await this.listingsLike(kind, row, p.proposedById, 1, p.itemId)
+      : [];
     if (!candidate) {
       throw new AppError("That listing is no longer available", 409);
     }
