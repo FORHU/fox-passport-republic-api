@@ -393,14 +393,14 @@ export default class AgreementSvc {
   /** Shows it to the Foxer. From here its text and terms are fixed. */
   static async send(id: string, actor: AuditActor) {
     await this.assertNotOwn(id, "agreement.send", actor);
-    const now = new Date();
     await AgreementRepo.transaction(async (tx) => {
       const agreement = await this.lockIn(tx, id, AgreementStatus.draft);
-      if (ended(agreement.expiresAt, now)) throw pastItsEnd();
       const version = await AgreementRepo.shareVersion(
         tx,
         agreement.templateVersionId,
       );
+      const now = new Date();
+      if (ended(agreement.expiresAt, now)) throw pastItsEnd();
       if (version.status !== AgreementTemplateVersionStatus.published) {
         throw conflict(
           "A newer version of this agreement was published. Withdraw this one and prepare it again.",
@@ -499,7 +499,6 @@ export default class AgreementSvc {
       "agreement.countersign",
       actor,
     );
-    const now = new Date();
     const withdrawn = await AgreementRepo.transaction(async (tx) => {
       await AgreementRepo.lockPersonRole(tx, userId, role);
       const agreement = await this.lockIn(
@@ -507,6 +506,7 @@ export default class AgreementSvc {
         id,
         AgreementStatus.awaiting_countersignature,
       );
+      const now = new Date();
       assertCanStillSign(agreement, now);
       const foxer = await AgreementRepo.findUser(userId, tx);
       if (!foxer || foxer.deletedAt) throw accountDeleted();
@@ -521,6 +521,7 @@ export default class AgreementSvc {
         );
       }
       await this.makeRoom(tx, agreement, actor.userId, now);
+      assertCanStillSign(agreement, new Date());
       await this.sign(
         tx,
         id,

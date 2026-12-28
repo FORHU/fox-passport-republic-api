@@ -140,6 +140,14 @@ const passDeadline = (ids: string[]) =>
     });
   });
 
+const setDeadline = (id: string, signBy: Date) =>
+  prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SET LOCAL session_replication_role = replica`;
+    await tx.agreement.update({ where: { id }, data: { signBy } });
+  });
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 let versionId = "";
 
 beforeAll(async () => {
@@ -764,6 +772,51 @@ describe("one active agreement for each person and role", () => {
 });
 
 describe("the end of an agreement", () => {
+  it("does not send a draft after its end date passes while waiting for its lock", async () => {
+    const foxer = await person("user");
+    const made = await prepare(foxer.id, {
+      expiresAt: new Date(Date.now() + 2_000).toISOString(),
+    });
+    const id = made.body.data.id as string;
+    let pending: Promise<unknown> | undefined;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM agreements WHERE id = ${id} FOR UPDATE`;
+      pending = Promise.resolve(call(admin, "post", `${ADMIN}/${id}/send`));
+      await delay(2_200);
+    });
+
+    const response = (await pending) as {
+      status: number;
+      body: { code?: string };
+    };
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe("AGREEMENT_ENDED");
+    expect(await statusOf(id)).toBe("draft");
+  });
+
+  it("does not countersign after the deadline passes while waiting for the person-role lock", async () => {
+    const foxer = await person("user");
+    const id = await accepted(foxer);
+    await setDeadline(id, new Date(Date.now() + 2_000));
+    let pending: Promise<unknown> | undefined;
+    const key = `agreement:${foxer.id}:eventFoxer`;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+      pending = Promise.resolve(countersign(signer, id));
+      await delay(2_200);
+    });
+
+    const response = (await pending) as {
+      status: number;
+      body: { code?: string };
+    };
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe("SIGNING_DEADLINE_PASSED");
+    expect(await statusOf(id)).toBe("awaiting_countersignature");
+  });
+
   it("distinguishes agreement expiry from a missed signing deadline", async () => {
     const expiringFoxer = await person("user");
     const expiring = await sent(expiringFoxer.id, { expiresAt: inDays(1) });
