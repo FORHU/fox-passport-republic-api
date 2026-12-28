@@ -149,7 +149,7 @@ describe("refund claims (api#786, #787, #788)", () => {
           name: `Claims catering ${runId}`,
           description: "desc",
           price: 5000,
-          billingRate: "hourly",
+          billingRate: "daily",
           status: "available",
           cancellationPolicyId: ids.policy,
         },

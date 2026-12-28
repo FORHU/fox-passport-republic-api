@@ -3,6 +3,7 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import BookingEditRequestSvc from "./booking-edit-request.service";
 import { can } from "../../types/permissions";
+import { MAX_SERVICE_SESSIONS } from "../service-booking/service-sessions";
 
 const change = {
   bookingKind: Joi.string().valid("asset", "service", "booking").required(),
@@ -11,6 +12,17 @@ const change = {
   proposedGuestCount: Joi.number().integer().min(1).optional(),
   proposedStartDate: Joi.string().isoDate().optional(),
   proposedEndDate: Joi.string().isoDate().optional(),
+  // api#910: a service booking's sessions after the change, all of them.
+  proposedSessions: Joi.array()
+    .items(
+      Joi.object({
+        startAt: Joi.string().isoDate().required(),
+        endAt: Joi.string().isoDate().required(),
+      }),
+    )
+    .min(1)
+    .max(MAX_SERVICE_SESSIONS)
+    .optional(),
 };
 
 /**

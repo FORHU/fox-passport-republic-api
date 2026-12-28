@@ -439,3 +439,92 @@ describe("cancelling a booking that was made smaller first", () => {
     expect(stillBookedShare(gear()).toNumber()).toBe(1);
   });
 });
+
+describe("refund parts (api#910)", () => {
+  /** Three hourly evenings of 4 hours at 100, no fee or discount. */
+  const evenings = () =>
+    store(
+      originalPriceLines({
+        itemsTotal: 1200,
+        discountAmount: 0,
+        platformFeeAmount: 0,
+        totalAmount: 1200,
+        feePercent: 0,
+        fixedFee: 0,
+        unitPrice: 100,
+        billingRate: "hourly",
+        units: 12,
+      }),
+    );
+  const at = (day: number, hour: number) =>
+    new Date(T0 + day * DAY + hour * HOUR);
+  const sessions = (...days: number[]) =>
+    days.map((d) => ({ startAt: at(d, 18), endAt: at(d, 22) }));
+  const scoped = (...days: number[]): BookedScope => ({
+    startAt: at(days[0], 18),
+    endAt: at(days[days.length - 1], 22),
+    quantity: 1,
+    guestCount: 1,
+    sessions: sessions(...days),
+  });
+
+  it("gives each removed session back at its own percent", () => {
+    const priced = priceBookingChange({
+      kind: "item",
+      lines: evenings(),
+      current: scoped(1, 3, 5),
+      proposed: scoped(1),
+      offer: offer(100, "hourly"),
+      feePercent: 0,
+      refundPercent: 0,
+      refundParts: [
+        { weight: 4 * HOUR, refundPercent: 50 },
+        { weight: 4 * HOUR, refundPercent: 100 },
+      ],
+    });
+    const back = priced.lines.filter((l) => l.kind === "reduction");
+    expect(
+      back.map((l) => [l.units.toNumber(), l.refundPercent?.toNumber()]),
+    ).toEqual([
+      [-4, 50],
+      [-4, 100],
+    ]);
+    // 200 + 400, never more than was paid for the eight hours.
+    expect(priced.refundTotal.toNumber()).toBe(600);
+  });
+
+  it("never gives back more of a purchase than is left of it", () => {
+    const lines = evenings();
+    const priced = priceBookingChange({
+      kind: "item",
+      lines,
+      current: scoped(1, 3, 5),
+      proposed: scoped(1),
+      offer: offer(100, "hourly"),
+      feePercent: 0,
+      refundPercent: 0,
+      refundParts: [
+        { weight: 1, refundPercent: 100 },
+        { weight: 1, refundPercent: 100 },
+      ],
+    });
+    const taken = priced.lines
+      .filter((l) => l.reversesId === lines[0].id)
+      .reduce((sum, l) => sum + l.units.toNumber(), 0);
+    expect(taken).toBe(-8);
+    expect(priced.refundTotal.toNumber()).toBe(800);
+  });
+
+  it("uses the one percent when no part is given", () => {
+    const priced = priceBookingChange({
+      kind: "item",
+      lines: evenings(),
+      current: scoped(1, 3, 5),
+      proposed: scoped(1, 3),
+      offer: offer(100, "hourly"),
+      feePercent: 0,
+      refundPercent: 25,
+    });
+    expect(priced.refundTotal.toNumber()).toBe(100);
+  });
+});

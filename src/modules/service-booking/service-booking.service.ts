@@ -88,8 +88,9 @@ function forParty<
 }
 
 /**
- * The quote for a service booking: its periods are the sessions' added up,
- * and it lists the sessions (api#857). One session is the quote it always was.
+ * The quote for a service booking: its periods are the sessions' periods
+ * (`sessionPeriods`: each session for hourly and daily rates, shared periods
+ * for weekly and longer, api#916), and it lists the sessions (api#857). One session is the quote it always was.
  */
 function sessionsQuote(
   service: {
@@ -216,7 +217,8 @@ export default class ServiceBookingSvc {
     userId: string,
     voucherCode?: string,
   ) {
-    // api#857: the sessions' periods added up, not the gaps between them.
+    // api#857: the sessions' periods, not the gaps between them; weekly and
+    // longer rates share periods between sessions (api#916).
     const itemsTotal =
       service.price.toNumber() * sessionPeriods(sessions, service.billingRate);
 

@@ -1,7 +1,13 @@
 import PlaceAccessSvc from "../place/place-access.service";
 import Stripe from "stripe";
 import { stampEventLinePolicies } from "../cancellation-policy/agreed-policy";
-import { BillingRate, PaymentStatus, Prisma, Refund } from "@prisma/client";
+import {
+  BillingRate,
+  PaymentStatus,
+  Prisma,
+  Refund,
+  type PackageBilling,
+} from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import {
   bookingLink,
@@ -21,6 +27,10 @@ import { AppError, notFound } from "../../utils/errors";
 import NotificationSvc from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
 import { commissionPctOf, lineSnapshot } from "../pricing/event-breakdown";
+import {
+  PackagePriceTooLowError,
+  settlePackagePrice,
+} from "../pricing/package-price";
 import AvailabilitySvc from "../availability/availability.service";
 import { AvailabilityConflictError } from "../availability/availability.types";
 import EventConflictSvc, {
@@ -147,6 +157,8 @@ interface LineRow {
     startAt: Date;
     endAt: Date;
     commissionPct: Prisma.Decimal | null;
+    /** Null for an event booked before api#858, or not from a package. */
+    packageBilling: PackageBilling | null;
   };
 }
 
@@ -159,6 +171,7 @@ const EVENT_FIELDS = {
     startAt: true,
     endAt: true,
     commissionPct: true,
+    packageBilling: true,
   },
 } as const;
 
@@ -413,42 +426,61 @@ export default class EventEditSvc {
     billingRate: BillingRate,
     price: Prisma.Decimal,
   ): Pick<ReplacementCandidate, "price" | "billing"> {
-    if (row.periods == null) return { price };
+    // A package's own item is paid by its rate too since api#858; before, it
+    // kept its price as listed.
+    if (row.periods == null && !row.event.packageBilling) return { price };
     const periods = calculateBillingPeriods(
       row.event.startAt,
       row.event.endAt,
       billingRate,
     );
-    return { price: price.mul(periods), billing: { billingRate, periods } };
+    return {
+      price: price.mul(periods),
+      // Only an added item stores them: it is how the two are told apart.
+      ...(row.periods != null && { billing: { billingRate, periods } }),
+    };
   }
 
+  /**
+   * Same-category listings that could replace `row`, partners first, then by
+   * what each would cost for this event, cut to `take` after that (api#914).
+   * With `itemId`, just that listing, if it qualifies: propose and accept
+   * find any listing the host was shown, not only the cheapest few.
+   */
   private static async listingsLike(
     kind: ConflictKind,
     row: LineRow,
     hostId: string,
     take = 20,
+    itemId?: string,
   ): Promise<ReplacementCandidate[]> {
+    const id = itemId
+      ? { not: row.listingId, equals: itemId }
+      : { not: row.listingId };
     if (kind === "asset") {
-      const rows = await prisma.asset.findMany({
-        where: {
-          category: row.category,
-          status: "available",
-          deletedAt: null,
-          id: { not: row.listingId },
-        },
-        orderBy: { price: "asc" },
-        take,
-        select: {
-          id: true,
-          name: true,
-          category: true,
-          price: true,
-          billingRate: true,
-          lat: true,
-          lng: true,
-          owner: { select: { name: true } },
-        },
-      });
+      const rows = await this.cheapestPerRate(take, itemId, (rate, n) =>
+        prisma.asset.findMany({
+          where: {
+            category: row.category,
+            status: "available",
+            deletedAt: null,
+            id,
+            ...(rate ? { billingRate: rate } : {}),
+          },
+          orderBy: [{ price: "asc" }, { id: "asc" }],
+          take: n,
+          select: {
+            id: true,
+            name: true,
+            category: true,
+            price: true,
+            billingRate: true,
+            lat: true,
+            lng: true,
+            owner: { select: { name: true } },
+          },
+        }),
+      );
       const matched = await this.acceptedMatches(
         hostId,
         "asset",
@@ -470,29 +502,34 @@ export default class EventEditSvc {
           lat: r.lat,
           lng: r.lng,
         }))
-        .sort(partnersFirst);
+        .sort(partnersFirst)
+        .slice(0, take);
     }
     if (kind === "service") {
-      const rows = await prisma.service.findMany({
-        where: {
-          category: row.category as Prisma.EnumServiceCategoryFilter["equals"],
-          status: "available",
-          deletedAt: null,
-          id: { not: row.listingId },
-        },
-        orderBy: { price: "asc" },
-        take,
-        select: {
-          id: true,
-          name: true,
-          category: true,
-          price: true,
-          billingRate: true,
-          lat: true,
-          lng: true,
-          owner: { select: { name: true } },
-        },
-      });
+      const rows = await this.cheapestPerRate(take, itemId, (rate, n) =>
+        prisma.service.findMany({
+          where: {
+            category:
+              row.category as Prisma.EnumServiceCategoryFilter["equals"],
+            status: "available",
+            deletedAt: null,
+            id,
+            ...(rate ? { billingRate: rate } : {}),
+          },
+          orderBy: [{ price: "asc" }, { id: "asc" }],
+          take: n,
+          select: {
+            id: true,
+            name: true,
+            category: true,
+            price: true,
+            billingRate: true,
+            lat: true,
+            lng: true,
+            owner: { select: { name: true } },
+          },
+        }),
+      );
       const matched = await this.acceptedMatches(
         hostId,
         "service",
@@ -509,21 +546,24 @@ export default class EventEditSvc {
           lat: r.lat,
           lng: r.lng,
         }))
-        .sort(partnersFirst);
+        .sort(partnersFirst)
+        .slice(0, take);
     }
+    // A venue's line cost is its (agreed) price, so the price order holds.
     const rows = await prisma.venue.findMany({
       where: {
         category: row.category,
         status: "available",
-        id: { not: row.listingId },
+        id,
       },
-      orderBy: { price: "asc" },
-      take,
+      orderBy: [{ price: "asc" }, { id: "asc" }],
+      take: itemId ? 1 : take,
       select: {
         id: true,
         name: true,
         category: true,
         price: true,
+        billingRate: true,
         lat: true,
         lng: true,
         mayor: { select: { name: true } },
@@ -544,13 +584,33 @@ export default class EventEditSvc {
           category: r.category,
           // The Mayor's agreed price for this Event Foxer replaces the
           // listing price, as it does when a template is priced.
-          price: deal && deal.gte(0) ? deal : r.price,
+          ...this.ownRate(
+            row,
+            r.billingRate,
+            deal && deal.gte(0) ? deal : r.price,
+          ),
           partner: deal !== undefined || matched.has(r.id),
           lat: r.lat,
           lng: r.lng,
         };
       })
       .sort(partnersFirst);
+  }
+
+  /**
+   * The cheapest `take` listings of each billing rate. Within one rate the
+   * unit price orders the lines as their cost for the event does; across
+   * rates it doesn't (a daily 3,000 can cost less than an hourly 500), so
+   * the caller prices them all before it sorts and cuts (api#914).
+   */
+  private static async cheapestPerRate<T>(
+    take: number,
+    itemId: string | undefined,
+    find: (rate: BillingRate | null, take: number) => Promise<T[]>,
+  ): Promise<T[]> {
+    if (itemId) return find(null, 1);
+    const rates = Object.values(BillingRate);
+    return (await Promise.all(rates.map((rate) => find(rate, take)))).flat();
   }
 
   /**
@@ -593,6 +653,65 @@ export default class EventEditSvc {
     return true;
   }
 
+  /**
+   * Moves what the Event and booking store for a package's lines (Suppliers,
+   * the Event Foxer's commission, fees) from the old line to its replacement.
+   * The commission of an event paid in one payment is paid out from there, so
+   * left as it was the Event Foxer would keep a share the new Supplier is now
+   * paid (api#858). An added item is in none of these totals.
+   */
+  private static async moveStoredShares(
+    tx: Prisma.TransactionClient,
+    kind: ConflictKind,
+    row: LineRow,
+    bookingId: string,
+    snapshot: Awaited<ReturnType<typeof this.priceReplacement>>["snapshot"],
+  ) {
+    if (row.periods != null || !("commissionAmount" in snapshot)) return;
+    const args = {
+      where: { id: row.id },
+      select: {
+        agreedPrice: true,
+        commissionAmount: true,
+        platformFeeAmount: true,
+        processingFeeAmount: true,
+      },
+    } as const;
+    const old =
+      kind === "asset"
+        ? await tx.eventAssetTransaction.findUniqueOrThrow(args)
+        : kind === "service"
+          ? await tx.eventServiceTransaction.findUniqueOrThrow(args)
+          : await tx.eventVenueTransaction.findUniqueOrThrow(args);
+    // Priced before lines stored their parts: nothing to move.
+    if (old.commissionAmount == null) return;
+    const change = (now: Prisma.Decimal.Value, was: Prisma.Decimal | null) => ({
+      increment: new Prisma.Decimal(now).sub(was ?? 0),
+    });
+    const commission = change(snapshot.commissionAmount, old.commissionAmount);
+    const platformFee = change(
+      snapshot.platformFeeAmount,
+      old.platformFeeAmount,
+    );
+    const processingFee = change(
+      snapshot.processingFeeAmount,
+      old.processingFeeAmount,
+    );
+    await tx.event.update({
+      where: { id: row.eventId },
+      data: {
+        itemsTotal: change(snapshot.agreedPrice, old.agreedPrice),
+        hostMarkupAmount: commission,
+        platformFeeAmount: platformFee,
+        processingFeeAmount: processingFee,
+      },
+    });
+    await tx.booking.update({
+      where: { id: bookingId },
+      data: { hostMarkup: commission, platformFee, processingFee },
+    });
+  }
+
   /** The replacement's price and how it is charged, from the server's rates. */
   private static async priceReplacement(
     kind: ConflictKind,
@@ -608,17 +727,36 @@ export default class EventEditSvc {
     }
     // `candidate.price` is already the whole line (per unit × quantity, or
     // once for flat-rate gear), so it is priced as one line.
-    const breakdown = await PricingSvc.calculateEventBreakdownForLines(
-      [
-        {
-          kind,
-          listingId: candidate.itemId,
-          category: candidate.category,
-          unitPrice: candidate.price,
-        },
-      ],
-      commissionPctOf(row.event.commissionPct),
-    );
+    const priced = (commissionPct: number) =>
+      PricingSvc.calculateEventBreakdownForLines(
+        [
+          {
+            kind,
+            listingId: candidate.itemId,
+            category: candidate.category,
+            unitPrice: candidate.price,
+          },
+        ],
+        commissionPct,
+      );
+    if (row.event.packageBilling === "per_event" && row.periods == null) {
+      // The event was sold for one price, which never moves: the replacement
+      // takes this item's share of it, and the Event Foxer bears the
+      // difference (api#858).
+      try {
+        const held = settlePackagePrice(row.charge, await priced(0));
+        return { snapshot: lineSnapshot(held.lines[0]), charge: row.charge };
+      } catch (e) {
+        if (!(e instanceof PackagePriceTooLowError)) throw e;
+        throw new PackagePriceTooLowError(
+          e.sellingPrice,
+          e.cost,
+          e.remedy,
+          "This listing costs more than its share of the package price, and the customer's price can't go up. Pick one that costs less.",
+        );
+      }
+    }
+    const breakdown = await priced(commissionPctOf(row.event.commissionPct));
     const snapshot = {
       ...lineSnapshot(breakdown.lines[0]),
       // An added item's replacement keeps its rate and periods (api#911).
@@ -679,8 +817,12 @@ export default class EventEditSvc {
       );
     }
 
-    const candidate = (await this.listingsLike(input.kind, row, hostId)).find(
-      (c) => c.itemId === input.itemId,
+    const [candidate] = await this.listingsLike(
+      input.kind,
+      row,
+      hostId,
+      1,
+      input.itemId,
     );
     if (!candidate) {
       throw new AppError(
@@ -943,26 +1085,30 @@ export default class EventEditSvc {
     const p = swapOf(proposal);
     const kind = p.kind as ConflictKind;
     const row = await this.line(kind, p.replacesTransactionId, p.proposedById);
-    const candidate = (await this.listingsLike(kind, row, p.proposedById)).find(
-      (c) => c.itemId === p.itemId,
-    );
+    const [candidate] = p.itemId
+      ? await this.listingsLike(kind, row, p.proposedById, 1, p.itemId)
+      : [];
     if (!candidate) {
       throw new AppError("That listing is no longer available", 409);
     }
-    const { snapshot, charge } = await this.priceReplacement(
-      kind,
-      row,
-      candidate,
-    );
-    // The citizen agreed to the price they were shown. If the listing's price
-    // has moved since, this proposal ends and the host proposes it again.
-    if (!charge.equals(p.proposedPrice)) {
-      throw new AppError(
+    const priceMoved = () =>
+      new AppError(
         "The price changed since this was proposed. Ask your host to propose it again.",
         409,
         "PROPOSAL_PRICE_CHANGED",
       );
-    }
+    const { snapshot, charge } = await this.priceReplacement(
+      kind,
+      row,
+      candidate,
+    ).catch((e) => {
+      // It fitted the package's price when proposed (api#858). The reason is
+      // the host's business, not the citizen's.
+      throw e instanceof PackagePriceTooLowError ? priceMoved() : e;
+    });
+    // The citizen agreed to the price they were shown. If the listing's price
+    // has moved since, this proposal ends and the host proposes it again.
+    if (!charge.equals(p.proposedPrice)) throw priceMoved();
     return { kind, row, candidate, snapshot };
   }
 
@@ -1481,6 +1627,7 @@ export default class EventEditSvc {
           where: { id: p.id },
           data: { appliedTransactionId: line.id },
         });
+        await this.moveStoredShares(tx, kind, row, p.bookingId, snapshot);
         // What the booking comes to now: checkout and the app's pay button
         // read it, and a later refund is worked out against it.
         if (!delta.isZero()) {

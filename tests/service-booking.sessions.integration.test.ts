@@ -141,6 +141,45 @@ describe("service booking sessions", () => {
     expect(o.body.data).toMatchObject({ periods: 1, itemsTotal: 500 });
   });
 
+  it("charges weekly sessions in the same week as one week (api#916)", async () => {
+    const weekly = await makeService("weekly", 7000);
+    const sameWeek = JSON.stringify([
+      session(100, 18, 20),
+      session(102, 18, 20),
+      session(105, 18, 20),
+    ]);
+    const one = await preview({ serviceId: weekly, sessions: sameWeek });
+    expect(one.body.data).toMatchObject({ periods: 1, itemsTotal: 7000 });
+    const twoWeeks = JSON.stringify([
+      session(100, 18, 20),
+      session(110, 18, 20),
+    ]);
+    const two = await preview({ serviceId: weekly, sessions: twoWeeks });
+    expect(two.body.data).toMatchObject({ periods: 2, itemsTotal: 14000 });
+
+    // Booked the same way, and stored as one period.
+    const booked = await book({
+      serviceId: weekly,
+      sessions: JSON.parse(sameWeek),
+    });
+    expect(booked.status, JSON.stringify(booked.body)).toBe(201);
+    const row = await prisma.serviceBooking.findUniqueOrThrow({
+      where: { id: booked.body.data.id },
+      include: { priceLines: true, sessions: true },
+    });
+    expect(Number(row.priceLines[0].units)).toBe(1);
+    // The stored charge is the one week the citizen was quoted.
+    expect(Number(row.totalAmount)).toBe(Number(one.body.data.totalAmount));
+    expect(Number(row.totalAmount)).toBeLessThan(14000);
+    // Still reserved for the sessions only: the days between stay free.
+    expect(row.sessions).toHaveLength(3);
+    const between = await book({
+      serviceId: await makeService("hourly"),
+      sessions: [session(101, 18, 20)],
+    });
+    expect(between.status, JSON.stringify(between.body)).toBe(201);
+  });
+
   it("leaves the provider free between sessions, and busy on them", async () => {
     const first = await makeService("hourly");
     const other = await makeService("hourly");
@@ -232,7 +271,7 @@ describe("service booking sessions", () => {
     expect(stored.sessions[0].endAt.toISOString()).toBe(at(61, 12));
   });
 
-  it("refuses a change to a booking of several sessions", async () => {
+  it("refuses one start and end for a booking of several sessions", async () => {
     const serviceId = await makeService("hourly");
     const booked = await book({
       serviceId,
@@ -244,7 +283,7 @@ describe("service booking sessions", () => {
         bookingKind: "service",
         bookingId: booked.body.data.id,
         requestedById: guest,
-        proposedGuestCount: 3,
+        proposedStartDate: at(71, 18),
       }),
     ).rejects.toMatchObject({ code: "SESSIONS_CHANGE_UNSUPPORTED" });
 
@@ -255,7 +294,7 @@ describe("service booking sessions", () => {
       .send({
         bookingKind: "service",
         bookingId: booked.body.data.id,
-        proposedGuestCount: 3,
+        proposedStartDate: at(71, 18),
       });
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({

@@ -27,6 +27,7 @@ import {
   MatchRequestStatus,
   Prisma,
   VenueStatus,
+  type PackageBilling,
 } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import EventTemplateRepo from "./event-template.repository";
@@ -49,13 +50,35 @@ const HISTORY_FIELDS = [
   "targetState",
   "targetCountry",
   "maxAttendees",
+  "billing",
+  "eventPrice",
   "priorityOpenAt",
   "publicOpenAt",
 ] as const;
 
 /** A History value compared by what it says: two Dates for one instant are equal. */
 const historyValue = (v: unknown) =>
-  v instanceof Date ? v.toISOString() : (v ?? null);
+  v instanceof Date
+    ? v.toISOString()
+    : v instanceof Prisma.Decimal
+      ? v.toNumber()
+      : (v ?? null);
+
+export const EVENT_PRICE_REQUIRED = "EVENT_PRICE_REQUIRED";
+
+/** A per-event package is saved with its price, never left to be guessed (api#858). */
+function assertEventPriceSet(pkg: {
+  billing?: PackageBilling | null;
+  eventPrice?: MoneyInput;
+}) {
+  if (pkg.billing === "per_event" && pkg.eventPrice == null) {
+    throw new AppError(
+      "Set the price of the whole event for a per-event package.",
+      400,
+      EVENT_PRICE_REQUIRED,
+    );
+  }
+}
 
 /**
  * Refuses booking windows that can't be saved (api#675): a priority date
@@ -97,13 +120,16 @@ const TEMPLATE_TTL = 120;
 export type TemplateForPricing = EventTemplateForBreakdown & {
   ownerId?: string;
   owner?: { id?: string; commissionPct?: MoneyInput } | null;
+  billing?: PackageBilling | null;
+  eventPrice?: MoneyInput;
 };
 
 /** What every template response adds: the totals under their old names, plus every line (#264 T6.4). */
 type Priced<T> = T &
   ReturnType<typeof breakdownTotals> & {
     price: number;
-    breakdown: EventBreakdown;
+    /** Null for a per-event package: its lines depend on the dates. */
+    breakdown: EventBreakdown | null;
   };
 
 /** A template shown without a price because it couldn't be priced (see `withBreakdownsForDisplay`). */
@@ -144,10 +170,13 @@ export default class EventTemplateSvc {
     lat?: number;
     lng?: number;
     maxAttendees?: number;
+    billing?: PackageBilling;
+    eventPrice?: number | null;
     priorityOpenAt?: Date | null;
     publicOpenAt?: Date | null;
   }) {
     assertBookingWindowSavable(data);
+    assertEventPriceSet(data);
     // A draft may be saved before it has a description (the Studio only
     // recommends one), but the column is required: store it empty.
     const template = await EventTemplateRepo.createTemplate({
@@ -178,6 +207,8 @@ export default class EventTemplateSvc {
       confirmPin?: boolean;
       needsNewPin?: boolean;
       maxAttendees: number | null;
+      billing: PackageBilling;
+      eventPrice: number | null;
       priorityOpenAt: Date | null;
       publicOpenAt: Date | null;
     }>;
@@ -185,6 +216,13 @@ export default class EventTemplateSvc {
     const { id, ownerId } = params;
     const { confirmPin, ...data } = params.data;
     const existing = await this.verifyOwnership(id, ownerId);
+    if ("billing" in data || "eventPrice" in data) {
+      assertEventPriceSet({
+        billing: data.billing ?? existing.billing,
+        eventPrice:
+          "eventPrice" in data ? data.eventPrice : existing.eventPrice,
+      });
+    }
     // An owner can hide a package; only an admin's approval makes one public.
     if (data.isPublic && existing.status !== EventTemplateStatus.published) {
       delete data.isPublic;
@@ -611,12 +649,32 @@ export default class EventTemplateSvc {
         eventFoxerId: template.ownerId ?? template.owner?.id,
       })),
     );
-    return templates.map((template, i) => ({
-      ...template,
-      ...breakdownTotals(breakdowns[i]),
-      price: breakdowns[i].total,
-      breakdown: breakdowns[i],
-    }));
+    return templates.map((template, i) => {
+      if (template.billing === "per_event" && template.eventPrice != null) {
+        // One price, whatever the dates; what the Suppliers and fees take of
+        // it is known only once there are dates (api#858).
+        const price = new Prisma.Decimal(
+          template.eventPrice.toString(),
+        ).toNumber();
+        return {
+          ...template,
+          itemsTotal: price,
+          hostMarkupAmount: 0,
+          platformFeeAmount: 0,
+          processingFeeAmount: 0,
+          totalAmount: price,
+          estimatedTotal: price,
+          price,
+          breakdown: null,
+        };
+      }
+      return {
+        ...template,
+        ...breakdownTotals(breakdowns[i]),
+        price: breakdowns[i].total,
+        breakdown: breakdowns[i],
+      };
+    });
   }
 
   /**
@@ -1649,6 +1707,7 @@ export default class EventTemplateSvc {
         country: pkg.targetCountry,
         placeName: pkg.place?.name ?? null,
         maxAttendees: pkg.maxAttendees,
+        billing: pkg.billing,
         images: pkg.images.map((i) => i.url),
         cancellationPolicy: pkg.cancellationPolicy,
         host: pkg.owner,
