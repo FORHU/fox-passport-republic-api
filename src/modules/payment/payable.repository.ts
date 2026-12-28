@@ -166,18 +166,25 @@ export default class PayableRepo {
   /**
    * The payments of an event booking that still hold money, from every way of
    * paying it, newest first: a part refund leaves the rest to give back.
+   * `also` adds the ones with another status, such as those fully refunded.
    */
-  static async refundablePayments(bookingIds: readonly string[]) {
+  static async refundablePayments(
+    bookingIds: readonly string[],
+    tx: AppTransactionClient = prisma,
+    also: readonly PaymentStatus[] = [],
+  ) {
     const invoiceIds = (
       await Promise.all(
-        bookingIds.map((id) => PayableRepo.invoiceIdsForBooking(id)),
+        bookingIds.map((id) => PayableRepo.invoiceIdsForBooking(id, tx)),
       )
     ).flat();
     if (invoiceIds.length === 0) return [];
-    return prisma.payment.findMany({
+    return tx.payment.findMany({
       where: {
         invoiceId: { in: invoiceIds },
-        status: { in: [PaymentStatus.paid, PaymentStatus.partially_refunded] },
+        status: {
+          in: [PaymentStatus.paid, PaymentStatus.partially_refunded, ...also],
+        },
       },
       orderBy: { paidAt: "desc" },
     });

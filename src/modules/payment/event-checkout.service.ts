@@ -13,7 +13,9 @@ import {
 import {
   appliedSwaps,
   invoicedLine,
+  paidBesideInvoice,
   replacedLines,
+  spreadRefund,
   withReplacements,
 } from "./replaced-lines";
 import {
@@ -1140,13 +1142,21 @@ export default class EventCheckoutSvc {
         payments: {
           where: {
             status: {
-              in: [PaymentStatus.paid, PaymentStatus.partially_refunded],
+              in: [
+                PaymentStatus.paid,
+                PaymentStatus.partially_refunded,
+                // Given back in full by an admin: the difference paid for a
+                // replacement may still hold money (api#924).
+                PaymentStatus.refunded,
+              ],
             },
           },
         },
       },
     });
-    const payment = fullInvoice?.payments[0];
+    const payment =
+      fullInvoice?.payments.find((p) => RefundSvc.isRefundable(p)) ??
+      fullInvoice?.payments[0];
     if (!fullInvoice || !payment) {
       throw new AppError(
         "No successful payment found for this event's invoice.",
@@ -1196,18 +1206,13 @@ export default class EventCheckoutSvc {
     // Issued or pending: a wallet refund (GCash, Maya) often comes back
     // `pending`, and it's still money on its way back to the client.
     let totalRefunded = new Prisma.Decimal(0);
-    // What was paid beside the invoice: the difference of a replacement that
-    // cost more, or the rest of a balance a swap raised before it was paid.
-    const differencePayments = (
-      await PayableRepo.refundablePayments(liveBookings.map((b) => b.id))
-    ).filter((p) => p.id !== payment.id && p.providerReference);
-    const swapIntents = new Set([...swaps.values()].map((s) => s.paidBy));
-    swaps = await appliedSwaps(
+    const beside = await paidBesideInvoice(
       eventId,
-      differencePayments
-        .filter((p) => !swapIntents.has(p.providerReference))
-        .reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0)),
+      liveBookings.map((b) => b.id),
+      payment.id,
     );
+    const differencePayments = beside.payments;
+    swaps = beside.swaps;
 
     // An invoice charged with the per-line breakdown records each line's
     // whole total (#264 T12.1); older invoices don't.
@@ -1223,11 +1228,29 @@ export default class EventCheckoutSvc {
 
     // Refunds already issued on these payments (an admin's itemized refund,
     // say), by line, so a line is never refunded past what was charged, and by
-    // payment, so neither is a payment.
+    // payment, so neither is a payment. A line's are found by the line: the
+    // payment they came from may be empty by now, and so not listed here.
     const earlier = await prisma.refund.findMany({
       where: {
-        paymentId: { in: [payment, ...differencePayments].map((p) => p.id) },
         status: { in: COUNTED_REFUND_STATUSES },
+        OR: [
+          {
+            paymentId: {
+              in: [payment, ...differencePayments].map((p) => p.id),
+            },
+          },
+          { invoiceItemId: { in: fullInvoice.items.map((i) => i.id) } },
+          {
+            assetTransactionId: {
+              in: event.assetTransactions.map((t) => t.id),
+            },
+          },
+          {
+            serviceTransactionId: {
+              in: event.serviceTransactions.map((t) => t.id),
+            },
+          },
+        ],
       },
       select: {
         paymentId: true,
@@ -1254,6 +1277,9 @@ export default class EventCheckoutSvc {
         r.assetTransactionId ??
         r.serviceTransactionId;
       if (txId) add(refundedByTx, txId, r.amount);
+    }
+    if (!RefundSvc.isRefundable(payment)) {
+      refundedByPayment.set(payment.id, payment.amount);
     }
 
     for (const tx of allTx) {
@@ -1294,19 +1320,13 @@ export default class EventCheckoutSvc {
       // A replacement comes off the payments of differences first, any other
       // line off the Event's own payment, never past what each still holds:
       // Stripe refuses the whole of a refund that is too large.
-      const parts: { from: typeof payment; amount: Prisma.Decimal }[] = [];
-      let owed = refundAmount;
-      for (const from of origin.replaced.length > 0
-        ? [...differencePayments, payment]
-        : [payment, ...differencePayments]) {
-        const amount = Prisma.Decimal.min(
-          owed,
-          from.amount.sub(refundedByPayment.get(from.id) ?? 0),
-        );
-        if (amount.lte(0)) continue;
-        parts.push({ from, amount });
-        owed = owed.sub(amount);
-      }
+      const { parts, short: owed } = spreadRefund(
+        refundAmount,
+        origin.replaced.length > 0
+          ? [...differencePayments, payment]
+          : [payment, ...differencePayments],
+        refundedByPayment,
+      );
       if (owed.gt(0)) {
         console.error(
           `[PAYMENT-ATTENTION] Event ${eventId}: ${owed.toString()} of line ${tx.id}'s refund had no payment left to come from`,

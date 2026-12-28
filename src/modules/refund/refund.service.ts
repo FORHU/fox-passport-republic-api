@@ -8,7 +8,8 @@ import {
 } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { stillBookedShare } from "../pricing/booking-price-lines";
-import { sendRefund } from "./refund-outbox";
+import { sendRefund, nextSendKey } from "./refund-outbox";
+import { clawBackLineRefund } from "./line-refund-clawback";
 import { itemPayments } from "./item-booking-refund";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
@@ -459,6 +460,7 @@ export default class RefundSvc {
             where: { id: refundId },
             data: { status: RefundStatus.succeeded },
           });
+          await clawBackLineRefund(refund);
         }
       } catch {
         // Stripe lookup failed — proceed with local data
@@ -504,7 +506,7 @@ export default class RefundSvc {
         status: RefundStatus.pending,
         providerIntent: providerReference,
         providerReference: null,
-        sendKey: `refund-retry-${refundId}-${refund.updatedAt.getTime()}`,
+        sendKey: nextSendKey(refund, refund.updatedAt),
         attempts: 0,
         lastError: null,
         nextAttemptAt: new Date(),
@@ -550,6 +552,7 @@ export default class RefundSvc {
       await PaymentRepo.markRefundStatusFromRefunds(refund.payment.id);
     }
     await PayoutSvc.reconcileItemRefund(refund);
+    await clawBackLineRefund(refund);
 
     return updated;
   }
@@ -706,6 +709,7 @@ export default class RefundSvc {
       await PaymentRepo.markRefundStatusFromRefunds(existing.payment.id);
     }
     await PayoutSvc.reconcileItemRefund(existing);
+    await clawBackLineRefund(existing);
 
     const recipient = this.resolveRefundRecipient(existing);
     if (!recipient) return;

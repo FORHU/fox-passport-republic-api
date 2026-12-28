@@ -472,6 +472,13 @@ model Refund {
   nextAttemptAt  DateTime?
   lastError      String?
 
+  /// What an admin's refund of one Event line takes back from the Supplier's
+  /// payout and the Event Foxer's commission once it goes through (api#924).
+  /// `clawedBackAt`: when that was done, so it is done once.
+  supplierClawback   Decimal?  @db.Decimal(12, 2)
+  commissionClawback Decimal?  @db.Decimal(12, 2)
+  clawedBackAt       DateTime?
+
   @@index([editRequestId])
   @@index([status, nextAttemptAt])
   @@map("refunds")

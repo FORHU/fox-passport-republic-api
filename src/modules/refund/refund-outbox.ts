@@ -5,6 +5,7 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
+import { clawBackLineRefund, clawBackMissed } from "./line-refund-clawback";
 import { announceToAdmins } from "../../infrastructure/socket/invalidate";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
@@ -46,6 +47,19 @@ export interface RefundOrder {
   currency?: string;
   reason: string;
   editRequestId?: string;
+  /**
+   * The line of an Event it is for, the admin who refunded it, and what it
+   * takes back from payouts once it goes through.
+   */
+  line?: Pick<
+    Prisma.RefundUncheckedCreateInput,
+    | "invoiceItemId"
+    | "assetTransactionId"
+    | "serviceTransactionId"
+    | "initiatedByAdminId"
+    | "supplierClawback"
+    | "commissionClawback"
+  >;
   /** The idempotency key; the row's own id when none is given. */
   sendKey?: string;
 }
@@ -58,6 +72,7 @@ export function queueRefund(
   return tx.refund.create({
     data: {
       ...order.target,
+      ...order.line,
       ...(order.paymentId && { paymentId: order.paymentId }),
       ...(order.editRequestId && { editRequestId: order.editRequestId }),
       amount: order.amount,
@@ -70,6 +85,14 @@ export function queueRefund(
     },
   });
 }
+
+/**
+ * A new key for a refund Stripe refused: it repeats a refusal for a key it has
+ * seen. What the key starts with stays, as it says what the refund is for (a
+ * cheaper Supplier swap's is found by it, api#924).
+ */
+export const nextSendKey = (row: Pick<Refund, "id" | "sendKey">, at: Date) =>
+  `${(row.sendKey ?? `refund-${row.id}`).replace(/-r\d+$/, "")}-r${at.getTime()}`;
 
 type StripeError = Error & { code?: string; statusCode?: number | null };
 
@@ -127,6 +150,7 @@ async function settled(row: Refund) {
     await PaymentRepo.markRefundStatusFromRefunds(row.paymentId);
   }
   await PayoutSvc.reconcileItemRefund(row);
+  await clawBackLineRefund(row);
 }
 
 /**
@@ -179,9 +203,8 @@ export async function sendRefund(id: string): Promise<Refund> {
               now.getTime() +
                 Math.min(5 * MINUTE * 2 ** (row.attempts - 1), RETRY_CAP_MS),
             ),
-            // Stripe repeats a refusal for a key it has seen. After no answer
-            // the key must stay: the refund may have been made.
-            ...(refused && { sendKey: `refund-${id}-${row.attempts}` }),
+            // After no answer the key must stay: the refund may have been made.
+            ...(refused && { sendKey: nextSendKey(row, now) }),
           }),
     });
     if (giveUp) announceToAdmins("disputes");
@@ -212,10 +235,23 @@ export async function sendRefund(id: string): Promise<Refund> {
   return after;
 }
 
+/**
+ * Sends each. One that couldn't be recorded (the database was away) is returned
+ * as it was, still pending: the sweep finishes it.
+ */
 export async function sendRefunds(rows: Refund[]): Promise<Refund[]> {
   const out: Refund[] = [];
   for (const row of rows) {
-    out.push(row.nextAttemptAt ? await sendRefund(row.id) : row);
+    if (!row.nextAttemptAt) {
+      out.push(row);
+      continue;
+    }
+    out.push(
+      await sendRefund(row.id).catch((e) => {
+        console.error(`Refund ${row.id} couldn't be sent`, e);
+        return row;
+      }),
+    );
   }
   return out;
 }
@@ -237,5 +273,6 @@ export async function sendDueRefunds(): Promise<number> {
       console.error(`Refund ${id} couldn't be sent`, e),
     );
   }
+  await clawBackMissed(BATCH);
   return due.length;
 }

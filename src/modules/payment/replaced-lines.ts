@@ -1,5 +1,11 @@
-import { Prisma, RefundStatus } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
+import {
+  type Payment,
+  PaymentStatus,
+  Prisma,
+  RefundStatus,
+} from "@prisma/client";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
+import PayableRepo from "./payable.repository";
 import type { EventChargeLine } from "./event-breakdown-snapshot";
 
 /**
@@ -29,8 +35,9 @@ export interface AppliedSwap {
 export async function appliedSwaps(
   eventId: string,
   unlinked: Prisma.Decimal = new Prisma.Decimal(0),
+  db: AppTransactionClient = prisma,
 ): Promise<Map<string, AppliedSwap>> {
-  const rows = await prisma.eventEditProposal.findMany({
+  const rows = await db.eventEditProposal.findMany({
     where: {
       eventId,
       type: "swap",
@@ -49,7 +56,7 @@ export async function appliedSwaps(
   });
   const lowered = rows.filter((r) => r.priceDelta.lt(0));
   const givenBack = lowered.length
-    ? await prisma.refund.findMany({
+    ? await db.refund.findMany({
         where: {
           status: { in: [RefundStatus.pending, RefundStatus.succeeded] },
           OR: lowered.map((r) => ({
@@ -85,9 +92,91 @@ export async function appliedSwaps(
   );
 }
 
+/**
+ * What was paid on an Event beside its invoice's own payment, newest first
+ * (the difference of a replacement that cost more, or the rest of a balance a
+ * swap raised before it was paid), and its swaps with the money each moved.
+ */
+export async function paidBesideInvoice(
+  eventId: string,
+  bookingIds: readonly string[],
+  invoicePaymentId: string,
+  db: AppTransactionClient = prisma,
+): Promise<{ payments: Payment[]; swaps: Map<string, AppliedSwap> }> {
+  const beside = (
+    await PayableRepo.refundablePayments(bookingIds, db, [
+      PaymentStatus.refunded,
+    ])
+  ).filter((p) => p.id !== invoicePaymentId && p.providerReference);
+  const emptied = beside.filter((p) => p.status === PaymentStatus.refunded);
+  // Any swap's own payment, also one that was never applied.
+  const linked = new Set(
+    (
+      await db.eventEditProposal.findMany({
+        where: { eventId, deltaPaymentIntentId: { not: null } },
+        select: { deltaPaymentIntentId: true },
+      })
+    ).map((p) => p.deltaPaymentIntentId),
+  );
+  // One given back in full still paid for a line if a line's refund emptied
+  // it. If it was returned as a whole, it paid for nothing.
+  const forLines = emptied.length
+    ? await db.refund.findMany({
+        where: {
+          paymentId: { in: emptied.map((p) => p.id) },
+          status: { in: [RefundStatus.pending, RefundStatus.succeeded] },
+          OR: [
+            { invoiceItemId: { not: null } },
+            { assetTransactionId: { not: null } },
+            { serviceTransactionId: { not: null } },
+            { sendKey: { startsWith: SWAP_REFUND } },
+          ],
+        },
+        select: { paymentId: true, amount: true },
+      })
+    : [];
+  const unlinked = beside
+    .filter((p) => !linked.has(p.providerReference))
+    .flatMap((p): { amount: Prisma.Decimal }[] =>
+      p.status === PaymentStatus.refunded
+        ? forLines.filter((r) => r.paymentId === p.id)
+        : [p],
+    )
+    .reduce((sum, x) => sum.add(x.amount), new Prisma.Decimal(0));
+  return {
+    payments: beside.filter((p) => p.status !== PaymentStatus.refunded),
+    swaps: await appliedSwaps(eventId, unlinked, db),
+  };
+}
+
+/**
+ * Takes a refund from `payments` in order, never past what each still holds:
+ * Stripe refuses the whole of a refund that is too large. `short` is what
+ * found no payment to come from.
+ */
+export function spreadRefund<P extends { id: string; amount: Prisma.Decimal }>(
+  amount: Prisma.Decimal,
+  payments: readonly P[],
+  refunded: ReadonlyMap<string, Prisma.Decimal>,
+): { parts: { from: P; amount: Prisma.Decimal }[]; short: Prisma.Decimal } {
+  const parts: { from: P; amount: Prisma.Decimal }[] = [];
+  let short = amount;
+  for (const from of payments) {
+    const part = Prisma.Decimal.min(
+      short,
+      from.amount.sub(refunded.get(from.id) ?? 0),
+    );
+    if (part.lte(0)) continue;
+    parts.push({ from, amount: part });
+    short = short.sub(part);
+  }
+  return { parts, short };
+}
+
+const SWAP_REFUND = "event-edit-decrease-";
 /** Starts the key of every refund a cheaper swap sends (`EventEditSvc`). */
 export const swapRefundKey = (proposalId: string) =>
-  `event-edit-decrease-${proposalId}-`;
+  `${SWAP_REFUND}${proposalId}-`;
 
 /**
  * The lines a live one took the place of. One whose replacements were all
