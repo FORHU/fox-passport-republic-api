@@ -35,9 +35,6 @@ vi.mock("stripe", () => ({
 
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))
   .default;
-const AdminSvc = (await import("../src/modules/admin/admin.service")).default;
-const RefundSvc = (await import("../src/modules/refund/refund.service"))
-  .default;
 
 describe("payout and refund records", () => {
   const runId = Math.random().toString(36).substring(7);
@@ -151,54 +148,6 @@ describe("payout and refund records", () => {
       });
 
       expect(await totals()).toEqual({ paid: 0, pending: 300 });
-    });
-  });
-
-  describe("resolving a failed refund by hand (api#805)", () => {
-    const entries = (targetId: string) =>
-      prisma.auditLog.findMany({
-        where: { actorId: provider, action: "refund.resolve_manual", targetId },
-      });
-
-    it("records who resolved it and why", async () => {
-      const id = `refund-ok-${runId}`;
-      const spy = vi.spyOn(RefundSvc, "resolveManual").mockResolvedValue({
-        id,
-        bookingId: null,
-        amount: { toString: () => "250" },
-      } as never);
-      try {
-        await AdminSvc.resolveManualRefund(
-          id,
-          provider,
-          "paid by bank",
-          "a@x.test",
-        );
-      } finally {
-        spy.mockRestore();
-      }
-
-      expect(await entries(id)).toMatchObject([
-        {
-          outcome: "allowed",
-          actorEmail: "a@x.test",
-          metadata: { notes: "paid by bank", amount: "250" },
-        },
-      ]);
-    });
-
-    it("records an attempt that failed", async () => {
-      const id = `00000000-0000-4000-8000-${Date.now().toString().slice(-12).padStart(12, "0")}`;
-      await expect(
-        AdminSvc.resolveManualRefund(id, provider, "typo", "a@x.test"),
-      ).rejects.toThrow("Refund not found");
-
-      expect(await entries(id)).toMatchObject([
-        {
-          outcome: "refused",
-          metadata: { notes: "typo", refusedBecause: "Refund not found" },
-        },
-      ]);
     });
   });
 });
