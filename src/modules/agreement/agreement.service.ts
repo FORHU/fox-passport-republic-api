@@ -2,6 +2,7 @@ import {
   AgreementKind,
   AgreementSignerCapacity,
   AgreementStatus,
+  AgreementTemplateVersion,
   AgreementTemplateVersionStatus,
   Prisma,
   RoleType,
@@ -17,12 +18,16 @@ import {
 import {
   agreementDocument,
   hashDocument,
+  hasRequirements,
   hasUnfinishedText,
   missingClauses,
+  missingTerms,
   type Clause,
 } from "./agreement.content";
 import AgreementRepo, {
+  OPEN_STATUSES,
   type AgreementWithVersion,
+  type SentContent,
 } from "./agreement.repository";
 import {
   checkTerms,
@@ -73,12 +78,43 @@ const alreadyActive = () =>
 const pastItsEnd = () =>
   conflict("This agreement's end date has passed.", "AGREEMENT_ENDED");
 
-/** The states FoxPassport can still take an agreement back from. */
-const OPEN: readonly AgreementStatus[] = [
-  AgreementStatus.draft,
-  AgreementStatus.awaiting_acceptance,
-  AgreementStatus.awaiting_countersignature,
-];
+/** Both sides must sign within this many days of sending. */
+export const SIGNING_DEADLINE_DAYS = 30;
+
+const REASON_REPLACED = "Another agreement for this role became active.";
+const REASON_NOT_SIGNED = "Not signed by both sides in time.";
+
+const DAY_MS = 86_400_000;
+
+const accountDeleted = () =>
+  conflict("This person's account was deleted.", "ACCOUNT_DELETED");
+
+const agreementContent = (version: AgreementTemplateVersion) => ({
+  title: version.title,
+  clauses: version.clauses as unknown as Clause[],
+  termsDefinition: version.termsDefinition as unknown as TermDefinition[],
+});
+
+const unfinishedText = () =>
+  new AppError(
+    "This is still marked as a draft or has something to be decided. Finish it first.",
+    422,
+    "TEXT_UNFINISHED",
+  );
+
+/** Refuses once either date has passed; the hourly job closes it later. */
+function assertCanStillSign(
+  agreement: { expiresAt: Date | null; signBy: Date | null },
+  now: Date,
+) {
+  if (ended(agreement.expiresAt, now)) throw pastItsEnd();
+  if (ended(agreement.signBy, now)) {
+    throw conflict(
+      "The time to sign this agreement has passed. A new one has to be prepared.",
+      "SIGNING_DEADLINE_PASSED",
+    );
+  }
+}
 
 /**
  * Agreements between Foxers and the company operating FoxPassport (api#942,
@@ -160,7 +196,15 @@ export default class AgreementSvc {
     const published = await AgreementRepo.transaction(async (tx) => {
       const version = await this.lockDraftVersion(tx, id);
       const { role } = version.template;
-      const clauses = version.clauses as unknown as Clause[];
+      if (!hasRequirements(role)) {
+        throw new AppError(
+          "What this role's agreement must contain hasn't been decided yet, so it can't be published.",
+          422,
+          "REQUIREMENTS_UNDEFINED",
+        );
+      }
+      const content = agreementContent(version);
+      const { clauses, termsDefinition } = content;
       const missing = missingClauses(role, clauses);
       if (missing.length > 0) {
         throw new AppError(
@@ -170,13 +214,16 @@ export default class AgreementSvc {
           { missing },
         );
       }
-      if (hasUnfinishedText(version.title, clauses)) {
+      const missingTermKeys = missingTerms(role, termsDefinition);
+      if (missingTermKeys.length > 0) {
         throw new AppError(
-          "This text is still marked as a draft or has something to be decided. Finish it before publishing.",
+          `These terms must be defined and required: ${missingTermKeys.join(", ")}.`,
           422,
-          "TEXT_UNFINISHED",
+          "TERMS_MISSING",
+          { missing: missingTermKeys },
         );
       }
+      if (hasUnfinishedText(content)) throw unfinishedText();
       await AgreementRepo.lockTemplate(tx, role);
       await AgreementRepo.retirePublished(tx, version.templateId, now);
       return AgreementRepo.updateVersion(tx, id, {
@@ -234,6 +281,10 @@ export default class AgreementSvc {
 
   /** A draft on the role's published version. The Foxer can't see it yet. */
   static async prepare(input: PrepareInput, actor: AuditActor) {
+    if (input.userId === actor.userId) {
+      // There is no agreement yet, so the person is what it was about.
+      await this.refuseOwn("agreement.prepare", input.userId, actor);
+    }
     const now = new Date();
     const expiresAt = input.expiresAt ?? null;
     if (expiresAt && expiresAt <= input.effectiveAt) {
@@ -259,6 +310,9 @@ export default class AgreementSvc {
       throw new AppError(`${problems.join(". ")}.`, 400, "INVALID_TERMS", {
         problems,
       });
+    }
+    if (hasUnfinishedText({ ...agreementContent(version), terms })) {
+      throw unfinishedText();
     }
     if (input.previousAgreementId) {
       const previous = await AgreementRepo.findById(input.previousAgreementId);
@@ -299,25 +353,39 @@ export default class AgreementSvc {
 
   /** Shows it to the Foxer. From here its text and terms are fixed. */
   static async send(id: string, actor: AuditActor) {
+    await this.assertNotOwn(id, "agreement.send", actor);
+    const now = new Date();
     await AgreementRepo.transaction(async (tx) => {
       const agreement = await this.lockIn(tx, id, AgreementStatus.draft);
-      if (ended(agreement.expiresAt, new Date())) throw pastItsEnd();
-      const { templateVersion } = agreement;
-      if (templateVersion.status !== AgreementTemplateVersionStatus.published) {
+      if (ended(agreement.expiresAt, now)) throw pastItsEnd();
+      const version = await AgreementRepo.shareVersion(
+        tx,
+        agreement.templateVersionId,
+      );
+      if (version.status !== AgreementTemplateVersionStatus.published) {
         throw conflict(
           "A newer version of this agreement was published. Withdraw this one and prepare it again.",
           "VERSION_RETIRED",
         );
       }
+      const foxer = await AgreementRepo.findUser(agreement.userId, tx);
+      if (!foxer || foxer.deletedAt) throw accountDeleted();
+      const document = agreementDocument(
+        { ...agreement, partyName: foxer.name },
+        version,
+      );
+      if (hasUnfinishedText(document)) throw unfinishedText();
       await this.move(
         tx,
         agreement,
         AgreementStatus.awaiting_acceptance,
         actor.userId,
         {
-          contentHash: hashDocument(
-            agreementDocument(agreement, templateVersion),
-          ),
+          sent: {
+            contentHash: hashDocument(document),
+            partyName: foxer.name,
+            signBy: new Date(now.getTime() + SIGNING_DEADLINE_DAYS * DAY_MS),
+          },
         },
       );
     });
@@ -326,8 +394,9 @@ export default class AgreementSvc {
   }
 
   static async withdraw(id: string, reason: string, actor: AuditActor) {
+    await this.assertNotOwn(id, "agreement.withdraw", actor);
     await AgreementRepo.transaction(async (tx) => {
-      const agreement = await this.lockIn(tx, id, ...OPEN);
+      const agreement = await this.lockIn(tx, id, ...OPEN_STATUSES);
       await this.move(tx, agreement, AgreementStatus.withdrawn, actor.userId, {
         reason,
       });
@@ -337,6 +406,7 @@ export default class AgreementSvc {
   }
 
   static async terminate(id: string, reason: string, actor: AuditActor) {
+    await this.assertNotOwn(id, "agreement.terminate", actor);
     await AgreementRepo.transaction(async (tx) => {
       const agreement = await this.lockIn(tx, id, AgreementStatus.active);
       await this.move(tx, agreement, AgreementStatus.terminated, actor.userId, {
@@ -350,80 +420,80 @@ export default class AgreementSvc {
   /**
    * Signs for the company, which makes the agreement active. The agreement it
    * amends or renews is replaced in the same step, so the person never has two
-   * and never has none in between.
+   * and never has none in between. Their other open agreements for the role
+   * are withdrawn, so an old acceptance can't be used later.
+   *
+   * A version retired since sending doesn't matter: both sides sign the text
+   * that was sent, and the signing deadline limits how old it can be.
    */
   static async countersign(
     id: string,
     actor: AuditActor,
     origin: RequestOrigin,
   ) {
+    const { userId, role } = await this.assertNotOwn(
+      id,
+      "agreement.countersign",
+      actor,
+    );
     const now = new Date();
-    try {
-      await AgreementRepo.transaction(async (tx) => {
-        const agreement = await this.lockIn(
-          tx,
-          id,
-          AgreementStatus.awaiting_countersignature,
+    const withdrawn = await AgreementRepo.transaction(async (tx) => {
+      await AgreementRepo.lockPersonRole(tx, userId, role);
+      const agreement = await this.lockIn(
+        tx,
+        id,
+        AgreementStatus.awaiting_countersignature,
+      );
+      assertCanStillSign(agreement, now);
+      const foxer = await AgreementRepo.findUser(userId, tx);
+      if (!foxer || foxer.deletedAt) throw accountDeleted();
+      const contentHash = this.verifiedHash(agreement);
+      const acceptance = agreement.signatures.find(
+        (s) => s.capacity === AgreementSignerCapacity.foxer,
+      );
+      if (acceptance?.contentHash !== contentHash) {
+        throw conflict(
+          "The acceptance doesn't match this agreement.",
+          "AGREEMENT_CHANGED",
         );
-        if (agreement.userId === actor.userId) {
-          throw new AppError(
-            "You can't sign your own agreement for FoxPassport.",
-            403,
-            "OWN_AGREEMENT",
-          );
-        }
-        if (ended(agreement.expiresAt, now)) throw pastItsEnd();
-        const foxer = await AgreementRepo.findUser(agreement.userId, tx);
-        if (!foxer || foxer.deletedAt) {
-          throw conflict(
-            "This person's account was deleted.",
-            "ACCOUNT_DELETED",
-          );
-        }
-        const contentHash = this.verifiedHash(agreement);
-        const acceptance = agreement.signatures.find(
-          (s) => s.capacity === AgreementSignerCapacity.foxer,
-        );
-        if (acceptance?.contentHash !== contentHash) {
-          throw conflict(
-            "The acceptance doesn't match this agreement.",
-            "AGREEMENT_CHANGED",
-          );
-        }
-        await this.makeRoom(tx, agreement, actor.userId, now);
-        await this.sign(
-          tx,
-          id,
-          actor.userId,
-          AgreementSignerCapacity.company_representative,
-          contentHash,
-          origin,
-        );
-        await this.move(tx, agreement, AgreementStatus.active, actor.userId);
-      });
-    } catch (e) {
-      if (e instanceof AppError && e.code === "OWN_AGREEMENT") {
-        await recordAudit({
-          actorId: actor.userId,
-          actorEmail: actor.email,
-          action: "agreement.countersign",
-          targetId: id,
-          outcome: "refused",
-          metadata: { reason: "own_agreement" },
-        });
       }
-      // Two agreements for one person and role signed at once: the partial
-      // unique index lets one through.
-      if (
-        e instanceof Prisma.PrismaClientKnownRequestError &&
-        e.code === "P2002"
-      ) {
-        throw alreadyActive();
-      }
-      throw e;
-    }
+      await this.makeRoom(tx, agreement, actor.userId, now);
+      await this.sign(
+        tx,
+        id,
+        actor.userId,
+        AgreementSignerCapacity.company_representative,
+        contentHash,
+        origin,
+      );
+      await this.move(tx, agreement, AgreementStatus.active, actor.userId);
+      return this.withdrawOthers(tx, agreement, actor.userId);
+    });
     await recordChange(actor, "agreement.countersign", id, {});
+    for (const other of withdrawn) {
+      await recordChange(actor, "agreement.withdraw", other, {
+        reason: REASON_REPLACED,
+        activated: id,
+      });
+    }
     return this.get(id);
+  }
+
+  private static async withdrawOthers(
+    tx: AppTransactionClient,
+    agreement: AgreementWithVersion,
+    actorId: string,
+  ): Promise<string[]> {
+    const withdrawn: string[] = [];
+    for (const { id } of await AgreementRepo.listOtherOpen(tx, agreement)) {
+      const other = await AgreementRepo.lock(tx, id);
+      if (!other || !OPEN_STATUSES.includes(other.status)) continue;
+      await this.move(tx, other, AgreementStatus.withdrawn, actorId, {
+        reason: REASON_REPLACED,
+      });
+      withdrawn.push(id);
+    }
+    return withdrawn;
   }
 
   /** Ends whatever the new agreement replaces, or refuses. */
@@ -493,9 +563,17 @@ export default class AgreementSvc {
 
   static async getMine(id: string, userId: string) {
     const agreement = this.assertMine(await AgreementRepo.findById(id), userId);
+    const closed =
+      agreement.status === AgreementStatus.withdrawn ||
+      agreement.status === AgreementStatus.terminated;
     return {
       id: agreement.id,
       status: agreement.status,
+      // Why FoxPassport closed it.
+      reason: closed
+        ? ((await AgreementRepo.listEvents(id)).at(-1)?.reason ?? null)
+        : null,
+      signBy: agreement.signBy,
       contentHash: agreement.contentHash,
       document: agreementDocument(agreement, agreement.templateVersion),
       signatures: agreement.signatures.map((s) => ({
@@ -510,22 +588,30 @@ export default class AgreementSvc {
   /** `shownHash` is what the person had in front of them when they agreed. */
   static async accept(
     id: string,
-    userId: string,
+    person: AuditActor,
     shownHash: string,
     origin: RequestOrigin,
   ) {
+    const { userId } = person;
     await AgreementRepo.transaction(async (tx) => {
       const agreement = this.assertMine(
         await AgreementRepo.lock(tx, id),
         userId,
       );
       this.assertIn(agreement, AgreementStatus.awaiting_acceptance);
-      if (ended(agreement.expiresAt, new Date())) throw pastItsEnd();
+      assertCanStillSign(agreement, new Date());
       const contentHash = this.verifiedHash(agreement);
       if (shownHash !== contentHash) {
         throw conflict(
           "This isn't the agreement you were shown. Read it again before you accept.",
           "AGREEMENT_CHANGED",
+        );
+      }
+      const account = await AgreementRepo.findUser(userId, tx);
+      if (account?.name !== agreement.partyName) {
+        throw conflict(
+          "Your account's name is different from the name in this agreement. Ask FoxPassport for a new one.",
+          "NAME_CHANGED",
         );
       }
       await this.sign(
@@ -543,45 +629,106 @@ export default class AgreementSvc {
         userId,
       );
     });
+    await recordChange(person, "agreement.accept", id, {
+      contentHash: shownHash,
+    });
     return this.getMine(id, userId);
   }
 
-  static async decline(id: string, userId: string, reason?: string) {
-    await AgreementRepo.transaction(async (tx) => {
+  /**
+   * Says no, or takes back an acceptance that isn't countersigned yet. The
+   * signature stays on record; the agreement can't be used any more.
+   */
+  static async decline(id: string, person: AuditActor, reason?: string) {
+    const { userId } = person;
+    const from = await AgreementRepo.transaction(async (tx) => {
       const agreement = this.assertMine(
         await AgreementRepo.lock(tx, id),
         userId,
       );
-      this.assertIn(agreement, AgreementStatus.awaiting_acceptance);
+      this.assertIn(
+        agreement,
+        AgreementStatus.awaiting_acceptance,
+        AgreementStatus.awaiting_countersignature,
+      );
       await this.move(tx, agreement, AgreementStatus.declined, userId, {
         reason,
       });
+      return agreement.status;
     });
+    await recordChange(person, "agreement.decline", id, { from, reason });
     return this.getMine(id, userId);
   }
 
   // --- System -------------------------------------------------------------
 
-  /** Marks agreements past their end date as expired. Idempotent. */
-  static async expireDue(now = new Date()): Promise<number> {
-    const due = await AgreementRepo.listLapsed(now, 200);
-    let expired = 0;
-    for (const { id } of due) {
-      const moved = await AgreementRepo.transaction((tx) =>
-        AgreementRepo.move(
-          tx,
-          id,
-          AgreementStatus.active,
-          AgreementStatus.expired,
-          { actorId: null },
-        ),
-      );
-      if (moved) expired += 1;
+  /**
+   * Closes what has run out: active agreements past their end date expire, and
+   * open ones past it or past their signing deadline are withdrawn. Not
+   * "expired" for those, because a renewal may follow an expired agreement and
+   * these were never in force. Idempotent.
+   */
+  static async closeDue(now = new Date()): Promise<number> {
+    let closed = 0;
+    for (const { id, status } of await AgreementRepo.listDue(now)) {
+      const active = status === AgreementStatus.active;
+      try {
+        const moved = await AgreementRepo.transaction((tx) =>
+          AgreementRepo.move(
+            tx,
+            id,
+            status,
+            active ? AgreementStatus.expired : AgreementStatus.withdrawn,
+            { actorId: null, reason: active ? undefined : REASON_NOT_SIGNED },
+          ),
+        );
+        if (moved) closed += 1;
+      } catch (e) {
+        // One bad row must not keep the others open.
+        console.error("Closing an agreement failed", id, e);
+      }
     }
-    return expired;
+    return closed;
   }
 
   // --- Shared -------------------------------------------------------------
+
+  /**
+   * An admin who is the Foxer can't act for the company on their own
+   * agreement. The person on an agreement never changes, so no lock is needed.
+   */
+  private static async assertNotOwn(
+    id: string,
+    action: string,
+    actor: AuditActor,
+  ) {
+    const agreement = await AgreementRepo.findById(id);
+    if (!agreement) throw notFound("Agreement");
+    if (agreement.userId === actor.userId) {
+      await this.refuseOwn(action, id, actor);
+    }
+    return agreement;
+  }
+
+  private static async refuseOwn(
+    action: string,
+    targetId: string,
+    actor: AuditActor,
+  ): Promise<never> {
+    await recordAudit({
+      actorId: actor.userId,
+      actorEmail: actor.email,
+      action,
+      targetId,
+      outcome: "refused",
+      metadata: { reason: "own_agreement" },
+    });
+    throw new AppError(
+      "You can't act for FoxPassport on your own agreement.",
+      403,
+      "OWN_AGREEMENT",
+    );
+  }
 
   /** Someone else's, or one not sent yet, looks the same as none at all. */
   private static assertMine(
@@ -652,7 +799,7 @@ export default class AgreementSvc {
     agreement: { id: string; status: AgreementStatus },
     to: AgreementStatus,
     actorId: string | null,
-    extra: { reason?: string; contentHash?: string } = {},
+    extra: { reason?: string; sent?: SentContent } = {},
   ) {
     const moved = await AgreementRepo.move(
       tx,

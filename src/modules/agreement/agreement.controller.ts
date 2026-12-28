@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import { AgreementKind, AgreementStatus, RoleType } from "@prisma/client";
-import { sendServerError } from "../../utils/errors";
+import { badRequest, sendServerError } from "../../utils/errors";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
 import { AGREEMENT_ROLES } from "./agreement.content";
 import AgreementSvc, {
@@ -116,7 +116,25 @@ function handle(
   };
 }
 
+/**
+ * Postgres can't store a NUL or half of a surrogate pair. Checked everywhere
+ * in the input, because terms are free-form until the service reads them.
+ */
+function hasUnstorableText(value: unknown): boolean {
+  if (typeof value === "string") {
+    return value.includes("\0") || /\p{Cs}/u.test(value);
+  }
+  if (Array.isArray(value)) return value.some(hasUnstorableText);
+  if (value && typeof value === "object") {
+    return Object.entries(value).flat().some(hasUnstorableText);
+  }
+  return false;
+}
+
 const check = <T>(schema: Joi.ObjectSchema, input: unknown): T => {
+  if (hasUnstorableText(input)) {
+    throw badRequest("The text has a character that can't be stored.");
+  }
   const { error, value } = schema.validate(input ?? {}, VALIDATE_ALL);
   if (error) throw error;
   return value as T;
@@ -211,7 +229,7 @@ export default class AgreementCtrl {
   static accept = handle(async (req) => ({
     data: await AgreementSvc.accept(
       idOf(req),
-      req.user!.userId,
+      actorOf(req),
       check<{ contentHash: string }>(ACCEPT, req.body).contentHash,
       originOf(req),
     ),
@@ -219,7 +237,7 @@ export default class AgreementCtrl {
   static decline = handle(async (req) => ({
     data: await AgreementSvc.decline(
       idOf(req),
-      req.user!.userId,
+      actorOf(req),
       check<{ reason?: string }>(DECLINE, req.body).reason,
     ),
   }));

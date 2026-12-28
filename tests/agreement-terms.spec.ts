@@ -3,6 +3,7 @@ import {
   canonicalJson,
   hasUnfinishedText,
   missingClauses,
+  missingTerms,
 } from "../src/modules/agreement/agreement.content";
 import {
   checkTerms,
@@ -93,14 +94,52 @@ describe("what is signed", () => {
   });
 });
 
+describe("unfinished text", () => {
+  const clean = { title: "Agreement", clauses: [], termsDefinition: [] };
+  const inTitle = (title: string) => hasUnfinishedText({ ...clean, title });
+
+  it.each([
+    "[TO BE DECIDED: rate]",
+    "[ to  be\ndecided ]",
+    "[To\u00a0Be\u200b Decided]",
+    "Draft \u2013 NOT  legal advice",
+  ])("finds %j", (text) => {
+    expect(inTitle(text)).toBe(true);
+  });
+
+  it("looks in term labels and text terms, and leaves ordinary text alone", () => {
+    const label = "[to be decided] rate";
+    const termsDefinition = [term("rate", "text", { label })];
+    expect(hasUnfinishedText({ ...clean, termsDefinition })).toBe(true);
+    expect(hasUnfinishedText({ ...clean, terms: { notes: label } })).toBe(true);
+    expect(inTitle("The date will be decided by both sides")).toBe(false);
+  });
+});
+
+describe("required terms", () => {
+  it("names one that is missing, optional or of another type", () => {
+    const terms = EVENT_FOXER_DRAFT.termsDefinition;
+    const change = (patch: Partial<TermDefinition>) =>
+      terms.map((t) => (t.key === "payoutDays" ? { ...t, ...patch } : t));
+    for (const definition of [
+      terms.filter((t) => t.key !== "payoutDays"),
+      change({ required: false }),
+      change({ type: "text" }),
+    ]) {
+      expect(missingTerms("eventFoxer", definition)).toEqual(["payoutDays"]);
+    }
+  });
+});
+
 describe("the Event Foxer draft text", () => {
   it("has every required clause, and is marked as unfinished", () => {
     const { title, clauses, termsDefinition } = EVENT_FOXER_DRAFT;
     expect(missingClauses("eventFoxer", clauses)).toEqual([]);
+    expect(missingTerms("eventFoxer", termsDefinition)).toEqual([]);
     expect(title).toContain(
       "DRAFT - not legal advice, needs review by a Philippine lawyer",
     );
-    expect(hasUnfinishedText(title, clauses)).toBe(true);
+    expect(hasUnfinishedText(EVENT_FOXER_DRAFT)).toBe(true);
     expect(definitionProblems(termsDefinition)).toEqual([]);
   });
 });

@@ -32,6 +32,20 @@ export type AgreementWithVersion = Prisma.AgreementGetPayload<{
   include: typeof WITH_VERSION;
 }>;
 
+/** What sending an agreement fixes. */
+export interface SentContent {
+  contentHash: string;
+  partyName: string;
+  signBy: Date;
+}
+
+/** Made or sent, but not signed by both sides. */
+export const OPEN_STATUSES: AgreementStatus[] = [
+  AgreementStatus.draft,
+  AgreementStatus.awaiting_acceptance,
+  AgreementStatus.awaiting_countersignature,
+];
+
 export default class AgreementRepo {
   static transaction<T>(run: (tx: Tx) => Promise<T>): Promise<T> {
     return prisma.$transaction(run);
@@ -167,6 +181,21 @@ export default class AgreementRepo {
     });
   }
 
+  /**
+   * One countersignature at a time for a person and role. Each also closes
+   * that person's other agreements, so two could otherwise wait on each other.
+   */
+  static async lockPersonRole(tx: Tx, userId: string, role: RoleType) {
+    const key = `agreement:${userId}:${role}`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+  }
+
+  /** Keeps a version from being retired while an agreement on it is sent. */
+  static async shareVersion(tx: Tx, id: string) {
+    await tx.$executeRaw`SELECT id FROM agreement_template_versions WHERE id = ${id} FOR SHARE`;
+    return tx.agreementTemplateVersion.findUniqueOrThrow({ where: { id } });
+  }
+
   /** Read after the lock: whoever comes second sees what the first one did. */
   static async lock(tx: Tx, id: string) {
     await tx.$executeRaw`SELECT id FROM agreements WHERE id = ${id} FOR UPDATE`;
@@ -186,13 +215,13 @@ export default class AgreementRepo {
     id: string,
     from: AgreementStatus,
     to: AgreementStatus,
-    by: { actorId: string | null; reason?: string; contentHash?: string },
+    by: { actorId: string | null; reason?: string; sent?: SentContent },
   ): Promise<boolean> {
     const { count } = await tx.agreement.updateMany({
       where: { id, status: from },
       data: {
         status: to,
-        ...(by.contentHash ? { contentHash: by.contentHash } : {}),
+        ...by.sent,
       },
     });
     if (count === 0) return false;
@@ -214,13 +243,30 @@ export default class AgreementRepo {
     });
   }
 
-  /** Active agreements whose end date has passed. */
-  static listLapsed(now: Date, take: number) {
-    return prisma.agreement.findMany({
-      where: { status: AgreementStatus.active, expiresAt: { lte: now } },
+  static listOtherOpen(
+    tx: Tx,
+    { id, userId, role }: { id: string; userId: string; role: RoleType },
+  ) {
+    return tx.agreement.findMany({
+      where: { id: { not: id }, userId, role, status: { in: OPEN_STATUSES } },
       select: { id: true },
-      orderBy: { expiresAt: "asc" },
-      take,
+      orderBy: { id: "asc" },
+    });
+  }
+
+  /** Past their end date, or not signed by both sides in time. */
+  static listDue(now: Date) {
+    return prisma.agreement.findMany({
+      where: {
+        OR: [
+          {
+            status: { in: [AgreementStatus.active, ...OPEN_STATUSES] },
+            expiresAt: { lte: now },
+          },
+          { status: { in: OPEN_STATUSES }, signBy: { lte: now } },
+        ],
+      },
+      select: { id: true, status: true },
     });
   }
 }

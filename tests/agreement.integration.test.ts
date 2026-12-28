@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import app from "../src/app";
 import AccountDeletionSvc from "../src/modules/account-deletion/account-deletion.service";
+import AgreementRepo from "../src/modules/agreement/agreement.repository";
 import AgreementSvc from "../src/modules/agreement/agreement.service";
 import { EVENT_FOXER_DRAFT } from "../src/modules/agreement/event-foxer.draft";
 import { prisma } from "../src/utils/prisma";
@@ -22,6 +23,7 @@ const runId = randomUUID().slice(0, 8);
 const inDays = (n: number) => new Date(Date.now() + n * DAY).toISOString();
 
 interface Person {
+  name: string;
   id: string;
   email: string;
   token: string;
@@ -33,17 +35,19 @@ let secretary: Person;
 
 async function person(systemRole: "user" | "admin" | "admin_secretary") {
   const email = `agreement_${people.length}_${runId}@test.com`;
+  const name = `Person ${people.length}`;
   const { id } = await prisma.user.create({
     data: {
       email,
       password: "pw",
-      name: `Person ${people.length}`,
+      name,
       systemRole,
     },
   });
   people.push(id);
   return {
     id,
+    name,
     email,
     token: signTestSession({ userId: id, email, systemRole }),
   };
@@ -74,9 +78,9 @@ const CONTENT = {
   termsDefinition: EVENT_FOXER_DRAFT.termsDefinition,
 };
 
-async function publishVersion(role = "eventFoxer") {
+async function publishVersion() {
   const made = await call(admin, "post", `${ADMIN}/template-versions`, {
-    role,
+    role: "eventFoxer",
     ...CONTENT,
   });
   expect(made.status).toBe(201);
@@ -125,6 +129,16 @@ async function activeFor(foxer: Person, over: object = {}) {
 }
 const statusOf = async (id: string) =>
   (await prisma.agreement.findUniqueOrThrow({ where: { id } })).status;
+
+/** The deadline is fixed once sent, so only a superuser can move it. */
+const passDeadline = (ids: string[]) =>
+  prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SET LOCAL session_replication_role = replica`;
+    await tx.agreement.updateMany({
+      where: { id: { in: ids } },
+      data: { signBy: new Date(Date.now() - 1000) },
+    });
+  });
 
 let versionId = "";
 
@@ -181,16 +195,62 @@ describe("template versions", () => {
     expect(res.body.details.missing).toEqual(["refund_liability"]);
   });
 
+  it("won't publish with a required term missing or optional", async () => {
+    const made = await call(admin, "post", `${ADMIN}/template-versions`, {
+      role: "eventFoxer",
+      ...CONTENT,
+      termsDefinition: CONTENT.termsDefinition.map((t) =>
+        t.key === "payoutDays" ? { ...t, required: false } : t,
+      ),
+    });
+    const res = await call(
+      admin,
+      "post",
+      `${ADMIN}/template-versions/${made.body.data.id}/publish`,
+    );
+    expect(res.body.code).toBe("TERMS_MISSING");
+    expect(res.body.details.missing).toEqual(["payoutDays"]);
+  });
+
+  it.each(["venueFoxer", "providerFoxer", "investor"])(
+    "won't publish for %s before its requirements are decided",
+    async (role) => {
+      const made = await call(admin, "post", `${ADMIN}/template-versions`, {
+        role,
+        ...CONTENT,
+      });
+      const res = await call(
+        admin,
+        "post",
+        `${ADMIN}/template-versions/${made.body.data.id}/publish`,
+      );
+      expect(res.status).toBe(422);
+      expect(res.body.code).toBe("REQUIREMENTS_UNDEFINED");
+    },
+  );
+
+  it("answers 400 to a NUL or half a surrogate pair", async () => {
+    for (const bad of ["a\u0000b", "a\ud800b"]) {
+      const version = await call(admin, "post", `${ADMIN}/template-versions`, {
+        role: "eventFoxer",
+        ...CONTENT,
+        title: bad,
+      });
+      expect(version.status).toBe(400);
+      const foxer = await person("user");
+      const terms = { ...TERMS, specialConditions: bad };
+      expect((await prepare(foxer.id, { terms })).status).toBe(400);
+    }
+  });
+
   it("retires the version it replaces, and one of two at once is published last", async () => {
-    const [a, b] = await Promise.all([
-      publishVersion("venueFoxer"),
-      publishVersion("venueFoxer"),
-    ]);
+    const [a, b] = await Promise.all([publishVersion(), publishVersion()]);
     const rows = await prisma.agreementTemplateVersion.findMany({
       where: { id: { in: [a, b] } },
     });
     expect(rows.map((r) => r.status).sort()).toEqual(["published", "retired"]);
     expect(rows[0].version).not.toBe(rows[1].version);
+    versionId = rows.find((r) => r.status === "published")!.id;
   });
 
   it("can't be changed or deleted once published, not even in SQL", async () => {
@@ -229,6 +289,7 @@ describe("from draft to active", () => {
     const shown = (await call(foxer, "get", `${MINE}/${id}`)).body.data;
     expect(shown.document.terms.platformCommissionPercent).toBe("10.00");
     expect(shown.document.clauses).toEqual(CONTENT.clauses);
+    expect(shown.document.partyName).toBe(foxer.name);
     const done = await accept(foxer, id, shown.contentHash);
     expect(done.body.data.status).toBe("awaiting_countersignature");
 
@@ -264,6 +325,7 @@ describe("from draft to active", () => {
     expect(audit.map((a) => [a.action, a.actorId])).toEqual([
       ["agreement.prepare", admin.id],
       ["agreement.send", admin.id],
+      ["agreement.accept", foxer.id],
       ["agreement.countersign", signer.id],
     ]);
   });
@@ -300,6 +362,11 @@ describe("from draft to active", () => {
     expect(stale.status).toBe(409);
     expect(stale.body.code).toBe("AGREEMENT_CHANGED");
     expect(await statusOf(second.id)).toBe("awaiting_acceptance");
+    const old = await call(foxer, "get", `${MINE}/${first.id}`);
+    expect(old.body.data).toMatchObject({
+      status: "withdrawn",
+      reason: "Wrong rate",
+    });
     // The withdrawn one can't be accepted either, even with its own hash.
     expect((await accept(foxer, first.id, first.hash)).status).toBe(409);
     expect(
@@ -330,6 +397,99 @@ describe("from draft to active", () => {
     expect(res.body.data.status).toBe("declined");
     expect((await accept(foxer, id, hash)).status).toBe(409);
     expect((await countersign(signer, id)).status).toBe(409);
+    expect(
+      await prisma.auditLog.count({
+        where: {
+          targetId: id,
+          actorId: foxer.id,
+          action: "agreement.decline",
+        },
+      }),
+    ).toBe(1);
+  });
+
+  it("lets the person take an acceptance back until it is countersigned", async () => {
+    const foxer = await person("user");
+    const id = await accepted(foxer);
+    const res = await call(foxer, "post", `${MINE}/${id}/decline`);
+    expect(res.body.data.status).toBe("declined");
+    expect((await countersign(signer, id)).status).toBe(409);
+    // What they signed stays on record.
+    expect(res.body.data.signatures).toHaveLength(1);
+
+    const active = await activeFor(foxer);
+    const late = await call(foxer, "post", `${MINE}/${active}/decline`);
+    expect(late.status).toBe(409);
+    expect(await statusOf(active)).toBe("active");
+  });
+
+  it("lets only one of a countersignature and taking it back at once win", async () => {
+    const foxer = await person("user");
+    const id = await accepted(foxer);
+    const both = await Promise.all([
+      countersign(signer, id),
+      call(foxer, "post", `${MINE}/${id}/decline`),
+    ]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(await statusOf(id)).toBe(
+      both[0].status === 200 ? "active" : "declined",
+    );
+  });
+
+  it("refuses the acceptance when the account's name changed", async () => {
+    const foxer = await person("user");
+    const { id, hash } = await sent(foxer.id);
+    await prisma.user.update({
+      where: { id: foxer.id },
+      data: { name: "Someone Else" },
+    });
+    const res = await accept(foxer, id, hash);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("NAME_CHANGED");
+    expect(await statusOf(id)).toBe("awaiting_acceptance");
+  });
+
+  it("refuses both signatures after the deadline, and then closes it", async () => {
+    const foxer = await person("user");
+    const { id, hash } = await sent(foxer.id);
+    const waiting = await accepted(await person("user"));
+    const { signBy } = await AgreementSvc.get(id);
+    expect(signBy!.getTime()).toBeGreaterThan(Date.now() + 29 * DAY);
+    await passDeadline([id, waiting]);
+    expect((await accept(foxer, id, hash)).body.code).toBe(
+      "SIGNING_DEADLINE_PASSED",
+    );
+    expect((await countersign(signer, waiting)).body.code).toBe(
+      "SIGNING_DEADLINE_PASSED",
+    );
+    await AgreementSvc.closeDue();
+    expect(await statusOf(id)).toBe("withdrawn");
+    expect(await statusOf(waiting)).toBe("withdrawn");
+    const seen = await call(foxer, "get", `${MINE}/${id}`);
+    expect(seen.body.data.reason).toContain("in time");
+  });
+
+  it("can't have something undecided slipped in through a text term", async () => {
+    const foxer = await person("user");
+    const terms = { ...TERMS, specialConditions: "Fee: [ To  be decided ]" };
+    expect((await prepare(foxer.id, { terms })).body.code).toBe(
+      "TEXT_UNFINISHED",
+    );
+    // Written past prepare, it is still caught when sent.
+    const id = (await prepare(foxer.id)).body.data.id as string;
+    await prisma.agreement.update({ where: { id }, data: { terms } });
+    const res = await call(admin, "post", `${ADMIN}/${id}/send`);
+    expect(res.body.code).toBe("TEXT_UNFINISHED");
+    expect(await statusOf(id)).toBe("draft");
+  });
+
+  it("won't send on a replaced version, but still countersigns one sent before", async () => {
+    const id = (await prepare((await person("user")).id)).body.data.id;
+    const waiting = await accepted(await person("user"));
+    versionId = await publishVersion();
+    const res = await call(admin, "post", `${ADMIN}/${id}/send`);
+    expect(res.body.code).toBe("VERSION_RETIRED");
+    expect((await countersign(signer, waiting)).status).toBe(200);
   });
 
   it("lets one of two acceptances at once through", async () => {
@@ -392,15 +552,69 @@ describe("countersigning", () => {
   });
 });
 
+describe("an admin who is the Foxer", () => {
+  it("can't prepare, send, withdraw or terminate their own agreement", async () => {
+    const both = await person("admin");
+    const refused = (res: request.Response) => {
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe("OWN_AGREEMENT");
+    };
+    refused(
+      await call(both, "post", ADMIN, {
+        userId: both.id,
+        role: "eventFoxer",
+        terms: TERMS,
+        effectiveAt: inDays(-1),
+      }),
+    );
+    const reason = { reason: "Mine" };
+    const id = (await prepare(both.id)).body.data.id as string;
+    refused(await call(both, "post", `${ADMIN}/${id}/send`));
+    refused(await call(both, "post", `${ADMIN}/${id}/withdraw`, reason));
+    expect(await statusOf(id)).toBe("draft");
+    const active = await activeFor(both);
+    refused(await call(both, "post", `${ADMIN}/${active}/terminate`, reason));
+    expect(await statusOf(active)).toBe("active");
+    const audit = await prisma.auditLog.findMany({
+      where: { actorId: both.id, outcome: "refused" },
+      orderBy: { createdAt: "asc" },
+    });
+    expect(audit.map((a) => a.action)).toEqual([
+      "agreement.prepare",
+      "agreement.send",
+      "agreement.withdraw",
+      "agreement.terminate",
+    ]);
+  });
+});
+
 describe("one active agreement for each person and role", () => {
-  it("refuses a second one, also when both are signed at once", async () => {
+  it("withdraws their other open agreements when one becomes active", async () => {
+    const foxer = await person("user");
+    const draft = (await prepare(foxer.id)).body.data.id as string;
+    const old = await accepted(foxer);
+    const next = await activeFor(foxer);
+    expect(await statusOf(draft)).toBe("withdrawn");
+    expect(await statusOf(old)).toBe("withdrawn");
+    expect((await countersign(signer, old)).status).toBe(409);
+    expect(await statusOf(next)).toBe("active");
+    const seen = await call(foxer, "get", `${MINE}/${old}`);
+    expect(seen.body.data.reason).toContain("became active");
+  });
+
+  it("refuses a second original while one is active", async () => {
+    const foxer = await person("user");
+    await activeFor(foxer);
+    const res = await countersign(signer, await accepted(foxer));
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("AGREEMENT_ALREADY_ACTIVE");
+  });
+
+  it("lets one of two signed at once through", async () => {
     const foxer = await person("user");
     const ids = [await accepted(foxer), await accepted(foxer)];
     const both = await Promise.all(ids.map((id) => countersign(signer, id)));
     expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
-    expect(both.find((r) => r.status === 409)!.body.code).toBe(
-      "AGREEMENT_ALREADY_ACTIVE",
-    );
     expect(
       await prisma.agreement.count({
         where: { userId: foxer.id, status: "active" },
@@ -453,9 +667,9 @@ describe("the end of an agreement", () => {
   it("expires at its end date, and can then be renewed", async () => {
     const foxer = await person("user");
     const old = await activeFor(foxer, { expiresAt: inDays(5) });
-    await AgreementSvc.expireDue();
+    await AgreementSvc.closeDue();
     expect(await statusOf(old)).toBe("active");
-    await AgreementSvc.expireDue(new Date(Date.now() + 6 * DAY));
+    await AgreementSvc.closeDue(new Date(Date.now() + 6 * DAY));
     expect(await statusOf(old)).toBe("expired");
     const next = await activeFor(foxer, {
       kind: "renewal",
@@ -465,13 +679,40 @@ describe("the end of an agreement", () => {
     expect(await statusOf(old)).toBe("expired");
   });
 
+  it("closes an unsigned one past its end date, and goes on after a bad row", async () => {
+    const end = { expiresAt: inDays(5) };
+    const bad = await activeFor(await person("user"), end);
+    const unsigned = (await sent((await person("user")).id, end)).id;
+    const active = await activeFor(await person("user"), end);
+    const move = AgreementRepo.move.bind(AgreementRepo);
+    const failing = vi
+      .spyOn(AgreementRepo, "move")
+      .mockImplementation(async (tx, id, ...rest) => {
+        if (id === bad) throw new Error("bad row");
+        return move(tx, id, ...rest);
+      });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await AgreementSvc.closeDue(new Date(Date.now() + 6 * DAY));
+    } finally {
+      failing.mockRestore();
+      logged.mockRestore();
+    }
+    expect(await statusOf(bad)).toBe("active");
+    expect(await statusOf(unsigned)).toBe("withdrawn");
+    expect(await statusOf(active)).toBe("expired");
+  });
+
   it("is terminated with a reason, only while active", async () => {
-    const id = await activeFor(await person("user"));
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
     const path = `${ADMIN}/${id}/terminate`;
     expect((await call(admin, "post", path)).status).toBe(400);
     const res = await call(admin, "post", path, { reason: "Fraud" });
     expect(res.body.data.status).toBe("terminated");
     expect(res.body.data.events.at(-1).reason).toBe("Fraud");
+    const seen = await call(foxer, "get", `${MINE}/${id}`);
+    expect(seen.body.data.reason).toBe("Fraud");
     expect((await call(admin, "post", path, { reason: "x" })).status).toBe(409);
   });
 });
@@ -522,6 +763,56 @@ describe("a signed agreement in raw SQL", () => {
     await expect(
       prisma.$executeRaw`DELETE FROM agreement_events WHERE "agreementId" = ${id}`,
     ).rejects.toThrow(/permanent/);
+  });
+
+  it("takes no signature that doesn't match its agreement", async () => {
+    const foxer = await person("user");
+    const { id: open, hash } = await sent(foxer.id);
+    const insert = (over: object) =>
+      prisma.agreementSignature.create({
+        data: {
+          agreementId: open,
+          signerId: foxer.id,
+          signerName: foxer.name,
+          capacity: "foxer",
+          contentHash: hash,
+          ...over,
+        },
+      });
+    const asCompany = { capacity: "company_representative" };
+    for (const over of [
+      { contentHash: "0".repeat(64) },
+      { signerId: signer.id },
+      { signerName: "Someone Else" },
+      // Not accepted yet.
+      { ...asCompany, signerId: signer.id },
+    ]) {
+      await expect(insert(over)).rejects.toThrow(/does not match/);
+    }
+    expect((await accept(foxer, open, hash)).status).toBe(200);
+    // The Foxer can't sign for the company, or sign again.
+    await expect(insert(asCompany)).rejects.toThrow(/does not match/);
+    await expect(insert({})).rejects.toThrow(/does not match/);
+  });
+
+  it("must fit its template's role and the agreement it replaces", async () => {
+    const data = {
+      userId: (await person("user")).id,
+      role: "eventFoxer" as const,
+      templateVersionId: versionId,
+      terms: {},
+      effectiveAt: new Date(),
+      createdById: admin.id,
+    };
+    await expect(
+      prisma.agreement.create({ data: { ...data, role: "investor" } }),
+    ).rejects.toThrow(/not for this role/);
+    // `id` is another person's.
+    await expect(
+      prisma.agreement.create({
+        data: { ...data, kind: "amendment", previousAgreementId: id },
+      }),
+    ).rejects.toThrow(/previous agreement/);
   });
 
   it("can't be made active without the signatures", async () => {

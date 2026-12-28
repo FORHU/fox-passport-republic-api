@@ -53,6 +53,8 @@ CREATE TABLE "agreements" (
     "effectiveAt" TIMESTAMP(3) NOT NULL,
     "expiresAt" TIMESTAMP(3),
     "contentHash" TEXT,
+    "partyName" TEXT,
+    "signBy" TIMESTAMP(3),
     "status" "AgreementStatus" NOT NULL DEFAULT 'draft',
     "createdById" TEXT NOT NULL,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -102,6 +104,9 @@ CREATE INDEX "agreements_userId_role_idx" ON "agreements"("userId", "role");
 CREATE INDEX "agreements_status_expiresAt_idx" ON "agreements"("status", "expiresAt");
 
 -- CreateIndex
+CREATE INDEX "agreements_status_signBy_idx" ON "agreements"("status", "signBy");
+
+-- CreateIndex
 CREATE INDEX "agreements_previousAgreementId_idx" ON "agreements"("previousAgreementId");
 
 -- CreateIndex
@@ -144,9 +149,11 @@ ALTER TABLE "agreements"
   -- An amendment or a renewal names what it replaces; an original doesn't.
   ADD CONSTRAINT "agreements_previous_matches_kind"
     CHECK (("kind" = 'original') = ("previousAgreementId" IS NULL)),
-  -- Nothing reaches the Foxer without the hash of its text and terms.
-  ADD CONSTRAINT "agreements_sent_has_hash"
-    CHECK ("status" IN ('draft', 'withdrawn') OR "contentHash" IS NOT NULL);
+  -- Nothing reaches the Foxer without a hash, their name and a deadline.
+  ADD CONSTRAINT "agreements_sent_is_complete"
+    CHECK ("status" IN ('draft', 'withdrawn') OR (
+      "contentHash" IS NOT NULL AND "partyName" IS NOT NULL
+      AND "signBy" IS NOT NULL));
 
 -- Legal records can't be rewritten, whatever code or person asks. The table
 -- owner can still disable a trigger, so this guards against bugs and mistakes,
@@ -248,6 +255,30 @@ BEGIN
       RAISE EXCEPTION 'an agreement starts as a draft'
         USING ERRCODE = 'restrict_violation';
     END IF;
+  END IF;
+
+  -- The template must be for this role, and what it replaces must be this
+  -- person's, for the same role. Once sent, none of these can change.
+  IF TG_OP = 'INSERT' OR OLD."status" = 'draft' THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM "agreement_template_versions" v
+      JOIN "agreement_templates" t ON t."id" = v."templateId"
+      WHERE v."id" = NEW."templateVersionId" AND t."role" = NEW."role"
+    ) THEN
+      RAISE EXCEPTION 'the template version is not for this role'
+        USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF NEW."previousAgreementId" IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM "agreements" p
+      WHERE p."id" = NEW."previousAgreementId" AND p."status" <> 'draft'
+        AND p."userId" = NEW."userId" AND p."role" = NEW."role"
+    ) THEN
+      RAISE EXCEPTION 'the previous agreement is not this person''s for this role'
+        USING ERRCODE = 'restrict_violation';
+    END IF;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
     RETURN NEW;
   END IF;
 
@@ -270,6 +301,8 @@ BEGIN
     ('awaiting_acceptance', 'declined'),
     ('awaiting_acceptance', 'withdrawn'),
     ('awaiting_countersignature', 'active'),
+    -- The Foxer takes their acceptance back.
+    ('awaiting_countersignature', 'declined'),
     ('awaiting_countersignature', 'withdrawn'),
     ('active', 'expired'),
     ('active', 'terminated'),
@@ -303,3 +336,30 @@ $$;
 CREATE TRIGGER "agreements_guard"
   BEFORE INSERT OR UPDATE ON "agreements"
   FOR EACH ROW EXECUTE FUNCTION "agreement_guard"();
+
+-- A signature is only stored for the step it belongs to: the Foxer's own while
+-- acceptance is awaited, then someone else's for the company, each for exactly
+-- the text and terms that were sent. The row lock keeps the state still.
+CREATE FUNCTION "agreement_signature_guard"() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  a "agreements"%ROWTYPE;
+BEGIN
+  SELECT * INTO a FROM "agreements" WHERE "id" = NEW."agreementId" FOR SHARE;
+  IF NOT FOUND OR NEW."contentHash" IS DISTINCT FROM a."contentHash" OR NOT (
+    (NEW."capacity" = 'foxer' AND a."status" = 'awaiting_acceptance'
+      AND NEW."signerId" = a."userId" AND NEW."signerName" = a."partyName")
+    OR (NEW."capacity" = 'company_representative'
+      AND a."status" = 'awaiting_countersignature'
+      AND NEW."signerId" <> a."userId")
+  ) THEN
+    RAISE EXCEPTION 'the signature does not match the agreement'
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER "agreement_signatures_guard"
+  BEFORE INSERT ON "agreement_signatures"
+  FOR EACH ROW EXECUTE FUNCTION "agreement_signature_guard"();

@@ -42,10 +42,56 @@ export function missingClauses(role: RoleType, clauses: Clause[]): string[] {
   return (REQUIRED_CLAUSES[role] ?? []).filter((key) => !present.has(key));
 }
 
-/** Text nobody has decided yet, or still marked as a draft. */
-export const hasUnfinishedText = (title: string, clauses: Clause[]) =>
-  [title, ...clauses.flatMap((c) => [c.heading, c.body])].some((text) =>
-    /\[TO BE DECIDED|DRAFT - not legal advice/i.test(text),
+/**
+ * Commercial terms a version can't be published without, each one required of
+ * every agreement. As with the clauses, only the Event Foxer's are decided.
+ */
+export const REQUIRED_TERMS: Partial<
+  Record<RoleType, readonly Pick<TermDefinition, "key" | "type">[]>
+> = {
+  eventFoxer: [
+    { key: "platformCommissionPercent", type: "percentage" },
+    { key: "payoutDays", type: "integer" },
+    { key: "terminationNoticeDays", type: "integer" },
+  ],
+};
+
+/** Keys missing from the definition, of another type, or left optional. */
+export function missingTerms(
+  role: RoleType,
+  definition: TermDefinition[],
+): string[] {
+  return (REQUIRED_TERMS[role] ?? [])
+    .filter(
+      ({ key, type }) =>
+        !definition.some((d) => d.key === key && d.type === type && d.required),
+    )
+    .map((t) => t.key);
+}
+
+/** Nobody has said yet what this role's agreement must hold. */
+export const hasRequirements = (role: RoleType) =>
+  Boolean(REQUIRED_CLAUSES[role] && REQUIRED_TERMS[role]);
+
+/**
+ * Text nobody has decided yet, or still marked as a draft, however it is
+ * spaced or capitalised. Invisible characters are ignored.
+ */
+export const hasUnfinishedText = (content: {
+  title: string;
+  clauses: Clause[];
+  termsDefinition: TermDefinition[];
+  terms?: Terms;
+}) =>
+  [
+    content.title,
+    ...content.clauses.flatMap((c) => [c.heading, c.body]),
+    ...content.termsDefinition.map((d) => d.label),
+    ...Object.values(content.terms ?? {}).map(String),
+  ].some((text) =>
+    /\[\s*to\s*be\s*decided|draft\s*\p{Pd}\s*not\s*legal\s*advice/iu.test(
+      text.normalize("NFKC").replace(/\p{Cf}/gu, ""),
+    ),
   );
 
 /**
@@ -61,6 +107,7 @@ export function agreementDocument(
     format: 1,
     agreementId: agreement.id,
     userId: agreement.userId,
+    partyName: agreement.partyName,
     role: agreement.role,
     kind: agreement.kind,
     previousAgreementId: agreement.previousAgreementId,

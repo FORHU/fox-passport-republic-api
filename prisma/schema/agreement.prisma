@@ -27,9 +27,10 @@ enum AgreementStatus {
   terminated
   // Replaced by an amendment or a renewal.
   superseded
-  // The Foxer said no.
+  // The Foxer said no, or took back an acceptance nobody had countersigned.
   declined
-  // FoxPassport took it back before it was active.
+  // Closed before it was active: FoxPassport took it back, it wasn't signed in
+  // time, or another agreement for the role became active.
   withdrawn
 }
 
@@ -97,6 +98,10 @@ model Agreement {
   expiresAt           DateTime?
   // SHA-256 of the exact text and terms, set when it is sent to the Foxer.
   contentHash         String?
+  // The person's name in the signed text, and the last moment both sides can
+  // sign. Set with the hash; the date isn't part of the text.
+  partyName           String?
+  signBy              DateTime?
   status              AgreementStatus @default(draft)
   createdById         String
   createdAt           DateTime        @default(now())
@@ -110,6 +115,7 @@ model Agreement {
 
   @@index([userId, role])
   @@index([status, expiresAt])
+  @@index([status, signBy])
   @@index([previousAgreementId])
   @@index([templateVersionId])
   @@map("agreements")
