@@ -10,7 +10,8 @@ import { exec, limiter } from "./video";
  * so each clip is re-encoded to mono AAC in an .m4a, which all of them play.
  */
 
-export const VOICE_MAX_SECONDS = 120;
+/** The longest voice note in a chat or a comment; a hello has its own. */
+export const VOICE_MAX_SECONDS = 30;
 export const VOICE_MAX_BYTES = 5 * 1024 * 1024;
 const TOLERANCE_SEC = 0.5;
 
@@ -93,7 +94,7 @@ export async function convertVoice(input: Buffer) {
       if (!(durationSec > 0)) throw unreadable();
       if (durationSec > VOICE_MAX_SECONDS + TOLERANCE_SEC) {
         throw new AppError(
-          `Voice messages can be at most ${VOICE_MAX_SECONDS / 60} minutes.`,
+          `Voice messages can be at most ${VOICE_MAX_SECONDS} seconds.`,
           400,
           "VOICE_TOO_LONG",
         );
