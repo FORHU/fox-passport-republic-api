@@ -31,6 +31,16 @@ export const COMPLETABLE_STATUSES = ["confirmed", "active"] as const;
 /** Paid and waiting for the day, so the client may confirm arrival. */
 export const ARRIVABLE_STATUSES = ["confirmed"] as const;
 
+/**
+ * A booking's new status, as it is written. Completing one says in the same
+ * write that its payouts are due, so a stop before they are recorded is found
+ * by the payout sweep (api#954).
+ */
+export const statusChange = <S extends string>(status: S) => ({
+  status,
+  ...(status === "completed" && { payoutsDueAt: new Date() }),
+});
+
 const REQUESTABLE = {
   active: ARRIVABLE_STATUSES,
   completed: COMPLETABLE_STATUSES,

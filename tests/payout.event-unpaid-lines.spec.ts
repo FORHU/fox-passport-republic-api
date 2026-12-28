@@ -20,7 +20,11 @@ vi.mock("stripe", () => ({
 const db = vi.hoisted(() => ({ findUnique: vi.fn() }));
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
-    booking: { findUnique: db.findUnique },
+    booking: {
+      findUnique: db.findUnique,
+      // Clears the "payouts due" mark (api#954).
+      updateMany: async () => ({ count: 1 }),
+    },
     // No change was paid for on its own (api#851).
     bookingEditRequest: { findFirst: async () => null },
   },
