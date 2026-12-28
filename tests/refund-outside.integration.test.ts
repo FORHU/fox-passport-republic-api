@@ -451,6 +451,38 @@ describe("partial refunds and refunds made in Stripe (api#938)", () => {
       expect(atStripe()).toBe(0);
       expect(await kept(b.id, ids.supplier)).toBe(0);
     });
+
+    it.each(["refund webhook first", "reversal webhook first"])(
+      "counts a matching dashboard refund and transfer reversal once when the %s",
+      async (first) => {
+        const b = await booked();
+        await pay(b.id);
+        const [t] = bank.transfers;
+        const reversal = {
+          id: `trr_match_${first.replaceAll(" ", "_")}_${run}`,
+          transfer: t.id,
+          amount: 40000,
+          metadata: {},
+        };
+        inDashboard(b.intent, 420);
+        bank.reversals.push(reversal);
+
+        if (first === "reversal webhook first") {
+          await webhook("transfer.reversed", { id: t.id });
+          await told(b.intent, 1050);
+        } else {
+          await told(b.intent, 1050);
+          await webhook("transfer.reversed", { id: t.id });
+        }
+
+        const payout = await prisma.payout.findFirstOrThrow({
+          where: { sourceId: b.id, providerId: ids.supplier },
+        });
+        expect(payout.reversedAmount.toNumber()).toBe(400);
+        expect(await kept(b.id, ids.supplier)).toBe(600);
+        expect(atStripe()).toBe(600);
+      },
+    );
   });
 
   describe("of an Event", () => {

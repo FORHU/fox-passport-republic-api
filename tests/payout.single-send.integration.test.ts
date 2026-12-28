@@ -408,6 +408,64 @@ describe("a payout is transferred once (api#934)", () => {
     await prisma.payoutHold.deleteMany({ where: { payoutId: held.id } });
   });
 
+  it("does not let unassigned dashboard refunds fill the left-behind payout batch", async () => {
+    const blocked = await Promise.all(
+      Array.from({ length: 50 }, (_, i) =>
+        make({
+          sourceType: PayoutSourceType.sponsorship,
+          sourceId: `blocked-${run}-${i}`,
+        }),
+      ),
+    );
+    const eligible = await make({
+      sourceType: PayoutSourceType.sponsorship,
+      sourceId: `eligible-${run}`,
+    });
+    const refundIds: string[] = [];
+    for (const payout of blocked) {
+      const refund = await prisma.refund.create({
+        data: {
+          amount: 1,
+          status: "succeeded",
+          providerReference: `re_left_behind_${payout.id}`,
+        },
+      });
+      refundIds.push(refund.id);
+      await prisma.refundReview.create({
+        data: {
+          refundId: refund.id,
+          bookingIds: [],
+          sourceId: payout.sourceId,
+        },
+      });
+    }
+    const older = new Date(Date.now() - 7_200_000);
+    const newer = new Date(Date.now() - 3_600_000);
+    await prisma.$executeRaw`
+      UPDATE payouts SET "updatedAt" = ${older}
+      WHERE id IN (${Prisma.join(blocked.map((p) => p.id))})`;
+    await prisma.$executeRaw`
+      UPDATE payouts SET "updatedAt" = ${newer} WHERE id = ${eligible.id}`;
+
+    try {
+      await PayoutSvc.finishSends(1);
+      expect(
+        bank.transfers.map((transfer) => transfer.metadata.payoutId),
+      ).toEqual([eligible.id]);
+      expect((await read(eligible.id)).status).toBe("paid");
+      expect(
+        await prisma.payout.count({
+          where: {
+            id: { in: blocked.map((payout) => payout.id) },
+            status: "pending",
+          },
+        }),
+      ).toBe(50);
+    } finally {
+      await prisma.refund.deleteMany({ where: { id: { in: refundIds } } });
+    }
+  });
+
   it("doesn't repeat an unanswered send while the payout is on hold", async () => {
     const p = await make();
     bank.down = true;
