@@ -95,7 +95,7 @@ describe("approving an Event Coordinator application", () => {
     );
   });
 
-  it("keeps event kinds as Provider specialties", async () => {
+  it("keeps the event kinds it covers tagged eventCoordinator, out of Provider specialties", async () => {
     findRequestById.mockResolvedValue(request(["providerFoxer"]));
     await RoleRequestService.reviewApplication("req-1", "admin-1", "approved");
     const rows = createMany.mock.calls.flatMap(
@@ -103,6 +103,9 @@ describe("approving an Event Coordinator application", () => {
     );
     for (const category of ["wedding", "indoor"]) {
       expect(rows).toContainEqual(
+        expect.objectContaining({ roleType: "eventCoordinator", category }),
+      );
+      expect(rows).not.toContainEqual(
         expect.objectContaining({ roleType: "providerFoxer", category }),
       );
     }
