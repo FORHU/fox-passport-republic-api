@@ -1,9 +1,14 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import { AgreementKind, AgreementStatus, RoleType } from "@prisma/client";
-import { badRequest, sendFailure, sendServerError } from "../../utils/errors";
+import {
+  AppError,
+  badRequest,
+  sendAppError,
+  sendServerError,
+} from "../../utils/errors";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
-import { AGREEMENT_ROLES } from "./agreement.content";
+import { AGREEMENT_ROLES, hashDocument } from "./agreement.content";
 import AgreementSvc, {
   type PrepareInput,
   type RequestOrigin,
@@ -145,19 +150,37 @@ const reasonOf = (req: Request) =>
   check<{ reason: string }>(REASON, req.body).reason;
 
 export default class AgreementCtrl {
-  private static async sendAgreementPdf(res: Response, agreement: {
-    id: string;
-    status: string;
-    contentHash: string | null;
-    document: Parameters<typeof renderAgreementPdf>[0]["document"];
-    signatures: Parameters<typeof renderAgreementPdf>[0]["signatures"];
-  }) {
+  private static async sendAgreementPdf(
+    res: Response,
+    agreement: {
+      id: string;
+      status: string;
+      contentHash: string | null;
+      document: Parameters<typeof renderAgreementPdf>[0]["document"];
+      signatures: Parameters<typeof renderAgreementPdf>[0]["signatures"];
+    },
+  ) {
     if (!agreement.contentHash) {
-      throw badRequest("An agreement must be sent before it can be downloaded.", "AGREEMENT_NOT_SENT");
+      throw badRequest(
+        "An agreement must be sent before it can be downloaded.",
+        "AGREEMENT_NOT_SENT",
+      );
     }
-    const pdf = await renderAgreementPdf({ ...agreement, contentHash: agreement.contentHash });
+    if (hashDocument(agreement.document) !== agreement.contentHash) {
+      throw badRequest(
+        "This agreement no longer matches its signed content.",
+        "AGREEMENT_CHANGED",
+      );
+    }
+    const pdf = await renderAgreementPdf({
+      ...agreement,
+      contentHash: agreement.contentHash,
+    });
     res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `attachment; filename="foxpassport-agreement-${agreement.id}.pdf"`);
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="foxpassport-agreement-${agreement.id}.pdf"`,
+    );
     res.setHeader("Cache-Control", "private, no-store");
     return res.status(200).send(pdf);
   }
@@ -268,7 +291,14 @@ export default class AgreementCtrl {
         await AgreementSvc.getMine(idOf(req), req.user!.userId),
       );
     } catch (error) {
-      return sendFailure(res, error, 400, { success: true });
+      if (error instanceof AppError)
+        return sendAppError(res, error, { success: true });
+      console.error("Could not render Foxer agreement PDF", error);
+      return res.status(500).json({
+        success: false,
+        message: "Could not generate the agreement PDF.",
+        code: "INTERNAL",
+      });
     }
   };
 
@@ -280,7 +310,14 @@ export default class AgreementCtrl {
         await AgreementSvc.get(idOf(req)),
       );
     } catch (error) {
-      return sendFailure(res, error, 400, { success: true });
+      if (error instanceof AppError)
+        return sendAppError(res, error, { success: true });
+      console.error("Could not render admin agreement PDF", error);
+      return res.status(500).json({
+        success: false,
+        message: "Could not generate the agreement PDF.",
+        code: "INTERNAL",
+      });
     }
   };
 }

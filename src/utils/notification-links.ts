@@ -122,7 +122,10 @@ export function linkForNotification(
     case "FOXER_AGREEMENT_SENT":
     case "FOXER_AGREEMENT_COUNTERSIGNED":
     case "FOXER_AGREEMENT_WITHDRAWN":
-    case "FOXER_AGREEMENT_TERMINATED": {
+    case "FOXER_AGREEMENT_TERMINATED":
+    case "FOXER_AGREEMENT_EXPIRED":
+    case "FOXER_AGREEMENT_SIGNING_DEADLINE_MISSED":
+    case "FOXER_AGREEMENT_REPLACED": {
       const agreementId = id(m, "agreementId");
       return agreementId ? agreementLink(agreementId) : null;
     }

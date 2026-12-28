@@ -302,7 +302,10 @@ describe("from draft to active", () => {
       where: { userId: foxer.id, type: "FOXER_AGREEMENT_SENT" },
       orderBy: { createdAt: "desc" },
     });
-    expect(sentNotice.metadata).toMatchObject({ agreementId: id, link: `/user/agreements/${id}` });
+    expect(sentNotice.metadata).toMatchObject({
+      agreementId: id,
+      link: `/user/agreements/${id}`,
+    });
 
     const shown = (await call(foxer, "get", `${MINE}/${id}`)).body.data;
     expect(shown.document.terms.platformCommissionPercent).toBe("10.00");
@@ -319,7 +322,10 @@ describe("from draft to active", () => {
       where: { userId: foxer.id, type: "FOXER_AGREEMENT_COUNTERSIGNED" },
       orderBy: { createdAt: "desc" },
     });
-    expect(countersignedNotice.metadata).toMatchObject({ agreementId: id, link: `/user/agreements/${id}` });
+    expect(countersignedNotice.metadata).toMatchObject({
+      agreementId: id,
+      link: `/user/agreements/${id}`,
+    });
     expect(signed.body.data.signatures).toMatchObject([
       {
         signerId: foxer.id,
@@ -372,6 +378,37 @@ describe("from draft to active", () => {
       .get(`${MINE}/${id}/pdf`)
       .set("Authorization", `Bearer ${other.token}`);
     expect(refused.status).toBe(404);
+  });
+
+  it("refuses a PDF when the document no longer matches its stored hash", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    const document = await AgreementSvc.getMine(id, foxer.id);
+    vi.spyOn(AgreementSvc, "getMine").mockResolvedValueOnce({
+      ...document,
+      document: { ...document.document, title: "Tampered title" },
+    });
+    const response = await request(app)
+      .get(`${MINE}/${id}/pdf`)
+      .set("Authorization", `Bearer ${foxer.token}`);
+    expect(response.status).toBe(400);
+    expect(response.body.code).toBe("AGREEMENT_CHANGED");
+  });
+
+  it("returns a sanitized 500 when PDF generation has an unexpected failure", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    vi.spyOn(AgreementSvc, "getMine").mockRejectedValueOnce(
+      new Error("secret internal database path"),
+    );
+    const response = await request(app)
+      .get(`${MINE}/${id}/pdf`)
+      .set("Authorization", `Bearer ${foxer.token}`);
+    expect(response.status).toBe(500);
+    expect(response.body.message).toBe("Could not generate the agreement PDF.");
+    expect(JSON.stringify(response.body)).not.toContain(
+      "secret internal database path",
+    );
   });
 
   it("refuses terms the version doesn't allow", async () => {
@@ -650,6 +687,17 @@ describe("one active agreement for each person and role", () => {
     expect(await statusOf(old)).toBe("withdrawn");
     expect((await countersign(signer, old)).status).toBe(409);
     expect(await statusOf(next)).toBe("active");
+    const replacementNotice = await prisma.notification.findFirstOrThrow({
+      where: {
+        userId: foxer.id,
+        type: "FOXER_AGREEMENT_REPLACED",
+        metadata: { path: ["agreementId"], equals: old },
+      },
+    });
+    expect(replacementNotice.metadata).toMatchObject({
+      agreementId: old,
+      link: `/user/agreements/${old}`,
+    });
     const seen = await call(foxer, "get", `${MINE}/${old}`);
     expect(seen.body.data.reason).toContain("became active");
   });
@@ -716,6 +764,37 @@ describe("one active agreement for each person and role", () => {
 });
 
 describe("the end of an agreement", () => {
+  it("distinguishes agreement expiry from a missed signing deadline", async () => {
+    const expiringFoxer = await person("user");
+    const expiring = await sent(expiringFoxer.id, { expiresAt: inDays(1) });
+    await AgreementSvc.closeDue(new Date(Date.now() + 2 * DAY));
+    const expiredNotice = await prisma.notification.findFirstOrThrow({
+      where: { userId: expiringFoxer.id, type: "FOXER_AGREEMENT_EXPIRED" },
+    });
+    expect(expiredNotice.metadata).toMatchObject({
+      agreementId: expiring.id,
+      link: `/user/agreements/${expiring.id}`,
+    });
+    expect(
+      (await AgreementSvc.getMine(expiring.id, expiringFoxer.id)).reason,
+    ).toBe("Agreement reached its end date before signing was complete.");
+
+    const lateFoxer = await person("user");
+    const late = await sent(lateFoxer.id);
+    await passDeadline([late.id]);
+    await AgreementSvc.closeDue();
+    const missedNotice = await prisma.notification.findFirstOrThrow({
+      where: {
+        userId: lateFoxer.id,
+        type: "FOXER_AGREEMENT_SIGNING_DEADLINE_MISSED",
+      },
+    });
+    expect(missedNotice.metadata).toMatchObject({
+      agreementId: late.id,
+      link: `/user/agreements/${late.id}`,
+    });
+  });
+
   it("expires at its end date, and can then be renewed", async () => {
     const foxer = await person("user");
     const old = await activeFor(foxer, { expiresAt: inDays(5) });
@@ -769,7 +848,10 @@ describe("the end of an agreement", () => {
       where: { userId: foxer.id, type: "FOXER_AGREEMENT_TERMINATED" },
       orderBy: { createdAt: "desc" },
     });
-    expect(notice.metadata).toMatchObject({ agreementId: id, link: `/user/agreements/${id}` });
+    expect(notice.metadata).toMatchObject({
+      agreementId: id,
+      link: `/user/agreements/${id}`,
+    });
     expect((await call(admin, "post", path, { reason: "x" })).status).toBe(409);
   });
 });

@@ -1,25 +1,18 @@
 import PDFDocument from "pdfkit";
+import path from "node:path";
+import { canonicalJson } from "./agreement.content";
+import type { agreementDocument } from "./agreement.content";
 
-const PESO = "₱";
-const pesoFont = require.resolve(
-  "@fontsource/noto-sans/files/noto-sans-latin-ext-400-normal.woff2",
+const fontPath = path.resolve(
+  __dirname,
+  "../../../assets/fonts/NotoSansLatinPeso.ttf",
 );
 
 export interface AgreementPdfInput {
   id: string;
   status: string;
   contentHash: string;
-  document: {
-    title: string;
-    partyName: string | null;
-    role: string;
-    kind: string;
-    effectiveAt: string;
-    expiresAt: string | null;
-    clauses: { heading: string; body: string }[];
-    termsDefinition: { key: string; label: string; type: string }[];
-    terms: Record<string, string | number>;
-  };
+  document: ReturnType<typeof agreementDocument>;
   signatures: {
     signerName: string;
     capacity: string;
@@ -28,15 +21,12 @@ export interface AgreementPdfInput {
   }[];
 }
 
-/**
- * Renders the already-hashed agreement document. Layout and font choices stay
- * outside `agreementDocument` and cannot change the content hash.
- */
+/** Layout and font choices stay outside agreementDocument and its signed hash. */
 export async function renderAgreementPdf(
   agreement: AgreementPdfInput,
 ): Promise<Buffer> {
-  const doc = new PDFDocument({ size: "A4", margin: 52, bufferPages: true });
-  doc.registerFont("NotoPeso", pesoFont);
+  const doc = new PDFDocument({ size: "A4", margin: 52, compress: false });
+  doc.registerFont("NotoSans", fontPath);
   const chunks: Buffer[] = [];
   doc.on("data", (chunk: Buffer) => chunks.push(chunk));
   const done = new Promise<Buffer>((resolve, reject) => {
@@ -46,13 +36,18 @@ export async function renderAgreementPdf(
 
   doc.info.Title = agreement.document.title;
   doc.info.Subject = `FoxPassport agreement ${agreement.id}`;
-  doc.font("Helvetica-Bold").fontSize(18).fillColor("#222");
-  richText(doc, agreement.document.title, { width: 490 }, "Helvetica-Bold");
-  doc.moveDown(0.7);
-  doc.font("Helvetica").fontSize(10).fillColor("#555");
+  doc
+    .font("NotoSans")
+    .fontSize(18)
+    .fillColor("#222")
+    .text(agreement.document.title, { width: 490 });
+  doc.moveDown(0.7).fontSize(10).fillColor("#555");
   doc.text(`Agreement ID: ${agreement.id}`);
   doc.text(`Status: ${agreement.status}`);
-  doc.text(`Role: ${agreement.document.role} · ${agreement.document.kind}`);
+  doc.text(
+    `Role: ${roleLabel(agreement.document.role)} · ${agreement.document.kind}`,
+  );
+  doc.text(`Template version: ${agreement.document.templateVersion}`);
   doc.text(`Foxer: ${agreement.document.partyName ?? "Account unavailable"}`);
   doc.text(`Effective: ${date(agreement.document.effectiveAt)}`);
   doc.text(
@@ -60,58 +55,95 @@ export async function renderAgreementPdf(
   );
   doc.moveDown();
 
-  doc.font("Helvetica-Bold").fontSize(13).fillColor("#222");
-  doc.text("Agreement terms");
-  doc.moveDown(0.4);
+  doc.fontSize(13).fillColor("#222").text("Agreement terms").moveDown(0.4);
   for (const term of agreement.document.termsDefinition) {
-    doc.font("Helvetica-Bold").fontSize(10).fillColor("#444");
-    richText(doc, `${term.label}: `, { continued: true }, "Helvetica-Bold");
-    doc.font("Helvetica").fontSize(10).fillColor("#222");
     const value = agreement.document.terms[term.key];
-    richText(doc, value === undefined ? "Not set" : String(value), {
-      width: 490,
-    }, "Helvetica");
+    const rendered =
+      value === undefined
+        ? "Not set"
+        : term.type === "percentage"
+          ? `${value}%`
+          : term.type === "money"
+            ? `\u20B1${value}`
+            : String(value);
+    doc
+      .fontSize(10)
+      .fillColor("#444")
+      .text(`${term.label}: `, { continued: true });
+    doc.fillColor("#222").text(rendered, { width: 490 });
     doc.moveDown(0.25);
   }
   doc.moveDown(0.5);
-
   for (const [index, clause] of agreement.document.clauses.entries()) {
-    doc.font("Helvetica-Bold").fontSize(11).fillColor("#222");
-    richText(doc, `${index + 1}. ${clause.heading}`, { width: 490 }, "Helvetica-Bold");
-    doc.moveDown(0.2);
-    doc.font("Helvetica").fontSize(9).fillColor("#333");
-    richText(doc, clause.body, { width: 490, align: "left" }, "Helvetica");
+    doc
+      .fontSize(11)
+      .fillColor("#222")
+      .text(`${index + 1}. ${clause.heading}`, { width: 490 });
+    doc
+      .moveDown(0.2)
+      .fontSize(9)
+      .fillColor("#333")
+      .text(clause.body, { width: 490, align: "left" });
     doc.moveDown(0.7);
   }
 
-  doc.addPage();
-  doc.font("Helvetica-Bold").fontSize(14).fillColor("#222");
-  doc.text("Signing record");
-  doc.moveDown(0.5);
-  doc.font("Helvetica").fontSize(9).fillColor("#333");
-  doc.text("SHA-256 content hash (the document both parties sign):");
-  doc.font("Courier").fontSize(8).text(agreement.contentHash, {
-    width: 490,
-    lineBreak: true,
-  });
-  doc.moveDown();
-  if (agreement.signatures.length === 0) {
-    doc.font("Helvetica").fontSize(10).text("No signatures recorded.");
-  }
-  for (const signature of agreement.signatures) {
-    doc.font("Helvetica-Bold").fontSize(10).fillColor("#222");
-    doc.text(signature.signerName);
-    doc.font("Helvetica").fontSize(9).fillColor("#444");
-    doc.text(
-      `${signature.capacity === "foxer" ? "Foxer" : "Company representative"} · ${date(signature.signedAt)}`,
+  doc
+    .addPage()
+    .fontSize(13)
+    .fillColor("#222")
+    .text("Canonical agreement data")
+    .moveDown(0.4)
+    .fontSize(7)
+    .fillColor("#333")
+    .text(
+      JSON.stringify(JSON.parse(canonicalJson(agreement.document)), null, 2),
+      {
+        width: 490,
+        lineGap: 2,
+      },
     );
-    doc.font("Courier").fontSize(8).text(signature.contentHash, {
-      width: 490,
-    });
-    doc.moveDown(0.6);
+
+  doc
+    .addPage()
+    .fontSize(14)
+    .fillColor("#222")
+    .text("Signing record")
+    .moveDown(0.5);
+  doc
+    .fontSize(9)
+    .fillColor("#333")
+    .text("SHA-256 content hash (the document both parties sign):");
+  doc
+    .fontSize(8)
+    .text(agreement.contentHash, { width: 490, lineBreak: true })
+    .moveDown();
+  if (agreement.signatures.length === 0)
+    doc.fontSize(10).text("No signatures recorded.");
+  for (const signature of agreement.signatures) {
+    doc.fontSize(10).fillColor("#222").text(signature.signerName);
+    doc
+      .fontSize(9)
+      .fillColor("#444")
+      .text(
+        `${signature.capacity === "foxer" ? "Foxer" : "Company representative"} · ${date(signature.signedAt)}`,
+      );
+    doc.fontSize(8).text(signature.contentHash, { width: 490 }).moveDown(0.6);
   }
   doc.end();
   return done;
+}
+
+function roleLabel(role: string) {
+  return (
+    (
+      {
+        eventFoxer: "Event Foxer",
+        venueFoxer: "Venue Foxer",
+        providerFoxer: "Provider Foxer",
+        investor: "Investor",
+      } as Record<string, string>
+    )[role] ?? role
+  );
 }
 
 function date(value: string | Date) {
@@ -121,27 +153,4 @@ function date(value: string | Date) {
     timeStyle: "short",
     timeZone: "Asia/Manila",
   });
-}
-
-/** Uses the embedded font only for ₱; all other text stays in PDFKit fonts. */
-function richText(
-  doc: PDFKit.PDFDocument,
-  value: string,
-  options: PDFKit.Mixins.TextOptions = {},
-  fontName = "Helvetica",
-) {
-  const parts = value.split(PESO);
-  for (let index = 0; index < parts.length; index += 1) {
-    const hasPesoAfter = index < parts.length - 1;
-    if (parts[index] || !hasPesoAfter) {
-      doc.font(fontName).text(parts[index], {
-        ...options,
-        continued: hasPesoAfter || options.continued,
-      });
-    }
-    if (hasPesoAfter) {
-      doc.font("NotoPeso").text(PESO, { ...options, continued: true });
-    }
-  }
-  doc.font(fontName);
 }

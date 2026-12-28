@@ -105,6 +105,8 @@ export const SIGNING_DEADLINE_DAYS = 30;
 
 const REASON_REPLACED = "Another agreement for this role became active.";
 const REASON_NOT_SIGNED = "Not signed by both sides in time.";
+const REASON_EXPIRED =
+  "Agreement reached its end date before signing was complete.";
 
 const DAY_MS = 86_400_000;
 
@@ -538,6 +540,15 @@ export default class AgreementSvc {
       });
     }
     const result = await this.get(id);
+    for (const other of withdrawn) {
+      await notifyFoxer(
+        result.userId,
+        other,
+        "FOXER_AGREEMENT_REPLACED",
+        "Agreement replaced",
+        "Another agreement for this role became active and replaced this one.",
+      );
+    }
     await notifyFoxer(
       result.userId,
       id,
@@ -634,7 +645,8 @@ export default class AgreementSvc {
     const agreement = this.assertMine(await AgreementRepo.findById(id), userId);
     const closed =
       agreement.status === AgreementStatus.withdrawn ||
-      agreement.status === AgreementStatus.terminated;
+      agreement.status === AgreementStatus.terminated ||
+      agreement.status === AgreementStatus.expired;
     return {
       id: agreement.id,
       status: agreement.status,
@@ -739,8 +751,15 @@ export default class AgreementSvc {
    */
   static async closeDue(now = new Date()): Promise<number> {
     let closed = 0;
-    for (const { id, status } of await AgreementRepo.listDue(now)) {
+    for (const {
+      id,
+      userId,
+      status,
+      expiresAt,
+      signBy,
+    } of await AgreementRepo.listDue(now)) {
       const active = status === AgreementStatus.active;
+      const expired = expiresAt !== null && expiresAt <= now;
       try {
         const moved = await AgreementRepo.transaction((tx) =>
           AgreementRepo.move(
@@ -748,10 +767,30 @@ export default class AgreementSvc {
             id,
             status,
             active ? AgreementStatus.expired : AgreementStatus.withdrawn,
-            { actorId: null, reason: active ? undefined : REASON_NOT_SIGNED },
+            {
+              actorId: null,
+              reason: active
+                ? undefined
+                : expired
+                  ? REASON_EXPIRED
+                  : REASON_NOT_SIGNED,
+            },
           ),
         );
-        if (moved) closed += 1;
+        if (moved) {
+          closed += 1;
+          await notifyFoxer(
+            userId,
+            id,
+            expired
+              ? "FOXER_AGREEMENT_EXPIRED"
+              : "FOXER_AGREEMENT_SIGNING_DEADLINE_MISSED",
+            expired ? "Agreement expired" : "Agreement signing deadline missed",
+            expired
+              ? "Your FoxPassport agreement has reached its end date."
+              : `The agreement was not signed by the deadline${signBy ? ` of ${signBy.toISOString()}` : ""}.`,
+          );
+        }
       } catch (e) {
         // One bad row must not keep the others open.
         console.error("Closing an agreement failed", id, e);
