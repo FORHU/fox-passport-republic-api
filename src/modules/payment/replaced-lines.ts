@@ -1,4 +1,9 @@
-import { type Payment, Prisma, RefundStatus } from "@prisma/client";
+import {
+  type Payment,
+  PaymentStatus,
+  Prisma,
+  RefundStatus,
+} from "@prisma/client";
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import PayableRepo from "./payable.repository";
 import type { EventChargeLine } from "./event-breakdown-snapshot";
@@ -98,18 +103,50 @@ export async function paidBesideInvoice(
   invoicePaymentId: string,
   db: AppTransactionClient = prisma,
 ): Promise<{ payments: Payment[]; swaps: Map<string, AppliedSwap> }> {
-  const payments = (
-    await PayableRepo.refundablePayments(bookingIds, db)
+  const beside = (
+    await PayableRepo.refundablePayments(bookingIds, db, [
+      PaymentStatus.refunded,
+    ])
   ).filter((p) => p.id !== invoicePaymentId && p.providerReference);
+  const emptied = beside.filter((p) => p.status === PaymentStatus.refunded);
+  // Any swap's own payment, also one that was never applied.
   const linked = new Set(
-    [...(await appliedSwaps(eventId, undefined, db)).values()].map(
-      (s) => s.paidBy,
-    ),
+    (
+      await db.eventEditProposal.findMany({
+        where: { eventId, deltaPaymentIntentId: { not: null } },
+        select: { deltaPaymentIntentId: true },
+      })
+    ).map((p) => p.deltaPaymentIntentId),
   );
-  const unlinked = payments
+  // One given back in full still paid for a line if a line's refund emptied
+  // it. If it was returned as a whole, it paid for nothing.
+  const forLines = emptied.length
+    ? await db.refund.findMany({
+        where: {
+          paymentId: { in: emptied.map((p) => p.id) },
+          status: { in: [RefundStatus.pending, RefundStatus.succeeded] },
+          OR: [
+            { invoiceItemId: { not: null } },
+            { assetTransactionId: { not: null } },
+            { serviceTransactionId: { not: null } },
+            { sendKey: { startsWith: SWAP_REFUND } },
+          ],
+        },
+        select: { paymentId: true, amount: true },
+      })
+    : [];
+  const unlinked = beside
     .filter((p) => !linked.has(p.providerReference))
-    .reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0));
-  return { payments, swaps: await appliedSwaps(eventId, unlinked, db) };
+    .flatMap((p): { amount: Prisma.Decimal }[] =>
+      p.status === PaymentStatus.refunded
+        ? forLines.filter((r) => r.paymentId === p.id)
+        : [p],
+    )
+    .reduce((sum, x) => sum.add(x.amount), new Prisma.Decimal(0));
+  return {
+    payments: beside.filter((p) => p.status !== PaymentStatus.refunded),
+    swaps: await appliedSwaps(eventId, unlinked, db),
+  };
 }
 
 /**
@@ -136,9 +173,10 @@ export function spreadRefund<P extends { id: string; amount: Prisma.Decimal }>(
   return { parts, short };
 }
 
+const SWAP_REFUND = "event-edit-decrease-";
 /** Starts the key of every refund a cheaper swap sends (`EventEditSvc`). */
 export const swapRefundKey = (proposalId: string) =>
-  `event-edit-decrease-${proposalId}-`;
+  `${SWAP_REFUND}${proposalId}-`;
 
 /**
  * The lines a live one took the place of. One whose replacements were all

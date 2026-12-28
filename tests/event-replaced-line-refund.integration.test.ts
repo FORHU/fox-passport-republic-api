@@ -23,6 +23,10 @@ const stripeState = vi.hoisted(() => ({
   took: new Map<string, number>(),
   /** A payment whose refunds Stripe refuses for another reason. */
   refuses: null as string | null,
+  /** Stripe gives no answer to a refund. */
+  silent: false,
+  /** Whether a refund goes through at once, or later. */
+  settles: true,
   n: 0,
 }));
 vi.mock("stripe", () => ({
@@ -44,8 +48,9 @@ vi.mock("stripe", () => ({
     customers = { create: async () => ({ id: "cus_922" }) };
     refunds = {
       create: async (a: { payment_intent: string; amount: number }) => {
+        if (stripeState.silent) throw new Error("no answer");
         if (stripeState.refuses === a.payment_intent)
-          throw new Error("refused");
+          throw Object.assign(new Error("refused"), { statusCode: 400 });
         const back = stripeState.refunds
           .filter((r) => r.intent === a.payment_intent)
           .reduce((sum, r) => sum + r.amount * 100, a.amount);
@@ -60,7 +65,7 @@ vi.mock("stripe", () => ({
         });
         return {
           id: `re_922_${Math.random().toString(36).slice(2)}`,
-          status: "succeeded",
+          status: stripeState.settles ? "succeeded" : "pending",
         };
       },
       list: async () => ({ data: [] }),
@@ -364,6 +369,8 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
   beforeEach(() => {
     stripeState.refunds.length = 0;
     stripeState.refuses = null;
+    stripeState.silent = false;
+    stripeState.settles = true;
   });
   afterAll(async () => {
     const events = await prisma.event.findMany({
@@ -709,6 +716,112 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       await expect(
         refund(s.to, round(parts(2).lineTotal + 0.01)),
       ).rejects.toThrow(`remaining: ${parts(2).lineTotal}`);
+    });
+
+    // The difference's payment is empty by then, so it is no longer listed.
+    it("doesn't refund it twice when the event is cancelled afterwards", async () => {
+      const e = await paidEvent("rejected");
+      const s = await swap(e, e.old.id, 3);
+      // The other line keeps half, so the payment could cover a second refund.
+      const other = await swap(e, e.kept.id, 1000, policies[1]);
+      await refund(s.to, round(s.delta));
+      const difference = await prisma.payment.findUniqueOrThrow({
+        where: { providerReference: s.intent! },
+      });
+      expect(difference.status).toBe("refunded");
+
+      await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+
+      expect(other.delta).toBe(0);
+      expect(all()).toBeCloseTo(
+        parts(2).lineTotal + s.delta + parts(1000).lineTotal / 2,
+        1,
+      );
+    });
+
+    it("still refuses the replaced item once the event is cancelled", async () => {
+      const e = await paidEvent("rejected");
+      const s = await swap(e, e.old.id, 1, policies[1]);
+      await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+      const before = all();
+
+      await expect(refund(e.old.id, 0.5)).rejects.toThrow(s.to);
+      // Its replacement gives back what the policy kept, and no more.
+      const left = round((parts(2).lineTotal + s.delta) / 2);
+      await expect(refund(s.to, left + 0.02)).rejects.toThrow(/remaining/);
+      expect(all()).toBe(before);
+    });
+
+    it("reports a refused part also when the other is still on its way", async () => {
+      const e = await paidEvent("rejected");
+      const s = await swap(e, e.old.id, 3);
+      stripeState.refuses = s.intent;
+      stripeState.settles = false;
+
+      const done = await refund(s.to, round(parts(2).lineTotal + s.delta));
+
+      expect(done.status).toBe("failed");
+      expect(Number(done.amount)).toBe(round(s.delta));
+    });
+
+    it("can still refund the difference once the invoice's payment is empty", async () => {
+      const e = await paidEvent("rejected");
+      const s = await swap(e, e.old.id, 3);
+      await refund(e.kept.id, parts(1000).lineTotal);
+      stripeState.refuses = s.intent;
+      await refund(s.to, round(parts(2).lineTotal + s.delta));
+      stripeState.refuses = null;
+      const main = await prisma.payment.findUniqueOrThrow({
+        where: { providerReference: e.intent },
+      });
+      expect(main.status).toBe("refunded");
+
+      await refund(s.to, round(s.delta));
+
+      expect(sent(s.intent)).toBe(round(s.delta));
+    });
+
+    it("counts the rest of a balance after a refund emptied its payment", async () => {
+      const e = await paidEvent("rejected");
+      const status = (s: "pending" | "confirmed") =>
+        prisma.booking.update({
+          where: { id: e.booking.id },
+          data: { status: s },
+        });
+      await status("pending");
+      const s = await swap(e, e.old.id, 3);
+      await status("confirmed");
+      const intent = `pi_922_rest_${run}_${++n}`;
+      stripeState.took.set(intent, Math.round(s.delta * 100));
+      await Payments.createPayment({
+        bookingId: e.booking.id,
+        amount: s.delta,
+        currency: "PHP",
+        method: "stripe",
+        paymentType: "full",
+        paymentStatus: "paid",
+        transactionId: intent,
+        paidAt: new Date(),
+      });
+
+      await refund(s.to, round(s.delta));
+      expect(sent(intent)).toBe(round(s.delta));
+      await refund(s.to, parts(2).lineTotal);
+
+      expect(all()).toBe(round(parts(2).lineTotal + s.delta));
+      await expect(refund(s.to, 0.01)).rejects.toThrow(/remaining: 0/);
+    });
+
+    it("keeps a refund Stripe didn't answer pending, and counts it", async () => {
+      const e = await paidEvent("rejected");
+      const s = await swap(e, e.old.id, 2);
+      stripeState.silent = true;
+
+      const done = await refund(s.to, parts(2).lineTotal);
+
+      expect(done.status).toBe("pending");
+      stripeState.silent = false;
+      await expect(refund(s.to, 0.01)).rejects.toThrow(/remaining: 0/);
     });
 
     it("lets one of two admins refund the same replacement", async () => {

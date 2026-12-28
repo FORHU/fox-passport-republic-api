@@ -1220,11 +1220,29 @@ export default class EventCheckoutSvc {
 
     // Refunds already issued on these payments (an admin's itemized refund,
     // say), by line, so a line is never refunded past what was charged, and by
-    // payment, so neither is a payment.
+    // payment, so neither is a payment. A line's are found by the line: the
+    // payment they came from may be empty by now, and so not listed here.
     const earlier = await prisma.refund.findMany({
       where: {
-        paymentId: { in: [payment, ...differencePayments].map((p) => p.id) },
         status: { in: COUNTED_REFUND_STATUSES },
+        OR: [
+          {
+            paymentId: {
+              in: [payment, ...differencePayments].map((p) => p.id),
+            },
+          },
+          { invoiceItemId: { in: fullInvoice.items.map((i) => i.id) } },
+          {
+            assetTransactionId: {
+              in: event.assetTransactions.map((t) => t.id),
+            },
+          },
+          {
+            serviceTransactionId: {
+              in: event.serviceTransactions.map((t) => t.id),
+            },
+          },
+        ],
       },
       select: {
         paymentId: true,

@@ -46,6 +46,14 @@ export interface RefundOrder {
   currency?: string;
   reason: string;
   editRequestId?: string;
+  /** The line of an Event it is for, and the admin who refunded it. */
+  line?: Pick<
+    Prisma.RefundUncheckedCreateInput,
+    | "invoiceItemId"
+    | "assetTransactionId"
+    | "serviceTransactionId"
+    | "initiatedByAdminId"
+  >;
   /** The idempotency key; the row's own id when none is given. */
   sendKey?: string;
 }
@@ -58,6 +66,7 @@ export function queueRefund(
   return tx.refund.create({
     data: {
       ...order.target,
+      ...order.line,
       ...(order.paymentId && { paymentId: order.paymentId }),
       ...(order.editRequestId && { editRequestId: order.editRequestId }),
       amount: order.amount,

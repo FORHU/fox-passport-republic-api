@@ -1,4 +1,3 @@
-import Stripe from "stripe";
 import {
   AssetStatus,
   EventTemplateStatus,
@@ -16,20 +15,18 @@ import {
 import AdminRepo, { queuePage } from "./admin.repository";
 import EventRequestSvc from "../event-request/event-request.service";
 import RefundSvc from "../refund/refund.service";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import PayableRepo from "../payment/payable.repository";
 import { eventBreakdownLines } from "../payment/event-breakdown-snapshot";
 import {
   appliedSwaps,
   invoicedLine,
   paidBesideInvoice,
-  replacedLines,
   spreadRefund,
   withReplacements,
 } from "../payment/replaced-lines";
 import { shareOf } from "../pricing/event-breakdown";
 import { prisma } from "../../utils/prisma";
-import { STRIPE_SECRET_KEY } from "../../config";
-import { toStripeCents } from "../../utils/pricing";
 import IdempotencySvc from "../idempotency/idempotency.service";
 import { AppError } from "../../utils/errors";
 import { requireRejectionReason } from "../../utils/rejection-reason";
@@ -71,9 +68,6 @@ async function recordModerationDecision(
   });
 }
 
-const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-08-27.basil",
-});
 import { cached } from "../../utils/cache.util";
 import {
   ADMIN_CACHE_KEYS,
@@ -647,7 +641,7 @@ export default class AdminSvc {
    *
    * Not described as escrow or buyer-protected: this does not (and cannot)
    * claw back a payout already made to the provider — see the module-level
-   * note on `stripe.refunds.create` below.
+   * note on `sendRefunds` below.
    */
   static async createItemizedRefund(data: {
     kind: "asset" | "service";
@@ -753,15 +747,14 @@ export default class AdminSvc {
                 where: { eventId: row.eventId },
               });
         const swapped = await appliedSwaps(row.eventId, undefined, tx);
-        const live = new Set(
-          lines.filter((l) => l.status !== "cancelled").map((l) => l.id),
-        );
-        if (replacedLines(swapped, (id) => live.has(id)).has(row.id)) {
-          let current = row.id;
-          for (const s of swapped.values()) {
-            // Oldest swap first, so this follows the line to its last one.
-            if (s.from === current) current = s.to;
-          }
+        let current = row.id;
+        for (const s of swapped.values()) {
+          // Oldest swap first, so this follows the line to its last one.
+          if (s.from === current) current = s.to;
+        }
+        // Also once the Event is cancelled: only the last line of the chain
+        // counts what the swaps after this one paid or gave back.
+        if (current !== row.id) {
           throw new Error(
             `This item's Supplier was replaced. Refund the item that took its place instead: ${current}`,
           );
@@ -776,39 +769,48 @@ export default class AdminSvc {
         ) {
           chain.push(swap.from);
         }
-        // One partly refunded still holds the rest.
-        const held: PaymentStatus[] = ["paid", "partially_refunded"];
-        const items = await tx.invoiceItem.findMany({
+        // One partly refunded still holds the rest. One given back in full may
+        // leave the difference's own payment to refund from.
+        const paidOnce: PaymentStatus[] = [
+          "paid",
+          "partially_refunded",
+          "refunded",
+        ];
+        const invoiced = await tx.invoiceItem.findMany({
           where: {
             sourceType:
               data.kind === "asset"
                 ? "event_asset_transaction"
                 : "event_service_transaction",
             sourceId: { in: chain },
-            invoice: { payments: { some: { status: { in: held } } } },
+            invoice: { payments: { some: { status: { in: paidOnce } } } },
           },
           include: {
             invoice: {
               include: {
                 payments: {
-                  where: { status: { in: held } },
+                  where: { status: { in: paidOnce } },
                   orderBy: { paidAt: "desc" },
-                  take: 1,
                 },
               },
             },
           },
         });
+        const holding = invoiced.filter((i) =>
+          i.invoice.payments.some((p) => RefundSvc.isRefundable(p)),
+        );
+        const items = holding.length > 0 ? holding : invoiced;
         const invoicedAs = chain.find((id) =>
           items.some((i) => i.sourceId === id),
         );
         const invoiceItem = items.find((i) => i.sourceId === invoicedAs);
-        const invoicePayment = invoiceItem?.invoice.payments[0];
-        if (!invoiceItem || !invoicePayment) {
-          throw new Error(
-            "No paid payment found for this item — nothing to refund",
-          );
-        }
+        const invoicePayment =
+          invoiceItem?.invoice.payments.find((p) =>
+            RefundSvc.isRefundable(p),
+          ) ?? invoiceItem?.invoice.payments[0];
+        const nothingPaid =
+          "No paid payment found for this item — nothing to refund";
+        if (!invoiceItem || !invoicePayment) throw new Error(nothingPaid);
 
         const beside = await paidBesideInvoice(
           row.eventId,
@@ -865,10 +867,14 @@ export default class AdminSvc {
           : origin.delta.add(invoiceItem.amount);
         const lineLeft = linePaid.sub(alreadyRefunded._sum?.amount ?? 0);
 
+        const own = RefundSvc.isRefundable(invoicePayment)
+          ? [invoicePayment]
+          : [];
         const payments =
           origin.replaced.length > 0
-            ? [...beside.payments, invoicePayment]
-            : [invoicePayment, ...beside.payments];
+            ? [...beside.payments, ...own]
+            : [...own, ...beside.payments];
+        if (payments.length === 0) throw new Error(nothingPaid);
         const { parts, short } = spreadRefund(
           new Prisma.Decimal(data.amount),
           payments,
@@ -891,36 +897,29 @@ export default class AdminSvc {
           );
         }
 
-        const refunds: {
-          id: string;
-          amount: Prisma.Decimal;
-          intent: string;
-        }[] = [];
+        const refunds: Refund[] = [];
         for (const part of parts) {
           if (!part.from.providerReference) {
             throw new Error(
               "Payment has no provider reference — cannot issue a Stripe refund",
             );
           }
-          const refund = await tx.refund.create({
-            data: {
+          refunds.push(
+            await queueRefund(tx, {
+              target: { bookingId: row.bookingId },
               paymentId: part.from.id,
-              bookingId: row.bookingId ?? undefined,
-              invoiceItemId: invoiceItem.id,
+              intent: part.from.providerReference,
               amount: part.amount,
               reason: data.reason,
-              status: "pending",
-              initiatedByAdminId: data.adminId,
-              ...(data.kind === "asset"
-                ? { assetTransactionId: data.transactionId }
-                : { serviceTransactionId: data.transactionId }),
-            },
-          });
-          refunds.push({
-            id: refund.id,
-            amount: part.amount,
-            intent: part.from.providerReference,
-          });
+              line: {
+                invoiceItemId: invoiceItem.id,
+                initiatedByAdminId: data.adminId,
+                ...(data.kind === "asset"
+                  ? { assetTransactionId: data.transactionId }
+                  : { serviceTransactionId: data.transactionId }),
+              },
+            }),
+          );
         }
 
         const event = await tx.event.findUnique({
@@ -961,43 +960,24 @@ export default class AdminSvc {
     );
 
     // Usually one refund. A replacement that cost more was paid by two
-    // payments, and each gives back its own part.
-    let sent = new Prisma.Decimal(0);
-    let failure: unknown = null;
-    let result: Refund | null = null;
-    for (const part of queued) {
-      try {
-        const stripeRefund = await stripe.refunds.create({
-          payment_intent: part.intent,
-          amount: toStripeCents(part.amount.toNumber()),
-        });
-        const updated = await prisma.refund.update({
-          where: { id: part.id },
-          data: {
-            status:
-              stripeRefund.status === "succeeded" ? "succeeded" : "pending",
-            providerReference: stripeRefund.id,
-          },
-        });
-        sent = sent.add(part.amount);
-        // One still on its way is the one to report.
-        if (!result || updated.status === "pending") result = updated;
-      } catch (err) {
-        failure ??= err;
-        const failed = await prisma.refund.update({
-          where: { id: part.id },
-          data: { status: "failed" },
-        });
-        // Reported over the parts that went out: it waits with the failed
-        // refunds, where an admin can send it again.
-        if (queued.length > 1) result = failed;
-      }
+    // payments, and each gives back its own part. One Stripe didn't answer
+    // stays pending and is sent again by the sweep, so it counts as sent.
+    const rows = await sendRefunds(queued);
+    const failed = rows.find((r) => r.status === RefundStatus.failed);
+    const sent = rows
+      .filter((r) => r.status !== RefundStatus.failed)
+      .reduce((sum, r) => sum.add(r.amount), new Prisma.Decimal(0));
+    if (sent.isZero()) {
+      throw new Error(failed?.lastError ?? "Stripe refused this refund");
     }
-    if (sent.isZero() || !result) throw failure;
+    // A part that failed is reported over the ones that went out: it waits
+    // with the failed refunds. Then one still on its way.
+    const result =
+      failed ?? rows.find((r) => r.status === RefundStatus.pending) ?? rows[0];
     await this.clawBackItemizedRefund(data, share(sent));
     return {
       ...result,
-      amount: failure ? result.amount : sent,
+      amount: failed ? failed.amount : sent,
       alreadyPaidOutWarning: alreadyPaidOut,
     };
   }
