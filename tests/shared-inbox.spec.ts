@@ -208,13 +208,46 @@ describe("starting a Shared Inbox thread", () => {
     ).rejects.toThrow(/you answer it/);
   });
 
-  it("only opens an Event's inbox to someone with a booking", async () => {
+  it("only opens an Event's inbox to one of its guests", async () => {
     p.event.findUnique.mockResolvedValue({ id: "ev1", name: "Jazz Night" });
     access.canOnEvent.mockResolvedValue(false);
     p.booking.findFirst.mockResolvedValue(null);
     await expect(
       ConversationService.startInboxConversation("sam", { eventId: "ev1" }),
-    ).rejects.toThrow(/Only guests with a booking/);
+    ).rejects.toThrow(/Only this event's guests/);
+  });
+
+  it("opens an Event's inbox to a guest who accepted a booker's invite", async () => {
+    p.event.findUnique.mockResolvedValue({ id: "ev1", name: "Jazz Night" });
+    access.canOnEvent.mockResolvedValue(false);
+    // Rosa booked; Lia came on her invite and has no booking of her own.
+    p.booking.findFirst.mockResolvedValue({ id: "b1" });
+    repo.findInbox.mockResolvedValue(null);
+    repo.findEventSuppliers.mockResolvedValue([]);
+
+    await ConversationService.startInboxConversation("lia", { eventId: "ev1" });
+
+    expect(p.booking.findFirst).toHaveBeenCalledWith({
+      where: {
+        eventId: "ev1",
+        OR: [
+          { userId: "lia" },
+          {
+            attendees: {
+              some: { userId: "lia", inviteStatus: "accepted" },
+            },
+          },
+        ],
+      },
+      select: { id: true },
+    });
+    expect(repo.createInbox).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { eventId: "ev1" },
+        guestId: "lia",
+        inboxWith: "guest",
+      }),
+    );
   });
 
   it("lets an Event's team write first, to an attendee", async () => {

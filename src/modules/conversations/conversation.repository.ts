@@ -24,6 +24,12 @@ const INBOX_INCLUDE = {
   guest: { select: PARTICIPANT_SELECT },
 } as const;
 
+// An event's group chat names its Event, so a citizen can open the Event's
+// inbox from it (Text the Foxers).
+const EVENT_CHAT_INCLUDE = {
+  booking: { select: { eventId: true } },
+} as const;
+
 // Small preview, not the full Post shape — just enough for a chat bubble to
 // render a mini card (author, snippet, first image) without pulling in
 // venue/asset/service/event/review/stamp relations it'll never show.
@@ -120,6 +126,7 @@ export default class ConversationRepository {
         userA: { select: PAIR_SELECT },
         userB: { select: PAIR_SELECT },
         ...INBOX_INCLUDE,
+        ...EVENT_CHAT_INCLUDE,
         participants: { include: { user: { select: PARTICIPANT_SELECT } } },
         // Most recent message (any sender) for the list preview — a
         // different shape than the unread count below, so it's a separate
@@ -185,6 +192,7 @@ export default class ConversationRepository {
         userA: { select: PAIR_SELECT },
         userB: { select: PAIR_SELECT },
         ...INBOX_INCLUDE,
+        ...EVENT_CHAT_INCLUDE,
         participants: { include: { user: { select: PARTICIPANT_SELECT } } },
         messages: {
           orderBy: { createdAt: "desc" },
