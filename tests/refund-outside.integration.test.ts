@@ -483,6 +483,37 @@ describe("partial refunds and refunds made in Stripe (api#938)", () => {
         expect(atStripe()).toBe(600);
       },
     );
+
+    it.each(["refund webhook first", "reversal webhook first"])(
+      "does not reuse a dashboard reversal for a later same-size refund when the %s",
+      async (first) => {
+        const b = await booked();
+        await pay(b.id);
+        const [t] = bank.transfers;
+        const reversal = {
+          id: `trr_reused_${first.replaceAll(" ", "_")}_${run}`,
+          transfer: t.id,
+          amount: 40000,
+          metadata: {},
+        };
+        inDashboard(b.intent, 420);
+        bank.reversals.push(reversal);
+
+        if (first === "reversal webhook first") {
+          await webhook("transfer.reversed", { id: t.id });
+          await told(b.intent, 1050);
+        } else {
+          await told(b.intent, 1050);
+          await webhook("transfer.reversed", { id: t.id });
+        }
+
+        inDashboard(b.intent, 420);
+        await told(b.intent, 1050);
+
+        expect(atStripe()).toBe(200);
+        expect(await kept(b.id, ids.supplier)).toBe(200);
+      },
+    );
   });
 
   describe("of an Event", () => {
