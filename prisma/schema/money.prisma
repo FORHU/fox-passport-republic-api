@@ -337,6 +337,12 @@ model Payout {
   // Admin pauses (api#609). A hold never changes this row; see PayoutHold.
   holds PayoutHold[]
 
+  // Each try at sending it; at most one is open (api#934).
+  sends    PayoutSend[]
+  // The sweep may send it when a stopped process left it unsent. False on rows
+  // from before api#934, which an admin sends.
+  autoSend Boolean      @default(false)
+
   // Idempotency guard: a retried webhook or a defensively-repeated
   // updateStatus(completed) must not create a second Payout (and fire a
   // second Stripe transfer) for the same provider's cut of the same source
@@ -344,6 +350,43 @@ model Payout {
   @@unique([sourceType, sourceId, providerId])
   @@index([status])
   @@map("payouts")
+}
+
+/// One transfer FoxPassport asked Stripe for (api#934), stored before it asks.
+/// Until `outcome` says what became of it, every repeat uses exactly these
+/// values, so Stripe sees one request however often it is made. A partial unique
+/// index (migration only) allows one open send per payout.
+model PayoutSend {
+  id             String             @id @default(uuid())
+  payout         Payout             @relation(fields: [payoutId], references: [id], onDelete: Cascade)
+  payoutId       String
+  idempotencyKey String             @unique
+  amount         Decimal            @db.Decimal(12, 2)
+  currency       String
+  destination    String
+  // The transfer's `source_transaction`; null draws on the platform balance.
+  sourceChargeId String?
+  // Null while it isn't known whether Stripe made it.
+  outcome        PayoutSendOutcome?
+  transferId     String?
+  error          String?
+  tries          Int                @default(1)
+  // Whoever is asking Stripe holds it until then.
+  leaseUntil     DateTime
+  createdAt      DateTime           @default(now())
+  closedAt       DateTime?
+
+  @@index([payoutId])
+  @@index([outcome, leaseUntil])
+  @@map("payout_sends")
+}
+
+enum PayoutSendOutcome {
+  sent
+  // Stripe refused it: no money moved.
+  refused
+  // The payout was cancelled, and Stripe has no such transfer.
+  dropped
 }
 
 /// What a refund takes off one payout (api#928, api#929). Named by the payout's
@@ -505,8 +548,8 @@ model Refund {
   /// What an admin's refund of one Event line takes back from the Supplier's
   /// payout and the Event Foxer's commission once it goes through (api#924).
   /// `clawedBackAt`: when that was done, so it is done once.
-  supplierClawback   Decimal?  @db.Decimal(12, 2)
-  commissionClawback Decimal?  @db.Decimal(12, 2)
+  supplierClawback   Decimal?          @db.Decimal(12, 2)
+  commissionClawback Decimal?          @db.Decimal(12, 2)
   clawedBackAt       DateTime?
   payoutDeductions   PayoutDeduction[]
 

@@ -139,6 +139,7 @@ export default class PaymentPayoutSvc {
             gatewayFeeAmount: gatewayFee,
             payoutAmount: payoutAmount,
             currency: invoice.currency,
+            autoSend: true,
           },
           update: {}, // already exists — no-op, this is the idempotency guard
         });
