@@ -1,5 +1,6 @@
-import { Prisma, RefundStatus } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
+import { type Payment, Prisma, RefundStatus } from "@prisma/client";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
+import PayableRepo from "./payable.repository";
 import type { EventChargeLine } from "./event-breakdown-snapshot";
 
 /**
@@ -29,8 +30,9 @@ export interface AppliedSwap {
 export async function appliedSwaps(
   eventId: string,
   unlinked: Prisma.Decimal = new Prisma.Decimal(0),
+  db: AppTransactionClient = prisma,
 ): Promise<Map<string, AppliedSwap>> {
-  const rows = await prisma.eventEditProposal.findMany({
+  const rows = await db.eventEditProposal.findMany({
     where: {
       eventId,
       type: "swap",
@@ -49,7 +51,7 @@ export async function appliedSwaps(
   });
   const lowered = rows.filter((r) => r.priceDelta.lt(0));
   const givenBack = lowered.length
-    ? await prisma.refund.findMany({
+    ? await db.refund.findMany({
         where: {
           status: { in: [RefundStatus.pending, RefundStatus.succeeded] },
           OR: lowered.map((r) => ({
@@ -83,6 +85,55 @@ export async function appliedSwaps(
       },
     ]),
   );
+}
+
+/**
+ * What was paid on an Event beside its invoice's own payment, newest first
+ * (the difference of a replacement that cost more, or the rest of a balance a
+ * swap raised before it was paid), and its swaps with the money each moved.
+ */
+export async function paidBesideInvoice(
+  eventId: string,
+  bookingIds: readonly string[],
+  invoicePaymentId: string,
+  db: AppTransactionClient = prisma,
+): Promise<{ payments: Payment[]; swaps: Map<string, AppliedSwap> }> {
+  const payments = (
+    await PayableRepo.refundablePayments(bookingIds, db)
+  ).filter((p) => p.id !== invoicePaymentId && p.providerReference);
+  const linked = new Set(
+    [...(await appliedSwaps(eventId, undefined, db)).values()].map(
+      (s) => s.paidBy,
+    ),
+  );
+  const unlinked = payments
+    .filter((p) => !linked.has(p.providerReference))
+    .reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0));
+  return { payments, swaps: await appliedSwaps(eventId, unlinked, db) };
+}
+
+/**
+ * Takes a refund from `payments` in order, never past what each still holds:
+ * Stripe refuses the whole of a refund that is too large. `short` is what
+ * found no payment to come from.
+ */
+export function spreadRefund<P extends { id: string; amount: Prisma.Decimal }>(
+  amount: Prisma.Decimal,
+  payments: readonly P[],
+  refunded: ReadonlyMap<string, Prisma.Decimal>,
+): { parts: { from: P; amount: Prisma.Decimal }[]; short: Prisma.Decimal } {
+  const parts: { from: P; amount: Prisma.Decimal }[] = [];
+  let short = amount;
+  for (const from of payments) {
+    const part = Prisma.Decimal.min(
+      short,
+      from.amount.sub(refunded.get(from.id) ?? 0),
+    );
+    if (part.lte(0)) continue;
+    parts.push({ from, amount: part });
+    short = short.sub(part);
+  }
+  return { parts, short };
 }
 
 /** Starts the key of every refund a cheaper swap sends (`EventEditSvc`). */
