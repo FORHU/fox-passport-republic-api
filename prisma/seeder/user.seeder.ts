@@ -122,7 +122,7 @@ export async function seedUsers(prisma: PrismaClient) {
         // the foxer screens. Not investor: an Investor can not also be a Venue
         // or Event Foxer (users_investor_not_owner). investor@example.com is
         // the Investor account.
-        roleType: ["venueFoxer", "eventFoxer", "providerFoxer", "organizer"],
+        roleType: ["venueFoxer", "eventFoxer", "providerFoxer"],
       },
       {
         email: "secretary@example.com",

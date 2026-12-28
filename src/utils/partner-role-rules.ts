@@ -1,4 +1,9 @@
-import { Prisma, RequestStatus, RoleType } from "@prisma/client";
+import {
+  Prisma,
+  RequestStatus,
+  RoleApplicationType,
+  RoleType,
+} from "@prisma/client";
 
 /**
  * The partner role rules (api#537 phase 2, replacing ADR 0012):
@@ -48,16 +53,16 @@ export const mixesInvestorAndOwner = (roles: readonly string[]) =>
  * 2. they hold the `event_coordinators` specialty (removing it ends their
  *    Appointments, as before);
  * 3. an approved application of theirs carries a valid background clearance:
- *    an Event Coordinator (`organizer`) application, or a Provider application
- *    that picked `event_coordinators`. Valid means the clearance that
+ *    an Event Coordinator application, or a Provider application that picked
+ *    `event_coordinators`. Valid means the clearance that
  *    application itself points to, uploaded by the applicant and not deleted.
  *
  * The specialty alone is not enough: before api#608 it could be earned from
  * completed bookings and reviews, skipping the clearance. Having the
  * specialty, being approved, and holding an Appointment for one event are
  * three different things; only an Appointment grants authority over an event.
- * The legacy `organizer` RoleType grants nothing and is kept only for app
- * versions that still read it, until it leaves the enum.
+ * The application kind is separate from the User RoleType. The old HTTP
+ * application alias is normalized before it reaches these checks.
  */
 export const EVENT_COORDINATOR_SPECIALTY = "event_coordinators";
 
@@ -85,7 +90,7 @@ type CoordinatorFields = {
 /** The clearance an approved request's own application points to, if any. */
 function approvedClearance(r: CoordinatorApproval): ClearanceFile | null {
   if (r.status !== RequestStatus.approved) return null;
-  if (r.roleType === RoleType.organizer) {
+  if (r.roleType === RoleApplicationType.eventCoordinator) {
     return r.organizerApplication?.backgroundClearanceFile ?? null;
   }
   if (
@@ -161,7 +166,7 @@ export const COORDINATOR_APPROVAL_SELECT = {
     status: RequestStatus.approved,
     OR: [
       {
-        roleType: RoleType.organizer,
+        roleType: RoleApplicationType.eventCoordinator,
         organizerApplication: {
           is: { backgroundClearanceFileId: { not: null } },
         },

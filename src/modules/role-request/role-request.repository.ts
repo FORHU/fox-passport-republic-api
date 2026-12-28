@@ -1,5 +1,5 @@
 import { prisma } from "../../utils/prisma";
-import { Prisma, RoleType, RequestStatus } from "@prisma/client";
+import { Prisma, RoleApplicationType, RequestStatus } from "@prisma/client";
 import { COORDINATOR_USER_SELECT } from "../../utils/partner-role-rules";
 
 /** A role request no admin has decided yet, which its applicant can withdraw. */
@@ -14,7 +14,7 @@ export default class RoleRequestRepo {
    */
   static async createRequest(
     userId: string,
-    roleType: RoleType,
+    roleType: RoleApplicationType,
     applicationData: Record<string, unknown>,
     applicationModel: string,
   ) {
@@ -48,7 +48,10 @@ export default class RoleRequestRepo {
    * or sent back for document revision (api#367). Either blocks a second
    * application for the same role.
    */
-  static async findPendingRequest(userId: string, roleType: RoleType) {
+  static async findPendingRequest(
+    userId: string,
+    roleType: RoleApplicationType,
+  ) {
     return prisma.roleRequest.findFirst({
       where: {
         userId,

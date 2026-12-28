@@ -2,7 +2,7 @@ import RoleRequestRepo, {
   OPEN_REQUEST_STATUSES,
 } from "./role-request.repository";
 import UsersRepo from "../users/users.repository";
-import { RoleType, RequestStatus } from "@prisma/client";
+import { RoleApplicationType, RoleType, RequestStatus } from "@prisma/client";
 import { roleLabel } from "../../utils/role-labels";
 import { prisma } from "../../utils/prisma";
 import {
@@ -41,12 +41,12 @@ export type RoleApplicationData = Record<string, unknown> & {
 };
 
 // Maps roleType -> the Prisma application model name nested under a RoleRequest.
-const APPLICATION_MODEL_BY_ROLE: Record<RoleType, string> = {
-  [RoleType.venueFoxer]: "venueFoxerApplication",
-  [RoleType.eventFoxer]: "eventFoxerApplication",
-  [RoleType.investor]: "investorApplication",
-  [RoleType.organizer]: "organizerApplication",
-  [RoleType.providerFoxer]: "providerFoxerApplication",
+const APPLICATION_MODEL_BY_ROLE: Record<RoleApplicationType, string> = {
+  [RoleApplicationType.venueFoxer]: "venueFoxerApplication",
+  [RoleApplicationType.eventFoxer]: "eventFoxerApplication",
+  [RoleApplicationType.investor]: "investorApplication",
+  [RoleApplicationType.eventCoordinator]: "organizerApplication",
+  [RoleApplicationType.providerFoxer]: "providerFoxerApplication",
 };
 
 /**
@@ -218,7 +218,7 @@ export default class RoleRequestService {
    */
   static async whyCannotApply(
     userId: string,
-    roleType: RoleType,
+    roleType: RoleApplicationType,
   ): Promise<string | null> {
     const user = await UsersRepo.findUserById(userId);
     if (!user) return "User not found";
@@ -226,7 +226,14 @@ export default class RoleRequestService {
     // Event Coordinator is checked below: approval no longer grants the
     // `organizer` role (api#614), and a legacy holder without an approved
     // clearance may still apply.
-    if (roleType !== RoleType.organizer && user.roleType.includes(roleType)) {
+    const accountRole =
+      roleType === RoleApplicationType.eventCoordinator
+        ? RoleType.providerFoxer
+        : (roleType as RoleType);
+    if (
+      roleType !== RoleApplicationType.eventCoordinator &&
+      user.roleType.includes(accountRole)
+    ) {
       return `You already have the ${roleLabel(roleType)} role`;
     }
 
@@ -234,14 +241,14 @@ export default class RoleRequestService {
     // and an Investor can't also be a Venue Foxer or Event Foxer.
     const roleError = partnerRoleChangeError(user.roleType, [
       ...user.roleType,
-      roleType,
+      accountRole,
     ]);
     if (roleError) return roleError;
 
     // Event Coordinator is a Provider specialty (api#527). The application
     // stays as the way an existing Provider asks for it, with its background
     // clearance and admin review; anyone else applies as a Provider.
-    if (roleType === RoleType.organizer) {
+    if (roleType === RoleApplicationType.eventCoordinator) {
       if (!user.roleType.includes(RoleType.providerFoxer)) {
         return COORDINATOR_IS_A_SPECIALTY;
       }
@@ -261,7 +268,7 @@ export default class RoleRequestService {
    */
   static async submitApplication(
     userId: string,
-    roleType: RoleType,
+    roleType: RoleApplicationType,
     applicationData: RoleApplicationData,
   ) {
     const retired = retiredRoleError(roleType);
@@ -356,18 +363,20 @@ export default class RoleRequestService {
       // e.g. Provider removed, or a Venue Foxer application approved first.
       if (status === RequestStatus.approved) {
         const before = request.user.roleType;
+        const accountRole =
+          request.roleType === RoleApplicationType.eventCoordinator
+            ? RoleType.providerFoxer
+            : (request.roleType as RoleType);
         const roleError = partnerRoleChangeError(
           before,
-          before.includes(request.roleType)
-            ? before
-            : [...before, request.roleType],
+          before.includes(accountRole) ? before : [...before, accountRole],
         );
         if (roleError) throw new Error(roleError);
       }
 
       if (experienceDecision) {
         const app = request[
-          `${request.roleType}Application` as keyof typeof request
+          APPLICATION_MODEL_BY_ROLE[request.roleType] as keyof typeof request
         ] as { claimedExperience?: number | null } | null;
         const claimed = app?.claimedExperience;
         if (!claimed) {
@@ -383,7 +392,9 @@ export default class RoleRequestService {
         await RoleRequestRepo.updateApplicationExperience(
           APPLICATION_MODEL_BY_ROLE[request.roleType],
           requestId,
-          request.roleType === RoleType.eventFoxer ? String(years) : years,
+          request.roleType === RoleApplicationType.eventFoxer
+            ? String(years)
+            : years,
         );
       }
 
@@ -413,22 +424,23 @@ export default class RoleRequestService {
 
       // 3. If approved, grant the role and copy declared specializations
       if (status === RequestStatus.approved) {
-        // An Event Coordinator application grants Provider and the specialty
-        // below, never the legacy `organizer` role (api#614). Its event and
-        // venue categories stay tagged `organizer`: they say which events the
-        // Coordinator takes (coordinator search reads them), not Provider
-        // services, so they stay out of the Provider's specialty list.
-        const isCoordinatorApp = request.roleType === RoleType.organizer;
+        // An Event Coordinator application grants Provider and its specialty
+        // below. Its event and venue categories are tagged eventCoordinator:
+        // they say which events the Coordinator takes (coordinator search
+        // reads them), not Provider services, so they stay out of the
+        // Provider's specialty list.
+        const isCoordinatorApp =
+          request.roleType === RoleApplicationType.eventCoordinator;
         // Grant the role once. Two open applications can end up for the same
         // role (two legacy supply applications both became providerFoxer), and
         // approving the second must not list the role twice.
         if (
           !isCoordinatorApp &&
-          !request.user.roleType.includes(request.roleType)
+          !request.user.roleType.includes(request.roleType as RoleType)
         ) {
           await tx.user.update({
             where: { id: request.userId },
-            data: { roleType: { push: request.roleType } },
+            data: { roleType: { push: request.roleType as RoleType } },
           });
         }
 
@@ -456,7 +468,9 @@ export default class RoleRequestService {
           });
         }
 
-        const appKey = `${request.roleType}Application` as keyof typeof request;
+        const appKey = APPLICATION_MODEL_BY_ROLE[
+          request.roleType
+        ] as keyof typeof request;
         const app = request[appKey] as { specializations?: string[] } | null;
         const declared: string[] = app?.specializations ?? [];
         if (declared.length > 0) {

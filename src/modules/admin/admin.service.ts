@@ -1347,12 +1347,9 @@ export default class AdminSvc {
       }
     }
 
-    // End active appointments and teams if applicable
-    // A Coordinator is a Provider now (api#527); legacy holders too.
-    if (
-      target.roleType.includes(RoleType.organizer) ||
-      target.roleType.includes(RoleType.providerFoxer)
-    ) {
+    // End active Coordinator appointments when their Provider account is
+    // removed. Coordinator status is a Provider specialty (api#527).
+    if (target.roleType.includes(RoleType.providerFoxer)) {
       await AppointmentService.endForRevokedOrganizer(target.id, actor.userId);
     }
     await AppointmentService.endForRevokedOwner(

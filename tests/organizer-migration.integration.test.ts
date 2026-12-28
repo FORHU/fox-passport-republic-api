@@ -1,203 +1,154 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { RoleType } from "@prisma/client";
+import { describe, expect, it } from "vitest";
 import { prisma } from "../src/utils/prisma";
 
-/**
- * api#614: the migration that ends the legacy `organizer` role, run against
- * the test database twice. Every holder becomes a Provider with the
- * event_coordinators specialty and loses `organizer`; applications and the
- * event kinds a Coordinator takes are kept; nobody else changes.
- */
-
-const SQL = readFileSync(
+const MIGRATION = readFileSync(
   join(
     __dirname,
     "..",
     "prisma",
     "migrations",
-    "20261204120000_organizer_to_provider",
+    "20261229010000_retire_organizer_role_type",
     "migration.sql",
   ),
   "utf8",
 );
 
-/** One statement at a time, as the comments and statements are written. */
-const runMigration = async () => {
-  const statements = SQL.split(/;\s*(?:\r?\n|$)/)
-    .map((s) =>
-      s
-        .split(/\r?\n/)
-        .filter((line) => !line.trim().startsWith("--"))
-        .join("\n")
-        .trim(),
-    )
+/** One statement at a time: comment lines go first, they hold semicolons. */
+const statements = (sql: string) =>
+  sql
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith("--"))
+    .join("\n")
+    .split(";")
+    .map((s) => s.trim())
     .filter(Boolean);
-  for (const s of statements) await prisma.$executeRawUnsafe(s);
-};
 
-describe("the organizer migration", () => {
-  const run = Math.random().toString(36).slice(2, 8);
-  const ids = {
-    onlyOrganizer: "",
-    withProvider: "",
-    withKinds: "",
-    control: "",
-  };
+/** The columns the migration reads, as they were before it. */
+const BEFORE = `
+  CREATE SCHEMA "mig917";
+  SET LOCAL search_path TO "mig917";
+  CREATE TYPE "RoleType" AS ENUM ('venueFoxer', 'eventFoxer', 'investor', 'organizer', 'providerFoxer');
+  CREATE TABLE "users" ("id" TEXT PRIMARY KEY, "roleType" "RoleType"[] DEFAULT ARRAY[]::"RoleType"[]);
+  CREATE TABLE "role_requests" ("id" TEXT PRIMARY KEY, "roleType" "RoleType" NOT NULL);
+  CREATE INDEX "role_requests_role" ON "role_requests"("roleType");
+  CREATE TABLE "foxer_specializations" (
+    "id" TEXT PRIMARY KEY, "userId" TEXT NOT NULL REFERENCES "users"("id"),
+    "roleType" "RoleType" NOT NULL, "category" TEXT NOT NULL, "source" TEXT NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE ("userId", "roleType", "category"));
+  CREATE TABLE "agreement_templates" ("id" TEXT PRIMARY KEY, "role" "RoleType" NOT NULL UNIQUE);
+  CREATE TABLE "agreements" ("id" TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "role" "RoleType" NOT NULL);
+  CREATE UNIQUE INDEX "agreements_user_role" ON "agreements"("userId", "role");
+  INSERT INTO "users" VALUES
+    ('only', '{organizer}'), ('both', '{organizer,providerFoxer,eventFoxer}'),
+    ('moved', '{providerFoxer}'), ('ctrl', '{venueFoxer}');
+  INSERT INTO "role_requests" VALUES ('r1', 'organizer'), ('r2', 'investor');
+  INSERT INTO "foxer_specializations" VALUES
+    ('s1', 'both', 'organizer', 'wedding', 'declared'),
+    ('s2', 'both', 'providerFoxer', 'wedding', 'earned'),
+    ('s3', 'both', 'providerFoxer', 'event_coordinators', 'declared'),
+    ('s4', 'moved', 'organizer', 'corporate', 'declared');
+  INSERT INTO "agreement_templates" VALUES ('t1', 'eventFoxer');
+  INSERT INTO "agreements" VALUES ('a1', 'both', 'eventFoxer')
+`;
 
-  const makeUser = async (name: string, roleType: RoleType[]) =>
-    (
-      await prisma.user.create({
-        data: {
-          email: `om-${name}-${run}@test.com`,
-          username: `om_${name}_${run}`,
-          password: "pw",
-          name,
-          isEmailVerified: true,
-          roleType,
-        },
-      })
-    ).id;
+class Undo extends Error {}
 
-  const specialties = (userId: string) =>
-    prisma.foxerSpecialization.findMany({
-      where: { userId },
-      select: { roleType: true, category: true, source: true },
-      orderBy: [{ roleType: "asc" }, { category: "asc" }],
+/** Runs the migration in a schema of its own, then takes everything back. */
+async function migrated<T>(
+  read: (q: (sql: string) => Promise<any[]>) => Promise<T>,
+  extra = "",
+): Promise<T> {
+  let result!: T;
+  await prisma
+    .$transaction(async (tx) => {
+      for (const s of [
+        ...statements(BEFORE),
+        ...statements(extra),
+        ...statements(MIGRATION),
+      ])
+        await tx.$executeRawUnsafe(s);
+      result = await read((sql) => tx.$queryRawUnsafe(sql));
+      throw new Undo();
+    })
+    .catch((err) => {
+      if (!(err instanceof Undo)) throw err;
     });
+  return result;
+}
 
-  const roles = async (userId: string) =>
-    (await prisma.user.findUniqueOrThrow({ where: { id: userId } })).roleType;
+describe("api#917 RoleType retirement migration", () => {
+  it("leaves the database without an organizer role", async () => {
+    const rows = await prisma.$queryRaw<{ enum: string; label: string }[]>`
+      SELECT t.typname AS enum, e.enumlabel AS label
+      FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+      WHERE t.typname IN ('RoleType', 'RoleApplicationType')`;
+    const labels = (name: string) =>
+      rows.filter((r) => r.enum === name).map((r) => r.label);
+    expect(labels("RoleType")).not.toContain("organizer");
+    expect(labels("RoleApplicationType")).toContain("eventCoordinator");
+  });
 
-  beforeAll(async () => {
-    // Held only the old role (before api#527's first migration).
-    ids.onlyOrganizer = await makeUser("only", [RoleType.organizer]);
-    // Moved by api#527's migration: Provider + specialty, still organizer.
-    ids.withProvider = await makeUser("prov", [
-      RoleType.organizer,
-      RoleType.providerFoxer,
+  it("makes every holder a Provider with the specialty, and nobody else", async () => {
+    const { users, held } = await migrated(async (q) => ({
+      users: await q(
+        `SELECT "id", "roleType"::TEXT[] AS roles FROM "users" ORDER BY "id"`,
+      ),
+      held: await q(
+        `SELECT "userId" FROM "foxer_specializations" WHERE "category" = 'event_coordinators' AND "roleType" = 'providerFoxer' ORDER BY "userId"`,
+      ),
+    }));
+    expect(users).toEqual([
+      { id: "both", roles: ["providerFoxer", "eventFoxer"] },
+      { id: "ctrl", roles: ["venueFoxer"] },
+      { id: "moved", roles: ["providerFoxer"] },
+      { id: "only", roles: ["providerFoxer"] },
     ]);
-    await prisma.foxerSpecialization.create({
-      data: {
-        userId: ids.withProvider,
-        roleType: RoleType.providerFoxer,
-        category: "event_coordinators",
-        source: "declared",
-      },
-    });
-    // Approved through the old application: event kinds under organizer.
-    ids.withKinds = await makeUser("kinds", [
-      RoleType.organizer,
-      RoleType.eventFoxer,
-    ]);
-    await prisma.foxerSpecialization.createMany({
-      data: [
-        {
-          userId: ids.withKinds,
-          roleType: RoleType.organizer,
-          category: "wedding",
-          source: "declared",
-        },
-        {
-          userId: ids.withKinds,
-          roleType: RoleType.organizer,
-          category: "indoor",
-          source: "declared",
-        },
-      ],
-    });
-    await prisma.roleRequest.create({
-      data: {
-        userId: ids.withKinds,
-        roleType: RoleType.organizer,
-        status: "approved",
-      },
-    });
-    // A Provider who never held organizer: untouched.
-    ids.control = await makeUser("ctrl", [RoleType.providerFoxer]);
-    await prisma.foxerSpecialization.create({
-      data: {
-        userId: ids.control,
-        roleType: RoleType.providerFoxer,
-        category: "catering",
-        source: "earned",
-      },
-    });
-
-    await runMigration();
+    expect(held).toEqual([{ userId: "both" }, { userId: "only" }]);
   });
 
-  afterAll(async () => {
-    const userIds = Object.values(ids).filter(Boolean);
-    await prisma.foxerSpecialization.deleteMany({
-      where: { userId: { in: userIds } },
-    });
-    await prisma.roleRequest.deleteMany({ where: { userId: { in: userIds } } });
-    await prisma.user.deleteMany({ where: { id: { in: userIds } } });
-  });
-
-  it("makes every holder a Provider and removes organizer", async () => {
-    for (const id of [ids.onlyOrganizer, ids.withProvider, ids.withKinds]) {
-      const held = await roles(id);
-      expect(held).toContain(RoleType.providerFoxer);
-      expect(held).not.toContain(RoleType.organizer);
-    }
-  });
-
-  it("keeps the other roles they held", async () => {
-    expect(await roles(ids.withKinds)).toContain(RoleType.eventFoxer);
-  });
-
-  it("gives each one the event_coordinators specialty, once", async () => {
-    for (const id of [ids.onlyOrganizer, ids.withProvider, ids.withKinds]) {
-      const rows = (await specialties(id)).filter(
-        (s) => s.category === "event_coordinators",
-      );
-      expect(rows).toEqual([
-        {
-          roleType: RoleType.providerFoxer,
-          category: "event_coordinators",
-          source: "declared",
-        },
-      ]);
-    }
-  });
-
-  it("keeps the event kinds a Coordinator takes, under their tag", async () => {
-    const kinds = (await specialties(ids.withKinds)).filter(
-      (s) => s.roleType === RoleType.organizer,
+  it("keeps a Coordinator's event kinds apart from Provider services", async () => {
+    const kinds = await migrated((q) =>
+      q(
+        `SELECT "id", "roleType"::TEXT AS tag, "source" FROM "foxer_specializations" WHERE "id" LIKE 's%' ORDER BY "id"`,
+      ),
     );
-    expect(kinds.map((s) => s.category)).toEqual(["indoor", "wedding"]);
-  });
-
-  it("keeps their applications", async () => {
-    expect(
-      await prisma.roleRequest.count({ where: { userId: ids.withKinds } }),
-    ).toBe(1);
-  });
-
-  it("leaves someone who never held organizer as they were", async () => {
-    expect(await roles(ids.control)).toEqual([RoleType.providerFoxer]);
-    expect(await specialties(ids.control)).toEqual([
-      {
-        roleType: RoleType.providerFoxer,
-        category: "catering",
-        source: "earned",
-      },
+    expect(kinds).toEqual([
+      { id: "s1", tag: "eventCoordinator", source: "declared" },
+      { id: "s2", tag: "providerFoxer", source: "earned" },
+      { id: "s3", tag: "providerFoxer", source: "declared" },
+      { id: "s4", tag: "eventCoordinator", source: "declared" },
     ]);
   });
 
-  it("changes nothing when run again", async () => {
-    const snapshot = async () =>
-      Promise.all(
-        Object.values(ids).map(async (id) => ({
-          roles: await roles(id),
-          specialties: await specialties(id),
-        })),
-      );
-    const before = await snapshot();
-    await runMigration();
-    expect(await snapshot()).toEqual(before);
+  it("keeps applications and agreements", async () => {
+    const { requests, agreements, templates } = await migrated(async (q) => ({
+      requests: await q(
+        `SELECT "id", "roleType"::TEXT AS role FROM "role_requests" ORDER BY "id"`,
+      ),
+      agreements: await q(
+        `SELECT "id", "role"::TEXT AS role FROM "agreements"`,
+      ),
+      templates: await q(
+        `SELECT "id", "role"::TEXT AS role FROM "agreement_templates"`,
+      ),
+    }));
+    expect(requests).toEqual([
+      { id: "r1", role: "eventCoordinator" },
+      { id: "r2", role: "investor" },
+    ]);
+    expect(agreements).toEqual([{ id: "a1", role: "eventFoxer" }]);
+    expect(templates).toEqual([{ id: "t1", role: "eventFoxer" }]);
+  });
+
+  it("stops, changing nothing, on an agreement for the retired role", async () => {
+    await expect(
+      migrated(
+        async () => null,
+        `INSERT INTO "agreements" VALUES ('a2', 'only', 'organizer')`,
+      ),
+    ).rejects.toThrow(/organizer/);
   });
 });
