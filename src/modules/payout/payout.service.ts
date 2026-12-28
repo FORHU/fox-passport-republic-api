@@ -7,6 +7,7 @@ import {
   PayoutStatus,
   Prisma,
   TransactionStatus,
+  type PayoutSend,
 } from "@prisma/client";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict, notFound } from "../../utils/errors";
@@ -15,7 +16,12 @@ import PayoutHoldRepo from "./payout-hold.repository";
 import PayoutDeductionRepo, {
   type Reversal,
 } from "./payout-deduction.repository";
-import { isPassingRefusal, isStripeRefusal } from "../../utils/stripe-errors";
+import PayoutSendRepo from "./payout-send.repository";
+import {
+  isIdempotencyMismatch,
+  isPassingRefusal,
+  isStripeRefusal,
+} from "../../utils/stripe-errors";
 import {
   DEFAULT_CURRENCY,
   fromStripeAmount,
@@ -39,6 +45,8 @@ const UNPAID_LINE_STATUSES = new Set<TransactionStatus>([
   TransactionStatus.rejected,
   TransactionStatus.cancelled,
 ]);
+
+const messageOf = (e: unknown) => (e as Error).message ?? "unknown error";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
@@ -223,6 +231,8 @@ export default class PayoutSvc {
     sourceType: PayoutSourceType;
     sourceId: string;
     amount: number;
+    /** The charge it is funded from, when it is known already. */
+    sourceChargeId?: string | null;
   }) {
     const currency = await PayableRepo.chargedCurrency(data.sourceId);
     return prisma.payout.upsert({
@@ -240,6 +250,8 @@ export default class PayoutSvc {
         allocationAmount: data.amount,
         payoutAmount: data.amount,
         currency,
+        sourceChargeId: data.sourceChargeId,
+        autoSend: true,
       },
       update: {}, // already exists — no-op, this is the idempotency guard
     });
@@ -279,6 +291,9 @@ export default class PayoutSvc {
     payoutId: string,
     paymentReference: string | null,
   ): Promise<void> {
+    const open = await PayoutSendRepo.open(payoutId);
+    if (open) return this.resumeSend(open);
+
     let payout = await prisma.payout.findUnique({
       where: { id: payoutId },
       include: { providerUser: { include: { paymentAccount: true } } },
@@ -329,7 +344,11 @@ export default class PayoutSvc {
     if (!stripeAccountId || !stripePayoutsEnabled) {
       // Retried by retryNotOnboardedForUser once their account can be paid.
       await prisma.payout.updateMany({
-        where: { id: payoutId, status: PayoutStatus.pending },
+        where: {
+          id: payoutId,
+          status: PayoutStatus.pending,
+          sends: { none: { outcome: null } },
+        },
         data: {
           status: PayoutStatus.failed,
           failureReason: PayoutFailureReason.not_onboarded,
@@ -344,60 +363,119 @@ export default class PayoutSvc {
       return;
     }
 
-    // Claim this attempt. Only one caller wins for a given attempt number, so
-    // an onboarding retry and an admin retry arriving together can't both send.
-    const attempt = payout.transferAttempts + 1;
-    const claimed = await prisma.payout.updateMany({
-      where: {
-        id: payoutId,
-        status: PayoutStatus.pending,
-        transferAttempts: payout.transferAttempts,
-        // As read: a refund may have just lowered it (api#928).
-        payoutAmount: payout.payoutAmount,
-      },
-      data: { transferAttempts: attempt, currency },
+    const started = await PayoutSendRepo.start(payoutId, {
+      destination: stripeAccountId,
+      currency,
+      sourceChargeId: payout.sourceChargeId,
     });
-    if (claimed.count === 0) {
-      const now = await prisma.payout.findUnique({ where: { id: payoutId } });
-      const lowered =
-        now?.status === PayoutStatus.pending &&
-        now.transferAttempts === payout.transferAttempts;
-      // Otherwise another attempt is running.
-      if (lowered) await this.attemptTransfer(payoutId, paymentReference);
+    if (!started) return; // someone else is sending it, or it changed
+    const { send, triedBefore } = started;
+
+    // A try from before sends were stored (api#934) may have gone through
+    // without being recorded. Sending again would pay twice.
+    if (triedBefore) {
+      let existing: Stripe.Transfer | null;
+      try {
+        existing = await this.findSentTransfer(payoutId, payout.sourceId);
+      } catch (e: unknown) {
+        // Nothing was sent by this try, so the next one may start over.
+        await PayoutSendRepo.close(send.id, "refused", {
+          error: `Not sent, Stripe couldn't be searched: ${messageOf(e)}`,
+        });
+        throw e;
+      }
+      if (existing) return this.recordFound(send, existing);
+    }
+    await this.send(send, payout.sourceId);
+  }
+
+  /**
+   * Goes on with a send whose outcome isn't known (api#934). Stripe is searched
+   * first; a repeat then uses the same key and values, so it can't be a second
+   * transfer. Does nothing while another try may still get its answer.
+   */
+  private static async resumeSend(open: PayoutSend): Promise<void> {
+    const send = await PayoutSendRepo.takeOver(open.id);
+    if (!send) return;
+    const payout = await prisma.payout.findUniqueOrThrow({
+      where: { id: send.payoutId },
+    });
+    let existing: Stripe.Transfer | null;
+    try {
+      existing = await this.findSentTransfer(payout.id, payout.sourceId);
+    } catch (e: unknown) {
+      await this.noAnswer(send, e);
       return;
     }
-
-    // An earlier attempt may have sent the transfer and then failed to record
-    // it. Sending again would pay twice.
-    if (attempt > 1) {
-      const existing = await this.findSentTransfer(
-        payout.id,
-        payout.sourceId,
-        stripeAccountId,
-      );
-      if (existing) {
-        await this.markPaid(
-          payout.id,
-          existing.id,
-          existing.amount
-            ? new Prisma.Decimal(fromStripeAmount(existing.amount, currency))
-            : payout.payoutAmount,
-        );
-        return;
-      }
+    if (existing) return this.recordFound(send, existing);
+    if (payout.status !== PayoutStatus.pending) {
+      // Cancelled meanwhile, and Stripe never made it.
+      await PayoutSendRepo.close(send.id, "dropped");
+      return;
     }
+    if (await PayoutHoldRepo.isHeld(payout.id, payout.providerId)) {
+      await PayoutSendRepo.unanswered(send, "On hold");
+      return;
+    }
+    await this.send(send, payout.sourceId);
+  }
 
-    let transferId: string;
+  /** Asks Stripe for the transfer, exactly as it was stored. */
+  private static async send(
+    send: PayoutSend,
+    transferGroup: string,
+  ): Promise<void> {
+    const { payoutId } = send;
+    let transfer: Stripe.Transfer;
     try {
-      transferId = await this.createTransfer(
-        { ...payout, currency },
-        stripeAccountId,
-        attempt,
+      transfer = await stripe.transfers.create(
+        {
+          amount: toStripeAmount(send.amount.toNumber(), send.currency),
+          currency: send.currency.toLowerCase(),
+          destination: send.destination,
+          transfer_group: transferGroup,
+          metadata: { payoutId },
+          ...(send.sourceChargeId && {
+            source_transaction: send.sourceChargeId,
+          }),
+        },
+        { idempotencyKey: send.idempotencyKey },
       );
     } catch (e: unknown) {
-      const message = (e as Error).message ?? "unknown error";
+      const message = messageOf(e);
+      // A wrong API key says nothing about an earlier try of the same send.
+      const { statusCode } = e as { statusCode?: number };
+      const aboutThisTry =
+        send.tries > 1 && (statusCode === 401 || statusCode === 403);
+      if (!isStripeRefusal(e) || isIdempotencyMismatch(e) || aboutThisTry) {
+        await this.noAnswer(send, e);
+        return;
+      }
+      await PayoutSendRepo.close(send.id, "refused", { error: message });
+      // The charge can't fund this transfer (already transferred or refunded
+      // past this amount, another currency…). Fall back to the platform
+      // balance, which is how every transfer worked before api#363.
+      if (
+        send.sourceChargeId &&
+        (e as { param?: string }).param === "source_transaction"
+      ) {
+        console.warn(
+          `Payout ${payoutId}: charge ${send.sourceChargeId} can't fund the transfer; using the platform balance`,
+        );
+        const again = await PayoutSendRepo.start(payoutId, {
+          destination: send.destination,
+          currency: send.currency,
+          sourceChargeId: null,
+        });
+        if (again) await this.send(again.send, transferGroup);
+        return;
+      }
       await prisma.payout.updateMany({
-        where: { id: payoutId, status: PayoutStatus.pending },
+        where: {
+          id: payoutId,
+          status: PayoutStatus.pending,
+          sends: { none: { outcome: null } },
+        },
         data: {
           status: PayoutStatus.failed,
           failureReason: PayoutFailureReason.stripe_error,
@@ -407,74 +485,102 @@ export default class PayoutSvc {
       console.error(`Payout ${payoutId} Stripe transfer failed: ${message}`);
       return;
     }
-
-    // The money has moved. If recording it fails, the payout must not be
-    // marked failed: it stays pending, and the next attempt finds this
-    // transfer by its metadata instead of sending another.
-    await this.markPaid(payout.id, transferId, payout.payoutAmount);
+    // The money has moved. If recording it fails, the send stays open, and the
+    // sweep finds this transfer instead of making another.
+    await this.recordSent(send, transfer.id, send.amount);
   }
 
-  /** One Stripe transfer for this attempt; returns its id. */
-  private static async createTransfer(
-    payout: {
-      id: string;
-      sourceId: string;
-      payoutAmount: Prisma.Decimal;
-      currency: string;
-      sourceChargeId: string | null;
-    },
-    destination: string,
-    attempt: number,
-  ): Promise<string> {
-    const params: Stripe.TransferCreateParams = {
-      amount: toStripeAmount(payout.payoutAmount.toNumber(), payout.currency),
-      currency: payout.currency.toLowerCase(),
-      destination,
-      transfer_group: payout.sourceId,
-      metadata: { payoutId: payout.id },
-    };
-    const idempotencyKey = `payout:${payout.id}:${attempt}`;
+  /** Not a failure: the transfer may have been made, so nothing new is sent. */
+  private static async noAnswer(send: PayoutSend, e: unknown): Promise<void> {
+    const message = messageOf(e);
+    console.error(
+      `[PAYMENT-ATTENTION] Payout ${send.payoutId}: no clear answer from Stripe for transfer ${send.idempotencyKey}: ${message}`,
+    );
+    await PayoutSendRepo.unanswered(send, message.slice(0, 500));
+    await prisma.payout.updateMany({
+      where: { id: send.payoutId, status: PayoutStatus.pending },
+      data: {
+        failureMessage:
+          "Stripe gave no clear answer; it is checked again by itself",
+      },
+    });
+  }
 
-    if (!payout.sourceChargeId) {
-      return (await stripe.transfers.create(params, { idempotencyKey })).id;
-    }
-    try {
-      return (
-        await stripe.transfers.create(
-          { ...params, source_transaction: payout.sourceChargeId },
-          { idempotencyKey },
-        )
-      ).id;
-    } catch (e: unknown) {
-      // The charge can't fund this transfer (already transferred or refunded
-      // past this amount, another currency…). Fall back to the platform
-      // balance, which is how every transfer worked before api#363.
-      if ((e as { param?: string }).param !== "source_transaction") throw e;
-      console.warn(
-        `Payout ${payout.id}: charge ${payout.sourceChargeId} can't fund the transfer; using the platform balance`,
+  private static async recordFound(
+    send: PayoutSend,
+    found: Stripe.Transfer,
+  ): Promise<void> {
+    await this.recordSent(
+      send,
+      found.id,
+      found.amount
+        ? new Prisma.Decimal(fromStripeAmount(found.amount, send.currency))
+        : send.amount,
+    );
+    if (!(found.amount_reversed > 0)) return;
+    // Taken back at Stripe before we knew of it: the recipient kept the rest.
+    await prisma.payout.updateMany({
+      where: {
+        id: send.payoutId,
+        status: PayoutStatus.paid,
+        providerReference: found.id,
+        reversedAmount: 0,
+      },
+      data: {
+        reversedAmount: fromStripeAmount(found.amount_reversed, send.currency),
+        reversalError: `Transfer ${found.id} was already reversed at Stripe when it was found; check what the recipient is still owed`,
+      },
+    });
+  }
+
+  /** The send closes only once its transfer is recorded, or taken back. */
+  private static async recordSent(
+    send: PayoutSend,
+    transferId: string,
+    sent: Prisma.Decimal,
+  ): Promise<void> {
+    if (await this.markPaid(send.payoutId, transferId, sent)) {
+      await PayoutSendRepo.close(send.id, "sent", { transferId });
+    } else {
+      await PayoutSendRepo.unanswered(
+        send,
+        `Transfer ${transferId} still has to be taken back`,
       );
-      return (
-        await stripe.transfers.create(params, {
-          idempotencyKey: `${idempotencyKey}:balance`,
-        })
-      ).id;
     }
   }
 
-  /** A transfer an earlier attempt of this payout already sent, if any. */
+  /**
+   * The sweep's (jobs/payout-sweep.job.ts): sends with no answer, and payouts a
+   * stopped process never sent. Never throws.
+   */
+  static async finishSends(take: number): Promise<void> {
+    const ids = new Set([
+      ...(await PayoutSendRepo.unfinished(take)),
+      ...(await PayoutSendRepo.leftBehind(take)),
+    ]);
+    for (const id of ids) await this.fireTransfer(id);
+  }
+
+  /**
+   * The transfer Stripe made for this payout, if any, whichever account it went
+   * to: the recipient may have changed theirs since.
+   */
   private static async findSentTransfer(
     payoutId: string,
     transferGroup: string,
-    destination: string,
   ): Promise<Stripe.Transfer | null> {
-    const transfers = await stripe.transfers.list({
-      destination,
-      transfer_group: transferGroup,
-      limit: 100,
-    });
-    return (
-      transfers.data.find((t) => t.metadata?.payoutId === payoutId) ?? null
-    );
+    let after: string | undefined;
+    for (;;) {
+      const page = await stripe.transfers.list({
+        transfer_group: transferGroup,
+        limit: 100,
+        ...(after && { starting_after: after }),
+      });
+      const mine = page.data.find((t) => t.metadata?.payoutId === payoutId);
+      if (mine) return mine;
+      if (!page.has_more || page.data.length === 0) return null;
+      after = page.data[page.data.length - 1].id;
+    }
   }
 
   /**
@@ -483,13 +589,14 @@ export default class PayoutSvc {
    * (`reversePayoutForSource` then marks the row `source_refunded`); writing
    * `paid` over that would pay a cancelled line, so the transfer is reversed
    * instead and the row stays unpayable. A refund that only lowered it takes
-   * back the difference to what was [sent] (api#928).
+   * back the difference to what was [sent] (api#928). False when it still has
+   * to be taken back.
    */
   private static async markPaid(
     payoutId: string,
     transferId: string,
     sent: Prisma.Decimal,
-  ) {
+  ): Promise<boolean> {
     try {
       await prisma.payout.update({
         // An item refund can arrive while Stripe is sending the transfer.
@@ -509,6 +616,7 @@ export default class PayoutSvc {
           failureMessage: null,
         },
       });
+      return true;
     } catch (e: unknown) {
       if (
         !(e instanceof Prisma.PrismaClientKnownRequestError) ||
@@ -518,29 +626,37 @@ export default class PayoutSvc {
       }
       const row = await prisma.payout.findUnique({
         where: { id: payoutId },
-        select: { status: true },
+        select: { status: true, providerReference: true },
       });
-      if (!row || row.status === PayoutStatus.paid) return;
+      if (!row) return true;
+      if (row.status === PayoutStatus.paid) {
+        if (row.providerReference === transferId) return true;
+        console.error(
+          `[PAYMENT-ATTENTION] Payout ${payoutId} was paid by ${row.providerReference}; taking back a second transfer ${transferId}`,
+        );
+        return this.reverseSentTransfer(payoutId, transferId);
+      }
       if (await PayoutDeductionRepo.paidMore(payoutId, transferId, sent)) {
         await this.applyDeductions(payoutId);
-        return;
+        return true;
       }
-      await this.reverseSentTransfer(payoutId, transferId);
+      return this.reverseSentTransfer(payoutId, transferId);
     }
   }
 
   /**
    * Pulls back, in full, a transfer that went out for a payout whose line was
    * cancelled or refunded, and keeps its id on the row. Never throws on a
-   * Stripe error: a failed reversal is logged and noted on the row for manual
-   * reconciliation. One idempotency key per transfer, so the two callers
+   * Stripe error: a refused reversal is logged and noted on the row for manual
+   * reconciliation, and one with no answer returns false, to be asked again. One idempotency key per transfer, so the two callers
    * (a late `markPaid`, `reversePayoutForSource`) can't reverse it twice.
    */
   private static async reverseSentTransfer(
     payoutId: string,
     transferId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let reversed = false;
+    let settled = true;
     try {
       await stripe.transfers.createReversal(
         transferId,
@@ -549,6 +665,7 @@ export default class PayoutSvc {
       );
       reversed = true;
     } catch (e: unknown) {
+      settled = isStripeRefusal(e) && !isPassingRefusal(e);
       console.error(
         `Payout ${payoutId}: transfer ${transferId} went out after its line was cancelled, and reversing it failed: ${(e as Error).message ?? "unknown error"}`,
       );
@@ -556,12 +673,16 @@ export default class PayoutSvc {
     await prisma.payout.updateMany({
       where: { id: payoutId, status: { not: PayoutStatus.paid } },
       data: {
-        providerReference: transferId,
+        // Named once it is settled: until then it is looked for again.
+        ...(settled && { providerReference: transferId }),
         failureMessage: reversed
           ? "The booking line was cancelled while the transfer was being sent; the transfer was reversed"
-          : "The booking line was cancelled while the transfer was being sent; reversing the transfer failed, reconcile it in Stripe",
+          : settled
+            ? "The booking line was cancelled while the transfer was being sent; reversing the transfer failed, reconcile it in Stripe"
+            : "The booking line was cancelled while the transfer was being sent; reversing the transfer is tried again by itself",
       },
     });
+    return settled;
   }
 
   /** Whether an amount is at least the smallest unit Stripe transfers. */
@@ -647,6 +768,14 @@ export default class PayoutSvc {
         "PAYOUT_ON_HOLD",
       );
     }
+    const open = await PayoutSendRepo.open(payoutId);
+    if (open && open.leaseUntil > new Date()) {
+      await audit("refused", "being_sent");
+      throw conflict(
+        "This payout is being sent. If Stripe doesn't answer, it is checked again by itself",
+        "PAYOUT_BEING_SENT",
+      );
+    }
     if (!this.isPayable(payout.payoutAmount, payout.currency)) {
       await audit("refused", "zero_amount");
       throw conflict(
@@ -721,7 +850,8 @@ export default class PayoutSvc {
     limit: number;
   }) {
     // With no filter: everything that needs an admin, which includes a paid
-    // payout whose reversal Stripe refused.
+    // payout whose reversal Stripe refused, and a transfer Stripe still gives
+    // no answer about after a repeat (api#934).
     const where: Prisma.PayoutWhereInput =
       params.status || params.failureReason
         ? {
@@ -734,6 +864,7 @@ export default class PayoutSvc {
             OR: [
               { status: PayoutStatus.failed },
               { reversalError: { not: null } },
+              { sends: { some: { outcome: null, tries: { gt: 1 } } } },
             ],
           };
     const [payouts, total] = await Promise.all([
@@ -960,31 +1091,14 @@ export default class PayoutSvc {
     await PayoutDeductionRepo.reversed(payoutId, r);
   }
 
-  /** Never throws. False when Stripe couldn't be asked. */
+  /** Never throws. False when Stripe has to be asked again. */
   private static async reverseUnrecordedTransfer(payout: {
     id: string;
     sourceId: string;
-    providerId: string;
   }): Promise<boolean> {
     try {
-      const recipient = await prisma.user.findUnique({
-        where: { id: payout.providerId },
-        select: {
-          stripeAccountId: true,
-          paymentAccount: { select: { stripeAccountId: true } },
-        },
-      });
-      const destination =
-        recipient?.paymentAccount?.stripeAccountId ||
-        recipient?.stripeAccountId;
-      if (!destination) return true;
-      const sent = await this.findSentTransfer(
-        payout.id,
-        payout.sourceId,
-        destination,
-      );
-      if (sent) await this.reverseSentTransfer(payout.id, sent.id);
-      return true;
+      const sent = await this.findSentTransfer(payout.id, payout.sourceId);
+      return !sent || (await this.reverseSentTransfer(payout.id, sent.id));
     } catch (e: unknown) {
       console.error(
         `Payout ${payout.id}: couldn't check Stripe for a transfer sent before its line was cancelled: ${(e as Error).message ?? "unknown error"}`,
@@ -1006,7 +1120,13 @@ export default class PayoutSvc {
     // commission on lines that were never charged): no row, since Stripe
     // would refuse the transfer and it would sit in the admin list.
     if (!this.isPayable(record.amount)) return;
-    const payout = await this.createPayoutRecord(record);
+    const payout = await this.createPayoutRecord({
+      ...record,
+      // Kept with the payout, so the sweep can send it the same way.
+      sourceChargeId: paymentReference?.match(/^(ch|py)_/)
+        ? paymentReference
+        : null,
+    });
     await this.fireTransfer(payout.id, { paymentReference });
   }
 

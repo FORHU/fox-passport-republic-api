@@ -19,3 +19,9 @@ export function isPassingRefusal(e: unknown): boolean {
     statusCode === 403
   );
 }
+
+/** The key was used before with other values: what became of that isn't known. */
+export function isIdempotencyMismatch(e: unknown): boolean {
+  const { type, rawType } = e as { type?: string; rawType?: string };
+  return type === "StripeIdempotencyError" || rawType === "idempotency_error";
+}

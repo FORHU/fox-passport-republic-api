@@ -312,6 +312,7 @@ describe("Stripe payout setup (api#363)", () => {
       .mockRejectedValueOnce(
         Object.assign(new Error("Insufficient funds in source"), {
           param: "source_transaction",
+          statusCode: 400,
         }),
       )
       .mockResolvedValueOnce({ id: "tr_from_balance" });
@@ -324,7 +325,7 @@ describe("Stripe payout setup (api#363)", () => {
     expect(stripeMock.transfersCreate).toHaveBeenCalledTimes(2);
     const [params, opts] = stripeMock.transfersCreate.mock.calls[1];
     expect(params).not.toHaveProperty("source_transaction");
-    expect(opts).toEqual({ idempotencyKey: `payout:${payout.id}:1:balance` });
+    expect(opts).toEqual({ idempotencyKey: `payout:${payout.id}:2` });
     expect(
       await prisma.payout.findUniqueOrThrow({ where: { id: payout.id } }),
     ).toMatchObject({ status: "paid", providerReference: "tr_from_balance" });
@@ -348,7 +349,9 @@ describe("Stripe payout setup (api#363)", () => {
 
   it("records a Stripe error with its message", async () => {
     stripeMock.transfersCreate.mockRejectedValue(
-      new Error("Your account has insufficient funds"),
+      Object.assign(new Error("Your account has insufficient funds"), {
+        statusCode: 400,
+      }),
     );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const payout = await newPayout(paidRecipient);
@@ -382,7 +385,12 @@ describe("Stripe payout setup (api#363)", () => {
       await prisma.payout.findUniqueOrThrow({ where: { id: payout.id } }),
     ).toMatchObject({ status: "pending", transferAttempts: 1 });
 
-    // The next attempt finds the transfer instead of sending another.
+    // The next attempt finds the transfer instead of sending another, once the
+    // first no longer holds it (api#934).
+    await prisma.payoutSend.updateMany({
+      where: { payoutId: payout.id },
+      data: { leaseUntil: new Date(0) },
+    });
     stripeMock.transfersList.mockResolvedValue({
       data: [{ id: "tr_sent_once", metadata: { payoutId: payout.id } }],
     });
@@ -390,7 +398,6 @@ describe("Stripe payout setup (api#363)", () => {
 
     expect(stripeMock.transfersCreate).toHaveBeenCalledTimes(1);
     expect(stripeMock.transfersList).toHaveBeenCalledWith({
-      destination: acctPaid,
       transfer_group: payout.sourceId,
       limit: 100,
     });
@@ -455,7 +462,9 @@ describe("Stripe payout setup (api#363)", () => {
   });
 
   it("admins list failed payouts and retry one; the rest are refused", async () => {
-    stripeMock.transfersCreate.mockRejectedValueOnce(new Error("Stripe down"));
+    stripeMock.transfersCreate.mockRejectedValueOnce(
+      Object.assign(new Error("Refused"), { statusCode: 400 }),
+    );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const payout = await newPayout(paidRecipient, 450);
     await PayoutSvc.fireTransfer(payout.id);
@@ -584,7 +593,7 @@ describe("Stripe payout setup (api#363)", () => {
       return { id: "tr_late_2" };
     });
     stripeMock.transfersCreateReversal.mockRejectedValueOnce(
-      new Error("Stripe down"),
+      Object.assign(new Error("Refused"), { statusCode: 400 }),
     );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     await PayoutSvc.fireTransfer(payout.id);
@@ -622,7 +631,6 @@ describe("Stripe payout setup (api#363)", () => {
     await PayoutSvc.reversePayoutForSource(payout.sourceId, 700);
 
     expect(stripeMock.transfersList).toHaveBeenCalledWith({
-      destination: acctPaid,
       transfer_group: payout.sourceId,
       limit: 100,
     });
