@@ -1333,15 +1333,15 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         },
       );
 
-      it("counts a refund by hand of the whole payment made meanwhile", async () => {
+      it("counts a refund of the whole payment recorded meanwhile", async () => {
         const e = await paidEvent("approved");
         const p = await propose(e, e.kept.id, 1);
+        const { id: paymentId } = await prisma.payment.findUniqueOrThrow({
+          where: { providerReference: e.intent },
+        });
         const spy = beforeApplying(() =>
-          AdminSvc.createManualRefund({
-            bookingId: e.booking.id,
-            amount: e.total,
-            reason: "paid in cash",
-            adminId: admin,
+          prisma.refund.create({
+            data: { paymentId, amount: e.total, status: "succeeded" },
           }),
         );
         await EventEditSvc.accept(citizen, p.id);
@@ -1543,7 +1543,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
 
         await RefundSvc.retryRefund(big.id, admin);
         expect(await status(e.intent)).toBe("partially_refunded");
-        await RefundSvc.resolveManual(small.id, admin, "cash");
+        await RefundSvc.retryRefund(small.id, admin);
         expect(await status(e.intent)).toBe("refunded");
       });
 

@@ -1,5 +1,5 @@
 import { AppError, notFound } from "../../utils/errors";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import { partnershipsLink } from "../../utils/notification-links";
 import InvoiceSvc from "./invoice.service";
 import CheckoutSvc from "./checkout.service";
@@ -7,13 +7,19 @@ import PromotionSvc from "../promotion/promotion.service";
 import PayoutSvc from "../payout/payout.service";
 import PayoutDeductionRepo from "../payout/payout-deduction.repository";
 import { queueRefund, sendRefunds } from "../refund/refund-outbox";
+import RefundSvc from "../refund/refund.service";
+import PaymentRepo from "./payment.repository";
+import EventCancellationRepo, {
+  SPONSORSHIP_CANCEL,
+} from "./event-cancellation.repository";
 import NotificationService from "../notifications/user-notification.service";
 import { formatCurrency } from "../../utils/pricing";
 import {
   InvoiceSourceType,
   PayoutSourceType,
   PartnershipType,
-  RefundStatus,
+  PaymentStatus,
+  Prisma,
 } from "@prisma/client";
 
 const REUSABLE_STATUSES = ["pending", "processing"] as const;
@@ -71,6 +77,15 @@ export default class PartnershipCheckoutSvc {
           proposal.id,
         );
         if (existing) {
+          // Its owner's payout was taken back with it, so paying again would
+          // reach nobody (api#956).
+          if (await this.wasCancelled(proposal.id, tx)) {
+            throw new AppError(
+              "This sponsorship was cancelled. Send a new proposal to sponsor again.",
+              409,
+              "SPONSORSHIP_CANCELLED",
+            );
+          }
           if (existing.status === "paid") {
             throw new AppError(
               "This sponsorship has already been paid for.",
@@ -131,7 +146,7 @@ export default class PartnershipCheckoutSvc {
   static async cancelSponsorship(proposalId: string, requesterId: string) {
     const proposal = await prisma.partnershipProposal.findUnique({
       where: { id: proposalId },
-      include: { targetEvent: true },
+      include: { targetEvent: true, targetVenue: true },
     });
     if (!proposal) throw notFound("Partnership Proposal");
     if (proposal.partnerId !== requesterId) {
@@ -167,31 +182,54 @@ export default class PartnershipCheckoutSvc {
       return { refund: null };
     }
 
-    const fullInvoice = await prisma.invoice.findUnique({
-      where: { id: invoice.id },
-      include: { items: true, payments: { where: { status: "paid" } } },
-    });
-    const payment = fullInvoice?.payments[0];
-    const invoiceItem = fullInvoice?.items[0];
-    if (!fullInvoice || !payment || !invoiceItem) {
-      throw new AppError(
-        "No successful payment found for this sponsorship's invoice.",
-        400,
-      );
-    }
-
     // Claimed and recorded before Stripe is called, so a second cancellation
     // at the same moment refunds nothing, and a refund with no answer is sent
     // again with the same key (api#927).
-    const paidTo: string[] = [];
+    const paidTo = new Set<string>();
     const queued = await prisma.$transaction(async (tx) => {
-      const claimed = await tx.invoice.updateMany({
-        where: { id: invoice.id, status: "paid" },
-        data: { status: "partially_refunded" },
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id = ${invoice.id} FOR UPDATE`;
+      const { items, payments, status } = await tx.invoice.findUniqueOrThrow({
+        where: { id: invoice.id },
+        include: {
+          items: true,
+          payments: {
+            where: {
+              status: {
+                in: [PaymentStatus.paid, PaymentStatus.partially_refunded],
+              },
+            },
+          },
+        },
       });
-      if (claimed.count === 0) {
+      // Its invoice reads paid again while the refund has failed.
+      if (status !== "paid" || (await this.wasCancelled(proposalId, tx))) {
         throw new AppError("This sponsorship has already been refunded.", 409);
       }
+      const [payment] = payments;
+      const [invoiceItem] = items;
+      if (!payment?.providerReference || !invoiceItem) {
+        throw new AppError(
+          "No successful payment found for this sponsorship's invoice.",
+          400,
+        );
+      }
+      await PaymentRepo.lockPayments([payment.id], tx);
+      const refunded = await RefundSvc.refundedByPayment([payment.id], tx);
+      // A voucher made the payment smaller than the sponsorship, and Stripe
+      // refuses the whole of a refund that is too large.
+      const amount = Prisma.Decimal.min(
+        invoiceItem.amount,
+        payment.amount.sub(refunded.get(payment.id) ?? 0),
+      );
+      if (amount.lte(0)) {
+        throw new AppError("This sponsorship has already been refunded.", 409);
+      }
+      await tx.invoice.update({
+        where: { id: invoice.id },
+        data: { status: "partially_refunded" },
+      });
+      await PromotionSvc.releaseInvoiceRedemptions(invoice.id, tx);
+
       const payouts = await tx.payout.findMany({
         where: {
           sourceType: PayoutSourceType.sponsorship,
@@ -199,9 +237,13 @@ export default class PartnershipCheckoutSvc {
         },
         select: { providerId: true },
       });
-      paidTo.push(...payouts.map((p) => p.providerId));
+      for (const p of payouts) paidTo.add(p.providerId);
+      // Also when the payout isn't recorded yet: it finds this once it is.
+      const owner =
+        proposal.targetEvent?.organizerId ?? proposal.targetVenue?.mayorId;
+      if (owner) paidTo.add(owner);
       await PayoutDeductionRepo.record(
-        paidTo.map((providerId) => ({
+        [...paidTo].map((providerId) => ({
           key: `sponsorship-cancel:${proposalId}:${providerId}`,
           providerId,
           sourceType: PayoutSourceType.sponsorship,
@@ -213,13 +255,18 @@ export default class PartnershipCheckoutSvc {
       return queueRefund(tx, {
         target: {},
         paymentId: payment.id,
-        intent: payment.providerReference!,
-        amount: invoiceItem.amount,
+        intent: payment.providerReference,
+        amount,
         reason: "Sponsorship cancelled by partner",
         line: { invoiceItemId: invoiceItem.id },
-        sendKey: `sponsorship-cancel-${proposalId}`,
+        sendKey: `${SPONSORSHIP_CANCEL}${proposalId}`,
       });
     });
+    // From the refund just recorded. One that ends later moves it again, and
+    // the refund sweep does what a stop here leaves (api#956).
+    await EventCancellationRepo.syncInvoice(invoice.id).catch((e) =>
+      console.error(`Invoice ${invoice.id} not updated`, e),
+    );
     const [refund] = await sendRefunds([queued]);
 
     for (const providerId of paidTo) {
@@ -235,26 +282,6 @@ export default class PartnershipCheckoutSvc {
       );
     }
 
-    await prisma.invoice.update({
-      where: { id: invoice.id },
-      data: {
-        status:
-          refund.status === RefundStatus.succeeded
-            ? "refunded"
-            : "partially_refunded",
-      },
-    });
-
-    // Sponsorship checkout can carry a voucher like any other Invoice
-    // (see `createSponsorshipCheckout`'s `voucherCode`) — release it the
-    // same way EventCheckoutSvc.cancelEvent does.
-    await PromotionSvc.releaseInvoiceRedemptions(invoice.id).catch((e) =>
-      console.error(
-        `Failed to release voucher redemptions for invoice ${invoice.id} (sponsorship ${proposalId})`,
-        e,
-      ),
-    );
-
     NotificationService.create({
       userId: requesterId,
       type: "sponsorship_cancelled",
@@ -269,5 +296,22 @@ export default class PartnershipCheckoutSvc {
     );
 
     return { refund };
+  }
+
+  /** Known by the refund it recorded, whatever became of that. */
+  private static async wasCancelled(
+    proposalId: string,
+    tx: AppTransactionClient,
+  ): Promise<boolean> {
+    return !!(await tx.refund.findFirst({
+      where: {
+        invoiceItem: {
+          sourceType: InvoiceSourceType.sponsorship,
+          sourceId: proposalId,
+        },
+        sendKey: { startsWith: SPONSORSHIP_CANCEL },
+      },
+      select: { id: true },
+    }));
   }
 }
