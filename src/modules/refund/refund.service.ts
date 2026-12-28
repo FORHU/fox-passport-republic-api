@@ -508,7 +508,7 @@ export default class RefundSvc {
       }
       if (!(await hasRoomToRetry(refund, tx))) {
         throw conflict(
-          "This money already went back another way, so sending this refund would pay it twice. Mark it as settled by hand instead.",
+          "This money already went back another way, so sending this refund would pay it twice. Reject it to close it.",
           "REFUND_ALREADY_COVERED",
         );
       }
@@ -572,7 +572,7 @@ export default class RefundSvc {
     );
     if (stray) {
       throw conflict(
-        `Stripe already has a refund of the same amount that isn't in our records (${stray.id}). Check it in Stripe: if it is this one, settle this refund by hand.`,
+        `Stripe already has a refund of the same amount that isn't in our records (${stray.id}). Check it in Stripe before this one is sent.`,
         "REFUND_MAYBE_SENT",
       );
     }

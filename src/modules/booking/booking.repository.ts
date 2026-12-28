@@ -543,14 +543,15 @@ export default class BookingRepo {
     const claimed = await this.retiring(
       prisma
         .$transaction(async (tx) => {
+          // The booking first, as an Event's cancellation takes it (api#930).
+          await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${id} FOR UPDATE`;
           const booking = await tx.booking.findUnique({
             where: { id },
             select: { status: true },
           });
           if (!booking || !live.some((s) => s === booking.status)) throw lost;
           // As `cancelAndFreeDates`: a booking that has started keeps its
-          // lines; lines before the booking, so a Supplier's answer can't
-          // deadlock with this.
+          // lines.
           if (booking.status !== BookingStatus.active) {
             const where = {
               bookingId: id,

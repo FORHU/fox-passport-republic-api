@@ -1166,6 +1166,39 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         expect(all()).toBeCloseTo(e.total, 2);
       });
 
+      it.each([
+        [
+          "its booking was cancelled on its own",
+          (e: Awaited<ReturnType<typeof paidEvent>>) =>
+            prisma.booking.update({
+              where: { id: e.booking.id },
+              data: { status: "cancelled" },
+            }),
+        ],
+        [
+          "it was moved to another date",
+          (e: Awaited<ReturnType<typeof paidEvent>>) =>
+            prisma.event.update({
+              where: { id: e.event.id },
+              data: {
+                startAt: new Date(e.event.startAt.getTime() - 3_600_000),
+              },
+            }),
+        ],
+      ])("refunds nothing when %s meanwhile", async (_, change) => {
+        const e = await paidEvent("approved");
+        const real = prisma.$transaction.bind(prisma);
+        const claim = vi
+          .spyOn(prisma, "$transaction")
+          .mockImplementationOnce((async (...args: never[]) => {
+            await change(e);
+            return (real as (...a: never[]) => unknown)(...args);
+          }) as never);
+        await expect(cancel(e)).rejects.toMatchObject({ status: 409 });
+        claim.mockRestore();
+        expect(all()).toBe(0);
+      });
+
       it("counts a refund an admin made by hand at that moment", async () => {
         const e = await paidEvent("approved");
         const real = prisma.$transaction.bind(prisma);

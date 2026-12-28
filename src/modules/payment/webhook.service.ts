@@ -81,14 +81,33 @@ export default class WebhookSvc {
         data: { status: "completed" },
       });
 
+      // Stripe can repeat this after the money went back: what was refunded
+      // stays refunded, and is never paid out (api#929).
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id = ${checkout.invoiceId} FOR UPDATE`;
+      const givenBack: string[] = ["refunded", "partially_refunded"];
+      const [billed, taken] = await Promise.all([
+        tx.invoice.findUnique({
+          where: { id: checkout.invoiceId },
+          select: { status: true },
+        }),
+        tx.payment.findUnique({
+          where: { providerReference },
+          select: { status: true },
+        }),
+      ]);
+      if (taken && billed && givenBack.includes(billed.status)) return null;
+
       // 3. Create or update the Payment record with selected method
       const _payment = await tx.payment.upsert({
         where: { providerReference },
-        update: {
-          status: "paid",
-          paidAt: new Date(),
-          method: paymentMethod,
-        },
+        update:
+          taken && givenBack.includes(taken.status)
+            ? {}
+            : {
+                status: "paid",
+                paidAt: new Date(),
+                method: paymentMethod,
+              },
         create: {
           invoiceId: checkout.invoiceId,
           amount: amountPaid,
@@ -164,6 +183,8 @@ export default class WebhookSvc {
       // (Later: Emit a domain event or call business modules to transition their state based on Invoice paid)
       return checkout.invoiceId;
     });
+
+    if (!invoiceId) return;
 
     // An event checkout pays a booking's lines: confirm the booking and
     // approve them, as every other way of paying does (api#562).

@@ -1188,7 +1188,29 @@ export default class EventCheckoutSvc {
             ...(await db.$queryRaw<{ id: string; status: string }[]>`
         SELECT id, status::text FROM event_service_transactions WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`),
           );
-          const changed = locked.some((l) => statusOf.get(l.id) !== l.status);
+          locked.push(
+            ...(await db.$queryRaw<{ id: string; status: string }[]>`
+        SELECT id, status::text FROM event_venue_transactions WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`),
+          );
+          // A booking cancelled on its own meanwhile has refunded its share
+          // already, and a moved date has another refund percentage.
+          const stillLive = await db.booking.count({
+            where: {
+              id: { in: liveBookings.map((b) => b.id) },
+              status: { in: LIVE_BOOKING_STATUSES },
+            },
+          });
+          const now = await db.event.findUniqueOrThrow({
+            where: { id: eventId },
+            select: { startAt: true, eventStatus: true },
+          });
+          if (now.eventStatus === "cancelled") {
+            throw new AppError("Event is already cancelled", 409);
+          }
+          const changed =
+            stillLive !== liveBookings.length ||
+            now.startAt.getTime() !== event.startAt.getTime() ||
+            locked.some((l) => statusOf.get(l.id) !== l.status);
           const applied = await db.eventEditProposal.count({
             where: {
               eventId,

@@ -580,7 +580,7 @@ export default class AdminSvc {
         });
         if (failed) {
           throw conflict(
-            "A refund of this payment failed and is still owed. Send it again or settle it by hand from the failed refunds first",
+            "A refund of this payment failed and is still owed. Approve it to send it again, or reject it, first",
             "REFUND_FAILED_BEFORE",
           );
         }
@@ -893,7 +893,7 @@ export default class AdminSvc {
       // the failed one comes first.
       if (stillOwed.gt(0)) {
         throw conflict(
-          `${stillOwed.toFixed(2)} of this item failed before and is still owed. Send it again or settle it from the failed refunds, then refund the rest`,
+          `${stillOwed.toFixed(2)} of this item failed before and is still owed. Approve it to send it again, or reject it, before refunding the rest`,
           "REFUND_FAILED_BEFORE",
         );
       }
