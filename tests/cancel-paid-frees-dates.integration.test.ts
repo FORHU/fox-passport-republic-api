@@ -118,6 +118,14 @@ describe("cancelling a paid booking frees its dates (database)", () => {
       paid: payment.amount,
     };
   };
+  /** The same booking before anything was paid. */
+  const makeUnpaid = async (id: string) => {
+    await prisma.booking.update({ where: { id }, data: { status: "pending" } });
+    await prisma.payment.updateMany({
+      where: { invoice: { items: { some: { sourceId: id } } } },
+      data: { status: "pending" },
+    });
+  };
   const statuses = async (bookingId: string) => {
     const where = { where: { bookingId }, select: { status: true } };
     const [venue, asset, service] = await Promise.all([
@@ -331,20 +339,17 @@ describe("cancelling a paid booking frees its dates (database)", () => {
 
   // api#930: one order everywhere, or two of these at once deadlock.
   it.each([
-    ["claimPaidCancellation", "confirmed"],
-    ["cancelAndFreeDates", "confirmed"],
-    ["cancelUnpaid", "pending"],
-  ] as const)(
-    "%s takes the booking before its lines",
-    async (action, status) => {
-      const b = await paidBooking(100);
-      await prisma.booking.update({ where: { id: b.id }, data: { status } });
-      expect(
-        await takesBookingBeforeLines(b.id, () => BookingRepo[action](b.id)),
-      ).toBe(true);
-      expect((await statuses(b.id)).venue).toEqual(["cancelled"]);
-    },
-  );
+    ["claimPaidCancellation"],
+    ["cancelAndFreeDates"],
+    ["cancelUnpaid"],
+  ] as const)("%s takes the booking before its lines", async (action) => {
+    const b = await paidBooking(100);
+    if (action === "cancelUnpaid") await makeUnpaid(b.id);
+    expect(
+      await takesBookingBeforeLines(b.id, () => BookingRepo[action](b.id)),
+    ).toBe(true);
+    expect((await statuses(b.id)).venue).toEqual(["cancelled"]);
+  });
 
   const answers = (["asset", "service", "venue"] as const).flatMap((kind) =>
     (["confirm", "reject", "expire", "cancel", "decline"] as const).map(
@@ -406,10 +411,7 @@ describe("cancelling a paid booking frees its dates (database)", () => {
 
   it("the host's decline takes the booking before its lines", async () => {
     const b = await paidBooking(100);
-    await prisma.booking.update({
-      where: { id: b.id },
-      data: { status: "pending" },
-    });
+    await makeUnpaid(b.id);
     await prisma.event.update({
       where: { id: b.eventId },
       data: { organizerId: owner },

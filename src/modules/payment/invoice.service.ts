@@ -260,18 +260,22 @@ export default class InvoiceSvc {
     };
   }
 
-  static async cancelInvoice(invoiceId: string) {
-    const invoice = await prisma.invoice.findUnique({
-      where: { id: invoiceId },
-    });
-    if (!invoice) throw notFound("Invoice");
-    if (invoice.status === "paid") {
-      throw new AppError("Cannot cancel a paid invoice", 400);
-    }
-
-    return prisma.invoice.update({
-      where: { id: invoiceId },
+  static async cancelInvoice(
+    invoiceId: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    // The status is part of the write: a payment may land at the same moment,
+    // and a paid invoice is never cancelled (api#953).
+    const { count } = await db.invoice.updateMany({
+      where: {
+        id: invoiceId,
+        status: { notIn: ["paid", "partially_refunded", "refunded"] },
+      },
       data: { status: "cancelled" },
     });
+    const invoice = await db.invoice.findUnique({ where: { id: invoiceId } });
+    if (!invoice) throw notFound("Invoice");
+    if (count === 0) throw new AppError("Cannot cancel a paid invoice", 400);
+    return invoice;
   }
 }

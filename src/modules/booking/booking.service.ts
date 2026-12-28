@@ -67,7 +67,7 @@ import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { tellGuestsCancelled } from "./booking-guest-notice";
-import { prisma } from "../../utils/prisma";
+import { prisma, AppTransactionClient } from "../../utils/prisma";
 import {
   BOOKING_NOT_OPEN,
   bookingNotOpenMessage,
@@ -2773,36 +2773,8 @@ export default class BookingSvc {
       apiVersion: "2025-08-27.basil",
     });
 
-    const cancellationPolicy = agreedPolicy(
-      booking.cancellationPolicySnapshot,
-      booking.event.template?.cancellationPolicy ??
-        booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
-        booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy,
-    );
-    const computed = RefundSvc.computeRefund(
-      booking.startAt,
-      cancellationPolicy,
-    );
-    const { hoursUntilEvent } = computed;
-
-    if (hoursUntilEvent <= 0) {
-      throw new BookingError(
-        "Event has already started — cancellation is no longer allowed",
-        400,
-      );
-    }
-
-    // A Supplier that was not replaced by its deadline refunds in full,
-    // whatever the policy says (ADR 0010 decision 2).
-    const fullRefund = await EventConflictSvc.fullRefundDue(booking.eventId);
-    const refundPercent = fullRefund ? 100 : computed.refundPercent;
-
-    const policyName = cancellationPolicy?.name ?? null;
-    const matchedRuleInfo = fullRefund
-      ? "Full refund: a Supplier was not replaced within its deadline"
-      : policyName
-        ? `Policy: ${policyName} — ${computed.reason}`
-        : computed.reason;
+    // Stops here before any payment is closed, if it has started.
+    let terms = await this.cancellationTerms(booking);
 
     const bookingPayments = await PaymentRepo.getBookingPayments(id);
     // One partly refunded by an earlier change still holds the rest.
@@ -2821,16 +2793,23 @@ export default class BookingSvc {
           // fall through
         }
       }
-
-      await BookingRepo.markPaymentCancelled(payment.id);
     }
+    const closePending = async () => {
+      for (const p of pendingPayments) {
+        await BookingRepo.markPaymentCancelled(p.id);
+      }
+    };
 
     const eventName = booking.event?.name ?? "Unknown Event";
     const userEmail = booking.user?.email;
 
-    if (completedPayments.length === 0) {
-      // Nothing was paid: its Suppliers' dates open again (api#539).
-      await BookingRepo.cancelUnpaid(id);
+    // Nothing was paid: its Suppliers' dates open again (api#539). A payment
+    // that landed meanwhile is refunded below instead (api#953).
+    if (
+      completedPayments.length === 0 &&
+      (await BookingRepo.cancelUnpaid(id))
+    ) {
+      await closePending();
       const updated = await BookingRepo.cancel(id);
       await EventRequestSvc.syncStatusFromBookings(booking.eventId);
       await this.recordForPackage(
@@ -2878,7 +2857,8 @@ export default class BookingSvc {
     // once the booking is held: a change may have just been applied (api#851).
     const owed: Refund[] = [];
     let paidPayments = completedPayments;
-    const updated = await BookingRepo.claimPaidCancellation(id, async (tx) => {
+    const giveBack = async (tx: AppTransactionClient) => {
+      const { fullRefund, refundPercent, reason } = terms;
       paidPayments = (
         await PaymentRepo.getBookingPayments(id, undefined, tx)
       ).filter((p) => RefundSvc.isRefundable(p));
@@ -2910,7 +2890,7 @@ export default class BookingSvc {
               paymentId: payment.id,
               intent,
               amount,
-              reason: matchedRuleInfo,
+              reason,
               // One cancellation refunds a payment once (api#670).
               sendKey: `booking-cancel-${id}-${payment.id}`,
             }),
@@ -2923,7 +2903,7 @@ export default class BookingSvc {
               bookingId: id,
               paymentId: payment.id,
               amount,
-              reason: matchedRuleInfo,
+              reason,
               // Stripe can't send back money that didn't come through it: the
               // row keeps what is owed on record.
               status: amount.gt(0)
@@ -2933,7 +2913,16 @@ export default class BookingSvc {
           }),
         );
       }
-    });
+    };
+    const updated = await BookingRepo.claimPaidCancellation(
+      id,
+      giveBack,
+      // Its date may have moved since it was read (api#953).
+      async (tx) => {
+        const held = await BookingRepo.findForCancellation(id, tx);
+        if (held) terms = await this.cancellationTerms(held, tx);
+      },
+    );
     if (!updated) {
       throw new AppError(
         "This booking was already cancelled or completed.",
@@ -2941,6 +2930,7 @@ export default class BookingSvc {
         "CANCEL_LOST",
       );
     }
+    await closePending();
     await voidOpenChanges("booking", id);
     const refunds = await sendRefunds(owed);
     await bookingCache.invalidateAll();
@@ -2978,11 +2968,14 @@ export default class BookingSvc {
         startDate: booking.startAt?.toISOString() ?? "N/A",
         totalPaid: formatCurrency(totalPaid),
         refundAmount: formatCurrency(totalRefunded),
-        refundStatus: refunds.some((r) => r.status === RefundStatus.failed)
-          ? "Some refunds failed — contact support"
-          : refunds.some((r) => r.status === RefundStatus.pending)
-            ? "On its way"
-            : "Processed successfully",
+        refundStatus:
+          paidPayments.length === 0
+            ? "No payment was collected"
+            : refunds.some((r) => r.status === RefundStatus.failed)
+              ? "Some refunds failed — contact support"
+              : refunds.some((r) => r.status === RefundStatus.pending)
+                ? "On its way"
+                : "Processed successfully",
       });
     }
 
@@ -2998,6 +2991,45 @@ export default class BookingSvc {
     await this.notifyWaitlist(booking.event?.templateId);
 
     return { booking: updated, refunds };
+  }
+
+  /** What cancelling this booking now gives back, and why. */
+  private static async cancellationTerms(
+    booking: NonNullable<
+      Awaited<ReturnType<typeof BookingRepo.findForCancellation>>
+    >,
+    db?: AppTransactionClient,
+  ) {
+    const policy = agreedPolicy(
+      booking.cancellationPolicySnapshot,
+      booking.event.template?.cancellationPolicy ??
+        booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
+        booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy,
+    );
+    const computed = RefundSvc.computeRefund(booking.startAt, policy);
+    if (computed.hoursUntilEvent <= 0) {
+      throw new BookingError(
+        "Event has already started — cancellation is no longer allowed",
+        400,
+      );
+    }
+    // A Supplier that was not replaced by its deadline refunds in full,
+    // whatever the policy says (ADR 0010 decision 2).
+    const fullRefund = await EventConflictSvc.fullRefundDue(
+      booking.eventId,
+      new Date(),
+      db,
+    );
+    const policyName = policy?.name ?? null;
+    return {
+      fullRefund,
+      refundPercent: fullRefund ? 100 : computed.refundPercent,
+      reason: fullRefund
+        ? "Full refund: a Supplier was not replaced within its deadline"
+        : policyName
+          ? `Policy: ${policyName} — ${computed.reason}`
+          : computed.reason,
+    };
   }
 
   /** A cancelled booking may have freed a seat someone is queued for. */

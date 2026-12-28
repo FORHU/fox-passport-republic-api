@@ -115,7 +115,8 @@ beforeEach(() => {
   m.payments.mockResolvedValue(paid);
   m.stripeRefund.mockResolvedValue({ id: "re_1", status: "succeeded" });
   refundRows.clear();
-  m.cancel.mockImplementation(async (_id, inTx) => {
+  m.cancel.mockImplementation(async (_id, inTx, heldInTx) => {
+    await heldInTx?.(prisma);
     await inTx?.(prisma);
     return { id: "b1", status: "cancelled" };
   });
