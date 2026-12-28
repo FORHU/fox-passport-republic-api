@@ -527,6 +527,8 @@ export default class AdminSvc {
       // A booking's payments hang off its invoices.
       const invoiceIds = await PayableRepo.invoiceIdsForBooking(data.bookingId);
       const refund = await prisma.$transaction(async (tx) => {
+        // The booking first, in the order a cancellation takes them (api#930).
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${data.bookingId} FOR UPDATE`;
         // `Refund.paymentId` is required: an admin picks a booking (and, when
         // it has more than one paid payment, which one), not a payment row.
         const paid = await tx.payment.findMany({

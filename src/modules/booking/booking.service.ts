@@ -2844,6 +2844,11 @@ export default class BookingSvc {
       paidPayments = (
         await PaymentRepo.getBookingPayments(id, undefined, tx)
       ).filter((p) => RefundSvc.isRefundable(p));
+      // An admin's refund recorded meanwhile is counted too (api#930).
+      await PaymentRepo.lockPayments(
+        paidPayments.map((p) => p.id),
+        tx,
+      );
       // What already went back (a change's difference) is not refunded twice.
       const alreadyRefunded = await RefundSvc.refundedByPayment(
         paidPayments.map((p) => p.id),

@@ -377,6 +377,16 @@ export default class PaymentRepo {
   }
 
   /**
+   * Holds payments until the transaction ends, so what was refunded from them
+   * is counted once every other refund of them is recorded (api#930). Taken
+   * after a booking's or a line's lock, never before.
+   */
+  static async lockPayments(ids: string[], tx: AppTransactionClient) {
+    if (ids.length === 0) return;
+    await tx.$executeRaw`SELECT id FROM payments WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`;
+  }
+
+  /**
    * `markRefundStatus` from our own Refund records: full once the succeeded
    * refunds add up to the payment's amount.
    */
