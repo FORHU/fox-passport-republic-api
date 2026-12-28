@@ -1032,10 +1032,6 @@ export default class EventCheckoutSvc {
       where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
       select: { id: true, userId: true },
     });
-    const cancelLiveBookings = prisma.booking.updateMany({
-      where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
-      data: { status: BookingStatus.cancelled },
-    });
     const afterBookingsCancelled = async () => {
       if (liveBookings.length === 0) return;
       await bookingCache.invalidateAll();
@@ -1097,37 +1093,55 @@ export default class EventCheckoutSvc {
         .filter((r) => COUNTED_REFUND_STATUSES.includes(r.status))
         .reduce((sum, r) => sum.add(r.amount), new Prisma.Decimal(0));
 
-      if (invoice && invoice.status === "pending") {
-        await InvoiceSvc.cancelInvoice(invoice.id);
-      }
-      await prisma.$transaction([
-        // The bookings before their lines, and those as gear, services, venues,
-        // as every cancellation (api#930).
-        prisma.$executeRaw`SELECT id FROM bookings WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`,
-        ...event.assetTransactions.map((tx) =>
-          prisma.eventAssetTransaction.update({
-            where: { id: tx.id },
+      await prisma.$transaction(
+        async (db) => {
+          // The bookings before their lines, and those as gear, services,
+          // venues, as every cancellation (api#930).
+          await db.$executeRaw`SELECT id FROM bookings WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`;
+          const cancelled = {
+            where: { eventId },
             data: { status: TransactionStatus.cancelled },
-          }),
-        ),
-        ...event.serviceTransactions.map((tx) =>
-          prisma.eventServiceTransaction.update({
-            where: { id: tx.id },
-            data: { status: TransactionStatus.cancelled },
-          }),
-        ),
-        ...event.venueTransactions.map((tx) =>
-          prisma.eventVenueTransaction.update({
-            where: { id: tx.id },
-            data: { status: TransactionStatus.cancelled },
-          }),
-        ),
-        cancelLiveBookings,
-        prisma.event.update({
-          where: { id: eventId },
-          data: { eventStatus: "cancelled" },
-        }),
-      ]);
+          };
+          await db.eventAssetTransaction.updateMany(cancelled);
+          await db.eventServiceTransaction.updateMany(cancelled);
+          await db.eventVenueTransaction.updateMany(cancelled);
+          // A payment that landed since they were read is not kept: this
+          // stops, and cancelling again refunds it (api#953).
+          const live = await db.booking.findMany({
+            where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
+            select: { id: true },
+          });
+          const held = await PayableRepo.settledPayments(
+            live.map((b) => b.id),
+            db,
+            invoice ? [invoice.id] : [],
+          );
+          const billed = invoice
+            ? await db.invoice.findUnique({
+                where: { id: invoice.id },
+                select: { status: true },
+              })
+            : null;
+          if (held.length > 0 || billed?.status === "paid") {
+            throw new AppError(
+              "This event was just paid. Refresh, then cancel again to get the refund.",
+              409,
+            );
+          }
+          if (invoice && billed?.status === "pending") {
+            await InvoiceSvc.cancelInvoice(invoice.id, db);
+          }
+          await db.booking.updateMany({
+            where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
+            data: { status: BookingStatus.cancelled },
+          });
+          await db.event.update({
+            where: { id: eventId },
+            data: { eventStatus: "cancelled" },
+          });
+        },
+        { timeout: 30_000 },
+      );
       await afterBookingsCancelled();
       return {
         refunds: directRefunds,

@@ -43,10 +43,9 @@ export default class BookingHostDeclineSvc {
     // `pending` is an unpaid booking; anything else is past that.
     if (booking.status !== "pending") throw new DeclineAfterPaymentError();
 
-    await this.cancelPendingPayments(bookingId);
+    const open = await this.cancelPendingIntents(bookingId);
 
-    // The Suppliers' slots follow their rows' status, not the booking's, so
-    // each live row is moved to cancelled or the calendars stay held.
+    // The Suppliers to tell, read before their lines are cancelled.
     const live = {
       bookingId,
       status: { in: [...RESERVING_TRANSACTION_STATUSES] },
@@ -65,22 +64,16 @@ export default class BookingHostDeclineSvc {
         select: { providerId: true },
       }),
     ]);
-    await prisma.$transaction([
-      // The booking before its lines, as every cancellation (api#930).
-      prisma.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`,
-      prisma.eventAssetTransaction.updateMany({
-        where: live,
-        data: { status: "cancelled" },
-      }),
-      prisma.eventServiceTransaction.updateMany({
-        where: live,
-        data: { status: "cancelled" },
-      }),
-      prisma.eventVenueTransaction.updateMany({
-        where: live,
-        data: { status: "cancelled" },
-      }),
-    ]);
+    // Checked again once the booking is held: a payment that landed meanwhile
+    // stops the decline (api#953).
+    if (!(await BookingRepo.cancelUnpaid(bookingId))) {
+      const now = await BookingRepo.findById(bookingId);
+      if (now?.status === "cancelled") {
+        throw new AppError("Booking is already cancelled", 409);
+      }
+      throw new DeclineAfterPaymentError();
+    }
+    for (const id of open) await BookingRepo.markPaymentCancelled(id);
 
     const updated = await BookingRepo.cancel(bookingId);
     await EventRequestSvc.syncStatusFromBookings(booking.eventId);
@@ -108,22 +101,27 @@ export default class BookingHostDeclineSvc {
     return updated;
   }
 
-  /** An unpaid booking may hold an open payment intent; release it. */
-  private static async cancelPendingPayments(bookingId: string) {
-    const payments = await PaymentRepo.getBookingPayments(bookingId);
+  /**
+   * An unpaid booking may hold an open payment intent; release it. Returns
+   * the open payments, to cancel once the booking is.
+   */
+  private static async cancelPendingIntents(bookingId: string) {
+    const open = (await PaymentRepo.getBookingPayments(bookingId)).filter(
+      (p) => p.status === "pending",
+    );
     const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
       apiVersion: "2025-08-27.basil",
     });
-    for (const payment of payments.filter((p) => p.status === "pending")) {
+    for (const payment of open) {
       if (payment.providerReference?.startsWith("pi_")) {
         try {
           await stripe.paymentIntents.cancel(payment.providerReference);
         } catch {
-          // Already settled or gone on Stripe's side; the row is cancelled below.
+          // Already settled or gone on Stripe's side; checked again under the lock.
         }
       }
-      await BookingRepo.markPaymentCancelled(payment.id);
     }
+    return open.map((p) => p.id);
   }
 
   private static async notify(

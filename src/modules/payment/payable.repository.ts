@@ -191,6 +191,43 @@ export default class PayableRepo {
   }
 
   /**
+   * `refundablePayments`, once every payment being saved for these bookings is
+   * in (api#953). The caller holds the bookings and their lines. Taken in the
+   * order each payment is saved in, so the two can't deadlock: the event
+   * checkout holds its invoice before the payment, a booking's own payment is
+   * held before its invoice. `also` holds more invoices of the first kind.
+   */
+  static async settledPayments(
+    bookingIds: readonly string[],
+    tx: AppTransactionClient,
+    also: readonly string[] = [],
+  ) {
+    const ids = [...also];
+    for (const id of bookingIds) {
+      ids.push(...(await PayableRepo.invoiceIdsForBooking(id, tx)));
+    }
+    if (ids.length === 0) return [];
+    const own = (
+      await tx.invoiceItem.findMany({
+        where: {
+          invoiceId: { in: ids },
+          sourceType: InvoiceSourceType.booking,
+        },
+        select: { invoiceId: true },
+      })
+    ).map((i) => i.invoiceId);
+    const ofLines = ids.filter((id) => !own.includes(id));
+    if (ofLines.length > 0) {
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id IN (${Prisma.join(ofLines)}) ORDER BY id FOR UPDATE`;
+    }
+    if (own.length > 0) {
+      await tx.$executeRaw`SELECT id FROM payments WHERE "invoiceId" IN (${Prisma.join(own)}) ORDER BY id FOR UPDATE`;
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id IN (${Prisma.join(own)}) ORDER BY id FOR UPDATE`;
+    }
+    return PayableRepo.refundablePayments(bookingIds, tx);
+  }
+
+  /**
    * Every invoice that bills an event booking: its own (`booking`) and any
    * that bill its venue, gear or service lines (the event checkout).
    */

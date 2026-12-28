@@ -9,6 +9,7 @@ import { BookingWithRelations } from "../../types/prisma.d";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { notFound } from "../../utils/errors";
 import { ON_LIST } from "./attendee.where";
+import PayableRepo from "../payment/payable.repository";
 import { closedWeekdays } from "../availability/blocked-days";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import {
@@ -187,8 +188,11 @@ export default class BookingRepo {
    * read in the module and is not cached: it is loaded to decide a refund
    * percentage, and a stale answer there is money.
    */
-  static async findForCancellation(id: string) {
-    return prisma.booking.findUnique({
+  static async findForCancellation(
+    id: string,
+    tx: AppTransactionClient = prisma,
+  ) {
+    return tx.booking.findUnique({
       where: { id },
       include: {
         user: { select: { id: true, name: true, email: true } },
@@ -530,10 +534,14 @@ export default class BookingRepo {
    * the same moment, or a check-in that already completed it, loses (null)
    * and refunds nothing. A check-in after the claim can't complete it either
    * (`checkIn` needs a live status), so no payout follows a refund.
+   *
+   * `heldInTx` runs once the booking is held, while its lines are still as
+   * they were; what it throws stops the cancellation.
    */
   static async claimPaidCancellation(
     id: string,
     claimedInTx?: (tx: AppTransactionClient) => Promise<void>,
+    heldInTx?: (tx: AppTransactionClient) => Promise<void>,
   ) {
     const live = [
       BookingStatus.pending,
@@ -551,6 +559,7 @@ export default class BookingRepo {
             select: { status: true },
           });
           if (!booking || !live.some((s) => s === booking.status)) throw lost;
+          await heldInTx?.(tx);
           // As `cancelAndFreeDates`: a booking that has started keeps its
           // lines.
           if (booking.status !== BookingStatus.active) {
@@ -601,6 +610,9 @@ export default class BookingRepo {
           });
           // Undoes the lines too.
           if (count === 0) throw notUnpaid;
+          // A payment is saved before its booking is confirmed (api#953).
+          const paid = await PayableRepo.settledPayments([id], tx);
+          if (paid.length > 0) throw notUnpaid;
           return true;
         })
         .catch((err) => {
@@ -610,10 +622,11 @@ export default class BookingRepo {
     );
   }
 
+  /** Only one still open: it may have been paid since it was read (api#953). */
   static async markPaymentCancelled(paymentId: string) {
     return this.retiring(
-      prisma.payment.update({
-        where: { id: paymentId },
+      prisma.payment.updateMany({
+        where: { id: paymentId, status: PaymentStatus.pending },
         data: { status: PaymentStatus.cancelled },
       }),
     );

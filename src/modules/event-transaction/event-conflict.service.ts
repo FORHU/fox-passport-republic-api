@@ -2,7 +2,7 @@ import type {
   EventEditProposalStatus,
   SupplierDeclineReason,
 } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
+import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { notFound } from "../../utils/errors";
 import NotificationSvc from "../notifications/user-notification.service";
 import { blockedDayHitsRange, dayKey } from "../availability/blocked-days";
@@ -538,9 +538,10 @@ export default class EventConflictSvc {
   static async fullRefundDue(
     eventId: string | null | undefined,
     now: Date = new Date(),
+    db: AppTransactionClient = prisma,
   ): Promise<boolean> {
     if (!eventId) return false;
-    const e = await prisma.event.findUnique({
+    const e = await db.event.findUnique({
       where: { id: eventId },
       select: EVENT_WITH_SUPPLIERS,
     });
