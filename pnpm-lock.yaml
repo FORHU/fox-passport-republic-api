@@ -20,6 +20,9 @@ importers:
       '@faker-js/faker':
         specifier: ^9.9.0
         version: 9.9.0
+      '@fontsource/noto-sans':
+        specifier: ^6.0.1
+        version: 6.0.1
       '@jobuntux/psgc':
         specifier: 0.2.1
         version: 0.2.1
@@ -658,6 +661,9 @@ packages:
   '@faker-js/faker@9.9.0':
     resolution: {integrity: sha512-OEl393iCOoo/z8bMezRlJu+GlRGlsKbUAN7jKB6LhnKoqKve5DXRpalbItIIcwnCjs1k/FOPjFzcA6Qn+H+YbA==}
     engines: {node: '>=18.0.0', npm: '>=9.0.0'}
+
+  '@fontsource/noto-sans@6.0.1':
+    resolution: {integrity: sha512-MuMud34YR/x0j3q3Dq33wpXWpaVkulRICl+RhvGflNs+y8s9+g84YOndv9Tigjwm9LhbqEbjGeJB2d6Ky8++uQ==}
 
   '@hapi/hoek@9.3.0':
     resolution: {integrity: sha512-/c6rf4UJlmHlC9b5BaNvzAcFv7HZ2QHaV0D4/HNlBdvFnvQq8RI4kYdhyPCl7Xj+oWvTWQ8ujhqS53LIgAe6KQ==}
@@ -4037,6 +4043,8 @@ snapshots:
       levn: 0.4.1
 
   '@faker-js/faker@9.9.0': {}
+
+  '@fontsource/noto-sans@6.0.1': {}
 
   '@hapi/hoek@9.3.0': {}
 

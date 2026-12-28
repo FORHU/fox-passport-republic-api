@@ -45,6 +45,12 @@ router.get(
   AgreementCtrl.list,
 );
 router.get(
+  "/:id/pdf",
+  authenticate,
+  requirePermissionAny(["agreements:manage", "agreements:countersign"]),
+  AgreementCtrl.pdf,
+);
+router.get(
   "/:id",
   authenticate,
   requirePermissionAny(["agreements:manage", "agreements:countersign"]),

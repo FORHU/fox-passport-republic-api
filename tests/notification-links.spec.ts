@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   bookingLink,
   bookingsListLink,
+  agreementLink,
   invoiceRefundLink,
   linkForNotification,
   partnershipsLink,
@@ -28,6 +29,7 @@ const WEB_ROUTES: RegExp[] = [
   /^\/creator-dashboard\/venues\/[^/]+\/edit$/, // app/creator-dashboard/venues/[id]/edit
   /^\/event\/[^/]+$/, // app/event/[eventId]
   /^\/user\/passport$/, // app/user/passport
+  /^\/user\/agreements\/[^/]+$/, // app/user/agreements/[id]
   /^\/foxer\/affiliations$/, // app/foxer/affiliations
   /^\/foxer\/marketplace-requests$/, // app/foxer/marketplace-requests
   /^\/foxer\/apply$/, // app/foxer/apply
@@ -40,6 +42,10 @@ const isServed = (path: string) => WEB_ROUTES.some((re) => re.test(path));
 describe("notification links", () => {
   it("links a booking to the booking page, not /bookings/:id", () => {
     expect(bookingLink("b1")).toBe("/booking/b1");
+  });
+
+  it("links to the Foxer's agreement, with an encoded id", () => {
+    expect(agreementLink("a1/part")).toBe("/user/agreements/a1%2Fpart");
   });
 
   it("links a partnership notification to the partnerships dashboard", () => {
@@ -93,6 +99,10 @@ describe("notification links", () => {
  */
 describe("linkForNotification", () => {
   const cases: [string, Record<string, unknown>, string | null][] = [
+    ["FOXER_AGREEMENT_SENT", { agreementId: "a1" }, "/user/agreements/a1"],
+    ["FOXER_AGREEMENT_COUNTERSIGNED", { agreementId: "a2" }, "/user/agreements/a2"],
+    ["FOXER_AGREEMENT_WITHDRAWN", { agreementId: "a3" }, "/user/agreements/a3"],
+    ["FOXER_AGREEMENT_TERMINATED", { agreementId: "a4" }, "/user/agreements/a4"],
     [
       "BOOKING_HOST_DECLINED",
       { bookingId: "b1" },

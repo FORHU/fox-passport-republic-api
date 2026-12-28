@@ -298,6 +298,11 @@ describe("from draft to active", () => {
     expect((await call(foxer, "get", `${MINE}/${id}`)).status).toBe(404);
     expect((await call(foxer, "get", MINE)).body.data.items).toEqual([]);
     await call(admin, "post", `${ADMIN}/${id}/send`);
+    const sentNotice = await prisma.notification.findFirstOrThrow({
+      where: { userId: foxer.id, type: "FOXER_AGREEMENT_SENT" },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(sentNotice.metadata).toMatchObject({ agreementId: id, link: `/user/agreements/${id}` });
 
     const shown = (await call(foxer, "get", `${MINE}/${id}`)).body.data;
     expect(shown.document.terms.platformCommissionPercent).toBe("10.00");
@@ -310,6 +315,11 @@ describe("from draft to active", () => {
     expect(signed.status).toBe(200);
     expect(signed.body.data.status).toBe("active");
     expect(signed.body.data.document.templateVersionId).toBe(versionId);
+    const countersignedNotice = await prisma.notification.findFirstOrThrow({
+      where: { userId: foxer.id, type: "FOXER_AGREEMENT_COUNTERSIGNED" },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(countersignedNotice.metadata).toMatchObject({ agreementId: id, link: `/user/agreements/${id}` });
     expect(signed.body.data.signatures).toMatchObject([
       {
         signerId: foxer.id,
@@ -343,6 +353,27 @@ describe("from draft to active", () => {
     ]);
   });
 
+  it("lets the Foxer and an agreement administrator download the same signed PDF", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    const foxerPdf = await request(app)
+      .get(`${MINE}/${id}/pdf`)
+      .set("Authorization", `Bearer ${foxer.token}`);
+    const adminPdf = await request(app)
+      .get(`${ADMIN}/${id}/pdf`)
+      .set("Authorization", `Bearer ${admin.token}`);
+    expect(foxerPdf.status).toBe(200);
+    expect(foxerPdf.headers["content-type"]).toContain("application/pdf");
+    expect(foxerPdf.body.subarray(0, 5).toString()).toBe("%PDF-");
+    expect(adminPdf.status).toBe(200);
+    expect(adminPdf.body.subarray(0, 5).toString()).toBe("%PDF-");
+    const other = await person("user");
+    const refused = await request(app)
+      .get(`${MINE}/${id}/pdf`)
+      .set("Authorization", `Bearer ${other.token}`);
+    expect(refused.status).toBe(404);
+  });
+
   it("refuses terms the version doesn't allow", async () => {
     const foxer = await person("user");
     for (const terms of [
@@ -367,6 +398,14 @@ describe("from draft to active", () => {
     const first = await sent(foxer.id);
     await call(admin, "post", `${ADMIN}/${first.id}/withdraw`, {
       reason: "Wrong rate",
+    });
+    const withdrawalNotice = await prisma.notification.findFirstOrThrow({
+      where: { userId: foxer.id, type: "FOXER_AGREEMENT_WITHDRAWN" },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(withdrawalNotice.metadata).toMatchObject({
+      agreementId: first.id,
+      link: `/user/agreements/${first.id}`,
     });
     const second = await sent(foxer.id, {
       terms: { ...TERMS, platformCommissionPercent: "20" },
@@ -726,6 +765,11 @@ describe("the end of an agreement", () => {
     expect(res.body.data.events.at(-1).reason).toBe("Fraud");
     const seen = await call(foxer, "get", `${MINE}/${id}`);
     expect(seen.body.data.reason).toBe("Fraud");
+    const notice = await prisma.notification.findFirstOrThrow({
+      where: { userId: foxer.id, type: "FOXER_AGREEMENT_TERMINATED" },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(notice.metadata).toMatchObject({ agreementId: id, link: `/user/agreements/${id}` });
     expect((await call(admin, "post", path, { reason: "x" })).status).toBe(409);
   });
 });

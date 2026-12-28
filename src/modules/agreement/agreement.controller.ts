@@ -1,7 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import { AgreementKind, AgreementStatus, RoleType } from "@prisma/client";
-import { badRequest, sendServerError } from "../../utils/errors";
+import { badRequest, sendFailure, sendServerError } from "../../utils/errors";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
 import { AGREEMENT_ROLES } from "./agreement.content";
 import AgreementSvc, {
@@ -10,6 +10,7 @@ import AgreementSvc, {
   type VersionContent,
 } from "./agreement.service";
 import { TERM_TYPES } from "./agreement.terms";
+import { renderAgreementPdf } from "./agreement.pdf";
 
 const actorOf = (req: Request) => ({
   userId: req.user!.userId,
@@ -144,6 +145,23 @@ const reasonOf = (req: Request) =>
   check<{ reason: string }>(REASON, req.body).reason;
 
 export default class AgreementCtrl {
+  private static async sendAgreementPdf(res: Response, agreement: {
+    id: string;
+    status: string;
+    contentHash: string | null;
+    document: Parameters<typeof renderAgreementPdf>[0]["document"];
+    signatures: Parameters<typeof renderAgreementPdf>[0]["signatures"];
+  }) {
+    if (!agreement.contentHash) {
+      throw badRequest("An agreement must be sent before it can be downloaded.", "AGREEMENT_NOT_SENT");
+    }
+    const pdf = await renderAgreementPdf({ ...agreement, contentHash: agreement.contentHash });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="foxpassport-agreement-${agreement.id}.pdf"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    return res.status(200).send(pdf);
+  }
+
   // Template versions
   static listVersions = handle(async (req) => ({
     data: await AgreementSvc.listVersions(
@@ -241,4 +259,28 @@ export default class AgreementCtrl {
       check<{ reason?: string }>(DECLINE, req.body).reason,
     ),
   }));
+
+  /** The signed-in Foxer can download only their own sent agreement. */
+  static pdfMine = async (req: Request, res: Response) => {
+    try {
+      return await AgreementCtrl.sendAgreementPdf(
+        res,
+        await AgreementSvc.getMine(idOf(req), req.user!.userId),
+      );
+    } catch (error) {
+      return sendFailure(res, error, 400, { success: true });
+    }
+  };
+
+  /** An agreement administrator can download the same fixed record. */
+  static pdf = async (req: Request, res: Response) => {
+    try {
+      return await AgreementCtrl.sendAgreementPdf(
+        res,
+        await AgreementSvc.get(idOf(req)),
+      );
+    } catch (error) {
+      return sendFailure(res, error, 400, { success: true });
+    }
+  };
 }

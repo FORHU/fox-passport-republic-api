@@ -35,6 +35,7 @@ import {
   type TermDefinition,
 } from "./agreement.terms";
 import { STANDARD_DRAFTS } from "./foxer-drafts";
+import NotificationService from "../notifications/user-notification.service";
 
 export interface VersionContent {
   title: string;
@@ -50,6 +51,27 @@ export interface PrepareInput {
   terms: Record<string, unknown>;
   effectiveAt: Date;
   expiresAt?: Date | null;
+}
+
+/** Notifications must not turn a committed signature/state change into a 500. */
+async function notifyFoxer(
+  userId: string,
+  agreementId: string,
+  type: string,
+  title: string,
+  message: string,
+) {
+  try {
+    await NotificationService.create({
+      userId,
+      type,
+      title,
+      message,
+      metadata: { agreementId },
+    });
+  } catch (error) {
+    console.error("Could not notify Foxer about agreement", agreementId, error);
+  }
 }
 
 /** Where a signature came from, as the sign-in sessions already record it. */
@@ -405,7 +427,15 @@ export default class AgreementSvc {
       );
     });
     await recordChange(actor, "agreement.send", id, {});
-    return this.get(id);
+    const result = await this.get(id);
+    await notifyFoxer(
+      result.userId,
+      id,
+      "FOXER_AGREEMENT_SENT",
+      "FoxPassport agreement ready",
+      "A FoxPassport agreement is ready for you to read and respond to.",
+    );
+    return result;
   }
 
   static async withdraw(id: string, reason: string, actor: AuditActor) {
@@ -417,7 +447,15 @@ export default class AgreementSvc {
       });
     });
     await recordChange(actor, "agreement.withdraw", id, { reason });
-    return this.get(id);
+    const result = await this.get(id);
+    await notifyFoxer(
+      result.userId,
+      id,
+      "FOXER_AGREEMENT_WITHDRAWN",
+      "Agreement withdrawn",
+      `FoxPassport withdrew this agreement. Reason: ${reason}`,
+    );
+    return result;
   }
 
   static async terminate(id: string, reason: string, actor: AuditActor) {
@@ -429,7 +467,15 @@ export default class AgreementSvc {
       });
     });
     await recordChange(actor, "agreement.terminate", id, { reason });
-    return this.get(id);
+    const result = await this.get(id);
+    await notifyFoxer(
+      result.userId,
+      id,
+      "FOXER_AGREEMENT_TERMINATED",
+      "Agreement terminated",
+      `FoxPassport terminated this agreement. Reason: ${reason}`,
+    );
+    return result;
   }
 
   /**
@@ -491,7 +537,15 @@ export default class AgreementSvc {
         activated: id,
       });
     }
-    return this.get(id);
+    const result = await this.get(id);
+    await notifyFoxer(
+      result.userId,
+      id,
+      "FOXER_AGREEMENT_COUNTERSIGNED",
+      "Agreement active",
+      "FoxPassport countersigned your agreement. It is now active.",
+    );
+    return result;
   }
 
   private static async withdrawOthers(
