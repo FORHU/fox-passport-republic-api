@@ -7,14 +7,39 @@ import {
   sendClientError,
 } from "../../utils/errors";
 import ServiceBookingSvc from "./service-booking.service";
+import { MAX_SERVICE_SESSIONS } from "./service-sessions";
+
+/**
+ * api#857: when the service happens. Either `sessions` — separate times, such
+ * as two evenings — or, as older apps send, one `scheduledDate` with an
+ * optional `endDate`. Not both.
+ */
+const WHEN = {
+  scheduledDate: Joi.string().isoDate(),
+  endDate: Joi.string().isoDate(),
+  sessions: Joi.array()
+    .items(
+      Joi.object({
+        startAt: Joi.string().isoDate().required(),
+        endAt: Joi.string().isoDate().required(),
+      }),
+    )
+    .min(1)
+    .max(MAX_SERVICE_SESSIONS),
+};
+const withWhen = (schema: Joi.ObjectSchema) =>
+  schema.xor("scheduledDate", "sessions").oxor("endDate", "sessions").messages({
+    "object.missing": "Choose when the service starts, or its sessions.",
+    "object.xor": "Send either sessions or scheduledDate, not both.",
+    "object.oxor": "Send either sessions or endDate, not both.",
+  });
 
 export default class ServiceBookingCtrl {
   // POST /service/bookings
   static async create(req: Request, res: Response) {
     const schema = Joi.object({
       serviceId: Joi.string().required(),
-      scheduledDate: Joi.string().isoDate().required(),
-      endDate: Joi.string().isoDate().optional(),
+      ...WHEN,
       guestCount: Joi.number().integer().min(1).optional(),
       location: Joi.string().required(),
       notes: Joi.string().allow("").optional(),
@@ -24,7 +49,7 @@ export default class ServiceBookingCtrl {
       // NOTE: totalAmount intentionally not accepted — always server-computed.
     });
 
-    const { error, value } = schema.validate(req.body);
+    const { error, value } = withWhen(schema).validate(req.body);
     if (error) return sendClientError(res, error, 400, { success: true });
 
     try {
@@ -39,14 +64,25 @@ export default class ServiceBookingCtrl {
   }
 
   // GET /service/bookings/price-preview?serviceId=&scheduledDate=&endDate=&voucherCode=
+  // or, for separate sessions (api#857), &sessions=[{"startAt":…,"endAt":…}] as JSON.
   static async previewPrice(req: Request, res: Response) {
     const schema = Joi.object({
       serviceId: Joi.string().required(),
-      scheduledDate: Joi.string().isoDate().required(),
-      endDate: Joi.string().isoDate().optional(),
+      ...WHEN,
       voucherCode: Joi.string().trim().uppercase().allow("").optional(),
     });
-    const { error, value } = schema.validate(req.query);
+    const query: Record<string, unknown> = { ...req.query };
+    if (typeof query.sessions === "string") {
+      try {
+        query.sessions = JSON.parse(query.sessions);
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "sessions must be a JSON list of { startAt, endAt }.",
+        });
+      }
+    }
+    const { error, value } = withWhen(schema).validate(query);
     if (error) return sendClientError(res, error, 400, { success: true });
 
     try {

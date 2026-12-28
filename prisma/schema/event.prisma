@@ -251,6 +251,10 @@ model EventAssetTransaction {
   quantity             Int                    @default(1)
   status               TransactionStatus      @default(pending)
   agreedPrice          Decimal                @db.Decimal(12, 2)
+  /// The rate and periods the line was charged for (api#860): its own rate
+  /// over the time it is reserved. Null: priced before this was recorded.
+  billingRate          String?
+  periods              Int?
   // How this line was priced when it was booked (see EventVenueTransaction).
   category             String?
   commissionPct        Decimal?               @db.Decimal(5, 2)
@@ -298,6 +302,10 @@ model EventServiceTransaction {
   providerId           String
   status               TransactionStatus      @default(pending)
   agreedPrice          Decimal                @db.Decimal(12, 2)
+  /// The rate and periods the line was charged for (api#860): its own rate
+  /// over the time it is reserved. Null: priced before this was recorded.
+  billingRate          String?
+  periods              Int?
   // How this line was priced when it was booked (see EventVenueTransaction).
   category             String?
   commissionPct        Decimal?               @db.Decimal(5, 2)
@@ -576,6 +584,9 @@ model EventEditProposal {
   deltaPaymentIntentId  String?                 @unique
   /// A paid booking whose total goes down: the refund of the difference.
   deltaRefundId         String?
+  /// api#873: the sweep found nothing left to do for its payment (applied,
+  /// refunded or cancelled), so it isn't looked at again.
+  settleCheckedAt       DateTime?
   createdAt             DateTime                @default(now())
   updatedAt             DateTime                @updatedAt
 

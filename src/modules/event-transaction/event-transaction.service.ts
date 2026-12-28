@@ -1,4 +1,5 @@
 import EventTransactionRepo from "./event-transaction.repository";
+import { billedQuantity } from "../../utils/pricing";
 import EventRequestRepo from "../event-request/event-request.repository";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import PricingSvc from "../pricing/pricing.service";
@@ -159,7 +160,9 @@ export default class EventTransactionSvc {
               assetId: item.assetId!,
               providerId: item.asset!.ownerId,
               quantity: item.quantity,
-              agreedPrice: item.asset!.price.toNumber() * item.quantity,
+              agreedPrice:
+                item.asset!.price.toNumber() *
+                billedQuantity(item.asset!.billingRate, item.quantity),
               ...snapshots.get(item.id),
               currency: item.currency,
             },

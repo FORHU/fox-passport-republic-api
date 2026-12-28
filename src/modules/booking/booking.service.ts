@@ -55,7 +55,11 @@ import {
   PLATFORM_FEE_PERCENT,
   STRIPE_SECRET_KEY,
 } from "../../config";
-import { formatCurrency } from "../../utils/pricing";
+import {
+  billedQuantity,
+  calculateBillingPeriods,
+  formatCurrency,
+} from "../../utils/pricing";
 import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
@@ -69,6 +73,7 @@ import {
   type BookingWindow,
 } from "./booking-window";
 import AvailabilitySvc from "../availability/availability.service";
+import { serviceBookingOverlaps } from "../service-booking/service-sessions";
 import {
   AvailabilityConflictError,
   type AvailabilityCheckItem,
@@ -310,6 +315,23 @@ export interface CreateBookingInput {
 export interface BookingViewerContext {
   userId?: string;
   systemRole?: string;
+}
+
+/** The most one booking line can hold (its `Decimal(12, 2)` column). */
+const LINE_AMOUNT_MAX = 9_999_999_999.99;
+
+/**
+ * An added item priced by its rate over a long event can come to more than
+ * a line can hold: refused plainly, not with a database error (api#860).
+ */
+function assertLineFits(amount: number) {
+  if (amount > LINE_AMOUNT_MAX) {
+    throw new BookingError(
+      "This item costs too much over the event's time to add. Choose fewer pieces or a different rate.",
+      400,
+      "LINE_TOO_LARGE",
+    );
+  }
 }
 
 export default class BookingSvc {
@@ -600,20 +622,21 @@ export default class BookingSvc {
           asset: { select: { name: true } },
         },
       }),
+      // api#857: a booking of separate sessions clashes only on a session.
       prisma.serviceBooking.findMany({
         where: {
           userId,
           status: { not: "cancelled" },
-          scheduledDate: { lt: end },
-          OR: [
-            { endDate: { gt: start } },
-            { endDate: null, scheduledDate: { gt: start } },
-          ],
+          ...serviceBookingOverlaps(start, end),
         },
         select: {
           id: true,
           scheduledDate: true,
           endDate: true,
+          sessions: {
+            select: { startAt: true, endAt: true },
+            orderBy: { position: "asc" },
+          },
           service: { select: { name: true } },
         },
       }),
@@ -638,13 +661,18 @@ export default class BookingSvc {
         startDate: b.startDate.toISOString(),
         endDate: b.endDate.toISOString(),
       })),
-      ...serviceBookings.map((b) => ({
-        id: b.id,
-        type: "service" as const,
-        title: b.service?.name ?? "Service",
-        startDate: b.scheduledDate.toISOString(),
-        endDate: (b.endDate ?? b.scheduledDate).toISOString(),
-      })),
+      ...serviceBookings.flatMap((b) =>
+        (b.sessions.length > 0
+          ? b.sessions.filter((s) => s.startAt < end && s.endAt > start)
+          : [{ startAt: b.scheduledDate, endAt: b.endDate ?? b.scheduledDate }]
+        ).map((s) => ({
+          id: b.id,
+          type: "service" as const,
+          title: b.service?.name ?? "Service",
+          startDate: s.startAt.toISOString(),
+          endDate: s.endAt.toISOString(),
+        })),
+      ),
     ];
   }
 
@@ -2553,6 +2581,18 @@ export default class BookingSvc {
             );
           }
           const quantity = input.quantity ?? 1;
+          // Its own rate over the event's dates (api#860, B8): hourly by
+          // hours, daily by days, one-time once; flat gear once in all.
+          const periods = calculateBillingPeriods(
+            booking.event.startAt,
+            booking.event.endAt,
+            asset.billingRate,
+          );
+          assertLineFits(
+            asset.price.toNumber() *
+              billedQuantity(asset.billingRate, quantity) *
+              periods,
+          );
           return tx.eventAssetTransaction.create({
             data: {
               eventId: booking.eventId,
@@ -2560,13 +2600,21 @@ export default class BookingSvc {
               assetId: asset.id,
               providerId: asset.ownerId,
               quantity,
-              agreedPrice: asset.price.toNumber() * quantity,
+              // Flat-rate gear is one price whatever the quantity (api#859).
+              agreedPrice:
+                asset.price.toNumber() *
+                billedQuantity(asset.billingRate, quantity) *
+                periods,
+              billingRate: asset.billingRate,
+              periods,
               ...(await this.adHocSnapshot(booking.event.commissionPct, {
                 kind: "asset",
                 listingId: asset.id,
                 category: asset.category,
-                unitPrice: asset.price,
+                // The fees are on the whole line, over its periods.
+                unitPrice: asset.price.mul(periods),
                 quantity,
+                billingRate: asset.billingRate,
               })),
               currency: asset.currency,
               status: "pending_provider_confirmation",
@@ -2590,18 +2638,28 @@ export default class BookingSvc {
             "LISTING_UNAVAILABLE",
           );
         }
+        // Its own rate over the event's dates (api#860, B8).
+        const periods = calculateBillingPeriods(
+          booking.event.startAt,
+          booking.event.endAt,
+          service.billingRate,
+        );
+        assertLineFits(service.price.toNumber() * periods);
         return tx.eventServiceTransaction.create({
           data: {
             eventId: booking.eventId,
             bookingId: booking.id,
             serviceId: service.id,
             providerId: service.ownerId,
-            agreedPrice: service.price,
+            agreedPrice: service.price.mul(periods),
+            billingRate: service.billingRate,
+            periods,
             ...(await this.adHocSnapshot(booking.event.commissionPct, {
               kind: "service",
               listingId: service.id,
               category: service.category,
-              unitPrice: service.price,
+              unitPrice: service.price.mul(periods),
+              billingRate: service.billingRate,
             })),
             currency: service.currency,
             status: "pending_provider_confirmation",

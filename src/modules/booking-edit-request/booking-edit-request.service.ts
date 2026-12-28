@@ -37,6 +37,7 @@ import RefundSvc from "../refund/refund.service";
 import { RESCHEDULE_MIN_LEAD_HOURS } from "../event-transaction/event-reschedule.service";
 import PricingSvc from "../pricing/pricing.service";
 import { PRICE_CHANGED } from "../pricing/price-quote";
+import { billedQuantity } from "../../utils/pricing";
 import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
 import { AppError } from "../../utils/errors";
 import { bookingCache } from "../../utils/cache-namespaces";
@@ -402,7 +403,8 @@ export default class BookingEditRequestSvc {
     const net = b.total.minus(b.platformFee);
     const items = net.plus(b.discount);
     const units =
-      billedPeriods(priced, b.offer.billingRate, b.scope) * b.scope.quantity;
+      billedPeriods(priced, b.offer.billingRate, b.scope) *
+      billedQuantity(b.offer.billingRate, b.scope.quantity);
     const capacity = b.offer.capacity ?? 0;
     const extraRate = b.offer.extraGuestRate ?? D(0);
     const extraUnits =
@@ -533,6 +535,20 @@ export default class BookingEditRequestSvc {
     if (b.citizenId !== input.requestedById) throw new Error("Unauthorized");
     if (!isActive(b.status))
       throw new Error("This booking can no longer be edited");
+    // api#857: a change is priced over one start and end, which would charge
+    // a booking of separate sessions for the gaps between them.
+    if (
+      kind === "service" &&
+      (await prisma.serviceBookingSession.count({
+        where: { bookingId: b.id },
+      })) > 1
+    ) {
+      throw new AppError(
+        "A booking with separate sessions can't be changed here yet. Message the provider, or cancel and book again.",
+        409,
+        "SESSIONS_CHANGE_UNSUPPORTED",
+      );
+    }
     if (kind === "booking" && proposedGuestCount != null) {
       const [booking, visibility] = await Promise.all([
         BookingRepo.findById(b.id),
@@ -1233,6 +1249,11 @@ export default class BookingEditRequestSvc {
           },
         }),
       );
+      // api#857: its one session moves with it (several are refused above).
+      await tx.serviceBookingSession.updateMany({
+        where: { bookingId: b.id },
+        data: { startAt: to.startAt, endAt: to.endAt },
+      });
       return;
     }
 

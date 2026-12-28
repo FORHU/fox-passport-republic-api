@@ -100,6 +100,8 @@ const PUBLIC_TEMPLATE_LITE_SELECT = {
         select: {
           id: true,
           price: true,
+          // Flat-rate gear is priced once, whatever the quantity (api#859).
+          billingRate: true,
           category: true,
           ownerId: true,
         },

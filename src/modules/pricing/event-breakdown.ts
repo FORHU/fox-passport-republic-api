@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { AppError } from "../../utils/errors";
+import { billedQuantity } from "../../utils/pricing";
 import type { EventItemType } from "./event-item-fee";
 
 /**
@@ -60,6 +61,11 @@ export interface EventBreakdownInputLine {
    * Unset or 0 means 1, as event pricing has always read it (`quantity || 1`).
    */
   quantity?: number | null;
+  /**
+   * The gear's rate. `flat` is one price whatever the quantity (api#859);
+   * any other rate, or none, is charged per unit as before.
+   */
+  billingRate?: string | null;
 }
 
 /** One priced line, as the client sees it. Percentages are in percent. */
@@ -71,7 +77,10 @@ export interface EventBreakdownLine {
   category: string | null;
   quantity: number;
   unitPrice: number;
-  /** The Foxer's price for this line: unitPrice × quantity. Paid in full. */
+  /**
+   * The Foxer's price for this line: unitPrice × quantity, or unitPrice alone
+   * for `flat` gear. Paid in full.
+   */
   price: number;
   commissionPct: number;
   commission: number;
@@ -217,7 +226,9 @@ export function buildEventBreakdown(
     const unitPrice = money(
       toDecimal(line.unitPrice, `The ${line.kind} price`),
     );
-    const price = money(unitPrice.times(quantity));
+    const price = money(
+      unitPrice.times(billedQuantity(line.billingRate, quantity)),
+    );
     const fee = rates.platformFees[i];
     const feePct = checkPercent(fee.percentage, "The FoxPassport fee");
 
@@ -358,6 +369,12 @@ interface Listing {
   category?: string | null;
 }
 
+/** Gear also needs its rate: `flat` gear is priced once (api#859). */
+interface GearListing extends Listing {
+  billingRate: string;
+  ownerId?: string;
+}
+
 /**
  * The minimum template shape the breakdown needs. Structural, like
  * `TemplateForPricing`, so templates loaded with different `include`s fit.
@@ -370,7 +387,7 @@ export interface EventTemplateForBreakdown {
         id?: string;
         supplierWithdrawnAt?: Date | string | null;
         quantity?: number | null;
-        asset?: (Listing & { ownerId?: string }) | null;
+        asset?: GearListing | null;
       }[]
     | null;
   templateServices?:
@@ -450,6 +467,7 @@ export function eventTemplateLines(
       category: requireCategory(ta.asset, "asset"),
       unitPrice: ta.asset.price,
       quantity: ta.quantity,
+      billingRate: ta.asset.billingRate,
     });
   }
   for (const ts of template.templateServices ?? []) {

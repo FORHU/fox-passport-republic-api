@@ -18,6 +18,11 @@ import {
   sendClientError,
 } from "../../utils/errors";
 
+/** Every rate but `flat`, which is for gear only (api#859). */
+const SERVICE_RATES = Object.values(BillingRate).filter(
+  (r) => r !== BillingRate.flat,
+);
+
 /**
  * The route-level gate (`requirePermissionAny(["service:manage",
  * "performer:manage"])`) only asks whether the caller holds *either*
@@ -103,7 +108,7 @@ export default class ServiceCtrl {
       price: priceJoi().optional(),
       currency: Joi.string().trim().uppercase().length(3).optional(),
       billingRate: Joi.string()
-        .valid(...Object.values(BillingRate))
+        .valid(...SERVICE_RATES)
         .optional(),
       // Empty is fine for a draft; ServiceSvc requires an image past draft.
       imgIds: Joi.array()
@@ -252,7 +257,7 @@ export default class ServiceCtrl {
       price: priceJoi().optional(),
       currency: Joi.string().trim().uppercase().length(3).optional(),
       billingRate: Joi.string()
-        .valid(...Object.values(BillingRate))
+        .valid(...SERVICE_RATES)
         .optional(),
       status: Joi.string()
         .valid(...Object.values(ServiceStatus))

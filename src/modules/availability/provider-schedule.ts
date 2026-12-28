@@ -1,4 +1,5 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { serviceBookingOverlaps } from "../service-booking/service-sessions";
 import {
   AvailabilityCheckItem,
   RESERVING_TRANSACTION_STATUSES,
@@ -163,13 +164,14 @@ export async function findProviderEngagements(
         ...(opts.excludeItemBookingId && {
           id: { not: opts.excludeItemBookingId },
         }),
-        scheduledDate: { lt: window.end },
-        OR: [
-          { endDate: { gt: window.start } },
-          { endDate: null, scheduledDate: { gt: window.start } },
-        ],
+        ...serviceBookingOverlaps(window.start, window.end),
       },
-      select: { scheduledDate: true, endDate: true, location: true },
+      select: {
+        scheduledDate: true,
+        endDate: true,
+        location: true,
+        sessions: { select: { startAt: true, endAt: true } },
+      },
     }),
   ]);
 
@@ -185,12 +187,18 @@ export async function findProviderEngagements(
           null,
       },
     })),
-    ...directRows.map((r) => ({
-      start: r.scheduledDate,
-      end: r.endDate ?? r.scheduledDate,
-      eventId: null,
-      place: { text: r.location },
-    })),
+    // api#857: each session is its own engagement, so the provider is free
+    // in the gaps; an older booking without sessions is its whole span.
+    ...directRows.flatMap((r) =>
+      (r.sessions.length > 0
+        ? r.sessions.map((s) => ({ start: s.startAt, end: s.endAt }))
+        : [{ start: r.scheduledDate, end: r.endDate ?? r.scheduledDate }]
+      ).map((span) => ({
+        ...span,
+        eventId: null,
+        place: { text: r.location },
+      })),
+    ),
   ];
 }
 

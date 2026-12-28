@@ -123,6 +123,23 @@ describe("findFoxerBookedDays", () => {
             scheduledDate: d("2027-06-05T09:00:00Z"),
             endDate: null,
             location: "Makati",
+            sessions: [],
+          },
+          // api#857: two sessions close their own days, not the day between.
+          {
+            scheduledDate: d("2027-06-08T18:00:00Z"),
+            endDate: d("2027-06-10T22:00:00Z"),
+            location: "Makati",
+            sessions: [
+              {
+                startAt: d("2027-06-08T18:00:00Z"),
+                endAt: d("2027-06-08T22:00:00Z"),
+              },
+              {
+                startAt: d("2027-06-10T18:00:00Z"),
+                endAt: d("2027-06-10T22:00:00Z"),
+              },
+            ],
           },
         ]),
       },
@@ -134,7 +151,13 @@ describe("findFoxerBookedDays", () => {
       end: day("2027-07-01"),
     });
 
-    expect(days).toEqual(["2027-06-05", "2027-06-20", "2027-06-21"]);
+    expect(days).toEqual([
+      "2027-06-05",
+      "2027-06-08",
+      "2027-06-10",
+      "2027-06-20",
+      "2027-06-21",
+    ]);
     // Events a client has paid for, or is paying for inside the 24-hour
     // hold, close the Event Foxer's day.
     expect(eventFindMany).toHaveBeenCalledWith(
