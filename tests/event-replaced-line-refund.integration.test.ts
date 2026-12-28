@@ -417,6 +417,9 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
     stripeState.settles = true;
   });
   afterAll(async () => {
+    const paidOut = { providerId: { in: users } };
+    await prisma.payoutDeduction.deleteMany({ where: paidOut });
+    await prisma.payout.deleteMany({ where: paidOut });
     const events = await prisma.event.findMany({
       where: { clientId: citizen },
       select: { id: true },
@@ -674,19 +677,12 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         idempotencyKey: `ev922-${run}-${++n}`,
       }) as Promise<{ status: string; amount: Prisma.Decimal; id: string }>;
     const round = (x: number) => Number(x.toFixed(2));
-    /** What was taken back from the payout of a source, over all calls. */
-    const takenBack = (spy: {
-      mock: { calls: unknown[][] };
-      mockRestore(): void;
-    }) => {
-      const calls = [...spy.mock.calls];
-      spy.mockRestore();
-      return (source: string) =>
-        round(
-          calls
-            .filter(([s]) => s === source)
-            .reduce((sum, [, amount]) => sum + Number(amount), 0),
-        );
+    /** What refunds took off the payout of a source, made yet or not. */
+    const takenBack = async (sourceId: string) => {
+      const rows = await prisma.payoutDeduction.findMany({
+        where: { sourceId },
+      });
+      return round(rows.reduce((sum, r) => sum + Number(r.amount), 0));
     };
     /** The sweep's next round, whatever was put off. */
     const sweep = async (bookingId: string) => {
@@ -733,13 +729,76 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       const line = await prisma.eventAssetTransaction.findUniqueOrThrow({
         where: { id: s.to },
       });
-      const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
 
       await refund(s.to, round(parts(2).lineTotal + s.delta));
 
-      const back = takenBack(reverse);
-      expect(back(s.to)).toBe(line.agreedPrice.toNumber());
-      expect(back(e.booking.id)).toBe(line.commissionAmount!.toNumber());
+      expect(await takenBack(s.to)).toBe(line.agreedPrice.toNumber());
+      expect(await takenBack(e.booking.id)).toBe(
+        line.commissionAmount!.toNumber(),
+      );
+    });
+
+    describe("payouts after a refund (api#928, api#929)", () => {
+      const payouts = async (e: Awaited<ReturnType<typeof paidEvent>>) => {
+        const rows = await prisma.payout.findMany({
+          where: { sourceId: { in: [e.booking.id, e.old.id, e.kept.id] } },
+        });
+        return (id: string) => {
+          const p = rows.find((r) => r.sourceId === id);
+          return p && { amount: Number(p.payoutAmount), why: p.failureReason };
+        };
+      };
+      const half = round(parts(1000).lineTotal / 2);
+      const whole = { kept: 1000, old: 2, host: 100.2 };
+
+      it.each(["before", "after"])(
+        "lowers only the refunded item's share when refunded %s the payouts are made",
+        async (when) => {
+          const e = await paidEvent("approved");
+          const pay = () =>
+            PayoutSvc.createPayoutsForEventBooking(e.booking.id);
+          if (when === "after") await pay();
+          await refund(e.kept.id, half);
+          await pay();
+
+          const of = await payouts(e);
+          // Not onboarded here, so each waits: none is cancelled.
+          expect(of(e.kept.id)).toEqual({
+            amount: whole.kept - 500,
+            why: "not_onboarded",
+          });
+          expect(of(e.old.id)).toEqual({
+            amount: whole.old,
+            why: "not_onboarded",
+          });
+          expect(of(e.booking.id)?.amount).toBeCloseTo(
+            whole.host - parts(1000).commission / 2,
+            2,
+          );
+          expect(of(e.booking.id)?.why).toBe("not_onboarded");
+        },
+      );
+
+      it("adds up several refunds and never pays an item given back in full", async () => {
+        const e = await paidEvent("approved");
+        await refund(e.kept.id, half);
+        await PayoutSvc.createPayoutsForEventBooking(e.booking.id);
+        await refund(e.kept.id, round(parts(1000).lineTotal - half));
+
+        const of = await payouts(e);
+        expect(of(e.kept.id)?.why).toBe("source_refunded");
+        // The other item's commission is still the Event Foxer's.
+        expect(of(e.booking.id)?.amount).toBeCloseTo(parts(2).commission, 2);
+      });
+
+      it("takes it off once when the refund lands as the payouts are made", async () => {
+        const e = await paidEvent("approved");
+        await Promise.all([
+          refund(e.kept.id, half),
+          PayoutSvc.createPayoutsForEventBooking(e.booking.id),
+        ]);
+        expect((await payouts(e))(e.kept.id)?.amount).toBe(500);
+      });
     });
 
     it("refuses the item that was replaced and names the one in its place", async () => {
@@ -765,15 +824,14 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       const e = await paidEvent("rejected");
       const s = await swap(e, e.old.id, 3);
       stripeState.refuses = e.intent;
-      const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
 
       const done = await refund(s.to, round(parts(2).lineTotal + s.delta));
 
-      const foxer = new Prisma.Decimal(reverse.mock.calls[0][1]).toNumber();
-      reverse.mockRestore();
+      const foxer = await takenBack(s.to);
       expect(done.status).toBe("failed");
       expect(Number(done.amount)).toBe(parts(2).lineTotal);
       expect(all()).toBe(round(s.delta));
+      expect(foxer).toBeGreaterThan(0);
       expect(foxer).toBeLessThan(3);
       // Still owed, so it is sent again and not refunded anew (api#927).
       await expect(refund(s.to, 0.01)).rejects.toThrow(
@@ -916,16 +974,15 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       const line = await prisma.eventAssetTransaction.findUniqueOrThrow({
         where: { id: s.to },
       });
-      const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
       stripeState.silent = true;
       const done = await refund(s.to, parts(2).lineTotal);
-      expect(reverse).not.toHaveBeenCalled();
+      expect(await takenBack(s.to)).toBe(0);
 
       // Refused for good, then sent again by an admin.
       stripeState.silent = false;
       stripeState.refuses = e.intent;
       await sweep(e.booking.id);
-      expect(reverse).not.toHaveBeenCalled();
+      expect(await takenBack(s.to)).toBe(0);
       stripeState.refuses = null;
       const again = await RefundSvc.retryRefund(done.id, admin);
       expect(again.status).toBe("succeeded");
@@ -934,9 +991,10 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         data: { object: { id: again.providerReference } },
       } as never);
 
-      const back = takenBack(reverse);
-      expect(back(s.to)).toBe(line.agreedPrice.toNumber());
-      expect(back(e.booking.id)).toBe(line.commissionAmount!.toNumber());
+      expect(await takenBack(s.to)).toBe(line.agreedPrice.toNumber());
+      expect(await takenBack(e.booking.id)).toBe(
+        line.commissionAmount!.toNumber(),
+      );
     });
 
     it("takes back later what a database error skipped", async () => {
@@ -945,19 +1003,18 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       const line = await prisma.eventAssetTransaction.findUniqueOrThrow({
         where: { id: s.to },
       });
-      const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
       const mark = vi
         .spyOn(Payments, "markRefundStatusFromRefunds")
         .mockRejectedValueOnce(new Error("connection lost"));
       const done = await refund(s.to, parts(2).lineTotal);
       mark.mockRestore();
       expect(done.status).toBe("succeeded");
-      expect(reverse).not.toHaveBeenCalled();
+      expect(await takenBack(s.to)).toBe(0);
 
       await sendDueRefunds();
       await sendDueRefunds();
 
-      expect(takenBack(reverse)(s.to)).toBe(line.agreedPrice.toNumber());
+      expect(await takenBack(s.to)).toBe(line.agreedPrice.toNumber());
     });
 
     it("takes nothing back for a failed refund an admin rejected", async () => {
@@ -966,8 +1023,8 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       stripeState.refuses = e.intent;
       const done = await refund(s.to, round(parts(2).lineTotal + s.delta));
       expect(done.status).toBe("failed");
-      const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
 
+      const before = await takenBack(s.to);
       await AdminSvc.resolveDispute(
         done.id,
         "reject",
@@ -976,7 +1033,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       );
       await sendDueRefunds();
 
-      expect(takenBack(reverse)(s.to)).toBe(0);
+      expect(await takenBack(s.to)).toBe(before);
     });
 
     it("doesn't refund again when the request's result couldn't be saved", async () => {

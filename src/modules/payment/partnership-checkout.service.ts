@@ -5,11 +5,13 @@ import InvoiceSvc from "./invoice.service";
 import CheckoutSvc from "./checkout.service";
 import PromotionSvc from "../promotion/promotion.service";
 import PayoutSvc from "../payout/payout.service";
+import PayoutDeductionRepo from "../payout/payout-deduction.repository";
 import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import NotificationService from "../notifications/user-notification.service";
 import { formatCurrency } from "../../utils/pricing";
 import {
   InvoiceSourceType,
+  PayoutSourceType,
   PartnershipType,
   RefundStatus,
 } from "@prisma/client";
@@ -181,6 +183,7 @@ export default class PartnershipCheckoutSvc {
     // Claimed and recorded before Stripe is called, so a second cancellation
     // at the same moment refunds nothing, and a refund with no answer is sent
     // again with the same key (api#927).
+    const paidTo: string[] = [];
     const queued = await prisma.$transaction(async (tx) => {
       const claimed = await tx.invoice.updateMany({
         where: { id: invoice.id, status: "paid" },
@@ -189,6 +192,24 @@ export default class PartnershipCheckoutSvc {
       if (claimed.count === 0) {
         throw new AppError("This sponsorship has already been refunded.", 409);
       }
+      const payouts = await tx.payout.findMany({
+        where: {
+          sourceType: PayoutSourceType.sponsorship,
+          sourceId: proposalId,
+        },
+        select: { providerId: true },
+      });
+      paidTo.push(...payouts.map((p) => p.providerId));
+      await PayoutDeductionRepo.record(
+        paidTo.map((providerId) => ({
+          key: `sponsorship-cancel:${proposalId}:${providerId}`,
+          providerId,
+          sourceType: PayoutSourceType.sponsorship,
+          sourceId: proposalId,
+          amount: invoiceItem.amount,
+        })),
+        tx,
+      );
       return queueRefund(tx, {
         target: {},
         paymentId: payment.id,
@@ -201,12 +222,18 @@ export default class PartnershipCheckoutSvc {
     });
     const [refund] = await sendRefunds([queued]);
 
-    await PayoutSvc.reversePayoutForSource(
-      proposalId,
-      invoiceItem.amount,
-    ).catch((e) =>
-      console.error(`Payout reversal failed for sponsorship ${proposalId}`, e),
-    );
+    for (const providerId of paidTo) {
+      await PayoutSvc.settleDeductions({
+        providerId,
+        sourceType: PayoutSourceType.sponsorship,
+        sourceId: proposalId,
+      }).catch((e) =>
+        console.error(
+          `Payout reversal failed for sponsorship ${proposalId}`,
+          e,
+        ),
+      );
+    }
 
     await prisma.invoice.update({
       where: { id: invoice.id },

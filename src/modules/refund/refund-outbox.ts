@@ -5,6 +5,7 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
+import { isStripeRefusal } from "../../utils/stripe-errors";
 import { clawBackLineRefund, clawBackMissed } from "./line-refund-clawback";
 import { announceToAdmins } from "../../infrastructure/socket/invalidate";
 
@@ -95,17 +96,6 @@ export const nextSendKey = (row: Pick<Refund, "id" | "sendKey">, at: Date) =>
   `${(row.sendKey ?? `refund-${row.id}`).replace(/-r\d+$/, "")}-r${at.getTime()}`;
 
 type StripeError = Error & { code?: string; statusCode?: number | null };
-
-/** Stripe answered and made no refund, so another try can't pay twice. */
-export function isRefusal(e: unknown): boolean {
-  const status = (e as StripeError).statusCode;
-  return (
-    typeof status === "number" &&
-    status >= 400 &&
-    status < 500 &&
-    ![408, 409, 429].includes(status)
-  );
-}
 
 /** Refusals that pass by themselves: our balance is short, or our key is wrong. */
 const passes = (e: StripeError) =>
@@ -198,7 +188,7 @@ export async function sendRefund(id: string): Promise<Refund> {
     sr = await atStripe(row);
   } catch (e) {
     const err = e as StripeError;
-    const refused = isRefusal(e);
+    const refused = isStripeRefusal(e);
     const giveUp = refused && (!passes(err) || row.attempts >= MAX_REFUSALS);
     console.error(
       `${giveUp ? "[PAYMENT-ATTENTION] " : ""}Refund ${id} ${refused ? "refused" : "unanswered"} (attempt ${row.attempts}): ${err.message}`,
@@ -284,5 +274,6 @@ export async function sendDueRefunds(): Promise<number> {
     );
   }
   await clawBackMissed(BATCH);
+  await PayoutSvc.settleOpenDeductions(BATCH);
   return due.length;
 }

@@ -23,7 +23,12 @@ import { only } from "./helpers/cleanup";
 const createReversal = vi.hoisted(() => vi.fn());
 vi.mock("stripe", () => ({
   default: class {
-    transfers = { create: vi.fn(), list: vi.fn(), createReversal };
+    transfers = {
+      create: vi.fn(),
+      list: vi.fn(),
+      createReversal,
+      listReversals: async () => ({ data: [] }),
+    };
     paymentIntents = { retrieve: vi.fn(), cancel: vi.fn() };
   },
 }));
@@ -103,14 +108,16 @@ describe("payout and refund records", () => {
       await PayoutSvc.reversePayoutForSource(p.sourceId, 5000);
 
       expect(createReversal).toHaveBeenCalledTimes(2);
-      expect(createReversal.mock.calls[1][1]).toEqual({ amount: 70000 });
+      expect(createReversal.mock.calls[1][1]).toMatchObject({ amount: 70000 });
       expect((await read(p.id)).reversedAmount.toNumber()).toBe(1000);
       expect((await totals()).paid).toBe(0);
     });
 
     it("notes a refused reversal for admins, and not for the recipient", async () => {
       const p = await make();
-      createReversal.mockRejectedValue(new Error("insufficient funds"));
+      createReversal.mockRejectedValue(
+        Object.assign(new Error("insufficient funds"), { statusCode: 400 }),
+      );
       await PayoutSvc.reversePayoutForSource(p.sourceId, 300);
 
       const row = await read(p.id);
