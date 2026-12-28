@@ -1,5 +1,6 @@
 import { AppError, notFound } from "../../utils/errors";
 import crypto from "crypto";
+import type { AppTransactionClient } from "../../utils/prisma";
 import PromotionRepo from "./promotion.repository";
 import { AUTO_APPLY_CODE_PREFIX } from "./promotion.constants";
 import {
@@ -593,8 +594,11 @@ export default class PromotionSvc {
 
   /** Same idea as `releaseRedemption`, for a multi-provider Event's Invoice
    *  — see `EventCheckoutSvc.cancelEvent`. */
-  static async releaseInvoiceRedemptions(invoiceId: string) {
-    await PromotionRepo.releaseInvoiceRedemptions(invoiceId);
+  static async releaseInvoiceRedemptions(
+    invoiceId: string,
+    db?: AppTransactionClient,
+  ) {
+    await PromotionRepo.releaseInvoiceRedemptions(invoiceId, db);
   }
 
   static async getAnalyticsOwn(providerId: string, promotionId: string) {

@@ -22,6 +22,7 @@ import {
 import { swapRefundKey } from "../payment/replaced-lines";
 import PaymentRepo from "../payment/payment.repository";
 import RefundSvc from "../refund/refund.service";
+import { lineRoom } from "../refund/refund-room";
 import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import type { AppTransactionClient } from "../../utils/prisma";
 import { AppError, notFound } from "../../utils/errors";
@@ -54,13 +55,6 @@ import SavedCardsSvc from "../payment/saved-cards.service";
  * settles the difference, as edit requests do for direct bookings (0003): a
  * higher total is paid before the swap applies, a lower one is refunded.
  */
-
-/** One part of a lower price given back, from one of the booking's payments. */
-interface OwedRefund {
-  paymentId: string;
-  intent: string;
-  amount: Prisma.Decimal;
-}
 
 /** How long the citizen has to answer a proposal. */
 export const PROPOSAL_HOURS = 48;
@@ -1148,10 +1142,8 @@ export default class EventEditSvc {
 
     // A lower price on a paid booking: what is owed back is queued in the
     // same transaction as the change, and sent once it has committed (api#873).
-    const owed =
-      paid && delta.lt(0) ? await this.decreaseRefunds(p, delta.abs()) : [];
     const { refunds, ...applied } = await this.apply(p, prepared, delta, now, {
-      owed,
+      giveBack: paid && delta.lt(0),
     });
     await this.sendDecrease(p.id, refunds);
     return applied;
@@ -1353,37 +1345,63 @@ export default class EventEditSvc {
 
   /**
    * What a paid booking gets back when its total goes down: from its paid
-   * payments, newest first, never more than is left on each. Worked out before
-   * the change and queued in its transaction (api#873).
+   * payments, newest first, never more than is left on each, or on the line.
+   * Worked out and queued in the change's transaction (api#873), once the
+   * booking, the line and the payments are held, so a refund made at the same
+   * moment is counted here or counts this one (api#935).
    */
-  private static async decreaseRefunds(
-    p: { id: string; bookingId: string },
+  private static async queueDecrease(
+    tx: AppTransactionClient,
+    p: { id: string; bookingId: string; eventId: string },
+    replaced: { kind: ConflictKind; id: string },
     amount: Prisma.Decimal,
-  ) {
-    const payments = (await PaymentRepo.getBookingPayments(p.bookingId))
+  ): Promise<Refund[]> {
+    if (replaced.kind === "asset") {
+      await tx.$executeRaw`SELECT id FROM event_asset_transactions WHERE id = ${replaced.id} FOR UPDATE`;
+    } else if (replaced.kind === "service") {
+      await tx.$executeRaw`SELECT id FROM event_service_transactions WHERE id = ${replaced.id} FOR UPDATE`;
+    } else {
+      await tx.$executeRaw`SELECT id FROM event_venue_transactions WHERE id = ${replaced.id} FOR UPDATE`;
+    }
+    const payments = (
+      await PaymentRepo.getBookingPayments(p.bookingId, undefined, tx)
+    )
       .filter(
         (x) =>
           // One partly refunded by an earlier change still holds the rest.
           RefundSvc.isRefundable(x) && x.providerReference?.startsWith("pi_"),
       )
       .sort((a, b) => (b.paidAt?.getTime() ?? 0) - (a.paidAt?.getTime() ?? 0));
+    await PaymentRepo.lockPayments(
+      payments.map((x) => x.id),
+      tx,
+    );
     const refunded = await RefundSvc.refundedByPayment(
       payments.map((x) => x.id),
+      tx,
     );
-    let left = amount;
-    const owed: OwedRefund[] = [];
+    // An admin may have given the replaced line back already.
+    const room = await lineRoom(p.eventId, replaced.id, tx);
+    let left = room ? Prisma.Decimal.min(amount, room) : amount;
+    const owed: Refund[] = [];
     for (const payment of payments) {
       if (left.lte(0)) break;
-      const room = payment.amount.sub(
+      const held = payment.amount.sub(
         refunded.get(payment.id) ?? new Prisma.Decimal(0),
       );
-      if (room.lte(0)) continue;
-      const part = Prisma.Decimal.min(room, left);
-      owed.push({
-        paymentId: payment.id,
-        intent: payment.providerReference!,
-        amount: part,
-      });
+      if (held.lte(0)) continue;
+      const part = Prisma.Decimal.min(held, left);
+      owed.push(
+        await queueRefund(tx, {
+          target: { bookingId: p.bookingId },
+          paymentId: payment.id,
+          intent: payment.providerReference!,
+          amount: part,
+          currency: "PHP",
+          reason: "Event change — price decreased",
+          sendKey: `${swapRefundKey(p.id)}${payment.id}`,
+        }),
+      );
       left = left.sub(part);
     }
     if (left.gt(0)) {
@@ -1493,11 +1511,11 @@ export default class EventEditSvc {
       claimFrom?: ("pending" | "expired")[];
       /** The difference was paid on this intent: recorded with the change. */
       paidBy?: string;
-      /** Refunds a lower price owes, queued with the change. */
-      owed?: OwedRefund[];
+      /** The booking was paid and its price goes down: the rest goes back. */
+      giveBack?: boolean;
     } = {},
   ) {
-    const { claimFrom = ["pending"], paidBy, owed = [] } = opts;
+    const { claimFrom = ["pending"], paidBy, giveBack = false } = opts;
     const { kind, row, candidate, snapshot } = prepared;
     // A partner already agreed to work with this Event Foxer, so their line
     // is booked now. Anyone else confirms within CONFIRM_HOURS.
@@ -1659,20 +1677,9 @@ export default class EventEditSvc {
             tx,
           );
         }
-        const refunds: Refund[] = [];
-        for (const o of owed) {
-          refunds.push(
-            await queueRefund(tx, {
-              target: { bookingId: p.bookingId },
-              paymentId: o.paymentId,
-              intent: o.intent,
-              amount: o.amount,
-              currency: "PHP",
-              reason: "Event change — price decreased",
-              sendKey: `${swapRefundKey(p.id)}${o.paymentId}`,
-            }),
-          );
-        }
+        const refunds = giveBack
+          ? await this.queueDecrease(tx, p, { kind, id: row.id }, delta.abs())
+          : [];
         return { ...line, refunds };
       });
     } catch (err) {

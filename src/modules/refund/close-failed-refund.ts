@@ -1,6 +1,7 @@
 import { Prisma, Refund, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { conflict } from "../../utils/errors";
+import EventCancellationRepo from "../payment/event-cancellation.repository";
 import { roomLeft } from "./refund-room";
 
 /**
@@ -15,7 +16,7 @@ export async function closeFailedRefund(
   id: string,
   how: { given: boolean; reason?: string },
 ): Promise<Refund> {
-  return prisma.$transaction(async (tx) => {
+  const closed = await prisma.$transaction(async (tx) => {
     const refund = await tx.refund.findUnique({ where: { id } });
     if (!refund) throw new Error("Refund not found");
     if (refund.paymentId) {
@@ -90,4 +91,6 @@ export async function closeFailedRefund(
     }
     return tx.refund.findUniqueOrThrow({ where: { id } });
   });
+  await EventCancellationRepo.refundChanged(closed);
+  return closed;
 }

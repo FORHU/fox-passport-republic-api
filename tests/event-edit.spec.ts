@@ -34,6 +34,7 @@ const db = vi.hoisted(() => ({
   stripeRefund: vi.fn(),
   payments: vi.fn(),
   createPayment: vi.fn(),
+  lockPayments: vi.fn(),
   refundFindFirst: vi.fn(),
   queueRefund: vi.fn(),
   sendRefunds: vi.fn(),
@@ -61,7 +62,15 @@ vi.mock("../src/modules/refund/refund-outbox", () => ({
   sendRefunds: db.sendRefunds,
 }));
 vi.mock("../src/modules/payment/payment.repository", () => ({
-  default: { getBookingPayments: db.payments, createPayment: db.createPayment },
+  default: {
+    getBookingPayments: db.payments,
+    createPayment: db.createPayment,
+    lockPayments: db.lockPayments,
+  },
+}));
+// What the line still holds: event-replaced-line-refund.integration.test.ts.
+vi.mock("../src/modules/refund/refund-room", () => ({
+  lineRoom: async () => null,
 }));
 
 vi.mock("../src/utils/prisma", () => {
@@ -1035,6 +1044,11 @@ describe("a paid booking (ADR 0010 slice 3)", () => {
       where: { id: "b1" },
       data: { totalAmount: { increment: D(-300) } },
     });
+    // What went back before is read once the payment is held (api#935).
+    expect(db.lockPayments.mock.calls[0][0]).toEqual(["pay1"]);
+    expect(db.lockPayments.mock.invocationCallOrder[0]).toBeLessThan(
+      db.refundFindMany.mock.invocationCallOrder.at(-1)!,
+    );
     // Only 200 was left on the payment after an earlier refund. Queued with
     // the change and sent once it committed (api#873).
     expect(db.queueRefund).toHaveBeenCalledTimes(1);

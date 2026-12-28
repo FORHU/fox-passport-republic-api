@@ -34,6 +34,8 @@ const stripeState = vi.hoisted(() => ({
   refusal: undefined as string | undefined,
   /** Stripe gives no answer to a refund. */
   silent: false,
+  /** Stripe never answers once this many refunds were made. */
+  hangsAfter: Infinity,
   /** Stripe makes the refund, but its answer is lost. */
   lost: false,
   /** Whether a refund goes through at once, or later. */
@@ -72,6 +74,8 @@ vi.mock("stripe", () => ({
         // Stripe repeats its first answer, whatever happened since.
         if (same) return { ...same, status: "succeeded" };
         if (stripeState.silent) throw new Error("no answer");
+        if (stripeState.refunds.length >= stripeState.hangsAfter)
+          return new Promise<never>(() => {});
         if (stripeState.refuses === a.payment_intent)
           throw Object.assign(new Error("refused"), {
             statusCode: 400,
@@ -322,8 +326,8 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
     return { event, booking, old, kept, intent, total };
   };
 
-  /** The host proposes `price`, the citizen accepts (and pays if it's more). */
-  const swap = async (
+  /** The host proposes a replacement at `price`. */
+  const propose = async (
     e: Awaited<ReturnType<typeof paidEvent>>,
     from: string,
     price: number,
@@ -342,7 +346,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       row,
       candidate,
     );
-    const p = await prisma.eventEditProposal.create({
+    return prisma.eventEditProposal.create({
       data: {
         eventId: e.event.id,
         bookingId: e.booking.id,
@@ -357,6 +361,16 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         expiresAt: new Date(Date.now() + 3_600_000),
       },
     });
+  };
+
+  /** The host proposes `price`, the citizen accepts (and pays if it's more). */
+  const swap = async (
+    e: Awaited<ReturnType<typeof paidEvent>>,
+    from: string,
+    price: number,
+    policyId = policies[0],
+  ) => {
+    const p = await propose(e, from, price, policyId);
     const answer = await EventEditSvc.accept(citizen, p.id);
     if ("paymentRequired" in answer && answer.paymentRequired) {
       await EventEditSvc.confirmPayment(citizen, p.id);
@@ -416,6 +430,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
     stripeState.refuses = null;
     stripeState.refusal = undefined;
     stripeState.silent = false;
+    stripeState.hangsAfter = Infinity;
     stripeState.lost = false;
     stripeState.settles = true;
   });
@@ -434,6 +449,13 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         OR: [{ booking: { userId: citizen } }, { payment: { invoice } }],
       },
     });
+    await prisma.voucherRedemption.deleteMany({
+      where: { userId: citizen },
+    });
+    await prisma.voucher.deleteMany({
+      where: { promotion: { providerId: host } },
+    });
+    await prisma.promotion.deleteMany({ where: { providerId: host } });
     await prisma.payment.deleteMany({ where: { invoice } });
     await prisma.invoiceItem.deleteMany({ where: { invoice } });
     await prisma.invoice.deleteMany({ where: invoice });
@@ -1257,6 +1279,297 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
 
         await cancel(e);
         expect(all()).toBeCloseTo(e.total, 2);
+      });
+    });
+
+    describe("a refund while a cheaper replacement is applied (api#935)", () => {
+      const line = parts(1000).lineTotal;
+      const given = async (intent: string) =>
+        (
+          await prisma.refund.findMany({
+            where: { payment: { providerReference: intent } },
+          })
+        ).reduce((sum, r) => sum + Number(r.amount), 0);
+      /** Runs `first` after the change was worked out, before it is applied. */
+      const beforeApplying = (first: () => Promise<unknown>) => {
+        const svc = EventEditSvc as unknown as {
+          apply(...a: unknown[]): Promise<unknown>;
+        };
+        const real = svc.apply.bind(svc);
+        return vi.spyOn(svc, "apply").mockImplementationOnce(async (...a) => {
+          await first();
+          return real(...a);
+        });
+      };
+
+      it.each(["before", "during", "after"] as const)(
+        "never gives a line back past what was paid, refunded %s",
+        async (when) => {
+          const e = await paidEvent("approved");
+          const p = await propose(e, e.kept.id, 1);
+          if (when === "before") await refund(e.kept.id, line);
+          const spy =
+            when === "during"
+              ? beforeApplying(() => refund(e.kept.id, line))
+              : null;
+          await EventEditSvc.accept(citizen, p.id);
+          spy?.mockRestore();
+          const { appliedTransactionId } =
+            await prisma.eventEditProposal.findUniqueOrThrow({
+              where: { id: p.id },
+            });
+          expect(appliedTransactionId).toBeTruthy();
+          if (when === "after") {
+            await expect(refund(appliedTransactionId!, line)).rejects.toThrow(
+              `remaining: ${parts(1).lineTotal}`,
+            );
+            await refund(appliedTransactionId!, parts(1).lineTotal);
+          }
+
+          expect(await given(e.intent)).toBeCloseTo(line, 2);
+          expect(all()).toBeCloseTo(line, 2);
+          await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+          expect(await given(e.intent)).toBeCloseTo(e.total, 2);
+          expect(all()).toBeCloseTo(e.total, 2);
+        },
+      );
+
+      it("counts a refund by hand of the whole payment made meanwhile", async () => {
+        const e = await paidEvent("approved");
+        const p = await propose(e, e.kept.id, 1);
+        const spy = beforeApplying(() =>
+          AdminSvc.createManualRefund({
+            bookingId: e.booking.id,
+            amount: e.total,
+            reason: "paid in cash",
+            adminId: admin,
+          }),
+        );
+        await EventEditSvc.accept(citizen, p.id);
+        spy.mockRestore();
+
+        expect(await given(e.intent)).toBeCloseTo(e.total, 2);
+        expect(all()).toBe(0);
+      });
+
+      it("waits for a refund that holds the payment, and counts it", async () => {
+        const e = await paidEvent("approved");
+        const p = await propose(e, e.kept.id, 1);
+        const payment = await prisma.payment.findUniqueOrThrow({
+          where: { providerReference: e.intent },
+        });
+        let answer: Promise<unknown> = Promise.resolve();
+        await prisma.$transaction(async (tx) => {
+          await Payments.lockPayments([payment.id], tx);
+          answer = EventEditSvc.accept(citizen, p.id);
+          await new Promise((r) => setTimeout(r, 800));
+          await tx.refund.create({
+            data: {
+              paymentId: payment.id,
+              amount: e.total,
+              status: "pending",
+              reason: "test",
+            },
+          });
+        });
+        await answer;
+
+        expect(await given(e.intent)).toBeCloseTo(e.total, 2);
+      });
+
+      it.each([1, 2, 3, 4])(
+        "never promises more than was paid, whoever is first (%i)",
+        async (round_) => {
+          const e = await paidEvent("approved");
+          const p = await propose(e, e.kept.id, 1);
+          await Promise.allSettled([
+            new Promise((r) => setTimeout(r, round_ * 12)).then(() =>
+              refund(e.kept.id, line),
+            ),
+            EventEditSvc.accept(citizen, p.id),
+          ]);
+          expect(await given(e.intent)).toBeLessThanOrEqual(line + 0.01);
+          await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+          expect(await given(e.intent)).toBeCloseTo(e.total, 2);
+        },
+      );
+    });
+
+    describe("a cancellation that stops halfway (api#936)", () => {
+      const cancel = (e: Awaited<ReturnType<typeof paidEvent>>) =>
+        EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+      const invoiceOf = (intent: string) =>
+        prisma.invoice.findFirstOrThrow({ where: paidInvoice(intent) });
+      const status = async (intent: string) => (await invoiceOf(intent)).status;
+      const refundsOf = (intent: string) =>
+        prisma.refund.findMany({
+          where: { payment: { providerReference: intent } },
+          orderBy: { amount: "desc" },
+        });
+      const useVoucher = async (intent: string) => {
+        const promotion = await prisma.promotion.create({
+          data: {
+            providerId: host,
+            name: `Ev936 ${run} ${++n}`,
+            discountType: "fixed",
+            discountValue: 1,
+            vouchers: { create: { code: `EV936-${run}-${n}` } },
+          },
+          include: { vouchers: true },
+        });
+        const { id } = await invoiceOf(intent);
+        await prisma.voucherRedemption.create({
+          data: {
+            voucherId: promotion.vouchers[0].id,
+            userId: citizen,
+            invoiceId: id,
+            discountAmount: 1,
+          },
+        });
+        return () =>
+          prisma.voucherRedemption.count({ where: { invoiceId: id } });
+      };
+      const dueNow = (intent: string) =>
+        prisma.refund.updateMany({
+          where: { payment: { providerReference: intent }, status: "pending" },
+          data: { nextAttemptAt: new Date(0) },
+        });
+      /** The process stops right after the cancellation has committed. */
+      const stopAfterCommit = async (
+        e: Awaited<ReturnType<typeof paidEvent>>,
+      ) => {
+        const real = prisma.$transaction.bind(prisma);
+        const spy = vi
+          .spyOn(prisma, "$transaction")
+          .mockImplementationOnce((async (...args: never[]) => {
+            await (real as (...a: never[]) => unknown)(...args);
+            throw new Error("stopped");
+          }) as never);
+        await expect(cancel(e)).rejects.toThrow("stopped");
+        spy.mockRestore();
+      };
+
+      it("is finished by the sweep after a stop before the refunds, once", async () => {
+        const e = await paidEvent("approved");
+        const s = await swap(e, e.old.id, 3);
+        const used = await useVoucher(e.intent);
+        await stopAfterCommit(e);
+        // Freed with the cancellation itself, not only by the sweep.
+        expect(await used()).toBe(0);
+
+        await dueNow(e.intent);
+        await dueNow(s.intent!);
+        await sendDueRefunds();
+
+        expect(await status(e.intent)).toBe("refunded");
+        expect(await status(s.intent!)).toBe("refunded");
+        const before = await invoiceOf(e.intent);
+        await sendDueRefunds();
+        expect((await invoiceOf(e.intent)).updatedAt).toEqual(before.updatedAt);
+        expect(all()).toBeCloseTo(e.total + s.delta, 2);
+        expect(await used()).toBe(0);
+      });
+
+      it("is finished by the sweep after a stop during the refunds", async () => {
+        const e = await paidEvent("approved");
+        const used = await useVoucher(e.intent);
+        stripeState.hangsAfter = 1;
+        void cancel(e);
+        await vi.waitFor(
+          async () => {
+            const rows = await refundsOf(e.intent);
+            expect(rows.filter((r) => r.attempts > 0)).toHaveLength(2);
+          },
+          { timeout: 5000 },
+        );
+        stripeState.hangsAfter = Infinity;
+        await dueNow(e.intent);
+        await sendDueRefunds();
+
+        expect(all()).toBeCloseTo(e.total, 2);
+        expect(await status(e.intent)).toBe("refunded");
+        expect(await used()).toBe(0);
+      });
+
+      it("repairs one that stopped before this was saved together", async () => {
+        const e = await paidEvent("approved");
+        await cancel(e);
+        const used = await useVoucher(e.intent);
+        await prisma.invoice.updateMany({
+          where: paidInvoice(e.intent),
+          data: { status: "paid" },
+        });
+        await sendDueRefunds();
+        await sendDueRefunds();
+
+        expect(await status(e.intent)).toBe("refunded");
+        expect(await used()).toBe(0);
+      });
+
+      it("keeps the voucher used when the cancellation fails", async () => {
+        const e = await paidEvent("approved");
+        const used = await useVoucher(e.intent);
+        const record = vi
+          .spyOn(Deductions, "record")
+          .mockRejectedValueOnce(new Error("connection lost"));
+        await expect(cancel(e)).rejects.toThrow("connection lost");
+        record.mockRestore();
+        expect(await used()).toBe(1);
+        expect(await status(e.intent)).toBe("paid");
+      });
+
+      it("follows a refund that fails later, and one sent again", async () => {
+        const e = await paidEvent("approved");
+        await cancel(e);
+        expect(await status(e.intent)).toBe("refunded");
+        const [big, small] = await refundsOf(e.intent);
+        const fails = async (r: { providerReference: string | null }) => {
+          const made = stripeState.refunds.find(
+            (x) => x.id === r.providerReference,
+          )!;
+          made.status = "failed";
+          made.amount = 0;
+          await RefundSvc.handleWebhookRefundFailed({
+            data: { object: { id: r.providerReference } },
+          } as never);
+        };
+
+        await fails(small);
+        expect(await status(e.intent)).toBe("partially_refunded");
+        await fails(big);
+        expect(await status(e.intent)).toBe("paid");
+        // The sweep agrees.
+        await sendDueRefunds();
+        expect(await status(e.intent)).toBe("paid");
+
+        await RefundSvc.retryRefund(big.id, admin);
+        expect(await status(e.intent)).toBe("partially_refunded");
+        await RefundSvc.resolveManual(small.id, admin, "cash");
+        expect(await status(e.intent)).toBe("refunded");
+      });
+
+      it("counts a refund that Stripe refuses as not given", async () => {
+        const e = await paidEvent("approved");
+        stripeState.refuses = e.intent;
+        await cancel(e);
+        expect(await status(e.intent)).toBe("paid");
+      });
+
+      it("counts one still on its way, and leaves an event that is on alone", async () => {
+        const on = await paidEvent("approved");
+        await refund(on.kept.id, 500);
+        const used = await useVoucher(on.intent);
+        const e = await paidEvent("approved");
+        stripeState.settles = false;
+        await cancel(e);
+        expect(await status(e.intent)).toBe("refunded");
+
+        await sendDueRefunds();
+        expect(await status(on.intent)).toBe("paid");
+        expect(await used()).toBe(1);
+        // So it can still be cancelled with its refunds.
+        await cancel(on);
+        expect(await status(on.intent)).toBe("refunded");
       });
     });
 

@@ -28,6 +28,15 @@ const TOOK_MONEY: PaymentStatus[] = [
 
 type Row = Prisma.RefundGetPayload<object>;
 
+/** Refunds of one line: a cancellation's name its item, an admin's the line. */
+const refundsOfLine = (itemId: string, ids: string[]) => ({
+  OR: [
+    { invoiceItemId: itemId },
+    { assetTransactionId: { in: ids } },
+    { serviceTransactionId: { in: ids } },
+  ],
+});
+
 const sum = (rows: { amount: Prisma.Decimal }[]) =>
   rows.reduce((s, r) => s.add(r.amount), new Prisma.Decimal(0));
 
@@ -139,11 +148,7 @@ export async function roomLeft(
     where: {
       id: { not: refund.id },
       status: { in: GIVEN },
-      OR: [
-        { invoiceItemId: itemId },
-        { assetTransactionId: { in: line.ids } },
-        { serviceTransactionId: { in: line.ids } },
-      ],
+      ...refundsOfLine(itemId, line.ids),
     },
     select: { amount: true },
   });
@@ -151,6 +156,26 @@ export async function roomLeft(
   const paid = refund.invoiceItemId ? line.paid : line.paid.add(refund.amount);
   upTo(paid.sub(sum(others)));
   return room;
+}
+
+/**
+ * What a line about to be given back in part still holds: what the client paid
+ * for it, less every refund of it, failed ones too as they are still owed
+ * (api#935). Null when it was on no paid invoice of its own.
+ */
+export async function lineRoom(
+  eventId: string,
+  lineId: string,
+  db: AppTransactionClient,
+): Promise<Prisma.Decimal | null> {
+  const itemId = await itemOfLine(eventId, lineId, db);
+  const line = itemId ? await paidForLine(itemId, db) : null;
+  if (!line) return null;
+  const refunds = await db.refund.findMany({
+    where: refundsOfLine(itemId!, line.ids),
+    select: { amount: true },
+  });
+  return Prisma.Decimal.max(0, line.paid.sub(sum(refunds)));
 }
 
 /** Whether all of a failed refund can still be sent. */
@@ -171,8 +196,17 @@ async function swappedItem(
     select: { eventId: true, replacesTransactionId: true },
   });
   if (!swap?.replacesTransactionId) return null;
-  const swaps = await appliedSwaps(swap.eventId, undefined, db);
-  const ids = [swap.replacesTransactionId];
+  return itemOfLine(swap.eventId, swap.replacesTransactionId, db);
+}
+
+/** The paid invoice item behind an Event's line, or behind the one it replaced. */
+async function itemOfLine(
+  eventId: string,
+  lineId: string,
+  db: AppTransactionClient,
+): Promise<string | null> {
+  const swaps = await appliedSwaps(eventId, undefined, db);
+  const ids = [lineId];
   for (
     let s = swaps.get(ids[0]);
     s && !ids.includes(s.from);

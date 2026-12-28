@@ -28,6 +28,7 @@ import PricingSvc from "../pricing/pricing.service";
 import RefundSvc from "../refund/refund.service";
 import PromotionSvc from "../promotion/promotion.service";
 import PaymentRepo from "./payment.repository";
+import EventCancellationRepo from "./event-cancellation.repository";
 import PayoutSvc from "../payout/payout.service";
 import PayoutDeductionRepo, {
   type DeductionOrder,
@@ -40,7 +41,6 @@ import { currencyForCountry, DEFAULT_CURRENCY } from "../../utils/currency";
 import {
   BookingStatus,
   InvoiceSourceType,
-  InvoiceStatus,
   PaymentStatus,
   PayoutSourceType,
   Prisma,
@@ -1176,7 +1176,7 @@ export default class EventCheckoutSvc {
     // with the lines and payments locked: an admin's refund of the same line
     // or payment is either counted here or finds this one (api#930), and a
     // crash after it loses nothing. Stripe is only called afterwards.
-    const { queued, takenOff, givenByPayment, differencePayments } =
+    const { queued, takenOff, differenceInvoiceIds } =
       await prisma.$transaction(
         async (db) => {
           for (const b of [...liveBookings].sort((x, y) =>
@@ -1296,7 +1296,6 @@ export default class EventCheckoutSvc {
             select: {
               paymentId: true,
               amount: true,
-              status: true,
               invoiceItemId: true,
               assetTransactionId: true,
               serviceTransactionId: true,
@@ -1307,8 +1306,6 @@ export default class EventCheckoutSvc {
           );
           const refundedByTx = new Map<string, Prisma.Decimal>();
           const refundedByPayment = new Map<string, Prisma.Decimal>();
-          // Without the ones that failed: what the invoices say went back.
-          const givenByPayment = new Map<string, Prisma.Decimal>();
           const add = (
             map: Map<string, Prisma.Decimal>,
             key: string,
@@ -1318,9 +1315,6 @@ export default class EventCheckoutSvc {
           for (const r of earlier) {
             if (r.paymentId) {
               add(refundedByPayment, r.paymentId, r.amount);
-              if (COUNTED_REFUND_STATUSES.includes(r.status)) {
-                add(givenByPayment, r.paymentId, r.amount);
-              }
             }
             const txId =
               (r.invoiceItemId && txIdOfItem.get(r.invoiceItemId)) ??
@@ -1330,7 +1324,6 @@ export default class EventCheckoutSvc {
           }
           if (!RefundSvc.isRefundable(payment)) {
             refundedByPayment.set(payment.id, payment.amount);
-            givenByPayment.set(payment.id, payment.amount);
           }
 
           for (const tx of allTx) {
@@ -1442,10 +1435,24 @@ export default class EventCheckoutSvc {
           await db.eventVenueTransaction.updateMany(cancelled);
           await db.eventAssetTransaction.updateMany(cancelled);
           await db.eventServiceTransaction.updateMany(cancelled);
-          return { queued, takenOff, givenByPayment, differencePayments };
+          // With the cancellation itself: a stop after it can't leave the
+          // voucher used, and one that fails doesn't free it (api#936).
+          await PromotionSvc.releaseInvoiceRedemptions(fullInvoice.id, db);
+          const differenceInvoiceIds = differencePayments.flatMap(
+            (p) => p.invoiceId ?? [],
+          );
+          return { queued, takenOff, differenceInvoiceIds };
         },
         { timeout: 30_000 },
       );
+
+    // From the refunds just recorded; one that fails later moves it again, and
+    // the refund sweep does what a stop here leaves (api#936).
+    for (const id of new Set([invoice.id, ...differenceInvoiceIds])) {
+      await EventCancellationRepo.syncInvoice(id).catch((e) =>
+        console.error(`Invoice ${id} not updated (event ${eventId})`, e),
+      );
+    }
 
     const refunds = await sendRefunds(queued);
     // Issued or pending: a wallet refund (GCash, Maya) often comes back
@@ -1454,12 +1461,6 @@ export default class EventCheckoutSvc {
     for (const row of refunds) {
       if (row.status === RefundStatus.failed) continue;
       totalRefunded = totalRefunded.add(row.amount);
-      givenByPayment.set(
-        row.paymentId!,
-        (givenByPayment.get(row.paymentId!) ?? new Prisma.Decimal(0)).add(
-          row.amount,
-        ),
-      );
     }
     for (const { providerId, sourceType, sourceId } of takenOff) {
       await PayoutSvc.settleDeductions({
@@ -1473,63 +1474,7 @@ export default class EventCheckoutSvc {
         ),
       );
     }
-    const statusAfter = (
-      given: Prisma.Decimal,
-      whole: Prisma.Decimal,
-    ): InvoiceStatus =>
-      // Nothing went back (a 0% policy): still `paid`, not
-      // `partially_refunded` (api#704).
-      given.gte(whole)
-        ? "refunded"
-        : given.gt(0)
-          ? "partially_refunded"
-          : "paid";
-    const givenBack = (id: string) =>
-      givenByPayment.get(id) ?? new Prisma.Decimal(0);
-    const differencesByInvoice = new Map<string, typeof differencePayments>();
-    for (const p of differencePayments) {
-      if (!p.invoiceId) continue;
-      differencesByInvoice.set(p.invoiceId, [
-        ...(differencesByInvoice.get(p.invoiceId) ?? []),
-        p,
-      ]);
-    }
-
-    await prisma.$transaction([
-      prisma.invoice.update({
-        where: { id: invoice.id },
-        data: {
-          status: statusAfter(givenBack(payment.id), fullInvoice.grossAmount),
-        },
-      }),
-      ...[...differencesByInvoice].map(([id, paid]) =>
-        prisma.invoice.updateMany({
-          // Not one retired when the event checkout was paid instead of it.
-          where: { id, status: { in: ["paid", "partially_refunded"] } },
-          data: {
-            status: statusAfter(
-              paid.reduce(
-                (sum, p) => sum.add(givenBack(p.id)),
-                new Prisma.Decimal(0),
-              ),
-              paid.reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0)),
-            ),
-          },
-        }),
-      ),
-    ]);
     await afterBookingsCancelled();
-
-    // Voucher slots only free up once the cancellation itself has committed
-    // — releasing first and having the transaction above fail would let a
-    // citizen re-redeem a limited code against a booking that, from their
-    // perspective, never actually got cancelled.
-    await PromotionSvc.releaseInvoiceRedemptions(invoice.id).catch((e) =>
-      console.error(
-        `Failed to release voucher redemptions for invoice ${invoice.id} (event ${eventId})`,
-        e,
-      ),
-    );
 
     // Immediate ack — the per-refund succeeded/failed follow-up (email +
     // this same in-app channel) fires later from RefundSvc's webhook
