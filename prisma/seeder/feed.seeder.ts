@@ -469,7 +469,7 @@ export async function seedFeed(prisma: PrismaClient) {
       type: PostType.event_announcement,
       tab: FeedTab.marketplace,
       content:
-        "🎉 ANNOUNCEMENT: Manila Indie Sound Sessions Vol. 4! Featuring 6 indie artists, craft food stalls, and an immersive neon setup. Limited early-bird passes are now live. Grab your tickets below!",
+        "🎉 Manila Indie Sound Sessions Vol. 4 is happening! Six indie artists, craft food stalls and a neon-lit setup. Early-bird passes are open now. Grab yours below.",
       mediaUrls: [
         unsplash("photo-1501386761578-eac5c94b800a"),
         unsplash("photo-1429962714451-bb934ecdc4ec"),
@@ -520,7 +520,7 @@ export async function seedFeed(prisma: PrismaClient) {
       type: PostType.partner_announcement,
       tab: FeedTab.partners,
       content:
-        "🤝 PARTNER FOXER BACKING CALL: Fox Partner is actively sponsoring 3 independent cultural events this upcoming quarter! We provide free venue access, sound rigs, and up to ₱50,000 in co-production support. Event Foxers and community organizers, click Contact Partner to submit your pitch!",
+        "🤝 We're backing 3 independent cultural events this quarter. Free venue access, sound rigs and up to ₱50,000 in co-production support. Event Foxers and community organizers: tap Contact Partner to send us your pitch.",
       mediaUrls: [unsplash("photo-1511795409834-ef04bbd61622")],
       likesCount: 0,
       commentsCount: 0,

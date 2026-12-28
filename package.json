@@ -15,6 +15,7 @@
     "seed:paws": "pnpm exec tsx prisma/seeder/paws-leaderboard.seeder.ts",
     "seed:venues": "pnpm exec tsx prisma/seeder/venues-only.seeder.ts",
     "seed:perks": "pnpm exec tsx prisma/seeder/perks.seeder.ts",
+    "seed:demo": "pnpm exec tsx prisma/seeder/demo-citizen.seeder.ts",
     "seed:organizers": "pnpm exec tsx prisma/seeder/organizer-scenario.seeder.ts",
     "seed:door-guests": "pnpm exec tsx prisma/seeder/door-guests-scenario.seeder.ts",
     "seed:public-events": "pnpm exec tsx prisma/seeder/public-events-scenario.seeder.ts",
