@@ -9,7 +9,11 @@ import { formatCurrency } from "../../utils/pricing";
 import NotificationService from "../notifications/user-notification.service";
 import EventRequestSvc from "../event-request/event-request.service";
 import EventChatSvc from "../event-chat/event-chat.service";
-import { recordChangeBy } from "../audit/audit.service";
+import {
+  recordAudit,
+  recordChangeBy,
+  type AuditActor,
+} from "../audit/audit.service";
 import AppointmentAccess from "../appointment/appointment.access";
 import { can } from "../../types/permissions";
 import crypto from "crypto";
@@ -62,6 +66,7 @@ import PayableRepo from "./payable.repository";
 import AssetBookingSvc from "../asset-booking/asset-booking.service";
 import ServiceBookingSvc from "../service-booking/service-booking.service";
 import PaymentAttemptSvc from "./payment-attempt.service";
+import OutsideRefundSvc from "../refund/outside-refund.service";
 import RefundSvc from "../refund/refund.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
 import SavedCardsSvc from "./saved-cards.service";
@@ -547,6 +552,28 @@ export default class PaymentSvc {
     throw notFound("Payment");
   }
 
+  /** Only Stripe says what was paid or given back; the attempt is audited (api#939). */
+  static async refuseManualRecord(
+    action: "payment.create_manual" | "payment.update_manual",
+    targetId: string,
+    actor: AuditActor,
+    metadata: Record<string, unknown>,
+  ): Promise<never> {
+    await recordAudit({
+      actorId: actor.userId,
+      actorEmail: actor.email,
+      action,
+      targetId,
+      outcome: "refused",
+      metadata: { ...metadata, refusedBecause: "MANUAL_PAYMENT_RETIRED" },
+    });
+    throw new AppError(
+      "Payments can't be recorded or changed by hand any more. Stripe records what is paid and refunded.",
+      410,
+      "MANUAL_PAYMENT_RETIRED",
+    );
+  }
+
   // CREATE PAYMENT
   static async createPayment(
     data: {
@@ -999,6 +1026,12 @@ export default class PaymentSvc {
         await this.markChargeRefunded(event.data.object as Stripe.Charge);
         break;
 
+      case "transfer.reversed":
+        await PayoutSvc.recordOutsideReversals(
+          (event.data.object as Stripe.Transfer).id,
+        );
+        break;
+
       case "refund.updated": {
         const refundUpdated = event.data.object as Stripe.Refund;
         if (refundUpdated.status === "failed") {
@@ -1319,21 +1352,14 @@ export default class PaymentSvc {
         ? charge.payment_intent
         : charge.payment_intent.id;
 
+    // One made in Stripe's dashboard has no refund of ours yet (api#938).
+    await OutsideRefundSvc.importFor(piId);
     const payment = await PaymentRepo.getPaymentByTransactionId(piId);
     if (!payment) return;
 
     const full = charge.refunded;
     const { count } = await PaymentRepo.markRefundStatus(payment.id, full);
-    // A cumulative partial refund can grow without changing Payment.status.
-    if (payment.assetBookingId || payment.serviceBookingId) {
-      await PayoutSvc.reconcileItemRefund(
-        payment,
-        new Prisma.Decimal(
-          fromStripeAmount(charge.amount_refunded, charge.currency),
-        ),
-      );
-      return;
-    }
+    if (payment.assetBookingId || payment.serviceBookingId) return;
     if (!full || count === 0) return;
 
     const bookingId = payment.invoice?.items[0]?.sourceId;

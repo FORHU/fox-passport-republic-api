@@ -146,7 +146,6 @@ type Internals = {
     k: string,
     row: unknown,
     host: string,
-    take: number,
     itemId: string,
   ): Promise<{ itemId: string }[]>;
   priceReplacement(
@@ -338,7 +337,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       charge: Prisma.Decimal;
     };
     const candidate = (
-      await internals.listingsLike("asset", row, host, 20, itemId)
+      await internals.listingsLike("asset", row, host, itemId)
     ).find((c) => c.itemId === itemId);
     expect(candidate, "the replacement is offered").toBeDefined();
     const { charge } = await internals.priceReplacement(
@@ -1221,22 +1220,21 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         expect(all()).toBe(0);
       });
 
-      it("counts a refund an admin made by hand at that moment", async () => {
+      it("counts an old refund recorded by hand (api#939)", async () => {
         const e = await paidEvent("approved");
-        const real = prisma.$transaction.bind(prisma);
-        const claim = vi
-          .spyOn(prisma, "$transaction")
-          .mockImplementationOnce((async (...args: never[]) => {
-            await AdminSvc.createManualRefund({
-              bookingId: e.booking.id,
-              amount: 300,
-              reason: "paid in cash",
-              adminId: admin,
-            });
-            return (real as (...a: never[]) => unknown)(...args);
-          }) as never);
+        const payment = await prisma.payment.findFirstOrThrow({
+          where: { providerReference: e.intent },
+        });
+        await prisma.refund.create({
+          data: {
+            bookingId: e.booking.id,
+            paymentId: payment.id,
+            amount: 300,
+            status: "succeeded",
+            reason: "paid in cash",
+          },
+        });
         await cancel(e);
-        claim.mockRestore();
 
         expect(all()).toBeCloseTo(e.total - 300, 2);
       });
@@ -1334,15 +1332,15 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         },
       );
 
-      it("counts a refund by hand of the whole payment made meanwhile", async () => {
+      it("counts a refund of the whole payment recorded meanwhile", async () => {
         const e = await paidEvent("approved");
         const p = await propose(e, e.kept.id, 1);
+        const { id: paymentId } = await prisma.payment.findUniqueOrThrow({
+          where: { providerReference: e.intent },
+        });
         const spy = beforeApplying(() =>
-          AdminSvc.createManualRefund({
-            bookingId: e.booking.id,
-            amount: e.total,
-            reason: "paid in cash",
-            adminId: admin,
+          prisma.refund.create({
+            data: { paymentId, amount: e.total, status: "succeeded" },
           }),
         );
         await EventEditSvc.accept(citizen, p.id);
@@ -1544,7 +1542,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
 
         await RefundSvc.retryRefund(big.id, admin);
         expect(await status(e.intent)).toBe("partially_refunded");
-        await RefundSvc.resolveManual(small.id, admin, "cash");
+        await RefundSvc.retryRefund(small.id, admin);
         expect(await status(e.intent)).toBe("refunded");
       });
 
@@ -1739,39 +1737,35 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         });
 
         await reject(failed.id);
-        await expect(refund(e.kept.id, 1)).rejects.toThrow(/remaining: 0/);
-        expect(all()).toBe(0);
+        // Nothing went back, so all of it can still be refunded (api#965).
+        await refund(e.kept.id, 1);
+        expect(all()).toBe(1);
       });
 
-      it.each(["by hand", "rejected"])(
-        "ends at zero when the money already went back (%s)",
-        async (how) => {
-          const { e, failed } = await refused();
-          await prisma.refund.create({
-            data: {
-              paymentId: failed.paymentId,
-              invoiceItemId: failed.invoiceItemId,
-              assetTransactionId: e.kept.id,
-              amount: line,
-              status: "succeeded",
-            },
-          });
-
-          await (how === "by hand"
-            ? RefundSvc.resolveManual(failed.id, admin, "went back in May")
-            : reject(failed.id));
-
-          expect(await row(failed.id)).toMatchObject({
+      it("ends at zero when it is rejected and the money already went back", async () => {
+        const { e, failed } = await refused();
+        await prisma.refund.create({
+          data: {
+            paymentId: failed.paymentId,
+            invoiceItemId: failed.invoiceItemId,
+            assetTransactionId: e.kept.id,
+            amount: line,
             status: "succeeded",
-            amount: new Prisma.Decimal(0),
-            supplierClawback: null,
-            commissionClawback: null,
-          });
-          // The other line is still given back in full.
-          await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
-          expect(all()).toBeCloseTo(parts(2).lineTotal, 2);
-        },
-      );
+          },
+        });
+
+        await reject(failed.id);
+
+        expect(await row(failed.id)).toMatchObject({
+          status: "succeeded",
+          amount: new Prisma.Decimal(0),
+          supplierClawback: null,
+          commissionClawback: null,
+        });
+        // The other line is still given back in full.
+        await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+        expect(all()).toBeCloseTo(parts(2).lineTotal, 2);
+      });
 
       it("counts only what was still missing when part of it went back before", async () => {
         const { e, failed } = await refused();
@@ -1785,25 +1779,23 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
           },
         });
 
-        await RefundSvc.resolveManual(failed.id, admin, "gave the rest");
+        await reject(failed.id);
 
         const closed = await row(failed.id);
-        expect(Number(closed.amount)).toBe(round(line - 400));
-        expect(Number(closed.supplierClawback)).toBeCloseTo(
-          (1000 * (line - 400)) / line,
-          2,
-        );
+        expect(Number(closed.amount)).toBe(0);
+        expect(Number(closed.rejectedAmount)).toBe(line);
+        expect(closed.supplierClawback).toBeNull();
         await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
-        expect(all()).toBeCloseTo(parts(2).lineTotal, 2);
+        expect(all()).toBeCloseTo(line - 400 + parts(2).lineTotal, 2);
       });
 
-      it("isn't reopened by a late failure once it is settled by hand", async () => {
+      it("isn't reopened by a late failure once it is rejected", async () => {
         const { failed } = await refused();
         await prisma.refund.update({
           where: { id: failed.id },
           data: { providerReference: `re_922_gone_${run}` },
         });
-        await RefundSvc.resolveManual(failed.id, admin, "paid in cash");
+        await reject(failed.id);
 
         await RefundSvc.handleWebhookRefundFailed({
           data: { object: { id: `re_922_gone_${run}` } },
@@ -1915,14 +1907,11 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         ).toBe(1);
       });
 
-      it("can't be closed by hand or rejected while it is being sent", async () => {
+      it("can't be rejected while it is being sent", async () => {
         const { failed } = await refused();
         stripeState.silent = true;
         await expect(RefundSvc.retryRefund(failed.id, admin)).rejects.toThrow();
 
-        await expect(
-          RefundSvc.resolveManual(failed.id, admin, "paid in cash"),
-        ).rejects.toThrow(/on its way/);
         await expect(
           AdminSvc.resolveDispute(
             failed.id,

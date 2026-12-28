@@ -337,13 +337,56 @@ model Payout {
   // Admin pauses (api#609). A hold never changes this row; see PayoutHold.
   holds PayoutHold[]
 
+  // Each try at sending it; at most one is open (api#934).
+  sends    PayoutSend[]
+  // The sweep may send it when a stopped process left it unsent. False on rows
+  // from before api#934, which an admin sends.
+  autoSend Boolean      @default(false)
+
   // Idempotency guard: a retried webhook or a defensively-repeated
   // updateStatus(completed) must not create a second Payout (and fire a
   // second Stripe transfer) for the same provider's cut of the same source
-  // row. `PayoutSvc.createPayoutRecord` upserts against this.
+  // row. `PayoutSvc.payTogether` inserts against this.
   @@unique([sourceType, sourceId, providerId])
   @@index([status])
   @@map("payouts")
+}
+
+/// One transfer FoxPassport asked Stripe for (api#934), stored before it asks.
+/// Until `outcome` says what became of it, every repeat uses exactly these
+/// values, so Stripe sees one request however often it is made. A partial unique
+/// index (migration only) allows one open send per payout.
+model PayoutSend {
+  id             String             @id @default(uuid())
+  payout         Payout             @relation(fields: [payoutId], references: [id], onDelete: Cascade)
+  payoutId       String
+  idempotencyKey String             @unique
+  amount         Decimal            @db.Decimal(12, 2)
+  currency       String
+  destination    String
+  // The transfer's `source_transaction`; null draws on the platform balance.
+  sourceChargeId String?
+  // Null while it isn't known whether Stripe made it.
+  outcome        PayoutSendOutcome?
+  transferId     String?
+  error          String?
+  tries          Int                @default(1)
+  // Whoever is asking Stripe holds it until then.
+  leaseUntil     DateTime
+  createdAt      DateTime           @default(now())
+  closedAt       DateTime?
+
+  @@index([payoutId])
+  @@index([outcome, leaseUntil])
+  @@map("payout_sends")
+}
+
+enum PayoutSendOutcome {
+  sent
+  // Stripe refused it: no money moved.
+  refused
+  // The payout was cancelled, and Stripe has no such transfer.
+  dropped
 }
 
 /// What a refund takes off one payout (api#928, api#929). Named by the payout's
@@ -368,6 +411,9 @@ model PayoutDeduction {
   refusals        Int              @default(0)
   // Stripe refused it for good: an admin settles it in Stripe.
   refusedNote     String?
+  // When an owner's was shared with the investors in the same money, whose
+  // parts are rows of their own (api#937).
+  sharedAt        DateTime?
   settledAt       DateTime?
   createdAt       DateTime         @default(now())
 
@@ -442,6 +488,12 @@ model PaymentDispute {
   @@map("payment_disputes")
 }
 
+enum RefundFor {
+  line
+  booking
+  platform
+}
+
 model Refund {
   id                String       @id @default(uuid())
   // Nullable: an Asset/Service booking refund settles against that booking's
@@ -486,6 +538,16 @@ model Refund {
   serviceTransactionId String?
   initiatedByAdmin     User?                    @relation("RefundInitiatedByAdmin", fields: [initiatedByAdminId], references: [id], onDelete: SetNull)
   initiatedByAdminId   String?
+  venueTransaction     EventVenueTransaction?   @relation(fields: [venueTransactionId], references: [id], onDelete: SetNull)
+  venueTransactionId   String?
+
+  /// Who bears a refund an admin made of a booking, or assigned (api#939): the
+  /// Supplier of one line, everyone paid from the booking, or FoxPassport.
+  refundFor RefundFor?
+
+  /// What it was for, when an admin rejected it: nothing went back, so `amount`
+  /// is 0 (api#965).
+  rejectedAmount Decimal? @db.Decimal(12, 2)
 
   /// The booking change this refund belongs to (api#851): the price of what was
   /// taken off, or a payment for a change that could no longer be applied.
@@ -505,14 +567,41 @@ model Refund {
   /// What an admin's refund of one Event line takes back from the Supplier's
   /// payout and the Event Foxer's commission once it goes through (api#924).
   /// `clawedBackAt`: when that was done, so it is done once.
-  supplierClawback   Decimal?  @db.Decimal(12, 2)
-  commissionClawback Decimal?  @db.Decimal(12, 2)
+  supplierClawback   Decimal?          @db.Decimal(12, 2)
+  commissionClawback Decimal?          @db.Decimal(12, 2)
   clawedBackAt       DateTime?
   payoutDeductions   PayoutDeduction[]
+
+  /// Found at Stripe and not made by a refund of ours: an admin refunded it in
+  /// Stripe's dashboard (api#938).
+  external Boolean       @default(false)
+  review   RefundReview?
 
   @@index([editRequestId])
   @@index([status, nextAttemptAt])
   @@map("refunds")
+}
+
+/// A refund made in Stripe's dashboard of which it isn't clear what it was for
+/// (api#938). While it is open, payouts of these bookings wait. Closed by an
+/// admin's decision, or once everything paid was given back.
+model RefundReview {
+  id         String    @id @default(uuid())
+  refund     Refund    @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  refundId   String    @unique
+  bookingIds String[]
+  /// A sponsorship's proposal instead of bookings.
+  sourceId   String?
+  openedAt   DateTime  @default(now())
+  closedAt   DateTime?
+  /// The admin; also in the audit log (`refund.assign`). Null when it closed by itself.
+  closedById String?
+  /// `line`, `booking`, `platform`, `all_refunded` or `rejected`.
+  decision   String?
+  lineId     String?
+
+  @@index([closedAt])
+  @@map("refund_reviews")
 }
 
 model PaymentProviderEvent {

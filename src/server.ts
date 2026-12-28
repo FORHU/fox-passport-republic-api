@@ -18,6 +18,7 @@ import { schedulePublicAgreementSweep } from "./jobs/public-agreement-sweep.job"
 import { scheduleEmailOutbox } from "./jobs/email-outbox.job";
 import { scheduleEventChatSweep } from "./jobs/event-chat.job";
 import { scheduleRefundSweep } from "./jobs/refund-sweep.job";
+import { schedulePayoutSweep } from "./jobs/payout-sweep.job";
 import { scheduleBookingChangeSweep } from "./jobs/booking-change-sweep.job";
 import { scheduleUnpaidBookingSweep } from "./jobs/unpaid-booking-sweep.job";
 import { scheduleWaitlistHoldSweep } from "./jobs/waitlist-hold.job";
@@ -44,6 +45,7 @@ schedulePublicAgreementSweep();
 scheduleEmailOutbox();
 scheduleEventChatSweep();
 scheduleRefundSweep();
+schedulePayoutSweep();
 scheduleBookingChangeSweep();
 scheduleUnpaidBookingSweep();
 scheduleWaitlistHoldSweep();

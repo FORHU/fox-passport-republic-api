@@ -28,9 +28,7 @@ router.get(
   authenticate,
   PaymentCtrl.getRemainingBalance,
 );
-// Hand-written payment records. These used to need only a sign-in, so any
-// user could mark anyone's payment refunded or add one to any booking. Stripe's
-// webhook writes the real ones; these are admin bookkeeping.
+// Retired, answer 410 (api#939): Stripe records what is paid and refunded.
 router.post(
   "/create",
   authenticate,

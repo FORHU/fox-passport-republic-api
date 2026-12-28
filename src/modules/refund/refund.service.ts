@@ -10,13 +10,12 @@ import {
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { stillBookedShare } from "../pricing/booking-price-lines";
 import { sendRefund, nextSendKey } from "./refund-outbox";
+import OutsideRefundSvc from "./outside-refund.service";
 import { clawBackLineRefund } from "./line-refund-clawback";
 import { hasRoomToRetry } from "./refund-room";
-import { closeFailedRefund } from "./close-failed-refund";
 import { itemPayments } from "./item-booking-refund";
 import PaymentRepo from "../payment/payment.repository";
 import EventCancellationRepo from "../payment/event-cancellation.repository";
-import PayoutSvc from "../payout/payout.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict } from "../../utils/errors";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
@@ -410,7 +409,7 @@ export default class RefundSvc {
   }
 
   static async getFailedRefunds() {
-    // No separate "resolved" flag any more — `retryRefund`/`resolveManual`
+    // No separate "resolved" flag any more — sending it again and rejecting it
     // both move a refund's status away from `failed` on success, so a plain
     // status filter already is the unresolved list.
     return prisma.refund.findMany({
@@ -581,34 +580,6 @@ export default class RefundSvc {
     }
   }
 
-  static async resolveManual(refundId: string, adminId: string, notes: string) {
-    const refund = await prisma.refund.findUnique({
-      where: { id: refundId },
-      include: { payment: true },
-    });
-    if (!refund) throw new Error("Refund not found");
-
-    // No `resolved`/`resolvedBy`/`resolvedAt`/`adminNotes` columns any more —
-    // moving status to `succeeded` is itself the resolution (see
-    // `getFailedRefunds`); the admin id and note are audit-logged only.
-    console.log(
-      `Refund ${refundId} manually resolved by admin ${adminId}: ${notes}`,
-    );
-
-    const updated = await closeFailedRefund(refundId, { given: true });
-
-    if (refund.payment) {
-      await PaymentRepo.markRefundStatusFromRefunds(refund.payment.id);
-    }
-    // At zero the same money went back in another refund, which has done this.
-    if (updated.amount.gt(0)) {
-      await PayoutSvc.reconcileItemRefund(updated);
-      await clawBackLineRefund(updated);
-    }
-
-    return updated;
-  }
-
   /**
    * A `Refund` row can now come from any of five places (the venue/event
    * `Booking` flow, provider- or citizen-cancelled Asset/Service bookings,
@@ -758,6 +729,13 @@ export default class RefundSvc {
     if (!refund.id) return;
 
     let existing = await this.findEnrichedRefund(refund.id);
+    // Made in Stripe's dashboard, and only now gone through (api#938).
+    const intent = refund.payment_intent;
+    if (!existing && !refund.metadata?.refundId && intent) {
+      return OutsideRefundSvc.importFor(
+        typeof intent === "string" ? intent : intent.id,
+      );
+    }
     if (!existing || existing.status === RefundStatus.failed) {
       if (!existing && !refund.metadata?.refundId) return;
       // Late or out of order: the refund may have failed since, and ours been
@@ -784,7 +762,6 @@ export default class RefundSvc {
       await PaymentRepo.markRefundStatusFromRefunds(existing.payment.id);
     }
     await EventCancellationRepo.refundChanged(existing);
-    await PayoutSvc.reconcileItemRefund(existing);
     await clawBackLineRefund(existing);
 
     const recipient = this.resolveRefundRecipient(existing);

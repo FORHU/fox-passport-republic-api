@@ -17,10 +17,22 @@ const CANCELLED = Prisma.sql`
   JOIN events e ON e.id = COALESCE(a."eventId", s."eventId", v."eventId")
   WHERE r."assetTransactionId" IS NULL
     AND r."serviceTransactionId" IS NULL
+    AND r."venueTransactionId" IS NULL
     AND e."eventStatus" = 'cancelled'`;
 
+/** Starts the key of the refund a sponsorship's cancellation sends. */
+export const SPONSORSHIP_CANCEL = "sponsorship-cancel-";
+
+/** The invoices of cancelled sponsorships, known the same way (api#956). */
+const CANCELLED_SPONSORSHIPS = Prisma.sql`
+  SELECT i."invoiceId"
+  FROM refunds r
+  JOIN invoice_items i ON i.id = r."invoiceItemId"
+  WHERE i."sourceType" = 'sponsorship'
+    AND starts_with(r."sendKey", ${SPONSORSHIP_CANCEL})`;
+
 /**
- * Invoices of cancelled Events whose status isn't what their refunds say.
+ * Invoices of cancelled Events and sponsorships whose status isn't what their refunds say.
  * Issued and pending refunds went back, or are on their way; a failed one
  * didn't. A payment marked refunded may have been given back in Stripe's
  * dashboard, with no refund of ours, so it counts whole but for what failed.
@@ -50,7 +62,7 @@ const stale = (only: Prisma.Sql, take: number) => Prisma.sql`
     FROM invoices n JOIN held h ON h."invoiceId" = n.id
     -- Not one retired when another invoice was paid instead of it.
     WHERE n.status IN ('paid', 'partially_refunded', 'refunded') AND ${only}
-      AND EXISTS (
+      AND (n.id IN (${CANCELLED_SPONSORSHIPS}) OR EXISTS (
         SELECT 1 FROM invoice_items i
         LEFT JOIN event_asset_transactions a ON a.id = i."sourceId"
         LEFT JOIN event_service_transactions s ON s.id = i."sourceId"
@@ -59,19 +71,19 @@ const stale = (only: Prisma.Sql, take: number) => Prisma.sql`
         WHERE i."invoiceId" = n.id
           AND COALESCE(a."eventId", s."eventId", v."eventId", b."eventId")
             IN (SELECT "eventId" FROM cancelled)
-      )
+      ))
   )
   SELECT id, status FROM derived WHERE status <> was ORDER BY id LIMIT ${take}`;
 
 type Stale = { id: string; status: InvoiceStatus };
 
 /**
- * What follows from an Event's cancellation once its refunds are recorded
- * (api#936): worked out from those refunds, so it can be repeated at any time.
+ * What follows from the cancellation of an Event, or of a sponsorship, once its
+ * refunds are recorded (api#936, api#956): worked out from those refunds, so it can be repeated at any time.
  */
 export default class EventCancellationRepo {
   /**
-   * Brings the invoice of a cancelled Event in line with its refunds. Leaves
+   * Brings the invoice of a cancelled Event or sponsorship in line with its refunds. Leaves
    * any other invoice alone.
    */
   static async syncInvoice(id: string): Promise<void> {
@@ -111,13 +123,14 @@ export default class EventCancellationRepo {
   static async finishMissed(take: number): Promise<void> {
     await prisma.$executeRaw`
       DELETE FROM voucher_redemptions
-      WHERE "invoiceId" IN (SELECT "invoiceId" FROM (${CANCELLED}) c)`;
+      WHERE "invoiceId" IN (SELECT "invoiceId" FROM (${CANCELLED}) c)
+        OR "invoiceId" IN (${CANCELLED_SPONSORSHIPS})`;
     const missed = await prisma.$queryRaw<Stale[]>(
       stale(Prisma.sql`TRUE`, take),
     );
     for (const { id } of missed) {
       await this.syncInvoice(id).catch((e) =>
-        console.error(`Invoice ${id} of a cancelled event not updated`, e),
+        console.error(`Invoice ${id} of a cancellation not updated`, e),
       );
     }
   }

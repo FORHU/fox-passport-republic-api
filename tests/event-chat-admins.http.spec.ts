@@ -173,6 +173,7 @@ describe("event group chat run by its Foxers (HTTP)", () => {
   afterAll(async () => {
     const people = [org, team, dj, helper, booker, ana].map((p) => p.id);
     await prisma.conversation.deleteMany({ where: { bookingId } });
+    await prisma.conversation.deleteMany({ where: { inboxEventId: eventId } });
     await prisma.eventServiceTransaction.deleteMany({ where: { eventId } });
     await prisma.appointment.deleteMany({ where: { eventId } });
     await prisma.bookingAttendee.deleteMany({ where: { bookingId } });
@@ -220,6 +221,34 @@ describe("event group chat run by its Foxers (HTTP)", () => {
       const people = djs.participants as { id: string; role: string }[];
       expect(people.find((p) => p.id === org.id)?.role).toBe("owner");
       expect(people.find((p) => p.id === ana.id)?.role).toBe("member");
+    });
+  });
+
+  describe("texting the Foxers", () => {
+    it("names its Event, so a citizen can open the Event's inbox", async () => {
+      expect(await listed(ana)).toMatchObject({ eventId });
+    });
+
+    it("lets a guest who came on an invite text the Event's team", async () => {
+      const opened = await request(app)
+        .post("/api/v1/conversations/inbox")
+        .set("Authorization", auth(ana))
+        .send({ eventId });
+      expect(opened.status).toBe(200);
+      const inboxId = opened.body.data.id as string;
+
+      const text = await request(app)
+        .post(`/api/v1/conversations/${inboxId}/messages`)
+        .set("Authorization", auth(ana))
+        .send({ content: "Is there parking?" });
+      expect(text.status).toBe(200);
+
+      // The same thread again, not a second one.
+      const again = await request(app)
+        .post("/api/v1/conversations/inbox")
+        .set("Authorization", auth(ana))
+        .send({ eventId });
+      expect(again.body.data.id).toBe(inboxId);
     });
   });
 

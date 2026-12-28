@@ -1,5 +1,6 @@
 import cron from "node-cron";
 import { sendDueRefunds } from "../modules/refund/refund-outbox";
+import OutsideRefundSvc from "../modules/refund/outside-refund.service";
 import EventEditSvc from "../modules/event-transaction/event-edit.service";
 
 /**
@@ -9,6 +10,13 @@ import EventEditSvc from "../modules/event-transaction/event-edit.service";
  * and the webhook didn't get through) are applied or refunded too (api#873).
  */
 export function scheduleRefundSweep() {
+  // Every hour: refunds made in Stripe's dashboard whose webhook never came
+  // (api#938). Idempotent: each is recorded once by its Stripe id.
+  cron.schedule("17 * * * *", () => {
+    OutsideRefundSvc.importMissed().catch((e) =>
+      console.error("Looking for refunds made in Stripe failed", e),
+    );
+  });
   cron.schedule("*/5 * * * *", () => {
     sendDueRefunds().catch((e) => console.error("Refund sweep failed", e));
     EventEditSvc.settleUnsettledPaid().catch((e) =>

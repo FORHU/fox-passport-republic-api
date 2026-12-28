@@ -34,6 +34,7 @@ const refundsOfLine = (itemId: string, ids: string[]) => ({
     { invoiceItemId: itemId },
     { assetTransactionId: { in: ids } },
     { serviceTransactionId: { in: ids } },
+    { venueTransactionId: { in: ids } },
   ],
 });
 
@@ -113,8 +114,9 @@ async function paidForLine(
 /**
  * How much of a failed refund can still go back without giving back more than
  * was paid (api#927). A failed refund keeps its amount reserved, so that is all
- * of it, unless the same money has gone back another way since: by hand, or
- * before failed refunds were counted.
+ * of it, unless the same money has gone back another way since: one an
+ * admin recorded by hand before api#939, or one made before failed refunds were
+ * counted.
  */
 export async function roomLeft(
   refund: Row,
@@ -141,7 +143,8 @@ export async function roomLeft(
     if (payment) upTo(payment.amount.sub(sum(others)));
   }
 
-  const itemId = refund.invoiceItemId ?? (await swappedItem(refund, db));
+  const ofLine = refund.invoiceItemId ?? (await refundedItem(refund, db));
+  const itemId = ofLine ?? (await swappedItem(refund, db));
   const line = itemId ? await paidForLine(itemId, db) : null;
   if (!itemId || !line) return room;
   const others = await db.refund.findMany({
@@ -153,7 +156,7 @@ export async function roomLeft(
     select: { amount: true },
   });
   // What a cheaper swap gives back is already off what was paid.
-  const paid = refund.invoiceItemId ? line.paid : line.paid.add(refund.amount);
+  const paid = ofLine ? line.paid : line.paid.add(refund.amount);
   upTo(paid.sub(sum(others)));
   return room;
 }
@@ -183,6 +186,25 @@ export const hasRoomToRetry = async (
   refund: Row,
   db: AppTransactionClient = prisma,
 ): Promise<boolean> => (await roomLeft(refund, db)).eq(refund.amount);
+
+/** The invoice item behind an admin's refund that names only the line. */
+async function refundedItem(
+  refund: Row,
+  db: AppTransactionClient,
+): Promise<string | null> {
+  const id =
+    refund.assetTransactionId ??
+    refund.serviceTransactionId ??
+    refund.venueTransactionId;
+  if (!id) return null;
+  const query = { where: { id }, select: { eventId: true } } as const;
+  const line = refund.assetTransactionId
+    ? await db.eventAssetTransaction.findUnique(query)
+    : refund.serviceTransactionId
+      ? await db.eventServiceTransaction.findUnique(query)
+      : await db.eventVenueTransaction.findUnique(query);
+  return line && itemOfLine(line.eventId, id, db);
+}
 
 /** The invoice item behind a cheaper Supplier swap's refund. */
 async function swappedItem(

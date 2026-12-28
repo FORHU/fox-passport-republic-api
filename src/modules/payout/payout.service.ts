@@ -1,21 +1,29 @@
 import { randomUUID } from "node:crypto";
 import Stripe from "stripe";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import {
   PayoutFailureReason,
   PayoutSourceType,
   PayoutStatus,
   Prisma,
   TransactionStatus,
+  type PayoutSend,
 } from "@prisma/client";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict, notFound } from "../../utils/errors";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import PayoutHoldRepo from "./payout-hold.repository";
 import PayoutDeductionRepo, {
+  SHARED_WITH_INVESTORS,
   type Reversal,
 } from "./payout-deduction.repository";
-import { isPassingRefusal, isStripeRefusal } from "../../utils/stripe-errors";
+import PayoutSendRepo from "./payout-send.repository";
+import RefundReviewRepo from "../refund/refund-review.repository";
+import {
+  isIdempotencyMismatch,
+  isPassingRefusal,
+  isStripeRefusal,
+} from "../../utils/stripe-errors";
 import {
   DEFAULT_CURRENCY,
   fromStripeAmount,
@@ -40,6 +48,36 @@ const UNPAID_LINE_STATUSES = new Set<TransactionStatus>([
   TransactionStatus.cancelled,
 ]);
 
+/** One recipient's part of a booking, to be recorded and sent. */
+interface PayoutOrder {
+  providerId: string;
+  sourceType: PayoutSourceType;
+  sourceId: string;
+  amount: number;
+  /** The client's payment this is funded from; see `fireTransfer`. */
+  paymentReference?: string | null;
+}
+
+/** What someone earns by an Event booking, before investors get their share. */
+export interface EventDue {
+  providerId: string;
+  sourceType: PayoutSourceType;
+  sourceId: string;
+  amount: Prisma.Decimal;
+  sharedBy?: { targetVenueId: string } | { targetEventId: string };
+}
+
+type BookingKind = "event" | "asset" | "service";
+
+/** Payouts not recorded this long after completion were left behind. */
+const PAYOUTS_LATE_MS = 5 * 60_000;
+
+const payoutKey = (
+  p: Pick<PayoutOrder, "providerId" | "sourceType" | "sourceId">,
+) => `${p.sourceType}:${p.sourceId}:${p.providerId}`;
+
+const messageOf = (e: unknown) => (e as Error).message ?? "unknown error";
+
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
 });
@@ -58,85 +96,6 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
  * isn't dead duplication. Both end up calling `fireTransfer` below.
  */
 export default class PayoutSvc {
-  // Both Stripe's amount_refunded and our succeeded refund total are
-  // cumulative. A replay (including an older partial refund) cannot add to
-  // or reduce the supplier's debt. Never reverse an item transfer here.
-  static async reconcileItemRefund(
-    item: { assetBookingId?: string | null; serviceBookingId?: string | null },
-    total?: Prisma.Decimal,
-  ) {
-    const { assetBookingId, serviceBookingId } = item;
-    const sourceId = assetBookingId || serviceBookingId;
-    if (!sourceId) return;
-    const query = {
-      where: { id: sourceId },
-      select: { status: true },
-    } as const;
-    const booking = assetBookingId
-      ? await prisma.assetBooking.findUnique(query)
-      : await prisma.serviceBooking.findUnique(query);
-    if (booking?.status !== "completed") return;
-
-    if (!total) {
-      const refunds = await prisma.refund.aggregate({
-        where: {
-          status: "succeeded",
-          ...(assetBookingId ? { assetBookingId } : { serviceBookingId }),
-        },
-        _sum: { amount: true },
-      });
-      total = refunds._sum.amount ?? undefined;
-    }
-    if (!total?.gt(0)) return;
-    // Refunds of a change (api#851) came off the booking's price before it was
-    // paid out, so the provider owes nothing for them.
-    const ofChanges = await prisma.refund.aggregate({
-      where: {
-        status: "succeeded",
-        editRequestId: { not: null },
-        ...(assetBookingId ? { assetBookingId } : { serviceBookingId }),
-      },
-      _sum: { amount: true },
-    });
-    total = total.minus(ofChanges._sum.amount ?? 0);
-    if (!total.gt(0)) return;
-    const payout = await prisma.payout.findFirst({
-      where: {
-        sourceId,
-        sourceType: assetBookingId
-          ? "event_asset_transaction"
-          : "event_service_transaction",
-      },
-      select: { id: true, payoutAmount: true },
-    });
-    if (!payout || payout.payoutAmount.lte(0)) return;
-    const itemRefundAmount = Prisma.Decimal.min(total, payout.payoutAmount);
-    const where = {
-      id: payout.id,
-      OR: [
-        { itemRefundAmount: null },
-        { itemRefundAmount: { lt: itemRefundAmount } },
-      ],
-    };
-    // Claim an unsent payout first. If a transfer won the race, retain its
-    // paid status and reference and record only what must be recovered.
-    const stopped = await prisma.payout.updateMany({
-      where: { ...where, status: { in: ["pending", "failed"] } },
-      data: {
-        itemRefundAmount,
-        status: "failed",
-        failureReason: "source_refunded",
-        failureMessage: "Completed item booking refunded",
-      },
-    });
-    if (!stopped.count) {
-      await prisma.payout.updateMany({
-        where: { ...where, status: "paid" },
-        data: { itemRefundAmount },
-      });
-    }
-  }
-
   /**
    * A Foxer's own payout ledger — every row they've been the recipient of,
    * newest first, plus paid/pending running totals so a dashboard doesn't
@@ -211,41 +170,6 @@ export default class PayoutSvc {
   }
 
   /**
-   * Idempotency guard: the @@unique([sourceType, sourceId, providerId])
-   * constraint means calling this twice for the same provider/source is a
-   * no-op the second time (update: {}), so updateStatus(completed) being
-   * called more than once never double-pays anyone. There is no `role` on
-   * the current `Payout` model — `sourceType` alone already disambiguates
-   * which capacity the provider is being paid in.
-   */
-  static async createPayoutRecord(data: {
-    providerId: string;
-    sourceType: PayoutSourceType;
-    sourceId: string;
-    amount: number;
-  }) {
-    const currency = await PayableRepo.chargedCurrency(data.sourceId);
-    return prisma.payout.upsert({
-      where: {
-        sourceType_sourceId_providerId: {
-          sourceType: data.sourceType,
-          sourceId: data.sourceId,
-          providerId: data.providerId,
-        },
-      },
-      create: {
-        providerId: data.providerId,
-        sourceType: data.sourceType,
-        sourceId: data.sourceId,
-        allocationAmount: data.amount,
-        payoutAmount: data.amount,
-        currency,
-      },
-      update: {}, // already exists — no-op, this is the idempotency guard
-    });
-  }
-
-  /**
    * Fires the actual Stripe Transfer for an existing (pending) Payout row.
    * Never throws: a failure is recorded on the row (`failureReason`,
    * `failureMessage`) or logged, never raised to the caller.
@@ -279,6 +203,9 @@ export default class PayoutSvc {
     payoutId: string,
     paymentReference: string | null,
   ): Promise<void> {
+    const open = await PayoutSendRepo.open(payoutId);
+    if (open) return this.resumeSend(open);
+
     let payout = await prisma.payout.findUnique({
       where: { id: payoutId },
       include: { providerUser: { include: { paymentAccount: true } } },
@@ -290,7 +217,7 @@ export default class PayoutSvc {
     const currency = await PayableRepo.chargedCurrency(payout.sourceId);
     if (!this.isPayable(payout.payoutAmount, currency)) {
       // Stripe refuses a ₱0 transfer. New ₱0 payouts aren't created
-      // (createAndFire); this covers rows created before that, which stay as
+      // (payTogether); this covers rows created before that, which stay as
       // they are rather than being marked paid with no transfer.
       console.warn(
         `Payout ${payoutId}: amount ${payout.payoutAmount.toString()} is nothing to send`,
@@ -304,6 +231,12 @@ export default class PayoutSvc {
     // placed has started and goes on. PayoutHoldSvc sends it on release.
     if (await PayoutHoldRepo.isHeld(payoutId, payout.providerId)) {
       console.warn(`Payout ${payoutId}: on hold, not sent`);
+      return;
+    }
+    // Part of it may have been given back in Stripe's dashboard, and nobody
+    // said yet whose part (api#938). `sendWaiting` sends it after that.
+    if (await RefundReviewRepo.blocks(payout)) {
+      console.warn(`Payout ${payoutId}: waits for a refund to be assigned`);
       return;
     }
 
@@ -329,7 +262,11 @@ export default class PayoutSvc {
     if (!stripeAccountId || !stripePayoutsEnabled) {
       // Retried by retryNotOnboardedForUser once their account can be paid.
       await prisma.payout.updateMany({
-        where: { id: payoutId, status: PayoutStatus.pending },
+        where: {
+          id: payoutId,
+          status: PayoutStatus.pending,
+          sends: { none: { outcome: null } },
+        },
         data: {
           status: PayoutStatus.failed,
           failureReason: PayoutFailureReason.not_onboarded,
@@ -344,60 +281,119 @@ export default class PayoutSvc {
       return;
     }
 
-    // Claim this attempt. Only one caller wins for a given attempt number, so
-    // an onboarding retry and an admin retry arriving together can't both send.
-    const attempt = payout.transferAttempts + 1;
-    const claimed = await prisma.payout.updateMany({
-      where: {
-        id: payoutId,
-        status: PayoutStatus.pending,
-        transferAttempts: payout.transferAttempts,
-        // As read: a refund may have just lowered it (api#928).
-        payoutAmount: payout.payoutAmount,
-      },
-      data: { transferAttempts: attempt, currency },
+    const started = await PayoutSendRepo.start(payoutId, {
+      destination: stripeAccountId,
+      currency,
+      sourceChargeId: payout.sourceChargeId,
     });
-    if (claimed.count === 0) {
-      const now = await prisma.payout.findUnique({ where: { id: payoutId } });
-      const lowered =
-        now?.status === PayoutStatus.pending &&
-        now.transferAttempts === payout.transferAttempts;
-      // Otherwise another attempt is running.
-      if (lowered) await this.attemptTransfer(payoutId, paymentReference);
+    if (!started) return; // someone else is sending it, or it changed
+    const { send, triedBefore } = started;
+
+    // A try from before sends were stored (api#934) may have gone through
+    // without being recorded. Sending again would pay twice.
+    if (triedBefore) {
+      let existing: Stripe.Transfer | null;
+      try {
+        existing = await this.findSentTransfer(payoutId, payout.sourceId);
+      } catch (e: unknown) {
+        // Nothing was sent by this try, so the next one may start over.
+        await PayoutSendRepo.close(send.id, "refused", {
+          error: `Not sent, Stripe couldn't be searched: ${messageOf(e)}`,
+        });
+        throw e;
+      }
+      if (existing) return this.recordFound(send, existing);
+    }
+    await this.send(send, payout.sourceId);
+  }
+
+  /**
+   * Goes on with a send whose outcome isn't known (api#934). Stripe is searched
+   * first; a repeat then uses the same key and values, so it can't be a second
+   * transfer. Does nothing while another try may still get its answer.
+   */
+  private static async resumeSend(open: PayoutSend): Promise<void> {
+    const send = await PayoutSendRepo.takeOver(open.id);
+    if (!send) return;
+    const payout = await prisma.payout.findUniqueOrThrow({
+      where: { id: send.payoutId },
+    });
+    let existing: Stripe.Transfer | null;
+    try {
+      existing = await this.findSentTransfer(payout.id, payout.sourceId);
+    } catch (e: unknown) {
+      await this.noAnswer(send, e);
       return;
     }
-
-    // An earlier attempt may have sent the transfer and then failed to record
-    // it. Sending again would pay twice.
-    if (attempt > 1) {
-      const existing = await this.findSentTransfer(
-        payout.id,
-        payout.sourceId,
-        stripeAccountId,
-      );
-      if (existing) {
-        await this.markPaid(
-          payout.id,
-          existing.id,
-          existing.amount
-            ? new Prisma.Decimal(fromStripeAmount(existing.amount, currency))
-            : payout.payoutAmount,
-        );
-        return;
-      }
+    if (existing) return this.recordFound(send, existing);
+    if (payout.status !== PayoutStatus.pending) {
+      // Cancelled meanwhile, and Stripe never made it.
+      await PayoutSendRepo.close(send.id, "dropped");
+      return;
     }
+    if (await PayoutHoldRepo.isHeld(payout.id, payout.providerId)) {
+      await PayoutSendRepo.unanswered(send, "On hold");
+      return;
+    }
+    await this.send(send, payout.sourceId);
+  }
 
-    let transferId: string;
+  /** Asks Stripe for the transfer, exactly as it was stored. */
+  private static async send(
+    send: PayoutSend,
+    transferGroup: string,
+  ): Promise<void> {
+    const { payoutId } = send;
+    let transfer: Stripe.Transfer;
     try {
-      transferId = await this.createTransfer(
-        { ...payout, currency },
-        stripeAccountId,
-        attempt,
+      transfer = await stripe.transfers.create(
+        {
+          amount: toStripeAmount(send.amount.toNumber(), send.currency),
+          currency: send.currency.toLowerCase(),
+          destination: send.destination,
+          transfer_group: transferGroup,
+          metadata: { payoutId },
+          ...(send.sourceChargeId && {
+            source_transaction: send.sourceChargeId,
+          }),
+        },
+        { idempotencyKey: send.idempotencyKey },
       );
     } catch (e: unknown) {
-      const message = (e as Error).message ?? "unknown error";
+      const message = messageOf(e);
+      // A wrong API key says nothing about an earlier try of the same send.
+      const { statusCode } = e as { statusCode?: number };
+      const aboutThisTry =
+        send.tries > 1 && (statusCode === 401 || statusCode === 403);
+      if (!isStripeRefusal(e) || isIdempotencyMismatch(e) || aboutThisTry) {
+        await this.noAnswer(send, e);
+        return;
+      }
+      await PayoutSendRepo.close(send.id, "refused", { error: message });
+      // The charge can't fund this transfer (already transferred or refunded
+      // past this amount, another currency…). Fall back to the platform
+      // balance, which is how every transfer worked before api#363.
+      if (
+        send.sourceChargeId &&
+        (e as { param?: string }).param === "source_transaction"
+      ) {
+        console.warn(
+          `Payout ${payoutId}: charge ${send.sourceChargeId} can't fund the transfer; using the platform balance`,
+        );
+        const again = await PayoutSendRepo.start(payoutId, {
+          destination: send.destination,
+          currency: send.currency,
+          sourceChargeId: null,
+        });
+        if (again) await this.send(again.send, transferGroup);
+        return;
+      }
       await prisma.payout.updateMany({
-        where: { id: payoutId, status: PayoutStatus.pending },
+        where: {
+          id: payoutId,
+          status: PayoutStatus.pending,
+          sends: { none: { outcome: null } },
+        },
         data: {
           status: PayoutStatus.failed,
           failureReason: PayoutFailureReason.stripe_error,
@@ -407,74 +403,102 @@ export default class PayoutSvc {
       console.error(`Payout ${payoutId} Stripe transfer failed: ${message}`);
       return;
     }
-
-    // The money has moved. If recording it fails, the payout must not be
-    // marked failed: it stays pending, and the next attempt finds this
-    // transfer by its metadata instead of sending another.
-    await this.markPaid(payout.id, transferId, payout.payoutAmount);
+    // The money has moved. If recording it fails, the send stays open, and the
+    // sweep finds this transfer instead of making another.
+    await this.recordSent(send, transfer.id, send.amount);
   }
 
-  /** One Stripe transfer for this attempt; returns its id. */
-  private static async createTransfer(
-    payout: {
-      id: string;
-      sourceId: string;
-      payoutAmount: Prisma.Decimal;
-      currency: string;
-      sourceChargeId: string | null;
-    },
-    destination: string,
-    attempt: number,
-  ): Promise<string> {
-    const params: Stripe.TransferCreateParams = {
-      amount: toStripeAmount(payout.payoutAmount.toNumber(), payout.currency),
-      currency: payout.currency.toLowerCase(),
-      destination,
-      transfer_group: payout.sourceId,
-      metadata: { payoutId: payout.id },
-    };
-    const idempotencyKey = `payout:${payout.id}:${attempt}`;
+  /** Not a failure: the transfer may have been made, so nothing new is sent. */
+  private static async noAnswer(send: PayoutSend, e: unknown): Promise<void> {
+    const message = messageOf(e);
+    console.error(
+      `[PAYMENT-ATTENTION] Payout ${send.payoutId}: no clear answer from Stripe for transfer ${send.idempotencyKey}: ${message}`,
+    );
+    await PayoutSendRepo.unanswered(send, message.slice(0, 500));
+    await prisma.payout.updateMany({
+      where: { id: send.payoutId, status: PayoutStatus.pending },
+      data: {
+        failureMessage:
+          "Stripe gave no clear answer; it is checked again by itself",
+      },
+    });
+  }
 
-    if (!payout.sourceChargeId) {
-      return (await stripe.transfers.create(params, { idempotencyKey })).id;
-    }
-    try {
-      return (
-        await stripe.transfers.create(
-          { ...params, source_transaction: payout.sourceChargeId },
-          { idempotencyKey },
-        )
-      ).id;
-    } catch (e: unknown) {
-      // The charge can't fund this transfer (already transferred or refunded
-      // past this amount, another currency…). Fall back to the platform
-      // balance, which is how every transfer worked before api#363.
-      if ((e as { param?: string }).param !== "source_transaction") throw e;
-      console.warn(
-        `Payout ${payout.id}: charge ${payout.sourceChargeId} can't fund the transfer; using the platform balance`,
+  private static async recordFound(
+    send: PayoutSend,
+    found: Stripe.Transfer,
+  ): Promise<void> {
+    await this.recordSent(
+      send,
+      found.id,
+      found.amount
+        ? new Prisma.Decimal(fromStripeAmount(found.amount, send.currency))
+        : send.amount,
+    );
+    if (!(found.amount_reversed > 0)) return;
+    // Taken back at Stripe before we knew of it: the recipient kept the rest.
+    await prisma.payout.updateMany({
+      where: {
+        id: send.payoutId,
+        status: PayoutStatus.paid,
+        providerReference: found.id,
+        reversedAmount: 0,
+      },
+      data: {
+        reversedAmount: fromStripeAmount(found.amount_reversed, send.currency),
+        reversalError: `Transfer ${found.id} was already reversed at Stripe when it was found; check what the recipient is still owed`,
+      },
+    });
+  }
+
+  /** The send closes only once its transfer is recorded, or taken back. */
+  private static async recordSent(
+    send: PayoutSend,
+    transferId: string,
+    sent: Prisma.Decimal,
+  ): Promise<void> {
+    if (await this.markPaid(send.payoutId, transferId, sent)) {
+      await PayoutSendRepo.close(send.id, "sent", { transferId });
+    } else {
+      await PayoutSendRepo.unanswered(
+        send,
+        `Transfer ${transferId} still has to be taken back`,
       );
-      return (
-        await stripe.transfers.create(params, {
-          idempotencyKey: `${idempotencyKey}:balance`,
-        })
-      ).id;
     }
   }
 
-  /** A transfer an earlier attempt of this payout already sent, if any. */
+  /**
+   * The sweep's (jobs/payout-sweep.job.ts): sends with no answer, and payouts a
+   * stopped process never sent. Never throws.
+   */
+  static async finishSends(take: number): Promise<void> {
+    const ids = new Set([
+      ...(await PayoutSendRepo.unfinished(take)),
+      ...(await PayoutSendRepo.leftBehind(take)),
+    ]);
+    for (const id of ids) await this.fireTransfer(id);
+  }
+
+  /**
+   * The transfer Stripe made for this payout, if any, whichever account it went
+   * to: the recipient may have changed theirs since.
+   */
   private static async findSentTransfer(
     payoutId: string,
     transferGroup: string,
-    destination: string,
   ): Promise<Stripe.Transfer | null> {
-    const transfers = await stripe.transfers.list({
-      destination,
-      transfer_group: transferGroup,
-      limit: 100,
-    });
-    return (
-      transfers.data.find((t) => t.metadata?.payoutId === payoutId) ?? null
-    );
+    let after: string | undefined;
+    for (;;) {
+      const page = await stripe.transfers.list({
+        transfer_group: transferGroup,
+        limit: 100,
+        ...(after && { starting_after: after }),
+      });
+      const mine = page.data.find((t) => t.metadata?.payoutId === payoutId);
+      if (mine) return mine;
+      if (!page.has_more || page.data.length === 0) return null;
+      after = page.data[page.data.length - 1].id;
+    }
   }
 
   /**
@@ -483,13 +507,14 @@ export default class PayoutSvc {
    * (`reversePayoutForSource` then marks the row `source_refunded`); writing
    * `paid` over that would pay a cancelled line, so the transfer is reversed
    * instead and the row stays unpayable. A refund that only lowered it takes
-   * back the difference to what was [sent] (api#928).
+   * back the difference to what was [sent] (api#928). False when it still has
+   * to be taken back.
    */
   private static async markPaid(
     payoutId: string,
     transferId: string,
     sent: Prisma.Decimal,
-  ) {
+  ): Promise<boolean> {
     try {
       await prisma.payout.update({
         // An item refund can arrive while Stripe is sending the transfer.
@@ -509,6 +534,7 @@ export default class PayoutSvc {
           failureMessage: null,
         },
       });
+      return true;
     } catch (e: unknown) {
       if (
         !(e instanceof Prisma.PrismaClientKnownRequestError) ||
@@ -518,29 +544,37 @@ export default class PayoutSvc {
       }
       const row = await prisma.payout.findUnique({
         where: { id: payoutId },
-        select: { status: true },
+        select: { status: true, providerReference: true },
       });
-      if (!row || row.status === PayoutStatus.paid) return;
+      if (!row) return true;
+      if (row.status === PayoutStatus.paid) {
+        if (row.providerReference === transferId) return true;
+        console.error(
+          `[PAYMENT-ATTENTION] Payout ${payoutId} was paid by ${row.providerReference}; taking back a second transfer ${transferId}`,
+        );
+        return this.reverseSentTransfer(payoutId, transferId);
+      }
       if (await PayoutDeductionRepo.paidMore(payoutId, transferId, sent)) {
         await this.applyDeductions(payoutId);
-        return;
+        return true;
       }
-      await this.reverseSentTransfer(payoutId, transferId);
+      return this.reverseSentTransfer(payoutId, transferId);
     }
   }
 
   /**
    * Pulls back, in full, a transfer that went out for a payout whose line was
    * cancelled or refunded, and keeps its id on the row. Never throws on a
-   * Stripe error: a failed reversal is logged and noted on the row for manual
-   * reconciliation. One idempotency key per transfer, so the two callers
+   * Stripe error: a refused reversal is logged and noted on the row for manual
+   * reconciliation, and one with no answer returns false, to be asked again. One idempotency key per transfer, so the two callers
    * (a late `markPaid`, `reversePayoutForSource`) can't reverse it twice.
    */
   private static async reverseSentTransfer(
     payoutId: string,
     transferId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let reversed = false;
+    let settled = true;
     try {
       await stripe.transfers.createReversal(
         transferId,
@@ -549,6 +583,7 @@ export default class PayoutSvc {
       );
       reversed = true;
     } catch (e: unknown) {
+      settled = isStripeRefusal(e) && !isPassingRefusal(e);
       console.error(
         `Payout ${payoutId}: transfer ${transferId} went out after its line was cancelled, and reversing it failed: ${(e as Error).message ?? "unknown error"}`,
       );
@@ -556,12 +591,16 @@ export default class PayoutSvc {
     await prisma.payout.updateMany({
       where: { id: payoutId, status: { not: PayoutStatus.paid } },
       data: {
-        providerReference: transferId,
+        // Named once it is settled: until then it is looked for again.
+        ...(settled && { providerReference: transferId }),
         failureMessage: reversed
           ? "The booking line was cancelled while the transfer was being sent; the transfer was reversed"
-          : "The booking line was cancelled while the transfer was being sent; reversing the transfer failed, reconcile it in Stripe",
+          : settled
+            ? "The booking line was cancelled while the transfer was being sent; reversing the transfer failed, reconcile it in Stripe"
+            : "The booking line was cancelled while the transfer was being sent; reversing the transfer is tried again by itself",
       },
     });
+    return settled;
   }
 
   /** Whether an amount is at least the smallest unit Stripe transfers. */
@@ -647,6 +686,21 @@ export default class PayoutSvc {
         "PAYOUT_ON_HOLD",
       );
     }
+    if (await RefundReviewRepo.blocks(payout)) {
+      await audit("refused", "refund_unassigned");
+      throw conflict(
+        "A refund made in Stripe's dashboard may be for this payout. Say what it was for first",
+        "PAYOUT_REFUND_UNASSIGNED",
+      );
+    }
+    const open = await PayoutSendRepo.open(payoutId);
+    if (open && open.leaseUntil > new Date()) {
+      await audit("refused", "being_sent");
+      throw conflict(
+        "This payout is being sent. If Stripe doesn't answer, it is checked again by itself",
+        "PAYOUT_BEING_SENT",
+      );
+    }
     if (!this.isPayable(payout.payoutAmount, payout.currency)) {
       await audit("refused", "zero_amount");
       throw conflict(
@@ -686,7 +740,7 @@ export default class PayoutSvc {
         providerId: userId,
         status: PayoutStatus.failed,
         failureReason: PayoutFailureReason.not_onboarded,
-        // A ₱0 row from before createAndFire skipped them: nothing to send.
+        // A ₱0 row from before payTogether skipped them: nothing to send.
         payoutAmount: { gt: 0 },
       },
       select: { id: true },
@@ -721,7 +775,8 @@ export default class PayoutSvc {
     limit: number;
   }) {
     // With no filter: everything that needs an admin, which includes a paid
-    // payout whose reversal Stripe refused.
+    // payout whose reversal Stripe refused, and a transfer Stripe still gives
+    // no answer about after a repeat (api#934).
     const where: Prisma.PayoutWhereInput =
       params.status || params.failureReason
         ? {
@@ -734,6 +789,7 @@ export default class PayoutSvc {
             OR: [
               { status: PayoutStatus.failed },
               { reversalError: { not: null } },
+              { sends: { some: { outcome: null, tries: { gt: 1 } } } },
             ],
           };
     const [payouts, total] = await Promise.all([
@@ -833,11 +889,29 @@ export default class PayoutSvc {
     sourceType: PayoutSourceType;
     sourceId: string;
   }): Promise<void> {
-    const payout = await prisma.payout.findUnique({
-      where: { sourceType_sourceId_providerId: of },
+    const payouts = await prisma.payout.findMany({
+      where: {
+        OR: [
+          of,
+          // Investors give back their part of it (api#937).
+          ...(SHARED_WITH_INVESTORS.includes(of.sourceType)
+            ? [
+                {
+                  sourceId: of.sourceId,
+                  sourceType: PayoutSourceType.investor_revenue_share,
+                },
+              ]
+            : []),
+        ],
+      },
       select: { id: true },
+      orderBy: { id: "asc" },
     });
-    if (payout) await this.applyDeductions(payout.id);
+    // One that fails doesn't keep the others from giving back theirs.
+    const done = await Promise.allSettled(
+      payouts.map((p) => this.applyDeductions(p.id)),
+    );
+    for (const d of done) if (d.status === "rejected") throw d.reason;
   }
 
   /** The sweep's: deductions that were interrupted, or got no answer. */
@@ -854,7 +928,11 @@ export default class PayoutSvc {
       where: { id: payoutId },
       select: { sourceType: true, sourceId: true },
     });
-    if (of?.sourceType === PayoutSourceType.event_host_markup) {
+    // Before it is shared: an investor's is on the same booking.
+    if (
+      of?.sourceType === PayoutSourceType.event_host_markup ||
+      of?.sourceType === PayoutSourceType.investor_revenue_share
+    ) {
       await PayoutDeductionRepo.dropUncounted(of.sourceId, (lines) =>
         this.linesWithCommission(of.sourceId, lines),
       );
@@ -890,11 +968,16 @@ export default class PayoutSvc {
         eventId: true,
         assetTransactions: select,
         serviceTransactions: select,
+        venueTransactions: select,
       },
     });
     if (!booking) return new Set(lines);
     const paid = new Set(
-      [...booking.assetTransactions, ...booking.serviceTransactions]
+      [
+        ...booking.assetTransactions,
+        ...booking.serviceTransactions,
+        ...booking.venueTransactions,
+      ]
         .filter((tx) => tx.included && !UNPAID_LINE_STATUSES.has(tx.status))
         .map((tx) => tx.id),
     );
@@ -915,6 +998,36 @@ export default class PayoutSvc {
     r: Reversal,
   ): Promise<void> {
     try {
+      const dashboardReversals = (
+        await stripe.transfers.listReversals(r.transferId, { limit: 100 })
+      ).data.filter(
+        (reversal) =>
+          !reversal.metadata?.deductionId &&
+          reversal.amount === toStripeAmount(r.amount.toNumber(), r.currency),
+      );
+      const recorded = await PayoutDeductionRepo.recordedOutsideReversalIds(
+        payoutId,
+        dashboardReversals.map(({ id }) => id),
+      );
+      const outside = dashboardReversals.filter(({ id }) => !recorded.has(id));
+      if (outside.length === 1) {
+        const recorded = await PayoutDeductionRepo.reversedOutside(
+          payoutId,
+          outside[0].id,
+          r.amount,
+        );
+        if (recorded) return;
+        if (!(await PayoutDeductionRepo.hasOpenDeduction(r.deductionId)))
+          return;
+      }
+      if (outside.length > 1) {
+        await PayoutDeductionRepo.ambiguousOutside(
+          payoutId,
+          r,
+          `More than one dashboard transfer reversal matches ${r.amount.toString()} ${r.currency}; an admin must reconcile the Stripe reversals.`,
+        );
+        return;
+      }
       // Stripe forgets a key after a day, so a repeat looks for it first.
       const made =
         r.triedBefore &&
@@ -960,31 +1073,14 @@ export default class PayoutSvc {
     await PayoutDeductionRepo.reversed(payoutId, r);
   }
 
-  /** Never throws. False when Stripe couldn't be asked. */
+  /** Never throws. False when Stripe has to be asked again. */
   private static async reverseUnrecordedTransfer(payout: {
     id: string;
     sourceId: string;
-    providerId: string;
   }): Promise<boolean> {
     try {
-      const recipient = await prisma.user.findUnique({
-        where: { id: payout.providerId },
-        select: {
-          stripeAccountId: true,
-          paymentAccount: { select: { stripeAccountId: true } },
-        },
-      });
-      const destination =
-        recipient?.paymentAccount?.stripeAccountId ||
-        recipient?.stripeAccountId;
-      if (!destination) return true;
-      const sent = await this.findSentTransfer(
-        payout.id,
-        payout.sourceId,
-        destination,
-      );
-      if (sent) await this.reverseSentTransfer(payout.id, sent.id);
-      return true;
+      const sent = await this.findSentTransfer(payout.id, payout.sourceId);
+      return !sent || (await this.reverseSentTransfer(payout.id, sent.id));
     } catch (e: unknown) {
       console.error(
         `Payout ${payout.id}: couldn't check Stripe for a transfer sent before its line was cancelled: ${(e as Error).message ?? "unknown error"}`,
@@ -993,21 +1089,69 @@ export default class PayoutSvc {
     }
   }
 
-  private static async createAndFire(data: {
-    providerId: string;
-    sourceType: PayoutSourceType;
-    sourceId: string;
-    amount: number;
-    /** The client's payment this is funded from; see `fireTransfer`. */
-    paymentReference?: string | null;
-  }) {
-    const { paymentReference, ...record } = data;
+  /**
+   * Records all of [orders] before sending any, so a refund that comes in
+   * between finds everyone it is shared by (api#937), and a stopped process
+   * leaves none out. Recording the same ones again changes nothing: they are
+   * unique by (sourceType, sourceId, providerId), so nobody is paid twice.
+   */
+  private static async payTogether(
+    orders: PayoutOrder[],
+    of: { kind: BookingKind; id: string },
+  ): Promise<void> {
     // Nothing to pay (a Direct venue booking's ₱0 EventFoxer markup, a
     // commission on lines that were never charged): no row, since Stripe
     // would refuse the transfer and it would sit in the admin list.
-    if (!this.isPayable(record.amount)) return;
-    const payout = await this.createPayoutRecord(record);
-    await this.fireTransfer(payout.id, { paymentReference });
+    const due = orders.filter((o) => this.isPayable(o.amount));
+    if (due.length === 0) return;
+    // Kept with the payout, so the sweep funds it from the same charge.
+    const charges = new Map<string, string | null>();
+    for (const { paymentReference: ref } of due) {
+      if (ref && !charges.has(ref)) {
+        charges.set(ref, await this.resolveChargeId(ref));
+      }
+    }
+    const rows = await Promise.all(
+      due.map(async ({ paymentReference, amount, ...to }) => ({
+        ...to,
+        allocationAmount: amount,
+        payoutAmount: amount,
+        currency: await PayableRepo.chargedCurrency(to.sourceId),
+        sourceChargeId: charges.get(paymentReference ?? "") ?? null,
+        autoSend: true,
+      })),
+    );
+    // Asked again when it is sent, if Stripe didn't answer now.
+    const refs = new Map(
+      due.map((o) => [payoutKey(o), o.paymentReference ?? null]),
+    );
+    // One statement: all of them or none. In one order, so two at once wait
+    // for each other instead of blocking.
+    rows.sort((a, b) => (payoutKey(a) < payoutKey(b) ? -1 : 1));
+    // The mark goes with them: a stop while they are sent must not work out
+    // who is paid a second time (api#965). The sweep sends what is left.
+    await prisma.$transaction([
+      prisma.payout.createMany({ data: rows, skipDuplicates: true }),
+      this.dueTable(of.kind).updateMany({
+        where: { id: of.id },
+        data: { payoutsDueAt: null },
+      }),
+    ]);
+    const payouts = await prisma.payout.findMany({
+      where: {
+        OR: rows.map(({ providerId, sourceType, sourceId }) => ({
+          providerId,
+          sourceType,
+          sourceId,
+        })),
+      },
+      select: { id: true, providerId: true, sourceType: true, sourceId: true },
+    });
+    await Promise.all(
+      payouts.map((p) =>
+        this.fireTransfer(p.id, { paymentReference: refs.get(payoutKey(p)) }),
+      ),
+    );
   }
 
   /**
@@ -1036,7 +1180,7 @@ export default class PayoutSvc {
    * which is never earlier than the payment.
    *
    * Read-only: does not create or fire any Payout. Callers own that, since
-   * one fires a Stripe transfer immediately (`createAndFire`) and the other
+   * one fires a Stripe transfer immediately (`payTogether`) and the other
    * defers it until after its own DB transaction commits.
    */
   static async resolveInvestorSplit(
@@ -1071,21 +1215,24 @@ export default class PayoutSvc {
       remainingPercent -= percent;
       const cut = ownerAmount * (percent / 100);
       remainingOwnerAmount -= cut;
-      investorCuts.push({ partnerId: inv.partnerId, amount: cut });
+      // One payout each per source, however many investments they made in it
+      // (api#955): the second would be taken for a repeat of the first.
+      const theirs = investorCuts.find((c) => c.partnerId === inv.partnerId);
+      if (theirs) theirs.amount += cut;
+      else investorCuts.push({ partnerId: inv.partnerId, amount: cut });
     }
     return { ownerAmount: remainingOwnerAmount, investorCuts };
   }
 
   /**
-   * This file's own callers all want the immediate-fire behavior every
-   * other payout in `createPayoutsForEventBooking` uses — this wraps
-   * `resolveInvestorSplit` with that, so callers here stay one-liners.
+   * `resolveInvestorSplit`, adding the investors' cuts to the booking's other
+   * payouts: `payTogether` records and sends them all.
    */
   private static async splitForInvestors(
     amount: number,
     target: { targetVenueId: string } | { targetEventId: string },
     sourceId: string,
-    jobs: Promise<void>[],
+    orders: PayoutOrder[],
     paymentReference: string | null,
     paidAt: Date,
   ): Promise<number> {
@@ -1096,20 +1243,18 @@ export default class PayoutSvc {
       paidAt,
     );
     for (const cut of investorCuts) {
-      jobs.push(
-        this.createAndFire({
-          providerId: cut.partnerId,
-          sourceType: PayoutSourceType.investor_revenue_share,
-          // Same sourceId as the owner's own payout for this transaction —
-          // the (sourceType, sourceId, providerId) unique constraint still
-          // holds because providerId (this investor) differs, and keeping
-          // sourceId unqualified means it still points straight at the
-          // originating transaction/booking row for later lookups.
-          sourceId,
-          amount: cut.amount,
-          paymentReference,
-        }),
-      );
+      orders.push({
+        providerId: cut.partnerId,
+        sourceType: PayoutSourceType.investor_revenue_share,
+        // Same sourceId as the owner's own payout for this transaction —
+        // the (sourceType, sourceId, providerId) unique constraint still
+        // holds because providerId (this investor) differs, and keeping
+        // sourceId unqualified means it still points straight at the
+        // originating transaction/booking row for later lookups.
+        sourceId,
+        amount: cut.amount,
+        paymentReference,
+      });
     }
     return ownerAmount;
   }
@@ -1132,75 +1277,88 @@ export default class PayoutSvc {
     return voucher?.promotion.providerId != null;
   }
 
+  /**
+   * What the owner of a gear or service booking earns by it, and what the
+   * client paid for that. A voucher discount is normally absorbed by the
+   * platform, not the provider (the rule payment/payout.service.ts documents):
+   * `totalAmount` has it taken off, so it is added back. Not when the voucher
+   * is the provider's own: they chose to discount their listing.
+   */
+  static async itemDue(kind: "asset" | "service", bookingId: string) {
+    const where = { id: bookingId };
+    const owner = { select: { ownerId: true } };
+    const [booking, ownerId] =
+      kind === "asset"
+        ? await prisma.assetBooking
+            .findUnique({ where, include: { asset: owner } })
+            .then((b) => [b, b?.asset.ownerId] as const)
+        : await prisma.serviceBooking
+            .findUnique({ where, include: { service: owner } })
+            .then((b) => [b, b?.service.ownerId] as const);
+    if (!booking || !ownerId) return null;
+    const own = await this.isProviderFundedDiscount(booking.voucherId);
+    const amount = booking.totalAmount.sub(booking.platformFeeAmount);
+    return {
+      providerId: ownerId,
+      sourceType:
+        kind === "asset"
+          ? PayoutSourceType.event_asset_transaction
+          : PayoutSourceType.event_service_transaction,
+      sourceId: booking.id,
+      amount: own ? amount : amount.add(booking.discountAmount),
+      paid: booking.totalAmount,
+      stripePaymentId: booking.stripePaymentId,
+    };
+  }
+
   /** Single-recipient payout: the Asset's owner gets totalAmount - platformFeeAmount. */
   static async createPayoutsForAssetBooking(bookingId: string) {
-    const booking = await prisma.assetBooking.findUnique({
-      where: { id: bookingId },
-      include: { asset: { include: { owner: true } } },
-    });
-    if (!booking) return;
-
-    const providerFunded = await this.isProviderFundedDiscount(
-      booking.voucherId,
-    );
-
+    const due = await this.itemDue("asset", bookingId);
+    if (!due) return;
+    const { providerId, sourceType, sourceId, amount, stripePaymentId } = due;
     const results = await Promise.allSettled([
-      this.createAndFire({
-        providerId: booking.asset.ownerId,
-        sourceType: PayoutSourceType.event_asset_transaction,
-        sourceId: booking.id,
-        // + discountAmount: a voucher discount is normally absorbed by the
-        // platform, not the provider (same rule payment/payout.service.ts's
-        // Central Payment path documents) — totalAmount already has the
-        // discount subtracted out, so it's added back here to restore the
-        // provider's full pre-discount cut. Skipped when the voucher is the
-        // provider's own (isProviderFundedDiscount) — they chose to discount
-        // their own listing, so they eat that cost, not the platform.
-        amount: providerFunded
-          ? booking.totalAmount.sub(booking.platformFeeAmount).toNumber()
-          : booking.totalAmount
-              .sub(booking.platformFeeAmount)
-              .add(booking.discountAmount)
-              .toNumber(),
-        paymentReference: await this.itemBookingPaymentReference({
-          stripePaymentId: booking.stripePaymentId,
-          assetBookingId: booking.id,
-        }),
-      }),
+      this.payTogether(
+        [
+          {
+            providerId,
+            sourceType,
+            sourceId,
+            amount: amount.toNumber(),
+            paymentReference: await this.itemBookingPaymentReference({
+              stripePaymentId,
+              assetBookingId: bookingId,
+            }),
+          },
+        ],
+        { kind: "asset", id: bookingId },
+      ),
     ]);
-    this.logFailures(results, "assetBooking", bookingId);
+    await this.recorded("asset", bookingId, results);
   }
 
   /** Single-recipient payout: the Service's owner gets totalAmount - platformFeeAmount (+ any voucher discount, which the platform absorbs — unless the voucher was the provider's own). */
   static async createPayoutsForServiceBooking(bookingId: string) {
-    const booking = await prisma.serviceBooking.findUnique({
-      where: { id: bookingId },
-      include: { service: { include: { owner: true } } },
-    });
-    if (!booking) return;
-
-    const providerFunded = await this.isProviderFundedDiscount(
-      booking.voucherId,
-    );
-
+    const due = await this.itemDue("service", bookingId);
+    if (!due) return;
+    const { providerId, sourceType, sourceId, amount, stripePaymentId } = due;
     const results = await Promise.allSettled([
-      this.createAndFire({
-        providerId: booking.service.ownerId,
-        sourceType: PayoutSourceType.event_service_transaction,
-        sourceId: booking.id,
-        amount: providerFunded
-          ? booking.totalAmount.sub(booking.platformFeeAmount).toNumber()
-          : booking.totalAmount
-              .sub(booking.platformFeeAmount)
-              .add(booking.discountAmount)
-              .toNumber(),
-        paymentReference: await this.itemBookingPaymentReference({
-          stripePaymentId: booking.stripePaymentId,
-          serviceBookingId: booking.id,
-        }),
-      }),
+      this.payTogether(
+        [
+          {
+            providerId,
+            sourceType,
+            sourceId,
+            amount: amount.toNumber(),
+            paymentReference: await this.itemBookingPaymentReference({
+              stripePaymentId,
+              serviceBookingId: bookingId,
+            }),
+          },
+        ],
+        { kind: "service", id: bookingId },
+      ),
     ]);
-    this.logFailures(results, "serviceBooking", bookingId);
+    await this.recorded("service", bookingId, results);
   }
 
   /**
@@ -1296,12 +1454,15 @@ export default class PayoutSvc {
    * The lines a booking's paid Event invoice charged, by transaction id, with
    * the ones that replaced them since (api#922).
    */
-  private static async chargedLinesForBooking(booking: {
-    eventId: string;
-    assetTransactions: ChargedTx[];
-    serviceTransactions: ChargedTx[];
-    venueTransactions: ChargedTx[];
-  }): Promise<Map<string, EventChargeLine>> {
+  private static async chargedLinesForBooking(
+    booking: {
+      eventId: string;
+      assetTransactions: ChargedTx[];
+      serviceTransactions: ChargedTx[];
+      venueTransactions: ChargedTx[];
+    },
+    db: AppTransactionClient = prisma,
+  ): Promise<Map<string, EventChargeLine>> {
     const lines = [
       ...booking.assetTransactions,
       ...booking.serviceTransactions,
@@ -1309,9 +1470,9 @@ export default class PayoutSvc {
     ];
     const ids = lines.map((tx) => tx.id);
     if (ids.length === 0) return new Map();
-    const invoice = await prisma.invoice.findFirst({
+    const invoice = await db.invoice.findFirst({
       where: {
-        status: { in: ["paid", "partially_refunded"] },
+        status: { in: ["paid", "partially_refunded", "refunded"] },
         items: { some: { sourceId: { in: ids } } },
       },
       orderBy: { createdAt: "desc" },
@@ -1321,7 +1482,7 @@ export default class PayoutSvc {
     if (charged.size === 0) return charged;
     return withReplacements(
       charged,
-      await appliedSwaps(booking.eventId),
+      await appliedSwaps(booking.eventId, undefined, db),
       lines,
     );
   }
@@ -1429,8 +1590,11 @@ export default class PayoutSvc {
     };
   }
 
-  static async createPayoutsForEventBooking(bookingId: string) {
-    const booking = await prisma.booking.findUnique({
+  private static async bookingWithLines(
+    bookingId: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    return db.booking.findUnique({
       where: { id: bookingId },
       include: {
         event: true,
@@ -1439,113 +1603,239 @@ export default class PayoutSvc {
         venueTransactions: { where: { included: true } },
       },
     });
-    if (!booking) return;
+  }
 
-    const jobs: Promise<void>[] = [];
-    const payments = await this.eventPaymentReferences(booking);
-    const lineRef = (lineId: string) =>
-      payments.byLine.get(lineId) ?? payments.latest;
-    const paidAt = await this.eventBookingPaidAt(booking);
+  /**
+   * Who earns what by an Event booking, before investors get their share: each
+   * Supplier their line, and the Event Foxer their commission.
+   *
+   * `sourceId` is the transaction row's own id (not booking.id), because one
+   * provider can supply more than one item to the same event (two Assets of the
+   * same Foxer). Using booking.id alone would collide on the (sourceType,
+   * sourceId, providerId) unique constraint and drop the second item's payout.
+   */
+  private static async duesOf(
+    booking: NonNullable<Awaited<ReturnType<typeof this.bookingWithLines>>>,
+    db: AppTransactionClient = prisma,
+  ): Promise<EventDue[]> {
     // A Supplier who declined (`rejected`) or was replaced (`cancelled`) did
     // not do the work and the client isn't paying for that line: no payout,
     // and no investor share on it, as for the Event Foxer's commission
     // (api#660, audit INT-01). The replacement has its own line.
     const earning = <T extends { status: TransactionStatus }>(lines: T[]) =>
       lines.filter((tx) => !UNPAID_LINE_STATUSES.has(tx.status));
-
-    // sourceId is the transaction row's own id (not booking.id) — necessary because
-    // a single provider can supply more than one item to the same event (e.g. two
-    // separate Assets owned by the same Foxer). Using booking.id alone would collide
-    // on the (sourceType, sourceId, providerId) unique constraint and silently
-    // drop the second item's payout.
-    for (const tx of earning(booking.assetTransactions)) {
-      jobs.push(
-        this.createAndFire({
-          providerId: tx.providerId,
-          sourceType: PayoutSourceType.event_asset_transaction,
-          sourceId: tx.id,
-          amount: tx.agreedPrice.toNumber(),
-          paymentReference: lineRef(tx.id),
-        }),
-      );
-    }
-    for (const tx of earning(booking.serviceTransactions)) {
-      jobs.push(
-        this.createAndFire({
-          providerId: tx.providerId,
-          sourceType: PayoutSourceType.event_service_transaction,
-          sourceId: tx.id,
-          amount: tx.agreedPrice.toNumber(),
-          paymentReference: lineRef(tx.id),
-        }),
-      );
-    }
+    const line = (
+      sourceType: PayoutSourceType,
+      tx: { id: string; providerId: string; agreedPrice: Prisma.Decimal },
+    ) => ({
+      providerId: tx.providerId,
+      sourceType,
+      sourceId: tx.id,
+      amount: tx.agreedPrice,
+    });
     // A direct venue booking (the only case Event.voucherId is ever set —
     // see its schema comment) has exactly one venueTransaction and no
     // asset/service transactions, so the whole event's discount belongs
     // unambiguously to that one row. `agreedPrice` was already stored net of
     // the discount (BookingSvc.createBooking); add it back here only when
     // the voucher was platform-funded, restoring the venue owner's full cut
-    // the same way createPayoutsForAssetBooking/ForServiceBooking do.
-    const isDirectVenueBooking =
-      booking.venueTransactions.length === 1 &&
-      booking.assetTransactions.length === 0 &&
-      booking.serviceTransactions.length === 0;
-    const fromBalance =
-      isDirectVenueBooking &&
-      (await this.hasPaidChange({ bookingId: booking.id }));
-    const venueRef = (lineId: string) => (fromBalance ? null : lineRef(lineId));
-    const venueDiscountAddBack =
-      isDirectVenueBooking &&
-      (await this.isProviderFundedDiscount(booking.event.voucherId))
-        ? new Prisma.Decimal(0)
-        : booking.event.discountAmount;
-
-    for (const tx of earning(booking.venueTransactions)) {
-      const agreedPriceForPayout = isDirectVenueBooking
-        ? tx.agreedPrice.add(venueDiscountAddBack)
-        : tx.agreedPrice;
-      const ownerAmount = await this.splitForInvestors(
-        agreedPriceForPayout.toNumber(),
-        { targetVenueId: tx.venueId },
-        tx.id,
-        jobs,
-        venueRef(tx.id),
-        paidAt,
-      );
-      jobs.push(
-        this.createAndFire({
-          providerId: tx.providerId,
-          sourceType: PayoutSourceType.event_venue_transaction,
-          sourceId: tx.id,
-          amount: ownerAmount,
-          paymentReference: venueRef(tx.id),
-        }),
-      );
-    }
-    // Host's own cut — one per booking (sourceId = booking.id is fine here, there's
-    // only ever one Host per Event).
-    const chargedLines = await this.chargedLinesForBooking(booking);
-    const hostAmount = await this.splitForInvestors(
-      this.eventFoxerCommission(booking, chargedLines).toNumber(),
-      { targetEventId: booking.eventId },
-      booking.id,
-      jobs,
-      payments.latest,
-      paidAt,
-    );
-    jobs.push(
-      this.createAndFire({
+    // the same way `itemDue` does.
+    const addBack =
+      this.isDirectVenueBooking(booking) &&
+      !(await this.isProviderFundedDiscount(booking.event.voucherId))
+        ? booking.event.discountAmount
+        : new Prisma.Decimal(0);
+    const chargedLines = await this.chargedLinesForBooking(booking, db);
+    return [
+      ...earning(booking.assetTransactions).map((tx) =>
+        line(PayoutSourceType.event_asset_transaction, tx),
+      ),
+      ...earning(booking.serviceTransactions).map((tx) =>
+        line(PayoutSourceType.event_service_transaction, tx),
+      ),
+      ...earning(booking.venueTransactions).map((tx) => ({
+        ...line(PayoutSourceType.event_venue_transaction, tx),
+        amount: tx.agreedPrice.add(addBack),
+        sharedBy: { targetVenueId: tx.venueId },
+      })),
+      // One per booking: there is only ever one Host per Event.
+      {
         providerId: booking.event.organizerId,
         sourceType: PayoutSourceType.event_host_markup,
         sourceId: booking.id,
-        amount: hostAmount,
-        paymentReference: payments.latest,
-      }),
-    );
+        amount: this.eventFoxerCommission(booking, chargedLines),
+        sharedBy: { targetEventId: booking.eventId },
+      },
+    ];
+  }
 
-    const results = await Promise.allSettled(jobs);
-    this.logFailures(results, "booking", bookingId);
+  private static isDirectVenueBooking(booking: {
+    assetTransactions: unknown[];
+    serviceTransactions: unknown[];
+    venueTransactions: unknown[];
+  }): boolean {
+    return (
+      booking.venueTransactions.length === 1 &&
+      booking.assetTransactions.length === 0 &&
+      booking.serviceTransactions.length === 0
+    );
+  }
+
+  /** `duesOf` several bookings, and what each line was charged at. */
+  static async duesForBookings(
+    bookingIds: string[],
+    db: AppTransactionClient = prisma,
+  ): Promise<{
+    dues: EventDue[];
+    charged: Map<string, EventChargeLine>;
+  }> {
+    const dues: EventDue[] = [];
+    const charged = new Map<string, EventChargeLine>();
+    for (const id of bookingIds) {
+      const booking = await this.bookingWithLines(id, db);
+      if (!booking) continue;
+      dues.push(...(await this.duesOf(booking, db)));
+      for (const [k, v] of await this.chargedLinesForBooking(booking, db)) {
+        charged.set(k, v);
+      }
+    }
+    return { dues, charged };
+  }
+
+  static async createPayoutsForEventBooking(bookingId: string) {
+    const booking = await this.bookingWithLines(bookingId);
+    if (!booking) return;
+
+    const orders: PayoutOrder[] = [];
+    const payments = await this.eventPaymentReferences(booking);
+    const paidAt = await this.eventBookingPaidAt(booking);
+    const venueFromBalance =
+      this.isDirectVenueBooking(booking) &&
+      (await this.hasPaidChange({ bookingId: booking.id }));
+    for (const { sharedBy, amount, ...of } of await this.duesOf(booking)) {
+      const paymentReference =
+        of.sourceType === PayoutSourceType.event_host_markup
+          ? payments.latest
+          : of.sourceType === PayoutSourceType.event_venue_transaction &&
+              venueFromBalance
+            ? null
+            : (payments.byLine.get(of.sourceId) ?? payments.latest);
+      orders.push({
+        ...of,
+        amount: sharedBy
+          ? await this.splitForInvestors(
+              amount.toNumber(),
+              sharedBy,
+              of.sourceId,
+              orders,
+              paymentReference,
+              paidAt,
+            )
+          : amount.toNumber(),
+        paymentReference,
+      });
+    }
+
+    const results = await Promise.allSettled([
+      this.payTogether(orders, { kind: "event", id: bookingId }),
+    ]);
+    await this.recorded("event", bookingId, results);
+  }
+
+  /** Sends payouts that waited for a refund to be assigned (api#938). */
+  static async sendWaiting(sourceIds: string[]): Promise<void> {
+    const waiting = await prisma.payout.findMany({
+      where: { sourceId: { in: sourceIds }, status: PayoutStatus.pending },
+      select: { id: true },
+    });
+    for (const { id } of waiting) await this.fireTransfer(id);
+  }
+
+  /**
+   * Reversals of a payout's transfer made in Stripe's dashboard (api#938):
+   * counted once each as given back, so a later refund never takes back more
+   * than the recipient still has.
+   */
+  static async recordOutsideReversals(transferId: string): Promise<void> {
+    const payout = await prisma.payout.findFirst({
+      where: { providerReference: transferId, status: PayoutStatus.paid },
+    });
+    if (!payout) return;
+    const outside: Stripe.TransferReversal[] = [];
+    for await (const r of stripe.transfers.listReversals(transferId, {
+      limit: 100,
+    })) {
+      if (!r.metadata?.deductionId) outside.push(r);
+    }
+    for (const r of outside) {
+      await PayoutDeductionRepo.reversedOutside(
+        payout.id,
+        r.id,
+        new Prisma.Decimal(fromStripeAmount(r.amount, payout.currency)),
+      );
+    }
+  }
+
+  /** A booking whose payouts are recorded, or that has none, isn't due (api#954). */
+  private static async recorded(
+    kind: BookingKind,
+    id: string,
+    results: PromiseSettledResult<void>[],
+  ): Promise<void> {
+    this.logFailures(results, kind, id);
+    if (results.some((r) => r.status === "rejected")) return;
+    await this.dueTable(kind).updateMany({
+      where: { id },
+      data: { payoutsDueAt: null },
+    });
+  }
+
+  private static dueTable(kind: BookingKind) {
+    // The three share what is used of them.
+    return (
+      kind === "event"
+        ? prisma.booking
+        : kind === "asset"
+          ? prisma.assetBooking
+          : prisma.serviceBooking
+    ) as typeof prisma.booking;
+  }
+
+  /**
+   * The sweep's: completed bookings whose payouts were never recorded, because
+   * the process stopped or the database failed right after (api#954). Paying
+   * one again changes nothing, as each payout is recorded once.
+   */
+  static async payMissing(take: number): Promise<void> {
+    const kinds: [BookingKind, (id: string) => Promise<void>][] = [
+      ["event", (id) => this.createPayoutsForEventBooking(id)],
+      ["asset", (id) => this.createPayoutsForAssetBooking(id)],
+      ["service", (id) => this.createPayoutsForServiceBooking(id)],
+    ];
+    for (const [kind, pay] of kinds) {
+      const due = await this.dueTable(kind).findMany({
+        where: {
+          payoutsDueAt: { lte: new Date(Date.now() - PAYOUTS_LATE_MS) },
+          status: "completed",
+          ...(kind === "event" && {
+            event: { eventStatus: { not: "cancelled" } },
+          }),
+        },
+        orderBy: { payoutsDueAt: "asc" },
+        take,
+        select: { id: true },
+      });
+      for (const { id } of due) {
+        // One that fails again goes to the back, so it doesn't hold up others.
+        await this.dueTable(kind).updateMany({
+          where: { id, payoutsDueAt: { not: null } },
+          data: { payoutsDueAt: new Date() },
+        });
+        await pay(id).catch((e) =>
+          console.error(`Payouts of ${kind} booking ${id} not recorded`, e),
+        );
+      }
+    }
   }
 
   private static logFailures(

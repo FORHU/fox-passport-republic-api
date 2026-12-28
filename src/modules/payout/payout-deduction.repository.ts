@@ -40,17 +40,226 @@ export type Applied =
 
 const ZERO = new Prisma.Decimal(0);
 
+/** Payouts an investor's revenue share is cut from, on the same `sourceId`. */
+export const SHARED_WITH_INVESTORS: PayoutSourceType[] = [
+  PayoutSourceType.event_venue_transaction,
+  PayoutSourceType.event_host_markup,
+];
+
+/** Names what one payout was sent too much of, which is its recipient's only. */
+const SENT_BEFORE = "sent-before-refund:";
+
+/** An owner's deduction that the investors haven't been given their part of. */
+const unshared = {
+  sourceType: { in: SHARED_WITH_INVESTORS },
+  sharedAt: null,
+  settledAt: null,
+  // Already asked of Stripe in full, before shares counted refunds.
+  reversalTriedAt: null,
+  NOT: { key: { startsWith: SENT_BEFORE } },
+} satisfies Prisma.PayoutDeductionWhereInput;
+
 /** The ledger of what refunds take off payouts (api#928, api#929). */
 export default class PayoutDeductionRepo {
+  /** Dashboard reversals already consumed by a payout deduction. */
+  static async recordedOutsideReversalIds(
+    payoutId: string,
+    reversalIds: string[],
+  ): Promise<Set<string>> {
+    if (reversalIds.length === 0) return new Set();
+    const payout = await prisma.payout.findUniqueOrThrow({
+      where: { id: payoutId },
+      select: { providerId: true, sourceType: true, sourceId: true },
+    });
+    const rows = await prisma.payoutDeduction.findMany({
+      where: {
+        ...payout,
+        key: { in: reversalIds.map((id) => `stripe-reversal:${id}`) },
+      },
+      select: { key: true },
+    });
+    return new Set(rows.map(({ key }) => key.slice("stripe-reversal:".length)));
+  }
+
+  static async hasOpenDeduction(deductionId: string): Promise<boolean> {
+    return Boolean(
+      await prisma.payoutDeduction.findFirst({
+        where: { id: deductionId, settledAt: null },
+        select: { id: true },
+      }),
+    );
+  }
+
   static async record(
     orders: DeductionOrder[],
     db: AppTransactionClient = prisma,
   ): Promise<void> {
+    // Serialize refund creation with dashboard transfer-reversal webhooks.
+    if (db === prisma) {
+      await prisma.$transaction((tx) => this.record(orders, tx));
+      return;
+    }
     const data = orders
       .map((o) => ({ ...o, amount: o.amount.toDecimalPlaces(2) }))
       .filter((o) => o.amount.gt(0));
     if (data.length === 0) return;
-    await db.payoutDeduction.createMany({ data, skipDuplicates: true });
+    const payouts = await db.payout.findMany({
+      where: {
+        OR: data.map((order) => ({
+          providerId: order.providerId,
+          sourceType: order.sourceType,
+          sourceId: order.sourceId,
+        })),
+      },
+      select: { id: true, providerId: true, sourceType: true, sourceId: true },
+    });
+    if (payouts.length) {
+      await db.$executeRaw`SELECT id FROM payouts WHERE id IN (${Prisma.join(payouts.map((p) => p.id))}) ORDER BY id FOR UPDATE`;
+    }
+    const insert: (DeductionOrder & {
+      amount: Prisma.Decimal;
+      refusedNote?: string;
+    })[] = [];
+    for (const order of data) {
+      if (order.refundId) {
+        const outside = await db.payoutDeduction.findMany({
+          where: {
+            providerId: order.providerId,
+            sourceType: order.sourceType,
+            sourceId: order.sourceId,
+            amount: order.amount,
+            refundId: null,
+            settledAt: { not: null },
+            key: { startsWith: "stripe-reversal:" },
+          },
+          select: { id: true, refusedNote: true },
+        });
+        if (outside.length === 1 && !outside[0].refusedNote) {
+          const linked = await db.payoutDeduction.updateMany({
+            where: { id: outside[0].id, refundId: null },
+            data: { refundId: order.refundId },
+          });
+          if (linked.count === 1) continue;
+        }
+        if (outside.length > 1 || outside.some((row) => row.refusedNote)) {
+          const payout = payouts.find(
+            (p) =>
+              p.providerId === order.providerId &&
+              p.sourceType === order.sourceType &&
+              p.sourceId === order.sourceId,
+          );
+          if (payout) {
+            await db.payout.update({
+              where: { id: payout.id },
+              data: {
+                reversalError:
+                  "More than one dashboard transfer reversal could match this refund; admin review required.",
+              },
+            });
+          }
+          insert.push({
+            ...order,
+            refusedNote:
+              "A dashboard transfer reversal may match this refund; admin review required.",
+          });
+          continue;
+        }
+      }
+      insert.push(order);
+    }
+    if (insert.length) {
+      await db.payoutDeduction.createMany({
+        data: insert,
+        skipDuplicates: true,
+      });
+    }
+  }
+
+  /**
+   * What refunds took off, or will take off, everyone paid from each source,
+   * without the refund [except]. Investors' parts are on the same source.
+   */
+  static async takenBySource(
+    sourceIds: string[],
+    except: string,
+    db: AppTransactionClient = prisma,
+  ): Promise<Map<string, Prisma.Decimal>> {
+    const rows = await db.payoutDeduction.groupBy({
+      by: ["sourceId"],
+      where: {
+        sourceId: { in: sourceIds },
+        AND: [{ refundId: { not: null } }, { refundId: { not: except } }],
+        NOT: { key: { startsWith: SENT_BEFORE } },
+      },
+      _sum: { amount: true },
+    });
+    return new Map(rows.map((r) => [r.sourceId, r._sum.amount ?? ZERO]));
+  }
+
+  /**
+   * An investor's share is of what is left after refunds (api#937), so what
+   * comes off the owner's payout is split between them in the proportions the
+   * payouts were made in. Those never change, whatever happened since to the
+   * agreement or to the payouts. Once per deduction: the caller holds the row
+   * locks of every payout on this source, which are all made together.
+   */
+  private static async shareWithInvestors(
+    sourceId: string,
+    tx: AppTransactionClient,
+  ): Promise<void> {
+    const open = await tx.payoutDeduction.findMany({
+      where: { ...unshared, sourceId },
+    });
+    if (open.length === 0) return;
+    const investors = await tx.payout.findMany({
+      where: { sourceId, sourceType: PayoutSourceType.investor_revenue_share },
+      orderBy: { id: "asc" },
+    });
+    const now = new Date();
+    for (const d of open) {
+      // None when the investors get all of it.
+      const owner = await tx.payout.findFirst({
+        where: {
+          sourceId,
+          sourceType: d.sourceType,
+          providerId: d.providerId,
+        },
+      });
+      const all = investors.reduce(
+        (sum, p) => sum.add(p.allocationAmount),
+        owner?.allocationAmount ?? ZERO,
+      );
+      let left = d.amount;
+      if (all.gt(0)) {
+        const parts = investors.map((p, i) => {
+          const last = !owner && i === investors.length - 1;
+          const amount = last
+            ? left
+            : Prisma.Decimal.min(
+                left,
+                d.amount.mul(p.allocationAmount).div(all).toDecimalPlaces(2),
+              );
+          left = left.sub(amount);
+          return {
+            key: `${d.key}:investor:${p.providerId}`,
+            providerId: p.providerId,
+            sourceType: p.sourceType,
+            sourceId,
+            amount,
+            refundId: d.refundId ?? undefined,
+          };
+        });
+        await this.record(parts, tx);
+      }
+      await tx.payoutDeduction.update({
+        where: { id: d.id },
+        data: {
+          amount: left,
+          sharedAt: now,
+          ...(left.lte(0) && { settledAt: now }),
+        },
+      });
+    }
   }
 
   /**
@@ -60,15 +269,24 @@ export default class PayoutDeductionRepo {
    */
   static async apply(payoutId: string): Promise<Applied> {
     return prisma.$transaction(async (tx): Promise<Applied> => {
-      await tx.$executeRaw`SELECT id FROM payouts WHERE id = ${payoutId} FOR UPDATE`;
+      // With the others on its source, always in the same order: a refund is
+      // shared between them.
+      await tx.$executeRaw`
+        SELECT id FROM payouts
+        WHERE "sourceId" = (SELECT "sourceId" FROM payouts WHERE id = ${payoutId})
+        ORDER BY id FOR UPDATE`;
       const payout = await tx.payout.findUnique({ where: { id: payoutId } });
       if (!payout) return { kind: "none" };
+      await this.shareWithInvestors(payout.sourceId, tx);
       const open = await tx.payoutDeduction.findMany({
         where: {
           sourceType: payout.sourceType,
           sourceId: payout.sourceId,
           providerId: payout.providerId,
           settledAt: null,
+          refusedNote: null,
+          // Recorded since the lines above: whoever recorded it applies it.
+          NOT: unshared,
         },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       });
@@ -200,6 +418,103 @@ export default class PayoutDeductionRepo {
     });
   }
 
+  /** A reversal somebody made in Stripe's dashboard, counted once (api#938). */
+  static async reversedOutside(
+    payoutId: string,
+    reversalId: string,
+    amount: Prisma.Decimal,
+  ): Promise<boolean> {
+    return prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM payouts WHERE id = ${payoutId} FOR UPDATE`;
+      const payout = await tx.payout.findUniqueOrThrow({
+        where: { id: payoutId },
+      });
+      const matches = await tx.payoutDeduction.findMany({
+        where: {
+          providerId: payout.providerId,
+          sourceType: payout.sourceType,
+          sourceId: payout.sourceId,
+          amount,
+          settledAt: null,
+          refundId: { not: null },
+          NOT: { key: { startsWith: "stripe-reversal:" } },
+        },
+        select: { id: true, refundId: true },
+      });
+      const match = matches.length === 1 ? matches[0] : null;
+      const { count } = await tx.payoutDeduction.createMany({
+        data: [
+          {
+            key: `stripe-reversal:${reversalId}`,
+            providerId: payout.providerId,
+            sourceType: payout.sourceType,
+            sourceId: payout.sourceId,
+            // This row is idempotency evidence for the outside reversal. If
+            // its matching refund deduction already exists, keep the money in
+            // that row so it is counted only once by refund reconciliation.
+            amount: match ? ZERO : amount,
+            reverseAmount: amount,
+            settledAt: new Date(),
+            ...(match?.refundId && { refundId: match.refundId }),
+            ...(matches.length > 1 && {
+              refusedNote:
+                "A dashboard transfer reversal matched multiple refund deductions; admin review required.",
+            }),
+          },
+        ],
+        skipDuplicates: true,
+      });
+      if (count === 0) return false;
+      if (match) {
+        await tx.payoutDeduction.updateMany({
+          where: { id: match.id, settledAt: null },
+          data: { settledAt: new Date() },
+        });
+      } else if (matches.length > 1) {
+        await tx.payoutDeduction.updateMany({
+          where: { id: { in: matches.map((row) => row.id) }, settledAt: null },
+          data: {
+            refusedNote:
+              "A dashboard transfer reversal could match this deduction, but multiple refunds have the same amount; admin review required.",
+          },
+        });
+      }
+      await tx.payout.update({
+        where: { id: payoutId },
+        data: {
+          reversedAmount: Prisma.Decimal.min(
+            payout.payoutAmount,
+            payout.reversedAmount.add(amount),
+          ),
+          ...(matches.length > 1 && {
+            reversalError:
+              "More than one payout deduction matched a dashboard transfer reversal; admin review required.",
+          }),
+        },
+      });
+      return true;
+    });
+  }
+
+  /** Stops a refund deduction for an admin to reconcile when matching is ambiguous. */
+  static async ambiguousOutside(
+    payoutId: string,
+    r: Reversal,
+    note: string,
+  ): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM payouts WHERE id = ${payoutId} FOR UPDATE`;
+      await tx.payoutDeduction.updateMany({
+        where: { id: r.deductionId, settledAt: null },
+        data: { refusedNote: note },
+      });
+      await tx.payout.update({
+        where: { id: payoutId },
+        data: { reversalError: note },
+      });
+    });
+  }
+
   /** Stripe refused it for good: an admin settles it in Stripe. */
   static async refused(payoutId: string, r: Reversal, note: string) {
     await prisma.$transaction(async (tx) => {
@@ -252,18 +567,25 @@ export default class PayoutDeductionRepo {
         sourceType: PayoutSourceType.event_host_markup,
         sourceId: bookingId,
         settledAt: null,
+        sharedAt: null,
         reversalTriedAt: null,
         refundId: { not: null },
       },
       select: {
         id: true,
         refund: {
-          select: { assetTransactionId: true, serviceTransactionId: true },
+          select: {
+            assetTransactionId: true,
+            serviceTransactionId: true,
+            venueTransactionId: true,
+          },
         },
       },
     });
     const lineOf = (d: (typeof open)[number]) =>
-      d.refund?.assetTransactionId ?? d.refund?.serviceTransactionId;
+      d.refund?.assetTransactionId ??
+      d.refund?.serviceTransactionId ??
+      d.refund?.venueTransactionId;
     const lines = open.flatMap((d) => lineOf(d) ?? []);
     if (lines.length === 0) return;
     const counted = await counts(lines);
@@ -302,7 +624,7 @@ export default class PayoutDeductionRepo {
       await this.record(
         [
           {
-            key: `sent-before-refund:${transferId}`,
+            key: `${SENT_BEFORE}${transferId}`,
             providerId: payout.providerId,
             sourceType: payout.sourceType,
             sourceId: payout.sourceId,
@@ -321,10 +643,11 @@ export default class PayoutDeductionRepo {
       SELECT p.id
       FROM payout_deductions d
       JOIN payouts p
-        ON p."sourceType" = d."sourceType"
-       AND p."sourceId" = d."sourceId"
-       AND p."providerId" = d."providerId"
-      WHERE d."settledAt" IS NULL
+        ON p."sourceId" = d."sourceId"
+       AND ((p."sourceType" = d."sourceType" AND p."providerId" = d."providerId")
+         OR (p."sourceType" = 'investor_revenue_share' AND d."sharedAt" IS NULL
+             AND d."sourceType" IN ('event_venue_transaction', 'event_host_markup')))
+      WHERE d."settledAt" IS NULL AND d."refusedNote" IS NULL
       GROUP BY p.id
       ORDER BY MIN(d."reversalTriedAt") ASC NULLS FIRST, MIN(d."createdAt")
       LIMIT ${take}`;

@@ -42,9 +42,8 @@ export const PERMISSIONS = [
   /** May see the global payments listing. */
   "payments:read:all",
   /**
-   * May write payment records by hand - create one, or set its status.
-   * Real payments are written by Stripe's webhook; this is bookkeeping for
-   * the cases it doesn't cover, so it is not a citizen capability.
+   * Guards the retired endpoints that wrote payment records by hand
+   * (api#939). They refuse everyone; only Stripe records payments.
    */
   "payments:manage",
   /** May work the disputes queue and resolve a dispute. */

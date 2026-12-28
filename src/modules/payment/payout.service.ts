@@ -24,7 +24,12 @@ export default class PaymentPayoutSvc {
       await tx.$executeRaw`SELECT id FROM invoices WHERE id = ${invoiceId} FOR UPDATE`;
       const invoice = await tx.invoice.findUnique({
         where: { id: invoiceId },
-        include: { items: true, payments: { where: { status: "paid" } } },
+        include: {
+          items: true,
+          payments: {
+            where: { status: { in: ["paid", "partially_refunded"] } },
+          },
+        },
       });
 
       if (!invoice) throw new Error("Invoice not found");
@@ -139,6 +144,7 @@ export default class PaymentPayoutSvc {
             gatewayFeeAmount: gatewayFee,
             payoutAmount: payoutAmount,
             currency: invoice.currency,
+            autoSend: true,
           },
           update: {}, // already exists — no-op, this is the idempotency guard
         });
