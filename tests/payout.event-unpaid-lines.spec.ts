@@ -64,9 +64,11 @@ beforeEach(() => {
   vi.restoreAllMocks();
   paid = [];
   investorSplits = [];
-  vi.spyOn(svc, "createAndFire").mockImplementation(async (p: unknown) => {
-    const { providerId, sourceType, sourceId } = p as (typeof paid)[number];
-    paid.push({ providerId, sourceType, sourceId });
+  vi.spyOn(svc, "payTogether").mockImplementation(async (orders: unknown) => {
+    for (const o of orders as typeof paid) {
+      const { providerId, sourceType, sourceId } = o;
+      paid.push({ providerId, sourceType, sourceId });
+    }
   });
   vi.spyOn(svc, "eventPaymentReferences").mockResolvedValue({
     byLine: new Map(),

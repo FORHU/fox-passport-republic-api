@@ -346,7 +346,7 @@ model Payout {
   // Idempotency guard: a retried webhook or a defensively-repeated
   // updateStatus(completed) must not create a second Payout (and fire a
   // second Stripe transfer) for the same provider's cut of the same source
-  // row. `PayoutSvc.createPayoutRecord` upserts against this.
+  // row. `PayoutSvc.payTogether` inserts against this.
   @@unique([sourceType, sourceId, providerId])
   @@index([status])
   @@map("payouts")
@@ -411,6 +411,9 @@ model PayoutDeduction {
   refusals        Int              @default(0)
   // Stripe refused it for good: an admin settles it in Stripe.
   refusedNote     String?
+  // When an owner's was shared with the investors in the same money, whose
+  // parts are rows of their own (api#937).
+  sharedAt        DateTime?
   settledAt       DateTime?
   createdAt       DateTime         @default(now())
 

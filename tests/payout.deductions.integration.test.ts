@@ -455,4 +455,227 @@ describe("refunds taken off payouts (api#928, api#929)", () => {
     }
     expect(received()).toBe(600 * ids.length);
   });
+
+  /**
+   * api#937: an investor's share is of what is left after refunds. A venue
+   * line of 1,000 with a 20% investor pays the owner 800 and the investor 200.
+   */
+  describe("shared with investors", () => {
+    const venue = PayoutSourceType.event_venue_transaction;
+    const share = PayoutSourceType.investor_revenue_share;
+    const extra: string[] = [];
+    let investor = "";
+    let second = "";
+
+    const backer = async (stripe = true) => {
+      const { id } = await prisma.user.create({
+        data: {
+          email: `ded-${run}-backer-${extra.length}@example.com`,
+          name: "Investor",
+          password: "pw",
+          ...(stripe && {
+            stripeAccountId: `acct_ded_${run}_${extra.length}`,
+            stripePayoutsEnabled: true,
+          }),
+        },
+      });
+      extra.push(id);
+      return id;
+    };
+    const payAll = (
+      sourceId: string,
+      owner: number,
+      cuts: [string, number][],
+      ownerType: PayoutSourceType = venue,
+    ) =>
+      (
+        PayoutSvc as unknown as { payTogether(o: object[]): Promise<void> }
+      ).payTogether([
+        { providerId: ready, sourceType: ownerType, sourceId, amount: owner },
+        ...cuts.map(([providerId, amount]) => ({
+          providerId,
+          sourceType: share,
+          sourceId,
+          amount,
+        })),
+      ]);
+    const refundOwner = (sourceId: string, amount: number, key: string) =>
+      PayoutSvc.reversePayoutForSource(sourceId, amount, {
+        providerId: ready,
+        sourceType: venue,
+        key: `${sourceId}:${key}`,
+      });
+    /** What one recipient is left with, by the ledger. */
+    const net = async (sourceId: string, providerId: string) => {
+      const p = await prisma.payout.findFirstOrThrow({
+        where: { sourceId, providerId },
+      });
+      return p.failureReason === "source_refunded"
+        ? 0
+        : p.payoutAmount.sub(p.reversedAmount).toNumber();
+    };
+
+    beforeAll(async () => {
+      investor = await backer();
+      second = await backer();
+    });
+    afterAll(async () => {
+      await prisma.payout.deleteMany({ where: { providerId: only(...extra) } });
+      await prisma.user.deleteMany({ where: { id: only(...extra) } });
+    });
+
+    it.each([
+      ["before the payouts exist", "before"],
+      ["after they were sent", "after"],
+    ])("shares a refund made %s", async (_, when) => {
+      const id = source();
+      if (when === "before") await refundOwner(id, 500, "half");
+      await payAll(id, 800, [[investor, 200]]);
+      if (when === "after") await refundOwner(id, 500, "half");
+
+      expect(await net(id, ready)).toBe(400);
+      expect(await net(id, investor)).toBe(100);
+      expect(received()).toBe(500);
+    });
+
+    it("shares a refund made while the transfers are on their way", async () => {
+      const id = source();
+      let once = false;
+      bank.sending = async () => {
+        if (once) return;
+        once = true;
+        await refundOwner(id, 500, "mid-air");
+      };
+      await payAll(id, 800, [[investor, 200]]);
+      await PayoutSvc.settleOpenDeductions(1000);
+
+      expect(await net(id, ready)).toBe(400);
+      expect(await net(id, investor)).toBe(100);
+      expect(received()).toBe(500);
+    });
+
+    it("shares each refund once, however often it is reported", async () => {
+      const id = source();
+      await payAll(id, 800, [[investor, 200]]);
+      await Promise.all([1, 2, 3].map(() => refundOwner(id, 200, "same")));
+      await refundOwner(id, 200, "same");
+      await refundOwner(id, 300, "other");
+      await PayoutSvc.settleOpenDeductions(1000);
+
+      expect(await net(id, ready)).toBe(400);
+      expect(await net(id, investor)).toBe(100);
+      expect(received()).toBe(500);
+    });
+
+    it("splits between several investors to the cent and never below zero", async () => {
+      const id = source();
+      await payAll(id, 333.34, [
+        [investor, 333.33],
+        [second, 333.33],
+      ]);
+      await refundOwner(id, 100, "a");
+      const left = await Promise.all(
+        [ready, investor, second].map((p) => net(id, p)),
+      );
+      expect(left.reduce((s, n) => s + n * 100, 0)).toBeCloseTo(90000, 5);
+      expect(Math.max(...left) - Math.min(...left)).toBeLessThan(0.02);
+
+      await refundOwner(id, 5000, "more than all");
+      expect(received()).toBe(0);
+    });
+
+    it("takes it off the investor when they get all of it", async () => {
+      const id = source();
+      await payAll(id, 0, [[investor, 1000]]);
+      await refundOwner(id, 300, "part");
+
+      expect(await net(id, investor)).toBe(700);
+      expect(
+        await prisma.payoutDeduction.count({
+          where: { sourceId: id, settledAt: null },
+        }),
+      ).toBe(0);
+    });
+
+    it("finds a refund of an investor's money that a stopped process left open", async () => {
+      const id = source();
+      await payAll(id, 0, [[investor, 1000]]);
+      await Deductions.record([
+        {
+          key: `${id}:crashed`,
+          providerId: ready,
+          sourceType: venue,
+          sourceId: id,
+          amount: new Prisma.Decimal(300),
+        },
+      ]);
+      await PayoutSvc.settleOpenDeductions(1000);
+      expect(await net(id, investor)).toBe(700);
+    });
+
+    it("lowers the share of an investor whose Stripe account isn't ready", async () => {
+      const id = source();
+      const late = await backer(false);
+      await payAll(id, 800, [[late, 200]]);
+      await refundOwner(id, 500, "half");
+
+      const p = await prisma.payout.findFirstOrThrow({
+        where: { sourceId: id, providerId: late },
+      });
+      expect(p).toMatchObject({
+        status: "failed",
+        failureReason: "not_onboarded",
+      });
+      expect(p.payoutAmount.toNumber()).toBe(100);
+      expect(p.allocationAmount.toNumber()).toBe(200);
+      expect(received()).toBe(400);
+    });
+
+    it("doesn't share again what was taken off before", async () => {
+      const id = source();
+      await prisma.payoutDeduction.create({
+        data: {
+          key: `${id}:old`,
+          providerId: ready,
+          sourceType: venue,
+          sourceId: id,
+          amount: 500,
+          settledAt: new Date(),
+        },
+      });
+      await payAll(id, 800, [[investor, 200]]);
+      await refundOwner(id, 100, "new");
+
+      expect(await net(id, ready)).toBe(720);
+      expect(await net(id, investor)).toBe(180);
+    });
+
+    it("leaves gear and service refunds to their Supplier", async () => {
+      const id = source();
+      await payAll(id, 800, [[investor, 200]], sourceType);
+      await refund(id, 100, "gear");
+
+      expect(await net(id, ready)).toBe(700);
+      expect(await net(id, investor)).toBe(200);
+    });
+
+    it("ends right however refunds and the payouts meet", async () => {
+      const ids = Array.from({ length: 8 }, source);
+      await Promise.all(
+        ids.flatMap((id) => [
+          payAll(id, 800, [[investor, 200]]),
+          refundOwner(id, 250, "one"),
+          refundOwner(id, 150, "two"),
+          payAll(id, 800, [[investor, 200]]),
+        ]),
+      );
+      await PayoutSvc.settleOpenDeductions(1000);
+
+      for (const id of ids) {
+        expect(await net(id, ready)).toBe(480);
+        expect(await net(id, investor)).toBe(120);
+      }
+      expect(received()).toBe(600 * ids.length);
+    });
+  });
 });
