@@ -102,15 +102,20 @@ async function paidForLine(
 }
 
 /**
- * Whether a failed refund can still be sent without giving back more than was
- * paid (api#927). A failed refund keeps its amount reserved, so there is room,
- * unless the same money has gone back another way since: by hand, or before
- * failed refunds were counted.
+ * How much of a failed refund can still go back without giving back more than
+ * was paid (api#927). A failed refund keeps its amount reserved, so that is all
+ * of it, unless the same money has gone back another way since: by hand, or
+ * before failed refunds were counted.
  */
-export async function hasRoomToRetry(
+export async function roomLeft(
   refund: Row,
   db: AppTransactionClient = prisma,
-): Promise<boolean> {
+): Promise<Prisma.Decimal> {
+  let room = refund.amount;
+  const upTo = (left: Prisma.Decimal) => {
+    // A cent over is only rounding.
+    if (left.add(ROUNDING).lt(room)) room = Prisma.Decimal.max(0, left);
+  };
   if (refund.paymentId) {
     const payment = await db.payment.findUnique({
       where: { id: refund.paymentId },
@@ -124,17 +129,12 @@ export async function hasRoomToRetry(
       },
       select: { amount: true },
     });
-    if (
-      payment &&
-      sum(others).add(refund.amount).gt(payment.amount.add(ROUNDING))
-    ) {
-      return false;
-    }
+    if (payment) upTo(payment.amount.sub(sum(others)));
   }
 
   const itemId = refund.invoiceItemId ?? (await swappedItem(refund, db));
   const line = itemId ? await paidForLine(itemId, db) : null;
-  if (!itemId || !line) return true;
+  if (!itemId || !line) return room;
   const others = await db.refund.findMany({
     where: {
       id: { not: refund.id },
@@ -148,9 +148,16 @@ export async function hasRoomToRetry(
     select: { amount: true },
   });
   // What a cheaper swap gives back is already off what was paid.
-  const own = refund.invoiceItemId ? refund.amount : new Prisma.Decimal(0);
-  return sum(others).add(own).lte(line.paid.add(ROUNDING));
+  const paid = refund.invoiceItemId ? line.paid : line.paid.add(refund.amount);
+  upTo(paid.sub(sum(others)));
+  return room;
 }
+
+/** Whether all of a failed refund can still be sent. */
+export const hasRoomToRetry = async (
+  refund: Row,
+  db: AppTransactionClient = prisma,
+): Promise<boolean> => (await roomLeft(refund, db)).eq(refund.amount);
 
 /** The invoice item behind a cheaper Supplier swap's refund. */
 async function swappedItem(

@@ -1236,6 +1236,30 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         },
       );
 
+      it("counts only what was still missing when part of it went back before", async () => {
+        const { e, failed } = await refused();
+        await prisma.refund.create({
+          data: {
+            paymentId: failed.paymentId,
+            invoiceItemId: failed.invoiceItemId,
+            assetTransactionId: e.kept.id,
+            amount: 400,
+            status: "succeeded",
+          },
+        });
+
+        await RefundSvc.resolveManual(failed.id, admin, "gave the rest");
+
+        const closed = await row(failed.id);
+        expect(Number(closed.amount)).toBe(round(line - 400));
+        expect(Number(closed.supplierClawback)).toBeCloseTo(
+          (1000 * (line - 400)) / line,
+          2,
+        );
+        await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+        expect(all()).toBeCloseTo(parts(2).lineTotal, 2);
+      });
+
       it("isn't reopened by a late failure once it is settled by hand", async () => {
         const { failed } = await refused();
         await prisma.refund.update({
