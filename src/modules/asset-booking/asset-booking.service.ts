@@ -1,3 +1,4 @@
+import LatePaymentSvc, { paidTooLate } from "../refund/late-payment.service";
 import {
   agreedPolicy,
   itemPolicySnapshot,
@@ -384,10 +385,16 @@ export default class AssetBookingSvc {
     if (requesterId !== null) forParty(booking, requesterId);
     if (requesterId !== null && booking.userId !== requesterId)
       throw new Error("Unauthorized");
-    // Charged for a cancelled booking: a person decides (refund or
-    // reinstate), as for an event booking's.
-    if (booking.status === ItemBookingStatus.cancelled)
+    // Charged for a cancelled booking: all of it goes back (api#964).
+    if (booking.status === ItemBookingStatus.cancelled) {
+      const late = await LatePaymentSvc.giveBackItem(
+        "asset",
+        id,
+        transactionId,
+      );
+      if (late === "refunded") throw paidTooLate();
       throw new AppError("Booking is cancelled", 409);
+    }
     // The success page confirms again each time it opens.
     const sameConfirmed = (b: typeof booking) =>
       b.paymentStatus === "paid" && b.paymentTransactionId === transactionId;
@@ -423,6 +430,13 @@ export default class AssetBookingSvc {
     if (!confirmed) {
       const now = await this.getById(id);
       if (sameConfirmed(now)) return now;
+      // Cancelled since it was looked at above.
+      const late = await LatePaymentSvc.giveBackItem(
+        "asset",
+        id,
+        transactionId,
+      );
+      if (late === "refunded") throw paidTooLate();
       console.error(
         "[PAYMENT-ATTENTION] Asset booking paid but not confirmed",
         {

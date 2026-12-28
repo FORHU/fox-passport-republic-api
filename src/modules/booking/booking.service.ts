@@ -6,6 +6,7 @@ import { venueItemsTotal } from "../pricing/venue-price";
 import { originalPriceLines } from "../pricing/booking-price-lines";
 import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import { queueRefund, sendRefunds } from "../refund/refund-outbox";
+import LatePaymentSvc, { paidTooLate } from "../refund/late-payment.service";
 import { AppError, notFound } from "../../utils/errors";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
@@ -3143,6 +3144,14 @@ export default class BookingSvc {
     if (paymentIntent.metadata.bookingId !== bookingId) {
       throw new AppError("This payment was not made for this booking", 403);
     }
+    // Cancelled before it landed: all of it goes back (api#964).
+    const late = await LatePaymentSvc.giveBack(
+      "event",
+      bookingId,
+      paymentIntent,
+    );
+    if (late === "refunded") throw paidTooLate();
+    if (late) throw new AppError("This booking was cancelled", 409);
     // Short or in another currency: the money is kept, the booking is not
     // confirmed, and a person decides (api#559).
     const shortfall = await PaymentSvc.intentShortfall(
@@ -3220,6 +3229,10 @@ export default class BookingSvc {
     // webhook's own settlement (api#562).
     await PaymentSvc.paymentIntentPaid(bookingId, input.transactionId);
     await PaymentSvc.settleBooking(bookingId);
+    // Cancelled since it was looked at above.
+    if (await LatePaymentSvc.giveBack("event", bookingId, paymentIntent)) {
+      throw paidTooLate();
+    }
 
     // No bump here: every write above went through `PaymentRepo` or
     // `BookingRepo`, both of which retire the cache before they return. That
