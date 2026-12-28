@@ -28,6 +28,13 @@ export default class PaymentPayoutSvc {
       });
 
       if (!invoice) throw new Error("Invoice not found");
+      // Cancelled before it was paid out: there is nothing to pay.
+      if (
+        invoice.status === "refunded" ||
+        invoice.status === "partially_refunded"
+      ) {
+        return [];
+      }
       if (invoice.status !== "paid")
         throw new Error("Cannot allocate a non-paid invoice");
 

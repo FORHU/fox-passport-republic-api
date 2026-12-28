@@ -121,6 +121,9 @@ const EventCheckoutSvc = (
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))
   .default;
 const AdminSvc = (await import("../src/modules/admin/admin.service")).default;
+const Deductions = (
+  await import("../src/modules/payout/payout-deduction.repository")
+).default;
 const Payments = (await import("../src/modules/payment/payment.repository"))
   .default;
 const RefundSvc = (await import("../src/modules/refund/refund.service"))
@@ -1113,6 +1116,147 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         "rejected",
       ]);
       expect(all()).toBe(paid);
+    });
+
+    describe("a refund and a cancellation at the same moment (api#930)", () => {
+      const line = parts(1000).lineTotal;
+      const cancel = (e: Awaited<ReturnType<typeof paidEvent>>) =>
+        EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+
+      it.each([1, 2, 3, 4, 5, 6])(
+        "never gives an item back twice, whoever is first (%i)",
+        async (round_) => {
+          const e = await paidEvent("approved");
+          const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+          // The cancellation reads for a while before it takes its locks.
+          const [admins] = await Promise.allSettled([
+            wait(round_ * 6).then(() => refund(e.kept.id, line)),
+            cancel(e),
+          ]);
+
+          expect(all()).toBeCloseTo(e.total, 2);
+          const refunds = await prisma.refund.findMany({
+            where: { payment: { providerReference: e.intent } },
+          });
+          const given = refunds.reduce((sum, r) => sum + Number(r.amount), 0);
+          expect(given).toBeCloseTo(e.total, 2);
+          expect(await takenBack(e.kept.id)).toBe(1000);
+          if (admins.status === "rejected") {
+            expect(String(admins.reason)).toMatch(
+              /remaining: 0|nothing to refund/,
+            );
+          }
+        },
+      );
+
+      it("counts an admin's refund that lands while the cancellation is being worked out", async () => {
+        const e = await paidEvent("approved");
+        const real = prisma.$transaction.bind(prisma);
+        // After it has read the Event, before it takes any lock.
+        const claim = vi
+          .spyOn(prisma, "$transaction")
+          .mockImplementationOnce((async (...args: never[]) => {
+            await refund(e.kept.id, 500);
+            return (real as (...a: never[]) => unknown)(...args);
+          }) as never);
+        await cancel(e);
+        claim.mockRestore();
+
+        expect(all()).toBeCloseTo(e.total, 2);
+      });
+
+      it.each([
+        [
+          "its booking was cancelled on its own",
+          (e: Awaited<ReturnType<typeof paidEvent>>) =>
+            prisma.booking.update({
+              where: { id: e.booking.id },
+              data: { status: "cancelled" },
+            }),
+        ],
+        [
+          "it was moved to another date",
+          (e: Awaited<ReturnType<typeof paidEvent>>) =>
+            prisma.event.update({
+              where: { id: e.event.id },
+              data: {
+                startAt: new Date(e.event.startAt.getTime() - 3_600_000),
+              },
+            }),
+        ],
+      ])("refunds nothing when %s meanwhile", async (_, change) => {
+        const e = await paidEvent("approved");
+        const real = prisma.$transaction.bind(prisma);
+        const claim = vi
+          .spyOn(prisma, "$transaction")
+          .mockImplementationOnce((async (...args: never[]) => {
+            await change(e);
+            return (real as (...a: never[]) => unknown)(...args);
+          }) as never);
+        await expect(cancel(e)).rejects.toMatchObject({ status: 409 });
+        claim.mockRestore();
+        expect(all()).toBe(0);
+      });
+
+      it("counts a refund an admin made by hand at that moment", async () => {
+        const e = await paidEvent("approved");
+        const real = prisma.$transaction.bind(prisma);
+        const claim = vi
+          .spyOn(prisma, "$transaction")
+          .mockImplementationOnce((async (...args: never[]) => {
+            await AdminSvc.createManualRefund({
+              bookingId: e.booking.id,
+              amount: 300,
+              reason: "paid in cash",
+              adminId: admin,
+            });
+            return (real as (...a: never[]) => unknown)(...args);
+          }) as never);
+        await cancel(e);
+        claim.mockRestore();
+
+        expect(all()).toBeCloseTo(e.total - 300, 2);
+      });
+
+      it("loses no refund or deduction when it stops before Stripe is called", async () => {
+        const e = await paidEvent("approved");
+        stripeState.silent = true;
+        const stop = vi
+          .spyOn(PayoutSvc, "settleDeductions")
+          .mockRejectedValue(new Error("stopped"));
+        await cancel(e);
+        stop.mockRestore();
+        stripeState.silent = false;
+        expect(all()).toBe(0);
+
+        await prisma.refund.updateMany({
+          where: { payment: { providerReference: e.intent } },
+          data: { nextAttemptAt: new Date(0) },
+        });
+        await sendDueRefunds();
+        await sendDueRefunds();
+
+        expect(all()).toBeCloseTo(e.total, 2);
+        expect(await takenBack(e.kept.id)).toBe(1000);
+        expect(await takenBack(e.old.id)).toBe(2);
+      });
+
+      it("changes nothing when working out the refunds fails", async () => {
+        const e = await paidEvent("approved");
+        const record = vi
+          .spyOn(Deductions, "record")
+          .mockRejectedValueOnce(new Error("connection lost"));
+        await expect(cancel(e)).rejects.toThrow("connection lost");
+        record.mockRestore();
+        expect(
+          await prisma.refund.count({
+            where: { payment: { providerReference: e.intent } },
+          }),
+        ).toBe(0);
+
+        await cancel(e);
+        expect(all()).toBeCloseTo(e.total, 2);
+      });
     });
 
     describe("a refund that failed is still owed, once (api#927)", () => {

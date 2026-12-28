@@ -45,6 +45,7 @@ vi.mock("../src/utils/prisma", async () => {
 vi.mock("../src/modules/payment/payment.repository", () => ({
   default: {
     getBookingPayments: m.payments,
+    lockPayments: vi.fn(),
     markRefundStatusFromRefunds: vi.fn(),
   },
 }));

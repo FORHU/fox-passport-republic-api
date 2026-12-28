@@ -403,6 +403,70 @@ describe("Central Payment & Checkout Integration Tests", () => {
       await prisma.user.deleteMany({ where: { id: provider.id } });
     });
 
+    it("never pays out or reopens a sponsorship refunded before Stripe repeated its payment (api#929)", async () => {
+      const refunded = await prisma.partnershipProposal.create({
+        data: {
+          partnerId: testUser.id,
+          targetEventId: event.id,
+          partnershipType: "sponsorship",
+          title: "Refunded sponsorship",
+          description: "Test sponsorship",
+          proposedAmount: 1000,
+          status: "accepted",
+        },
+      });
+      const invoice = await InvoiceSvc.createInvoice({
+        payerId: testUser.id,
+        items: [
+          {
+            amount: 1000,
+            description: "Refunded item",
+            sourceType: "sponsorship" as any,
+            sourceId: refunded.id,
+          },
+        ],
+      });
+      const session = `cs_refunded_${invoice.id}`;
+      const reference = `pi_refunded_${invoice.id}`;
+      await prisma.checkout.create({
+        data: {
+          invoiceId: invoice.id,
+          provider: "stripe",
+          providerSessionId: session,
+          status: "completed",
+        } as any,
+      });
+      await prisma.payment.create({
+        data: {
+          invoiceId: invoice.id,
+          amount: 1000,
+          method: "card",
+          status: "refunded",
+          providerReference: reference,
+        },
+      });
+      await prisma.invoice.update({
+        where: { id: invoice.id },
+        data: { status: "refunded" },
+      });
+
+      await WebhookSvc.handlePaymentSuccess(session, reference, 1000, "php");
+      await PayoutSvc.allocatePayouts(invoice.id);
+
+      expect(
+        await prisma.payout.count({ where: { sourceId: refunded.id } }),
+      ).toBe(0);
+      expect(
+        await prisma.invoice.findUniqueOrThrow({ where: { id: invoice.id } }),
+      ).toMatchObject({ status: "refunded" });
+      expect(
+        await prisma.payment.findUniqueOrThrow({
+          where: { providerReference: reference },
+        }),
+      ).toMatchObject({ status: "refunded" });
+      await prisma.partnershipProposal.delete({ where: { id: refunded.id } });
+    });
+
     it("calling allocatePayouts twice for the same invoice creates exactly one Payout row", async () => {
       const invoice = await InvoiceSvc.createInvoice({
         payerId: testUser.id,

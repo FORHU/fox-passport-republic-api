@@ -528,6 +528,8 @@ export default class AdminSvc {
       // A booking's payments hang off its invoices.
       const invoiceIds = await PayableRepo.invoiceIdsForBooking(data.bookingId);
       const refund = await prisma.$transaction(async (tx) => {
+        // The booking first, in the order a cancellation takes them (api#930).
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${data.bookingId} FOR UPDATE`;
         // `Refund.paymentId` is required: an admin picks a booking (and, when
         // it has more than one paid payment, which one), not a payment row.
         const paid = await tx.payment.findMany({
@@ -579,7 +581,7 @@ export default class AdminSvc {
         });
         if (failed) {
           throw conflict(
-            "A refund of this payment failed and is still owed. Send it again or settle it by hand from the failed refunds first",
+            "A refund of this payment failed and is still owed. Approve it to send it again, or reject it, first",
             "REFUND_FAILED_BEFORE",
           );
         }
@@ -892,7 +894,7 @@ export default class AdminSvc {
       // the failed one comes first.
       if (stillOwed.gt(0)) {
         throw conflict(
-          `${stillOwed.toFixed(2)} of this item failed before and is still owed. Send it again or settle it from the failed refunds, then refund the rest`,
+          `${stillOwed.toFixed(2)} of this item failed before and is still owed. Approve it to send it again, or reject it, before refunding the rest`,
           "REFUND_FAILED_BEFORE",
         );
       }

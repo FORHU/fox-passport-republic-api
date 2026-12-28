@@ -42,6 +42,8 @@ vi.mock("../src/utils/prisma", () => ({
       findMany: db.venueFind,
       updateMany: db.venueUpdate,
     },
+    // The booking's lock: cancel-paid-frees-dates.integration.test.ts.
+    $executeRaw: vi.fn(async () => 1),
     $transaction: async (ops: unknown[]) => Promise.all(ops),
   },
 }));
