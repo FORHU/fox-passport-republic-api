@@ -338,7 +338,7 @@ async function main() {
     await prisma.foxerSpecialization.createMany({
       data: categories.map((category) => ({
         userId: u[who],
-        roleType: "providerFoxer" as const,
+        roleType: "eventCoordinator" as const,
         category,
         source: "declared",
       })),

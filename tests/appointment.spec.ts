@@ -942,7 +942,7 @@ describe("Organizer requests", () => {
     expect(where.OR).toContainEqual({
       foxerSpecializations: {
         some: {
-          roleType: { in: ["providerFoxer"] },
+          roleType: { in: ["eventCoordinator", "providerFoxer"] },
           category: { contains: "wedding", mode: "insensitive" },
         },
       },

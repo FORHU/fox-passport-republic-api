@@ -3,6 +3,7 @@ import {
   AppointmentKind,
   AppointmentStatus,
   Prisma,
+  RoleApplicationType,
   RoleType,
 } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
@@ -111,9 +112,15 @@ export default class AppointmentRepo {
     limit: number;
   }) {
     const q = filter.q?.trim();
-    // Event Coordinator categories are stored as Provider specialties
-    // (api#527/#917), including the re-tagged legacy category rows.
-    const tagRoles = { in: [RoleType.providerFoxer] };
+    // Coordinators are Providers with the event_coordinators specialty
+    // (api#527). The event and venue kinds they take are tagged
+    // `eventCoordinator` (api#917), so both are searched and shown.
+    const tagRoles = {
+      in: [
+        RoleApplicationType.eventCoordinator,
+        RoleApplicationType.providerFoxer,
+      ],
+    };
     return prisma.user.findMany({
       where: {
         roleType: { has: RoleType.providerFoxer },

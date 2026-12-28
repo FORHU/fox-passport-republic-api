@@ -425,8 +425,10 @@ export default class RoleRequestService {
       // 3. If approved, grant the role and copy declared specializations
       if (status === RequestStatus.approved) {
         // An Event Coordinator application grants Provider and its specialty
-        // below. Its event and venue categories remain specialties of the
-        // Provider account; they are not Provider service categories.
+        // below. Its event and venue categories are tagged eventCoordinator:
+        // they say which events the Coordinator takes (coordinator search
+        // reads them), not Provider services, so they stay out of the
+        // Provider's specialty list.
         const isCoordinatorApp =
           request.roleType === RoleApplicationType.eventCoordinator;
         // Grant the role once. Two open applications can end up for the same
@@ -475,9 +477,7 @@ export default class RoleRequestService {
           await tx.foxerSpecialization.createMany({
             data: declared.map((category) => ({
               userId: request.userId,
-              roleType: isCoordinatorApp
-                ? RoleType.providerFoxer
-                : (request.roleType as RoleType),
+              roleType: request.roleType,
               category,
               source: "declared",
             })),

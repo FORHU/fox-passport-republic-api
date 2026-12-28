@@ -281,7 +281,9 @@ model RoleRequest {
 model FoxerSpecialization {
   id        String   @id @default(uuid())
   userId    String
-  roleType  RoleType
+  // What the category belongs to. eventCoordinator holds the event and venue
+  // kinds a Coordinator takes; they are not services a Provider offers.
+  roleType  RoleApplicationType
   category  String
   source    String // "declared" | "earned"
   createdAt DateTime @default(now())
