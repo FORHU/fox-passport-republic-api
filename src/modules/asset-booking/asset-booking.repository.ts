@@ -1,6 +1,10 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { Prisma, ItemBookingStatus, PaymentStatus } from "@prisma/client";
-import { ARRIVABLE_STATUSES, OPEN_STATUSES } from "../../utils/booking-status";
+import {
+  ARRIVABLE_STATUSES,
+  OPEN_STATUSES,
+  statusChange,
+} from "../../utils/booking-status";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import type { PriceLineTerms } from "../pricing/booking-price-lines";
 
@@ -126,7 +130,7 @@ export default class AssetBookingRepo {
     status: ItemBookingStatus,
     from: readonly ItemBookingStatus[],
   ) {
-    if (!(await this.changeFrom(id, from, { status }))) return null;
+    if (!(await this.changeFrom(id, from, statusChange(status)))) return null;
     return prisma.assetBooking.findUniqueOrThrow({
       where: { id },
       include: {

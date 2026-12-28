@@ -1,4 +1,6 @@
-import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { closeFailedRefund } from "../refund/close-failed-refund";
+import { statusChange } from "../../utils/booking-status";
+import { prisma } from "../../utils/prisma";
 import { REAL_BOOKING } from "../../utils/seed-activity";
 import {
   venueCache,
@@ -325,9 +327,8 @@ export default class AdminRepo {
   }
 
   /**
-   * An admin rejecting a disputed refund. `succeeded` with `resolved` is what
-   * "the admin settled this by hand" looks like in this table - it was written
-   * that way in the controller and is carried over unchanged.
+   * An admin rejecting a disputed refund: closed as `succeeded`, without
+   * sending any money.
    */
   static async resolveRefund(
     id: string,
@@ -337,36 +338,7 @@ export default class AdminRepo {
     // moving status to `succeeded` is itself the resolution (see
     // `RefundSvc.getFailedRefunds`); the note is folded into `reason`, the
     // one surviving free-text field, rather than dropped.
-    return prisma.refund.update({
-      where: { id },
-      data: {
-        status: "succeeded",
-        reason: data.reason,
-      },
-    });
-  }
-
-  static async createManualRefund(
-    data: {
-      bookingId: string;
-      amount: number;
-      reason: string;
-      paymentId: string;
-    },
-    tx: AppTransactionClient = prisma,
-  ) {
-    // No `currency`/`initiatedBy`/`resolved`/`resolvedBy`/`resolvedAt`
-    // columns any more — see `resolveRefund` above. Who recorded it is in
-    // the audit log (`refund.manual`).
-    return tx.refund.create({
-      data: {
-        bookingId: data.bookingId,
-        paymentId: data.paymentId,
-        amount: data.amount,
-        status: "succeeded",
-        reason: data.reason,
-      },
-    });
+    return closeFailedRefund(id, data.reason);
   }
 
   // Dispute resolution only: matching on `disputed` stops a resolve call from
@@ -374,8 +346,8 @@ export default class AdminRepo {
   static async updateAssetBookingStatus(id: string, status: ItemBookingStatus) {
     return prisma.assetBooking.update({
       where: { id, status: ItemBookingStatus.disputed },
-      data: { status },
-      include: { asset: { select: { ownerId: true } } },
+      data: statusChange(status),
+      include: { asset: { select: { ownerId: true, name: true } } },
     });
   }
 
@@ -385,8 +357,8 @@ export default class AdminRepo {
   ) {
     return prisma.serviceBooking.update({
       where: { id, status: ItemBookingStatus.disputed },
-      data: { status },
-      include: { service: { select: { ownerId: true } } },
+      data: statusChange(status),
+      include: { service: { select: { ownerId: true, name: true } } },
     });
   }
 

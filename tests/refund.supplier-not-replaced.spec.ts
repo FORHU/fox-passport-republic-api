@@ -43,6 +43,7 @@ vi.mock("../src/utils/prisma", async () => {
 vi.mock("../src/modules/payment/payment.repository", () => ({
   default: {
     getBookingPayments: m.payments,
+    lockPayments: vi.fn(),
     markRefundStatusFromRefunds: vi.fn(),
   },
 }));
@@ -114,7 +115,8 @@ beforeEach(() => {
   m.payments.mockResolvedValue(paid);
   m.stripeRefund.mockResolvedValue({ id: "re_1", status: "succeeded" });
   refundRows.clear();
-  m.cancel.mockImplementation(async (_id, inTx) => {
+  m.cancel.mockImplementation(async (_id, inTx, heldInTx) => {
+    await heldInTx?.(prisma);
     await inTx?.(prisma);
     return { id: "b1", status: "cancelled" };
   });
@@ -223,13 +225,9 @@ describe("what already went back is not refunded twice", () => {
 
     expect(out.estimatedRefund.toNumber()).toBe(700);
     expect(out.stillBooked).toBe(700);
+    // Whatever its status: one that failed is still owed (api#927).
     expect(m.refunded.mock.calls[0][0].where).toEqual({
       paymentId: { in: ["pay1"] },
-      OR: [
-        { status: { in: ["succeeded", "pending"] } },
-        // A change's refund that failed is still owed (api#851).
-        { status: "failed", editRequestId: { not: null } },
-      ],
     });
   });
 

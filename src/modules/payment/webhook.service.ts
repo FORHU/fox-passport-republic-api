@@ -4,6 +4,7 @@ import PaymentPayoutSvc from "./payout.service";
 import PaymentSvc from "./payment.service";
 import PayableRepo from "./payable.repository";
 import PaymentRepo from "./payment.repository";
+import LatePaymentSvc from "../refund/late-payment.service";
 import { SqsService } from "../../infrastructure/queue/sqs.service";
 
 export default class WebhookSvc {
@@ -67,7 +68,7 @@ export default class WebhookSvc {
     _currency: string,
     paymentMethod = "card",
   ) {
-    const invoiceId = await prisma.$transaction(async (tx) => {
+    const settled = await prisma.$transaction(async (tx) => {
       // 1. Find the active checkout
       const checkout = await tx.checkout.findUnique({
         where: { providerSessionId },
@@ -81,14 +82,70 @@ export default class WebhookSvc {
         data: { status: "completed" },
       });
 
+      // Stripe can repeat this after the money went back: what was refunded
+      // stays refunded, and is never paid out (api#929).
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id = ${checkout.invoiceId} FOR UPDATE`;
+      const givenBack: string[] = ["refunded", "partially_refunded"];
+      const [billed, taken] = await Promise.all([
+        tx.invoice.findUnique({
+          where: { id: checkout.invoiceId },
+          select: { status: true },
+        }),
+        tx.payment.findUnique({
+          where: { providerReference },
+          select: { status: true },
+        }),
+      ]);
+      if (taken && billed && givenBack.includes(billed.status)) return null;
+
+      // Cancelled before it landed: all of it goes back, no voucher is used and
+      // nobody is paid (api#964). One already recorded was seen by the
+      // cancellation, or given back here.
+      const closed = await LatePaymentSvc.isClosed(checkout.invoiceId, tx);
+      if (closed) {
+        const took: string[] = ["paid", ...givenBack];
+        if (taken && took.includes(taken.status)) return null;
+        const paid = {
+          status: "paid" as const,
+          amount: amountPaid,
+          method: paymentMethod,
+          paidAt: new Date(),
+        };
+        const payment = await tx.payment.upsert({
+          where: { providerReference },
+          update: paid,
+          create: {
+            ...paid,
+            invoiceId: checkout.invoiceId,
+            provider: checkout.provider,
+            providerReference,
+          },
+        });
+        const { payerId } = await tx.invoice.findUniqueOrThrow({
+          where: { id: checkout.invoiceId },
+          select: { payerId: true },
+        });
+        const { bookingId } = closed;
+        const refund = await LatePaymentSvc.queue(
+          payment,
+          _currency,
+          bookingId,
+          tx,
+        );
+        return { late: { refund, payerId, bookingId } };
+      }
+
       // 3. Create or update the Payment record with selected method
       const _payment = await tx.payment.upsert({
         where: { providerReference },
-        update: {
-          status: "paid",
-          paidAt: new Date(),
-          method: paymentMethod,
-        },
+        update:
+          taken && givenBack.includes(taken.status)
+            ? {}
+            : {
+                status: "paid",
+                paidAt: new Date(),
+                method: paymentMethod,
+              },
         create: {
           invoiceId: checkout.invoiceId,
           amount: amountPaid,
@@ -162,8 +219,16 @@ export default class WebhookSvc {
       }
 
       // (Later: Emit a domain event or call business modules to transition their state based on Invoice paid)
-      return checkout.invoiceId;
+      return { invoiceId: checkout.invoiceId };
     });
+
+    if (!settled) return;
+    if ("late" in settled && settled.late) {
+      const { refund, payerId, bookingId } = settled.late;
+      await LatePaymentSvc.send(refund, payerId, bookingId);
+      return;
+    }
+    const { invoiceId } = settled as { invoiceId: string };
 
     // An event checkout pays a booking's lines: confirm the booking and
     // approve them, as every other way of paying does (api#562).

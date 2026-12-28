@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const db = vi.hoisted(() => ({
   findById: vi.fn(),
   cancel: vi.fn(),
+  cancelUnpaid: vi.fn(),
   markPaymentCancelled: vi.fn(),
   getBookingPayments: vi.fn(),
   sync: vi.fn(),
@@ -12,9 +13,6 @@ const db = vi.hoisted(() => ({
   assetFind: vi.fn(),
   serviceFind: vi.fn(),
   venueFind: vi.fn(),
-  assetUpdate: vi.fn(),
-  serviceUpdate: vi.fn(),
-  venueUpdate: vi.fn(),
   stripeCancel: vi.fn(),
   tellGuests: vi.fn(),
 }));
@@ -30,25 +28,16 @@ vi.mock("../src/modules/booking/booking-guest-notice", () => ({
 }));
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
-    eventAssetTransaction: {
-      findMany: db.assetFind,
-      updateMany: db.assetUpdate,
-    },
-    eventServiceTransaction: {
-      findMany: db.serviceFind,
-      updateMany: db.serviceUpdate,
-    },
-    eventVenueTransaction: {
-      findMany: db.venueFind,
-      updateMany: db.venueUpdate,
-    },
-    $transaction: async (ops: unknown[]) => Promise.all(ops),
+    eventAssetTransaction: { findMany: db.assetFind },
+    eventServiceTransaction: { findMany: db.serviceFind },
+    eventVenueTransaction: { findMany: db.venueFind },
   },
 }));
 vi.mock("../src/modules/booking/booking.repository", () => ({
   default: {
     findById: db.findById,
     cancel: db.cancel,
+    cancelUnpaid: db.cancelUnpaid,
     markPaymentCancelled: db.markPaymentCancelled,
   },
 }));
@@ -84,6 +73,8 @@ beforeEach(() => {
   Object.values(db).forEach((f) => f.mockReset());
   db.findById.mockResolvedValue(booking());
   db.cancel.mockResolvedValue({ id: "b1", status: "cancelled" });
+  // Frees its Suppliers: cancel-paid-frees-dates.integration.test.ts.
+  db.cancelUnpaid.mockResolvedValue(true);
   db.getBookingPayments.mockResolvedValue([]);
   db.release.mockResolvedValue(undefined);
   db.notify.mockResolvedValue({});
@@ -94,17 +85,11 @@ beforeEach(() => {
 });
 
 describe("BookingHostDeclineSvc.decline", () => {
-  it("cancels an unpaid booking, frees every Supplier slot, and syncs the event", async () => {
+  it("cancels an unpaid booking and syncs the event", async () => {
     const out = await BookingHostDeclineSvc.decline("b1", "host1", "busy");
 
     expect(out).toEqual({ id: "b1", status: "cancelled" });
-    expect(db.cancel).toHaveBeenCalledWith("b1");
-    for (const update of [db.assetUpdate, db.serviceUpdate, db.venueUpdate]) {
-      expect(update).toHaveBeenCalledWith({
-        where: expect.objectContaining({ bookingId: "b1" }),
-        data: { status: "cancelled" },
-      });
-    }
+    expect(db.cancelUnpaid).toHaveBeenCalledWith("b1");
     expect(db.sync).toHaveBeenCalledWith("e1");
     expect(db.release).toHaveBeenCalledWith({ eventId: "e1" });
     expect(db.record).toHaveBeenCalledWith(
@@ -115,15 +100,20 @@ describe("BookingHostDeclineSvc.decline", () => {
     );
   });
 
-  it("only frees rows that are still holding a slot", async () => {
-    await BookingHostDeclineSvc.decline("b1", "host1");
+  it("stops, and says why, when it was paid or cancelled meanwhile (api#953)", async () => {
+    db.cancelUnpaid.mockResolvedValue(false);
+    await expect(
+      BookingHostDeclineSvc.decline("b1", "host1"),
+    ).rejects.toMatchObject({ code: "DECLINE_AFTER_PAYMENT" });
 
-    const where = db.assetUpdate.mock.calls[0][0].where;
-    expect(where.status.in).toEqual([
-      "pending_provider_confirmation",
-      "pending",
-      "approved",
-    ]);
+    db.findById
+      .mockResolvedValueOnce(booking())
+      .mockResolvedValueOnce(booking({ status: "cancelled" }));
+    await expect(BookingHostDeclineSvc.decline("b1", "host1")).rejects.toThrow(
+      /already cancelled/,
+    );
+    expect(db.notify).not.toHaveBeenCalled();
+    expect(db.release).not.toHaveBeenCalled();
   });
 
   it("tells the citizen, with the cause, and each Supplier once", async () => {
@@ -164,8 +154,7 @@ describe("BookingHostDeclineSvc.decline", () => {
     await expect(
       BookingHostDeclineSvc.decline("b1", "citizen1"),
     ).rejects.toMatchObject({ status: 403 });
-    expect(db.cancel).not.toHaveBeenCalled();
-    expect(db.assetUpdate).not.toHaveBeenCalled();
+    expect(db.cancelUnpaid).not.toHaveBeenCalled();
   });
 
   it("refuses once the booking is paid", async () => {
@@ -174,7 +163,7 @@ describe("BookingHostDeclineSvc.decline", () => {
     await expect(
       BookingHostDeclineSvc.decline("b1", "host1"),
     ).rejects.toMatchObject({ status: 409, code: "DECLINE_AFTER_PAYMENT" });
-    expect(db.cancel).not.toHaveBeenCalled();
+    expect(db.cancelUnpaid).not.toHaveBeenCalled();
   });
 
   it("refuses a booking that is already cancelled, and one that is not found", async () => {

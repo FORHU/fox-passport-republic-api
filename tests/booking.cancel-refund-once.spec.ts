@@ -45,6 +45,7 @@ vi.mock("../src/utils/prisma", async () => {
 vi.mock("../src/modules/payment/payment.repository", () => ({
   default: {
     getBookingPayments: m.payments,
+    lockPayments: vi.fn(),
     markRefundStatusFromRefunds: vi.fn(),
   },
 }));
@@ -134,7 +135,8 @@ beforeEach(() => {
 describe("cancelling a paid event booking once (api#670)", () => {
   beforeEach(() => {
     m.fullRefundDue.mockResolvedValue(true);
-    m.claim.mockImplementation(async (_id, inTx) => {
+    m.claim.mockImplementation(async (_id, inTx, heldInTx) => {
+      await heldInTx?.(prisma);
       await inTx?.(prisma);
       return { id: "b1", status: "cancelled" };
     });
@@ -143,7 +145,11 @@ describe("cancelling a paid event booking once (api#670)", () => {
   it("claims the cancellation before any refund", async () => {
     await BookingSvc.cancelWithRefunds("b1", "citizen1");
 
-    expect(m.claim).toHaveBeenCalledWith("b1", expect.any(Function));
+    expect(m.claim).toHaveBeenCalledWith(
+      "b1",
+      expect.any(Function),
+      expect.any(Function),
+    );
     expect(m.claim.mock.invocationCallOrder[0]).toBeLessThan(
       m.stripeRefund.mock.invocationCallOrder[0],
     );

@@ -38,6 +38,7 @@ vi.mock("stripe", () => ({
     refunds = {
       create: stripeMock.refundsCreate,
       list: stripeMock.refundsList,
+      retrieve: async (id: string) => ({ id, status: "succeeded" }),
     };
     transfers = { createReversal: vi.fn() };
     webhooks = { constructEvent: vi.fn() };
@@ -374,7 +375,7 @@ describe("refund claims (api#786, #787, #788)", () => {
     const [args, options] = stripeMock.refundsCreate.mock.calls[0];
     // A gear refund has no Payment row: it goes to the booking's own payment.
     expect(args.payment_intent).toBe(booking.paymentTransactionId);
-    expect(options.idempotencyKey).toMatch(/^refund-retry-/);
+    expect(options.idempotencyKey).toMatch(/^refund-.+-r\d+$/);
     const after = await prisma.refund.findUniqueOrThrow({
       where: { id: refund.id },
     });

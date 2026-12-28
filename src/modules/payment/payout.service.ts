@@ -19,12 +19,27 @@ export default class PaymentPayoutSvc {
   static async allocatePayouts(invoiceId: string) {
     let paymentReference: string | null = null;
     const payoutIds = await prisma.$transaction(async (tx) => {
+      // A cancellation claims the invoice: it either finds these payouts, or
+      // is seen here and none are made (api#929).
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id = ${invoiceId} FOR UPDATE`;
       const invoice = await tx.invoice.findUnique({
         where: { id: invoiceId },
-        include: { items: true, payments: { where: { status: "paid" } } },
+        include: {
+          items: true,
+          payments: {
+            where: { status: { in: ["paid", "partially_refunded"] } },
+          },
+        },
       });
 
       if (!invoice) throw new Error("Invoice not found");
+      // Cancelled before it was paid out: there is nothing to pay.
+      if (
+        invoice.status === "refunded" ||
+        invoice.status === "partially_refunded"
+      ) {
+        return [];
+      }
       if (invoice.status !== "paid")
         throw new Error("Cannot allocate a non-paid invoice");
 
@@ -129,6 +144,7 @@ export default class PaymentPayoutSvc {
             gatewayFeeAmount: gatewayFee,
             payoutAmount: payoutAmount,
             currency: invoice.currency,
+            autoSend: true,
           },
           update: {}, // already exists — no-op, this is the idempotency guard
         });

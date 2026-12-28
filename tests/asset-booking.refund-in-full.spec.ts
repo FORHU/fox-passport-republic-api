@@ -27,8 +27,8 @@ vi.mock("../src/utils/prisma", async () => {
     $transaction: (work: (tx: unknown) => unknown) => work(prisma),
     refund: refundRows.table,
     payment: { findMany: payments },
-    // Not completed, so no payout follows the refund.
-    assetBooking: { findUnique: async () => ({ status: "cancelled" }) },
+    // Nothing to take off a payout.
+    assetBooking: { findUnique: async () => null },
   };
   return { connectToPrisma: vi.fn(async () => {}), prisma };
 });

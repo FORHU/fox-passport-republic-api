@@ -262,6 +262,7 @@ router.get(
   requirePermission("disputes:resolve"),
   PayoutCtrl.listPaymentDisputes,
 );
+// Retired, answers 410 (api#939): refunds are sent by Stripe.
 router.post(
   "/refunds/manual",
   authenticate,
@@ -273,6 +274,20 @@ router.get(
   authenticate,
   requirePermission("refunds:manage"),
   AdminCtrl.getFailedRefunds,
+);
+// Refunds made in Stripe's dashboard that may be for several payouts, and what
+// an admin says they were for (api#938).
+router.get(
+  "/refunds/unassigned",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.getUnassignedRefunds,
+);
+router.post(
+  "/refunds/:id/assign",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.assignRefund,
 );
 router.get(
   "/refunds/:id/failure-reason",
@@ -286,14 +301,22 @@ router.post(
   requirePermission("refunds:manage"),
   AdminCtrl.retryRefund,
 );
+// Retired, answers 410 (api#939): retry or reject the refund instead.
 router.post(
   "/refunds/:id/resolve-manual",
   authenticate,
   requirePermission("refunds:manage"),
   AdminCtrl.resolveManualRefund,
 );
+// An event or venue booking: all of it, one item, or borne by FoxPassport.
+router.post(
+  "/bookings/:id/refund",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.refundBooking,
+);
 // Itemized (single asset/service transaction) refund — Phase B marketplace
-// admin capability, distinct from the whole-booking /refunds/manual above.
+// admin capability, sent by Stripe.
 router.post(
   "/transactions/:id/refund",
   authenticate,

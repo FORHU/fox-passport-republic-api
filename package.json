@@ -32,7 +32,7 @@
     "format": "prettier --write \"src/**/*.ts\"",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build": "prisma generate && tsc",
+    "build": "prisma generate && tsc && node tools/copy-agreement-font.mjs",
     "start": "node ./dist/src/server.js",
     "db:setup": "pnpm exec prisma generate && pnpm exec prisma migrate dev",
     "kill": "pnpm dlx kill-port 6002",

@@ -114,6 +114,10 @@ The percentage FoxPassport itself takes. On an Event, the admin sets it per cate
 A percentage added to each Event line to cover card-processing costs: `PROCESSING_FEE_PERCENT`, 3% by default, charged on the Foxer's price only. Like the **Platform Fee**, it is shown to the client as its own line and never paid out to anyone.
 _Avoid_: Stripe fee, card fee, service charge
 
+**Foxer Agreement**:
+The contract between a Foxer and the company operating FoxPassport, one for each role, signed by the Foxer and then by an admin for the company ([ADR 0016](docs/adr/0016-foxer-agreements.md)). A change to it is a new agreement (an amendment or a renewal), never an edit. In code: `Agreement`. Not a public-event agreement (`PublicEventAgreement`), which is a venue owner agreeing to one event going public.
+_Avoid_: Terms and Conditions (what Citizens accept)
+
 **Specialization**:
 A category tag on a foxer's profile and listings showing what type of work they focus on. Comes in two forms with distinct visual treatment: a _Claimed_ tag (declared at role-application time, admin-backed, capped at 3 per role) and an _Earned_ badge (auto-granted by the system after 3 completed bookings in that category with a 4.0+ average rating, unlimited count, never revoked). Each role type uses its own category vocabulary: EventFoxer → EventCategory, Provider → ServiceCategory and AssetCategory (performer categories are split by value, not a separate enum — see `PERFORMER_SERVICE_CATEGORIES` in `src/types/permissions.ts`), VenueFoxer → VenueCategory. Visible on both the foxer's public profile and on their listing cards.
 _Avoid_: Specialty, skill tag, expertise

@@ -200,6 +200,15 @@ const ALLOW_LIST = new Set([
   "public-agreement.routes.ts POST /:id/decline",
   "public-agreement.routes.ts POST /:id/counter",
 
+  // A Foxer's own agreements with FoxPassport (api#942): AgreementSvc answers
+  // 404 for anyone else's. Applicants sign before they hold a role, so no
+  // capability permission applies.
+  "agreement.routes.ts GET /",
+  "agreement.routes.ts GET /:id/pdf",
+  "agreement.routes.ts GET /:id",
+  "agreement.routes.ts POST /:id/accept",
+  "agreement.routes.ts POST /:id/decline",
+
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",
   // Achievements engine: self-service personal progress and rewards evaluation for authenticated user.

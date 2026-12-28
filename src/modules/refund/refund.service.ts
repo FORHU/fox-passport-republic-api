@@ -4,15 +4,21 @@ import {
   ItemBookingStatus,
   Prisma,
   PaymentStatus,
+  Refund,
   RefundStatus,
 } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { stillBookedShare } from "../pricing/booking-price-lines";
-import { sendRefund } from "./refund-outbox";
+import { sendRefund, nextSendKey } from "./refund-outbox";
+import OutsideRefundSvc from "./outside-refund.service";
+import { clawBackLineRefund } from "./line-refund-clawback";
+import { hasRoomToRetry } from "./refund-room";
 import { itemPayments } from "./item-booking-refund";
 import PaymentRepo from "../payment/payment.repository";
-import PayoutSvc from "../payout/payout.service";
+import EventCancellationRepo from "../payment/event-cancellation.repository";
 import { STRIPE_SECRET_KEY } from "../../config";
+import { conflict } from "../../utils/errors";
+import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
 import { formatCurrency } from "../../utils/pricing";
 import {
   ITEM_OVER_CANCEL_MESSAGE,
@@ -205,9 +211,9 @@ export default class RefundSvc {
 
   /**
    * How much of each payment has already gone back (a change's difference, an
-   * earlier partial refund): refunds that succeeded or are still settling,
-   * not ones that failed, except a booking change's, which is still owed and
-   * waits to be sent again. A later refund can only give back what is left.
+   * earlier partial refund): refunds that succeeded or are still settling, and
+   * ones that failed, which are still owed and wait to be sent again
+   * (api#927). A later refund can only give back what is left.
    */
   static async refundedByPayment(
     paymentIds: string[],
@@ -215,13 +221,7 @@ export default class RefundSvc {
   ): Promise<Map<string, Prisma.Decimal>> {
     if (paymentIds.length === 0) return new Map();
     const rows = await db.refund.findMany({
-      where: {
-        paymentId: { in: paymentIds },
-        OR: [
-          { status: { in: [RefundStatus.succeeded, RefundStatus.pending] } },
-          { status: RefundStatus.failed, editRequestId: { not: null } },
-        ],
-      },
+      where: { paymentId: { in: paymentIds } },
       select: { paymentId: true, amount: true },
     });
     const out = new Map<string, Prisma.Decimal>();
@@ -409,7 +409,7 @@ export default class RefundSvc {
   }
 
   static async getFailedRefunds() {
-    // No separate "resolved" flag any more — `retryRefund`/`resolveManual`
+    // No separate "resolved" flag any more — sending it again and rejecting it
     // both move a refund's status away from `failed` on success, so a plain
     // status filter already is the unresolved list.
     return prisma.refund.findMany({
@@ -459,6 +459,8 @@ export default class RefundSvc {
             where: { id: refundId },
             data: { status: RefundStatus.succeeded },
           });
+          await EventCancellationRepo.refundChanged(refund);
+          await clawBackLineRefund(refund);
         }
       } catch {
         // Stripe lookup failed — proceed with local data
@@ -489,30 +491,47 @@ export default class RefundSvc {
     const providerReference =
       refund.payment?.providerReference ??
       refund.assetBooking?.paymentTransactionId ??
-      refund.serviceBooking?.paymentTransactionId;
+      refund.serviceBooking?.paymentTransactionId ??
+      refund.providerIntent;
     if (!providerReference?.startsWith("pi_")) {
       throw new Error("No Stripe PaymentIntent to refund");
     }
+    await RefundSvc.refuseIfSentUnseen(refund, providerReference);
 
     // The retry wins before any money moves: a second one at the same moment
     // finds the refund no longer failed and refunds nothing (api#788). From here
     // it is a queued refund like any other. The key names the failure being
     // retried, so a later retry of a new failure is a new call.
-    const claimed = await prisma.refund.updateMany({
-      where: { id: refundId, status: RefundStatus.failed },
-      data: {
-        status: RefundStatus.pending,
-        providerIntent: providerReference,
-        providerReference: null,
-        sendKey: `refund-retry-${refundId}-${refund.updatedAt.getTime()}`,
-        attempts: 0,
-        lastError: null,
-        nextAttemptAt: new Date(),
-      },
+    const claimed = await prisma.$transaction(async (tx) => {
+      // The payment first, so two refunds of it can't both find room.
+      if (refund.paymentId) {
+        await tx.$executeRaw`SELECT id FROM payments WHERE id = ${refund.paymentId} FOR UPDATE`;
+      }
+      if (!(await hasRoomToRetry(refund, tx))) {
+        throw conflict(
+          "This money already went back another way, so sending this refund would pay it twice. Reject it to close it.",
+          "REFUND_ALREADY_COVERED",
+        );
+      }
+      return tx.refund.updateMany({
+        where: { id: refundId, status: RefundStatus.failed },
+        data: {
+          status: RefundStatus.pending,
+          providerIntent: providerReference,
+          providerReference: null,
+          sendKey: nextSendKey(refund, refund.updatedAt),
+          // Not the first: one that got through without us knowing is looked
+          // for at Stripe before it is sent again.
+          attempts: 1,
+          lastError: null,
+          nextAttemptAt: new Date(),
+        },
+      });
     });
     if (claimed.count === 0) {
       throw new Error("Only failed refunds can be retried");
     }
+    await EventCancellationRepo.refundChanged(refund);
 
     const updated = await sendRefund(refundId);
     if (updated.lastError) {
@@ -525,33 +544,40 @@ export default class RefundSvc {
     return updated;
   }
 
-  static async resolveManual(refundId: string, adminId: string, notes: string) {
-    const refund = await prisma.refund.findUnique({
-      where: { id: refundId },
-      include: { payment: true },
+  /**
+   * One made in Stripe's dashboard, or before refunds carried our id, may be
+   * this very money: only a person can tell (api#927).
+   */
+  private static async refuseIfSentUnseen(refund: Refund, intent: string) {
+    const { data } = await stripe.refunds.list({
+      payment_intent: intent,
+      limit: 100,
     });
-    if (!refund) throw new Error("Refund not found");
-
-    // No `resolved`/`resolvedBy`/`resolvedAt`/`adminNotes` columns any more —
-    // moving status to `succeeded` is itself the resolution (see
-    // `getFailedRefunds`); the admin id and note are audit-logged only.
-    console.log(
-      `Refund ${refundId} manually resolved by admin ${adminId}: ${notes}`,
+    const amount = toStripeAmount(
+      refund.amount.toNumber(),
+      refund.currency ?? DEFAULT_CURRENCY,
     );
-
-    const updated = await prisma.refund.update({
-      where: { id: refundId },
-      data: {
-        status: RefundStatus.succeeded,
-      },
+    const unnamed = data.filter(
+      (r) =>
+        r.amount === amount &&
+        r.status !== "failed" &&
+        r.status !== "canceled" &&
+        !r.metadata?.refundId,
+    );
+    if (unnamed.length === 0) return;
+    const known = await prisma.refund.findMany({
+      where: { providerReference: { in: unnamed.map((r) => r.id) } },
+      select: { providerReference: true },
     });
-
-    if (refund.payment) {
-      await PaymentRepo.markRefundStatusFromRefunds(refund.payment.id);
+    const stray = unnamed.find(
+      (r) => !known.some((k) => k.providerReference === r.id),
+    );
+    if (stray) {
+      throw conflict(
+        `Stripe already has a refund of the same amount that isn't in our records (${stray.id}). Check it in Stripe before this one is sent.`,
+        "REFUND_MAYBE_SENT",
+      );
     }
-    await PayoutSvc.reconcileItemRefund(refund);
-
-    return updated;
   }
 
   /**
@@ -658,16 +684,25 @@ export default class RefundSvc {
     console.error(
       `Refund webhook reported failure for ${refund.id}: ${refund.failure_reason ?? "unknown"}`,
     );
-    await this.linkQueued(refund);
-    await prisma.refund.updateMany({
-      where: { providerReference: refund.id },
+    // Matched by Stripe's own id only, never by the row named on the refund:
+    // Stripe can repeat this after the refund was sent again, and it must not
+    // fail the new one (api#927). A refund whose answer we lost is asked about
+    // by the sweep.
+    const { count } = await prisma.refund.updateMany({
+      where: {
+        providerReference: refund.id,
+        status: { not: RefundStatus.failed },
+      },
       data: {
         status: RefundStatus.failed,
+        nextAttemptAt: null,
       },
     });
+    if (count === 0) return;
 
     const existing = await this.findEnrichedRefund(refund.id);
     if (!existing) return;
+    await EventCancellationRepo.refundChanged(existing);
     const recipient = this.resolveRefundRecipient(existing);
     if (!recipient) return;
 
@@ -693,19 +728,41 @@ export default class RefundSvc {
     const refund = event.data.object as Stripe.Refund;
     if (!refund.id) return;
 
-    await this.linkQueued(refund);
-    const existing = await this.findEnrichedRefund(refund.id);
+    let existing = await this.findEnrichedRefund(refund.id);
+    // Made in Stripe's dashboard, and only now gone through (api#938).
+    const intent = refund.payment_intent;
+    if (!existing && !refund.metadata?.refundId && intent) {
+      return OutsideRefundSvc.importFor(
+        typeof intent === "string" ? intent : intent.id,
+      );
+    }
+    if (!existing || existing.status === RefundStatus.failed) {
+      if (!existing && !refund.metadata?.refundId) return;
+      // Late or out of order: the refund may have failed since, and ours been
+      // sent again. Only what Stripe says now counts (api#927).
+      const live = await stripe.refunds.retrieve(refund.id);
+      if (live.status !== "succeeded") return;
+      await this.linkQueued(refund);
+      existing = await this.findEnrichedRefund(refund.id);
+    }
     if (!existing) return;
 
-    await prisma.refund.update({
-      where: { id: existing.id },
-      data: { status: RefundStatus.succeeded },
+    // As it was read: a failure or a retry that landed since wins (api#927).
+    const { count } = await prisma.refund.updateMany({
+      where: {
+        id: existing.id,
+        providerReference: refund.id,
+        status: existing.status,
+      },
+      data: { status: RefundStatus.succeeded, nextAttemptAt: null },
     });
+    if (count === 0) return;
 
     if (existing.payment) {
       await PaymentRepo.markRefundStatusFromRefunds(existing.payment.id);
     }
-    await PayoutSvc.reconcileItemRefund(existing);
+    await EventCancellationRepo.refundChanged(existing);
+    await clawBackLineRefund(existing);
 
     const recipient = this.resolveRefundRecipient(existing);
     if (!recipient) return;

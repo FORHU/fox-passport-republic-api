@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import { AUTO_APPLY_CODE_PREFIX } from "./promotion.constants";
 
 /**
@@ -171,8 +171,11 @@ export default class PromotionRepo {
    * (see the schema comment on `VoucherRedemption`), so one delete covers
    * the lot; there's no partial-cancel path that would need to keep some.
    */
-  static async releaseInvoiceRedemptions(invoiceId: string) {
-    await prisma.voucherRedemption.deleteMany({ where: { invoiceId } });
+  static async releaseInvoiceRedemptions(
+    invoiceId: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    await db.voucherRedemption.deleteMany({ where: { invoiceId } });
   }
 
   static async getRedemptionAnalytics(promotionId: string) {

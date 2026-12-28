@@ -9,6 +9,7 @@ import ConversationRepository from "./conversation.repository";
 import VoiceRequestRepo from "../voice-requests/voice-request.repository";
 import AppointmentAccess from "../appointment/appointment.access";
 import EventChatSvc, { isChatAdmin } from "../event-chat/event-chat.service";
+import { InviteStatus } from "@prisma/client";
 import type {
   ConversationRole,
   InboxCounterpart,
@@ -450,6 +451,7 @@ export default class ConversationService {
       inboxEventId?: string | null;
       guestId?: string | null;
       bookingId?: string | null;
+      booking?: { eventId: string } | null;
       inboxWith?: InboxCounterpart | null;
       inboxVenue?: { id: string; name: string } | null;
       inboxEvent?: { id: string; name: string } | null;
@@ -536,6 +538,8 @@ export default class ConversationService {
         isGroup: true as const,
         // Set on an event's group chat.
         bookingId: c.bookingId ?? null,
+        // Its Event, whose inbox a citizen texts the Foxers in.
+        eventId: c.booking?.eventId ?? null,
         name: c.name ?? members.map((m) => m.name).join(", "),
         imgId: c.imgId ?? null,
         participants: members,
@@ -664,7 +668,8 @@ export default class ConversationService {
         throw new AppError("This is your event's inbox — you answer it", 400);
       }
 
-      // Only someone this Event actually deals with - a guest with a booking
+      // Only someone this Event actually deals with - a guest with a booking,
+      // a guest who accepted a booker's invite (and so is in its group chat),
       // or one of its Suppliers - never an Event's inbox as a way to message
       // anyone at all. A thread keeps what it started as.
       const existing = await ConversationRepository.findInbox(
@@ -676,7 +681,20 @@ export default class ConversationService {
         : await Promise.all([
             prisma.booking
               .findFirst({
-                where: { eventId, userId: guestId },
+                where: {
+                  eventId,
+                  OR: [
+                    { userId: guestId },
+                    {
+                      attendees: {
+                        some: {
+                          userId: guestId,
+                          inviteStatus: InviteStatus.accepted,
+                        },
+                      },
+                    },
+                  ],
+                },
                 select: { id: true },
               })
               .then(Boolean),
@@ -687,8 +705,8 @@ export default class ConversationService {
       if (!attending && !supplying) {
         throw new AppError(
           input.guestId
-            ? "That person has no booking for this event and doesn't supply it"
-            : "Only guests with a booking and its suppliers can message this event",
+            ? "That person isn't a guest of this event and doesn't supply it"
+            : "Only this event's guests and its suppliers can message it",
           400,
         );
       }

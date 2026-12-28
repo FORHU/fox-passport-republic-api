@@ -919,6 +919,8 @@ export default class BookingEditRequestSvc {
       dateRange: { start: proposed.startAt, end: proposed.endAt },
     };
     if (b.kind === "booking") {
+      // The booking before its venue, as checkout takes them (api#930).
+      await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${b.id} FOR UPDATE`;
       await AvailabilitySvc.validateForCheckout(tx, b.id, [
         { ...item, kind: "venue" },
       ]);
@@ -1392,6 +1394,11 @@ export default class BookingEditRequestSvc {
     b: LoadedBooking,
     request: BookingEditRequest,
   ): Promise<void> {
+    // The booking before its line, the order a cancellation takes them in
+    // (BookingRepo.claimPaidCancellation), so the two can't deadlock.
+    if (b.kind === "booking") {
+      await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${b.id} FOR UPDATE`;
+    }
     const taken = await tx.bookingEditRequest.updateMany({
       where: { id: request.id, appliedAt: null },
       data: {
@@ -1526,8 +1533,6 @@ export default class BookingEditRequestSvc {
       startAt: request.proposedStartDate ?? undefined,
       endAt: request.proposedEndDate ?? undefined,
     };
-    // The line before the booking, the order a cancellation takes them in
-    // (BookingRepo.claimPaidCancellation), so the two can't deadlock.
     await tx.eventVenueTransaction.update({
       where: { id: b.venueLineId! },
       data: { agreedPrice: { increment: moved.items.minus(moved.discount) } },

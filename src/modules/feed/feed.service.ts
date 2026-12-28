@@ -34,7 +34,7 @@ import {
 } from "../../utils/feed-ranking";
 import PassportSvc from "../passport/passport.service";
 import S3Svc from "../s3/s3.service";
-import { convertVoice } from "../../utils/voice";
+import { convertVoice, VOICE_MAX_SECONDS } from "../../utils/voice";
 import NotificationService from "../notifications/user-notification.service";
 import { feedTargetMetadata } from "../notifications/feed-notification-target";
 import { prisma } from "../../utils/prisma";
@@ -255,7 +255,7 @@ function assertMediaAllowed(user: AuthenticatedUser, mediaUrls: string[]) {
   }
 }
 
-const VOICE_COMMENT_MAX_SECONDS = 60;
+const VOICE_COMMENT_MAX_SECONDS = VOICE_MAX_SECONDS;
 
 /** A comment as the apps read it: its recording gathered under `voice`. */
 function withVoice<

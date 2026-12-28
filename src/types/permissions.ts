@@ -42,9 +42,8 @@ export const PERMISSIONS = [
   /** May see the global payments listing. */
   "payments:read:all",
   /**
-   * May write payment records by hand - create one, or set its status.
-   * Real payments are written by Stripe's webhook; this is bookkeeping for
-   * the cases it doesn't cover, so it is not a citizen capability.
+   * Guards the retired endpoints that wrote payment records by hand
+   * (api#939). They refuse everyone; only Stripe records payments.
    */
   "payments:manage",
   /** May work the disputes queue and resolve a dispute. */
@@ -112,6 +111,17 @@ export const PERMISSIONS = [
    * without seeing where anyone lives. Holding it shows no address by itself.
    */
   "places:reveal-address",
+  /**
+   * May write and publish agreement templates, and prepare, send, withdraw and
+   * terminate Foxer agreements (api#942). Doesn't include signing them.
+   */
+  "agreements:manage",
+  /**
+   * May sign a Foxer agreement as the company's authorized representative
+   * (api#942). Separate from managing, so the two can be given to different
+   * people.
+   */
+  "agreements:countersign",
   /** May view and accept/reject bids submitted against one's own event. */
   "bid:manage",
   /** May submit a service bid against an event's open slot. */
@@ -303,6 +313,8 @@ const GRANTS: Record<SystemRole, readonly Permission[]> = {
     "investments:manage",
     "payouts:hold",
     "places:reveal-address",
+    "agreements:manage",
+    "agreements:countersign",
     // The only supply-side permission an admin holds, because the guard it
     // replaces — `requireHost` — was `["eventFoxer", "admin"]`. Every other
     // `venue:` / `asset:` / `service:` / `template:` / `payouts:` capability

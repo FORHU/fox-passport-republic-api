@@ -4,7 +4,10 @@ import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
 import PaymentRepo from "../payment/payment.repository";
+import EventCancellationRepo from "../payment/event-cancellation.repository";
 import PayoutSvc from "../payout/payout.service";
+import { isPassingRefusal, isStripeRefusal } from "../../utils/stripe-errors";
+import { clawBackLineRefund, clawBackMissed } from "./line-refund-clawback";
 import { announceToAdmins } from "../../infrastructure/socket/invalidate";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
@@ -46,6 +49,19 @@ export interface RefundOrder {
   currency?: string;
   reason: string;
   editRequestId?: string;
+  /**
+   * The line of an Event it is for, the admin who refunded it, and what it
+   * takes back from payouts once it goes through.
+   */
+  line?: Pick<
+    Prisma.RefundUncheckedCreateInput,
+    | "invoiceItemId"
+    | "assetTransactionId"
+    | "serviceTransactionId"
+    | "initiatedByAdminId"
+    | "supplierClawback"
+    | "commissionClawback"
+  >;
   /** The idempotency key; the row's own id when none is given. */
   sendKey?: string;
 }
@@ -58,6 +74,7 @@ export function queueRefund(
   return tx.refund.create({
     data: {
       ...order.target,
+      ...order.line,
       ...(order.paymentId && { paymentId: order.paymentId }),
       ...(order.editRequestId && { editRequestId: order.editRequestId }),
       amount: order.amount,
@@ -71,25 +88,15 @@ export function queueRefund(
   });
 }
 
+/**
+ * A new key for a refund Stripe refused: it repeats a refusal for a key it has
+ * seen. What the key starts with stays, as it says what the refund is for (a
+ * cheaper Supplier swap's is found by it, api#924).
+ */
+export const nextSendKey = (row: Pick<Refund, "id" | "sendKey">, at: Date) =>
+  `${(row.sendKey ?? `refund-${row.id}`).replace(/-r\d+$/, "")}-r${at.getTime()}`;
+
 type StripeError = Error & { code?: string; statusCode?: number | null };
-
-/** Stripe answered and made no refund, so another try can't pay twice. */
-export function isRefusal(e: unknown): boolean {
-  const status = (e as StripeError).statusCode;
-  return (
-    typeof status === "number" &&
-    status >= 400 &&
-    status < 500 &&
-    ![408, 409, 429].includes(status)
-  );
-}
-
-/** Refusals that pass by themselves: our balance is short, or our key is wrong. */
-const passes = (e: StripeError) =>
-  e.code === "balance_insufficient" ||
-  e.code === "insufficient_funds" ||
-  e.statusCode === 401 ||
-  e.statusCode === 403;
 
 async function atStripe(row: Refund): Promise<Stripe.Refund> {
   if (row.providerReference) {
@@ -108,7 +115,7 @@ async function atStripe(row: Refund): Promise<Stripe.Refund> {
     );
     if (mine) return mine;
   }
-  return stripe.refunds.create(
+  const made = await stripe.refunds.create(
     {
       payment_intent: row.providerIntent!,
       amount: toStripeAmount(
@@ -119,6 +126,9 @@ async function atStripe(row: Refund): Promise<Stripe.Refund> {
     },
     { idempotencyKey: row.sendKey ?? `refund-${row.id}` },
   );
+  // For a key it has seen Stripe repeats its first answer, so a refund that
+  // failed since would still read as succeeded (api#927).
+  return row.attempts > 1 ? stripe.refunds.retrieve(made.id) : made;
 }
 
 /** What follows from a refund that went through. Safe to repeat. */
@@ -126,7 +136,7 @@ async function settled(row: Refund) {
   if (row.paymentId) {
     await PaymentRepo.markRefundStatusFromRefunds(row.paymentId);
   }
-  await PayoutSvc.reconcileItemRefund(row);
+  await clawBackLineRefund(row);
 }
 
 /**
@@ -151,10 +161,16 @@ export async function sendRefund(id: string): Promise<Refund> {
   const row = await prisma.refund.findUniqueOrThrow({ where: { id } });
   if (count === 0) return row;
 
-  // A webhook may have settled it meanwhile, so only a pending row is written.
+  // A webhook may have settled it meanwhile, or an admin sent it again, so only
+  // the try this call made is written.
   const write = async (data: Prisma.RefundUpdateManyMutationInput) => {
     await prisma.refund.updateMany({
-      where: { id, status: RefundStatus.pending },
+      where: {
+        id,
+        status: RefundStatus.pending,
+        attempts: row.attempts,
+        sendKey: row.sendKey,
+      },
       data,
     });
     return prisma.refund.findUniqueOrThrow({ where: { id } });
@@ -165,8 +181,9 @@ export async function sendRefund(id: string): Promise<Refund> {
     sr = await atStripe(row);
   } catch (e) {
     const err = e as StripeError;
-    const refused = isRefusal(e);
-    const giveUp = refused && (!passes(err) || row.attempts >= MAX_REFUSALS);
+    const refused = isStripeRefusal(e);
+    const giveUp =
+      refused && (!isPassingRefusal(err) || row.attempts >= MAX_REFUSALS);
     console.error(
       `${giveUp ? "[PAYMENT-ATTENTION] " : ""}Refund ${id} ${refused ? "refused" : "unanswered"} (attempt ${row.attempts}): ${err.message}`,
     );
@@ -179,12 +196,14 @@ export async function sendRefund(id: string): Promise<Refund> {
               now.getTime() +
                 Math.min(5 * MINUTE * 2 ** (row.attempts - 1), RETRY_CAP_MS),
             ),
-            // Stripe repeats a refusal for a key it has seen. After no answer
-            // the key must stay: the refund may have been made.
-            ...(refused && { sendKey: `refund-${id}-${row.attempts}` }),
+            // After no answer the key must stay: the refund may have been made.
+            ...(refused && { sendKey: nextSendKey(row, now) }),
           }),
     });
-    if (giveUp) announceToAdmins("disputes");
+    if (giveUp) {
+      announceToAdmins("disputes");
+      await EventCancellationRepo.refundChanged(after);
+    }
     return after;
   }
 
@@ -204,6 +223,10 @@ export async function sendRefund(id: string): Promise<Refund> {
         ? new Date(now.getTime() + SETTLING_MS)
         : null,
   });
+  if (after.status === RefundStatus.failed) announceToAdmins("disputes");
+  if (after.status !== RefundStatus.pending) {
+    await EventCancellationRepo.refundChanged(after);
+  }
   if (after.status === RefundStatus.succeeded) {
     await settled(after).catch((e) =>
       console.error(`Couldn't follow up refund ${id}`, e),
@@ -212,10 +235,23 @@ export async function sendRefund(id: string): Promise<Refund> {
   return after;
 }
 
+/**
+ * Sends each. One that couldn't be recorded (the database was away) is returned
+ * as it was, still pending: the sweep finishes it.
+ */
 export async function sendRefunds(rows: Refund[]): Promise<Refund[]> {
   const out: Refund[] = [];
   for (const row of rows) {
-    out.push(row.nextAttemptAt ? await sendRefund(row.id) : row);
+    if (!row.nextAttemptAt) {
+      out.push(row);
+      continue;
+    }
+    out.push(
+      await sendRefund(row.id).catch((e) => {
+        console.error(`Refund ${row.id} couldn't be sent`, e);
+        return row;
+      }),
+    );
   }
   return out;
 }
@@ -237,5 +273,10 @@ export async function sendDueRefunds(): Promise<number> {
       console.error(`Refund ${id} couldn't be sent`, e),
     );
   }
+  await EventCancellationRepo.finishMissed(BATCH).catch((e) =>
+    console.error("Cancelled events couldn't be finished", e),
+  );
+  await clawBackMissed(BATCH);
+  await PayoutSvc.settleOpenDeductions(BATCH);
   return due.length;
 }

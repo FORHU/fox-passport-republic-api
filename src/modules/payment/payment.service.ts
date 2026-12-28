@@ -9,7 +9,11 @@ import { formatCurrency } from "../../utils/pricing";
 import NotificationService from "../notifications/user-notification.service";
 import EventRequestSvc from "../event-request/event-request.service";
 import EventChatSvc from "../event-chat/event-chat.service";
-import { recordChangeBy } from "../audit/audit.service";
+import {
+  recordAudit,
+  recordChangeBy,
+  type AuditActor,
+} from "../audit/audit.service";
 import AppointmentAccess from "../appointment/appointment.access";
 import { can } from "../../types/permissions";
 import crypto from "crypto";
@@ -62,7 +66,9 @@ import PayableRepo from "./payable.repository";
 import AssetBookingSvc from "../asset-booking/asset-booking.service";
 import ServiceBookingSvc from "../service-booking/service-booking.service";
 import PaymentAttemptSvc from "./payment-attempt.service";
+import OutsideRefundSvc from "../refund/outside-refund.service";
 import RefundSvc from "../refund/refund.service";
+import LatePaymentSvc from "../refund/late-payment.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
 import SavedCardsSvc from "./saved-cards.service";
 import PayoutSvc from "../payout/payout.service";
@@ -547,6 +553,28 @@ export default class PaymentSvc {
     throw notFound("Payment");
   }
 
+  /** Only Stripe says what was paid or given back; the attempt is audited (api#939). */
+  static async refuseManualRecord(
+    action: "payment.create_manual" | "payment.update_manual",
+    targetId: string,
+    actor: AuditActor,
+    metadata: Record<string, unknown>,
+  ): Promise<never> {
+    await recordAudit({
+      actorId: actor.userId,
+      actorEmail: actor.email,
+      action,
+      targetId,
+      outcome: "refused",
+      metadata: { ...metadata, refusedBecause: "MANUAL_PAYMENT_RETIRED" },
+    });
+    throw new AppError(
+      "Payments can't be recorded or changed by hand any more. Stripe records what is paid and refunded.",
+      410,
+      "MANUAL_PAYMENT_RETIRED",
+    );
+  }
+
   // CREATE PAYMENT
   static async createPayment(
     data: {
@@ -933,6 +961,8 @@ export default class PaymentSvc {
   private static async approveBookingTransactions(bookingId: string) {
     try {
       await prisma.$transaction([
+        // The booking before its lines, as every cancellation (api#930).
+        prisma.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`,
         prisma.eventAssetTransaction.updateMany({
           where: {
             bookingId,
@@ -995,6 +1025,12 @@ export default class PaymentSvc {
 
       case "charge.refunded":
         await this.markChargeRefunded(event.data.object as Stripe.Charge);
+        break;
+
+      case "transfer.reversed":
+        await PayoutSvc.recordOutsideReversals(
+          (event.data.object as Stripe.Transfer).id,
+        );
         break;
 
       case "refund.updated": {
@@ -1158,6 +1194,11 @@ export default class PaymentSvc {
         return;
       }
 
+      // Cancelled before it landed: all of it goes back (api#964).
+      if (await LatePaymentSvc.giveBack("event", bookingId, paymentIntent)) {
+        return;
+      }
+
       // Short or in another currency: kept, the booking left as it is, and a
       // person told below (api#559).
       const shortfall = await this.intentShortfall(bookingId, paymentIntent);
@@ -1188,8 +1229,8 @@ export default class PaymentSvc {
 
       if (target) {
         // Swept as expired (`cancelExpiredPayments`) before this success
-        // arrived: the client was charged for a cancelled booking. A person
-        // decides (refund or reinstate); logged below as an AppError.
+        // arrived, while the booking is still on: a person decides; logged
+        // below as an AppError.
         if (target.status === PaymentStatus.cancelled) {
           throw new AppError(
             "Payment was cancelled before Stripe confirmed it",
@@ -1246,6 +1287,8 @@ export default class PaymentSvc {
       // match flow) used to confirm without approving them (api#563). A
       // redelivery changes nothing and announces nothing.
       if (booking) await this.settleBooking(bookingId);
+      // Cancelled since it was looked at above.
+      await LatePaymentSvc.giveBack("event", bookingId, paymentIntent);
     } catch (error) {
       if (error instanceof AppError) {
         console.error(
@@ -1317,21 +1360,14 @@ export default class PaymentSvc {
         ? charge.payment_intent
         : charge.payment_intent.id;
 
+    // One made in Stripe's dashboard has no refund of ours yet (api#938).
+    await OutsideRefundSvc.importFor(piId);
     const payment = await PaymentRepo.getPaymentByTransactionId(piId);
     if (!payment) return;
 
     const full = charge.refunded;
     const { count } = await PaymentRepo.markRefundStatus(payment.id, full);
-    // A cumulative partial refund can grow without changing Payment.status.
-    if (payment.assetBookingId || payment.serviceBookingId) {
-      await PayoutSvc.reconcileItemRefund(
-        payment,
-        new Prisma.Decimal(
-          fromStripeAmount(charge.amount_refunded, charge.currency),
-        ),
-      );
-      return;
-    }
+    if (payment.assetBookingId || payment.serviceBookingId) return;
     if (!full || count === 0) return;
 
     const bookingId = payment.invoice?.items[0]?.sourceId;

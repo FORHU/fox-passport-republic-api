@@ -12,6 +12,15 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  */
 
 const stripeRetrieve = vi.hoisted(() => vi.fn());
+// Covered in tests/late-payment.integration.test.ts (api#964).
+vi.mock("../src/modules/refund/late-payment.service", async (original) => ({
+  ...(await original<object>()),
+  default: {
+    giveBack: vi.fn(async () => false),
+    giveBackItem: vi.fn(async () => false),
+  },
+}));
+
 vi.mock("stripe", () => ({
   default: class {
     paymentIntents = { retrieve: stripeRetrieve };

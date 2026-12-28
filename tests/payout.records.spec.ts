@@ -23,15 +23,17 @@ import { only } from "./helpers/cleanup";
 const createReversal = vi.hoisted(() => vi.fn());
 vi.mock("stripe", () => ({
   default: class {
-    transfers = { create: vi.fn(), list: vi.fn(), createReversal };
+    transfers = {
+      create: vi.fn(),
+      list: vi.fn(),
+      createReversal,
+      listReversals: async () => ({ data: [] }),
+    };
     paymentIntents = { retrieve: vi.fn(), cancel: vi.fn() };
   },
 }));
 
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))
-  .default;
-const AdminSvc = (await import("../src/modules/admin/admin.service")).default;
-const RefundSvc = (await import("../src/modules/refund/refund.service"))
   .default;
 
 describe("payout and refund records", () => {
@@ -103,14 +105,16 @@ describe("payout and refund records", () => {
       await PayoutSvc.reversePayoutForSource(p.sourceId, 5000);
 
       expect(createReversal).toHaveBeenCalledTimes(2);
-      expect(createReversal.mock.calls[1][1]).toEqual({ amount: 70000 });
+      expect(createReversal.mock.calls[1][1]).toMatchObject({ amount: 70000 });
       expect((await read(p.id)).reversedAmount.toNumber()).toBe(1000);
       expect((await totals()).paid).toBe(0);
     });
 
     it("notes a refused reversal for admins, and not for the recipient", async () => {
       const p = await make();
-      createReversal.mockRejectedValue(new Error("insufficient funds"));
+      createReversal.mockRejectedValue(
+        Object.assign(new Error("insufficient funds"), { statusCode: 400 }),
+      );
       await PayoutSvc.reversePayoutForSource(p.sourceId, 300);
 
       const row = await read(p.id);
@@ -144,54 +148,6 @@ describe("payout and refund records", () => {
       });
 
       expect(await totals()).toEqual({ paid: 0, pending: 300 });
-    });
-  });
-
-  describe("resolving a failed refund by hand (api#805)", () => {
-    const entries = (targetId: string) =>
-      prisma.auditLog.findMany({
-        where: { actorId: provider, action: "refund.resolve_manual", targetId },
-      });
-
-    it("records who resolved it and why", async () => {
-      const id = `refund-ok-${runId}`;
-      const spy = vi.spyOn(RefundSvc, "resolveManual").mockResolvedValue({
-        id,
-        bookingId: null,
-        amount: { toString: () => "250" },
-      } as never);
-      try {
-        await AdminSvc.resolveManualRefund(
-          id,
-          provider,
-          "paid by bank",
-          "a@x.test",
-        );
-      } finally {
-        spy.mockRestore();
-      }
-
-      expect(await entries(id)).toMatchObject([
-        {
-          outcome: "allowed",
-          actorEmail: "a@x.test",
-          metadata: { notes: "paid by bank", amount: "250" },
-        },
-      ]);
-    });
-
-    it("records an attempt that failed", async () => {
-      const id = `00000000-0000-4000-8000-${Date.now().toString().slice(-12).padStart(12, "0")}`;
-      await expect(
-        AdminSvc.resolveManualRefund(id, provider, "typo", "a@x.test"),
-      ).rejects.toThrow("Refund not found");
-
-      expect(await entries(id)).toMatchObject([
-        {
-          outcome: "refused",
-          metadata: { notes: "typo", refusedBecause: "Refund not found" },
-        },
-      ]);
     });
   });
 });
