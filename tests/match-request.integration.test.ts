@@ -544,6 +544,59 @@ describe("a match request", () => {
         }),
       ).toBe(1);
     });
+
+    describe("the price agreed with the Citizen (api#973)", () => {
+      const setPrice = (price: number) =>
+        prisma.service.update({ where: { id: ids.service }, data: { price } });
+      const agreedTotalOf = async (id: string) => {
+        const row = await prisma.matchRequest.findUniqueOrThrow({
+          where: { id },
+          select: { agreedTotal: true },
+        });
+        return row.agreedTotal === null ? null : Number(row.agreedTotal);
+      };
+      afterEach(() => setPrice(500));
+
+      it("is saved when the Foxer accepts a request that could not be priced when it was asked", async () => {
+        const intent = vi
+          .spyOn(PaymentSvc, "createPaymentIntent")
+          .mockResolvedValue({ clientSecret: "s", paymentIntentId: "pi_73" });
+        try {
+          await setRate("hourly");
+          const r = await submit({ templateId: ids.svcPkg, endAt });
+          expect(await agreedTotalOf(r.id)).toBeNull();
+          await MatchRequestSvc.mayorRespond(r.id, ids.mayor, true);
+          await setRate("daily");
+          await MatchRequestSvc.foxerRespond(r.id, ids.foxer, true);
+          const agreed = await agreedTotalOf(r.id);
+          expect(agreed).toBeGreaterThan(0);
+
+          // A rise before they pay is refused, with nothing charged.
+          await setPrice(900);
+          await expect(
+            MatchRequestSvc.pay(r.id, ids.client),
+          ).rejects.toMatchObject({
+            status: 409,
+            code: "PRICE_CHANGED",
+            message: expect.stringMatching(/Nothing was charged/),
+          });
+          expect(intent).not.toHaveBeenCalled();
+          expect(await agreedTotalOf(r.id)).toBeGreaterThan(agreed!);
+        } finally {
+          intent.mockRestore();
+        }
+      });
+
+      it("is left as it was asked when the request already had one", async () => {
+        const r = await submit({ templateId: ids.svcPkg, endAt });
+        const asked = await agreedTotalOf(r.id);
+        expect(asked).toBeGreaterThan(0);
+        await MatchRequestSvc.mayorRespond(r.id, ids.mayor, true);
+        await setPrice(900);
+        await MatchRequestSvc.foxerRespond(r.id, ids.foxer, true);
+        expect(await agreedTotalOf(r.id)).toBe(asked);
+      });
+    });
   });
 
   it("never charges more than was asked for without saying so first (api#858)", async () => {

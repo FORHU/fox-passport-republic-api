@@ -397,6 +397,12 @@ export default class MatchRequestSvc {
       const to: MatchRequestState =
         r.kind === "package" ? "accepted" : "awaiting_quote";
       await this.move(r.id, "awaiting_foxer", to, foxerId);
+      // A request that could not be priced when it was asked has no agreed
+      // total yet. The price the Citizen is told now is the one they agree to,
+      // so a rise before they pay is refused, not charged (api#973).
+      if (price && r.agreedTotal == null) {
+        await MatchRequestRepo.setAgreedTotal(r.id, price.toNumber());
+      }
       await notify(
         r.clientId,
         "Match request accepted",
