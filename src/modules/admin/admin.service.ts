@@ -667,16 +667,9 @@ export default class AdminSvc {
       );
     }
 
+    let result: Awaited<ReturnType<typeof AdminSvc.executeItemizedRefund>>;
     try {
-      const result = await this.executeItemizedRefund(data);
-      await IdempotencySvc.complete({
-        endpoint: "POST /admin/transactions/:id/refund",
-        idempotencyKey: data.idempotencyKey,
-        executionToken: claim.executionToken,
-        status: "succeeded",
-        responseBody: result,
-      });
-      return result;
+      result = await this.executeItemizedRefund(data);
     } catch (err) {
       await IdempotencySvc.complete({
         endpoint: "POST /admin/transactions/:id/refund",
@@ -686,6 +679,18 @@ export default class AdminSvc {
       });
       throw err;
     }
+    // The money is on its way: a key that can't be saved must not end as
+    // failed, or the same request would refund again (api#924).
+    await IdempotencySvc.complete({
+      endpoint: "POST /admin/transactions/:id/refund",
+      idempotencyKey: data.idempotencyKey,
+      executionToken: claim.executionToken,
+      status: "succeeded",
+      responseBody: result,
+    }).catch((e) =>
+      console.error(`Couldn't save the result of refund ${result.id}`, e),
+    );
+    return result;
   }
 
   private static async executeItemizedRefund(data: {

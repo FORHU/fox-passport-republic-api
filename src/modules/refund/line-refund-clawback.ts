@@ -1,4 +1,4 @@
-import { PayoutSourceType, type Refund } from "@prisma/client";
+import { PayoutSourceType, type Refund, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import PayoutSvc from "../payout/payout.service";
 
@@ -54,6 +54,27 @@ export async function clawBackLineRefund(refund: Refund): Promise<void> {
       },
     ).catch((e) =>
       console.error(`Commission reversal failed for refund ${refund.id}`, e),
+    );
+  }
+}
+
+/** The sweep's: refunds that went through while the database was away. */
+export async function clawBackMissed(take: number): Promise<void> {
+  const missed = await prisma.refund.findMany({
+    where: {
+      status: RefundStatus.succeeded,
+      supplierClawback: { not: null },
+      clawedBackAt: null,
+      OR: [
+        { assetTransactionId: { not: null } },
+        { serviceTransactionId: { not: null } },
+      ],
+    },
+    take,
+  });
+  for (const refund of missed) {
+    await clawBackLineRefund(refund).catch((e) =>
+      console.error(`Clawback failed for refund ${refund.id}`, e),
     );
   }
 }

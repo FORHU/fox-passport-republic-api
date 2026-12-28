@@ -5,7 +5,7 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
-import { clawBackLineRefund } from "./line-refund-clawback";
+import { clawBackLineRefund, clawBackMissed } from "./line-refund-clawback";
 import { announceToAdmins } from "../../infrastructure/socket/invalidate";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
@@ -273,5 +273,6 @@ export async function sendDueRefunds(): Promise<number> {
       console.error(`Refund ${id} couldn't be sent`, e),
     );
   }
+  await clawBackMissed(BATCH);
   return due.length;
 }

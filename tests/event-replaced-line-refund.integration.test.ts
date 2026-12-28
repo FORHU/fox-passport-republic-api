@@ -95,7 +95,11 @@ const Payments = (await import("../src/modules/payment/payment.repository"))
   .default;
 const RefundSvc = (await import("../src/modules/refund/refund.service"))
   .default;
-const { sendRefunds } = await import("../src/modules/refund/refund-outbox");
+const { sendDueRefunds, sendRefunds } =
+  await import("../src/modules/refund/refund-outbox");
+const IdempotencySvc = (
+  await import("../src/modules/idempotency/idempotency.service")
+).default;
 const { eventBreakdownSnapshot } =
   await import("../src/modules/payment/event-breakdown-snapshot");
 
@@ -895,6 +899,50 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       const back = takenBack(reverse);
       expect(back(s.to)).toBe(line.agreedPrice.toNumber());
       expect(back(e.booking.id)).toBe(line.commissionAmount!.toNumber());
+    });
+
+    it("takes back later what a database error skipped", async () => {
+      const e = await paidEvent("rejected");
+      const s = await swap(e, e.old.id, 2);
+      const line = await prisma.eventAssetTransaction.findUniqueOrThrow({
+        where: { id: s.to },
+      });
+      const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
+      const mark = vi
+        .spyOn(Payments, "markRefundStatusFromRefunds")
+        .mockRejectedValueOnce(new Error("connection lost"));
+      const done = await refund(s.to, parts(2).lineTotal);
+      mark.mockRestore();
+      expect(done.status).toBe("succeeded");
+      expect(reverse).not.toHaveBeenCalled();
+
+      await sendDueRefunds();
+      await sendDueRefunds();
+
+      expect(takenBack(reverse)(s.to)).toBe(line.agreedPrice.toNumber());
+    });
+
+    it("doesn't refund again when the request's result couldn't be saved", async () => {
+      const e = await paidEvent("rejected");
+      const s = await swap(e, e.old.id, 2);
+      const request = {
+        kind: "asset" as const,
+        transactionId: s.to,
+        amount: 0.5,
+        reason: "test",
+        adminId: admin,
+        idempotencyKey: `ev922-${run}-same`,
+      };
+      const complete = vi
+        .spyOn(IdempotencySvc, "complete")
+        .mockRejectedValueOnce(new Error("connection lost"));
+      await AdminSvc.createItemizedRefund(request);
+      complete.mockRestore();
+
+      await expect(AdminSvc.createItemizedRefund(request)).rejects.toThrow(
+        /already in progress/,
+      );
+      expect(all()).toBe(0.5);
     });
 
     it("lets the event be cancelled once the invoice's payment is empty", async () => {
