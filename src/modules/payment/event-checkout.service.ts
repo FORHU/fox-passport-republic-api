@@ -10,7 +10,12 @@ import {
   eventBreakdownLines,
   type EventCharges,
 } from "./event-breakdown-snapshot";
-import { appliedSwaps, invoicedLine, withReplacements } from "./replaced-lines";
+import {
+  appliedSwaps,
+  invoicedLine,
+  replacedLines,
+  withReplacements,
+} from "./replaced-lines";
 import {
   commissionPctOf,
   lineSnapshot,
@@ -1000,8 +1005,12 @@ export default class EventCheckoutSvc {
     ];
     // A replaced line is settled through the one that took its place (api#922),
     // also when its Supplier had declined it, which leaves it `rejected`.
-    const swaps = await appliedSwaps(eventId);
-    const replacedIds = new Set([...swaps.values()].map((s) => s.from));
+    let swaps = await appliedSwaps(eventId);
+    const statusOf = new Map(everyTx.map((tx) => [tx.id, tx.status] as const));
+    const replacedIds = replacedLines(
+      swaps,
+      (id) => statusOf.has(id) && statusOf.get(id) !== "cancelled",
+    );
     const allTx = everyTx.filter(
       (tx) => tx.status !== "cancelled" && !replacedIds.has(tx.id),
     );
@@ -1062,7 +1071,9 @@ export default class EventCheckoutSvc {
       // client's money (api#704).
       const paidDirectly: { id: string; userId: string }[] = [];
       for (const b of liveBookings) {
-        if ((await PayableRepo.paidForBooking(b.id)) > 0) paidDirectly.push(b);
+        // Partly refunded by an earlier change still holds the rest (api#922).
+        const held = await PayableRepo.refundablePayments([b.id]);
+        if (held.length > 0) paidDirectly.push(b);
       }
       if (paidDirectly.some((b) => b.userId !== requesterId)) {
         throw new AppError(
@@ -1146,18 +1157,58 @@ export default class EventCheckoutSvc {
     // The cancellation wins before any money moves: a second request at the
     // same moment loses here and refunds nothing (api#786, as api#670 does for
     // a booking). Everything that can refuse the cancellation is above.
-    const claimed = await prisma.event.updateMany({
-      where: { id: eventId, eventStatus: { not: "cancelled" } },
-      data: { eventStatus: "cancelled" },
+    // Its bookings go in the same step: a Supplier swap is applied under the
+    // booking's row lock and only while it is live, so none lands after this,
+    // and one that landed since the lines were read stops it (api#922).
+    await prisma.$transaction(async (tx) => {
+      for (const b of liveBookings) {
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${b.id} FOR UPDATE`;
+      }
+      const applied = await tx.eventEditProposal.count({
+        where: {
+          eventId,
+          type: "swap",
+          status: "accepted",
+          replacesTransactionId: { not: null },
+          appliedTransactionId: { not: null },
+        },
+      });
+      if (applied !== swaps.size) {
+        throw new AppError(
+          "This event just changed. Refresh and try again.",
+          409,
+        );
+      }
+      const claimed = await tx.event.updateMany({
+        where: { id: eventId, eventStatus: { not: "cancelled" } },
+        data: { eventStatus: "cancelled" },
+      });
+      if (claimed.count === 0) {
+        throw new AppError("Event is already cancelled", 409);
+      }
+      await tx.booking.updateMany({
+        where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
+        data: { status: BookingStatus.cancelled },
+      });
     });
-    if (claimed.count === 0) {
-      throw new AppError("Event is already cancelled", 409);
-    }
 
     const refunds = [];
     // Issued or pending: a wallet refund (GCash, Maya) often comes back
     // `pending`, and it's still money on its way back to the client.
     let totalRefunded = new Prisma.Decimal(0);
+    // What was paid beside the invoice: the difference of a replacement that
+    // cost more, or the rest of a balance a swap raised before it was paid.
+    const differencePayments = (
+      await PayableRepo.refundablePayments(liveBookings.map((b) => b.id))
+    ).filter((p) => p.id !== payment.id && p.providerReference);
+    const swapIntents = new Set([...swaps.values()].map((s) => s.paidBy));
+    swaps = await appliedSwaps(
+      eventId,
+      differencePayments
+        .filter((p) => !swapIntents.has(p.providerReference))
+        .reduce((sum, p) => sum.add(p.amount), new Prisma.Decimal(0)),
+    );
+
     // An invoice charged with the per-line breakdown records each line's
     // whole total (#264 T12.1); older invoices don't.
     const chargedLines = withReplacements(
@@ -1169,22 +1220,6 @@ export default class EventCheckoutSvc {
         ...event.serviceTransactions,
       ],
     );
-
-    // A replacement that cost more had its difference paid on its own (api#922).
-    const differenceIntents = [...swaps.values()].flatMap((s) =>
-      s.paidBy ? [s.paidBy] : [],
-    );
-    const differencePayments = differenceIntents.length
-      ? await prisma.payment.findMany({
-          where: {
-            providerReference: { in: differenceIntents },
-            status: {
-              in: [PaymentStatus.paid, PaymentStatus.partially_refunded],
-            },
-          },
-          orderBy: { paidAt: "desc" },
-        })
-      : [];
 
     // Refunds already issued on these payments (an admin's itemized refund,
     // say), by line, so a line is never refunded past what was charged, and by
@@ -1256,24 +1291,30 @@ export default class EventCheckoutSvc {
         left,
       );
 
-      // A replacement comes off the payments of differences first, as far as
-      // they still hold money, and the rest off the Event's own payment. Any
-      // other line comes off the Event's payment.
+      // A replacement comes off the payments of differences first, any other
+      // line off the Event's own payment, never past what each still holds:
+      // Stripe refuses the whole of a refund that is too large.
       const parts: { from: typeof payment; amount: Prisma.Decimal }[] = [];
       let owed = refundAmount;
-      if (origin.replaced.length > 0) {
-        for (const from of differencePayments) {
-          const amount = Prisma.Decimal.min(
-            owed,
-            from.amount.sub(refundedByPayment.get(from.id) ?? 0),
-          );
-          if (amount.lte(0)) continue;
-          parts.push({ from, amount });
-          owed = owed.sub(amount);
-        }
+      for (const from of origin.replaced.length > 0
+        ? [...differencePayments, payment]
+        : [payment, ...differencePayments]) {
+        const amount = Prisma.Decimal.min(
+          owed,
+          from.amount.sub(refundedByPayment.get(from.id) ?? 0),
+        );
+        if (amount.lte(0)) continue;
+        parts.push({ from, amount });
+        owed = owed.sub(amount);
       }
-      if (owed.gt(0) || parts.length === 0) {
-        parts.push({ from: payment, amount: owed });
+      if (owed.gt(0)) {
+        console.error(
+          `[PAYMENT-ATTENTION] Event ${eventId}: ${owed.toString()} of line ${tx.id}'s refund had no payment left to come from`,
+        );
+      }
+      // Recorded even when nothing goes back (a 0% policy).
+      if (parts.length === 0) {
+        parts.push({ from: payment, amount: new Prisma.Decimal(0) });
       }
 
       // What really went back (or is on its way) for this line.
@@ -1334,8 +1375,8 @@ export default class EventCheckoutSvc {
 
       // Only the Foxer's share of the refund is clawed back from their payout.
       const foxerRefund = line
-        ? shareOf(refundAmount, line.price, line.lineTotal)
-        : refundAmount;
+        ? shareOf(refundAmount.sub(owed), line.price, line.lineTotal)
+        : refundAmount.sub(owed);
       await PayoutSvc.reversePayoutForSource(tx.id, foxerRefund, {
         providerId: tx.providerId,
         sourceType: PAYOUT_SOURCE_TYPE[tx.sourceType],
@@ -1359,7 +1400,6 @@ export default class EventCheckoutSvc {
           : "paid";
     const givenBack = (id: string) =>
       refundedByPayment.get(id) ?? new Prisma.Decimal(0);
-    // The differences share the booking's own invoice.
     const differencesByInvoice = new Map<string, typeof differencePayments>();
     for (const p of differencePayments) {
       if (!p.invoiceId) continue;
@@ -1395,8 +1435,9 @@ export default class EventCheckoutSvc {
         },
       }),
       ...[...differencesByInvoice].map(([id, paid]) =>
-        prisma.invoice.update({
-          where: { id },
+        prisma.invoice.updateMany({
+          // Not one retired when the event checkout was paid instead of it.
+          where: { id, status: { in: ["paid", "partially_refunded"] } },
           data: {
             status: statusAfter(
               paid.reduce(

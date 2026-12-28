@@ -19,6 +19,8 @@ import { prisma } from "../src/utils/prisma";
 const stripeState = vi.hoisted(() => ({
   intents: new Map<string, { id: string; amount: number; status: string }>(),
   refunds: [] as { intent: string; amount: number }[],
+  /** What each payment took: Stripe refuses to give back more. */
+  took: new Map<string, number>(),
   n: 0,
 }));
 vi.mock("stripe", () => ({
@@ -40,6 +42,14 @@ vi.mock("stripe", () => ({
     customers = { create: async () => ({ id: "cus_922" }) };
     refunds = {
       create: async (a: { payment_intent: string; amount: number }) => {
+        const back = stripeState.refunds
+          .filter((r) => r.intent === a.payment_intent)
+          .reduce((sum, r) => sum + r.amount * 100, a.amount);
+        const took =
+          stripeState.took.get(a.payment_intent) ??
+          stripeState.intents.get(a.payment_intent)?.amount ??
+          0;
+        if (Math.round(back) > took) throw new Error("greater than charge");
         stripeState.refunds.push({
           intent: a.payment_intent,
           amount: a.amount / 100,
@@ -66,6 +76,8 @@ const EventCheckoutSvc = (
 ).default;
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))
   .default;
+const Payments = (await import("../src/modules/payment/payment.repository"))
+  .default;
 const { eventBreakdownSnapshot } =
   await import("../src/modules/payment/event-breakdown-snapshot");
 
@@ -75,6 +87,8 @@ type Internals = {
     k: string,
     row: unknown,
     host: string,
+    take: number,
+    itemId: string,
   ): Promise<{ itemId: string }[]>;
   priceReplacement(
     k: string,
@@ -121,7 +135,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
     const a = await prisma.asset.create({
       data: {
         ownerId: supplier,
-        category: "lighting",
+        category: "led_screens",
         name: `Light ${run} ${++n}`,
         description: "x",
         quantity: 5,
@@ -248,6 +262,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         },
       },
     });
+    stripeState.took.set(intent, Math.round(total * 100));
     return { event, booking, old, kept, intent, total };
   };
 
@@ -262,9 +277,9 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
     const row = (await internals.line("asset", from, host)) as {
       charge: Prisma.Decimal;
     };
-    const candidate = (await internals.listingsLike("asset", row, host)).find(
-      (c) => c.itemId === itemId,
-    );
+    const candidate = (
+      await internals.listingsLike("asset", row, host, 20, itemId)
+    ).find((c) => c.itemId === itemId);
     expect(candidate, "the replacement is offered").toBeDefined();
     const { charge } = await internals.priceReplacement(
       "asset",
@@ -434,6 +449,135 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
 
     const line = parts(2).lineTotal + s.delta;
     expect(all()).toBeCloseTo(parts(1000).lineTotal + line / 2, 1);
+  });
+
+  const paidInvoice = (intent: string) => ({
+    payments: { some: { providerReference: intent } },
+  });
+
+  it("gives back every cheaper swap, on one line and on two", async () => {
+    const e = await paidEvent("approved");
+    const first = await swap(e, e.old.id, 1.5);
+    const second = await swap(e, first.to, 1);
+    const other = await swap(e, e.kept.id, 0.5);
+    expect(all()).toBeCloseTo(-(first.delta + second.delta + other.delta), 2);
+
+    await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+
+    expect(all()).toBeCloseTo(e.total, 2);
+  });
+
+  it("gives back all that was paid after one line went up and another down", async () => {
+    const e = await paidEvent("approved");
+    const up = await swap(e, e.old.id, 5);
+    await swap(e, e.kept.id, 1);
+
+    await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+
+    expect(all()).toBeCloseTo(e.total + up.delta, 2);
+  });
+
+  // The checkout page was opened before the swap and paid after it.
+  it.each([
+    ["a higher", 3],
+    ["a lower", 1],
+  ])(
+    "counts only money that moved when %s price was agreed before paying",
+    async (_, price) => {
+      const e = await paidEvent("rejected");
+      const status = (s: "pending" | "confirmed") =>
+        prisma.booking.update({
+          where: { id: e.booking.id },
+          data: { status: s },
+        });
+      await status("pending");
+      const s = await swap(e, e.old.id, price);
+      await status("confirmed");
+      expect(s.intent).toBeNull();
+      let paid = e.total;
+      if (s.delta > 0) {
+        const intent = `pi_922_rest_${run}_${++n}`;
+        stripeState.took.set(intent, Math.round(s.delta * 100));
+        await Payments.createPayment({
+          bookingId: e.booking.id,
+          amount: s.delta,
+          currency: "PHP",
+          method: "stripe",
+          paymentType: "full",
+          paymentStatus: "paid",
+          transactionId: intent,
+          paidAt: new Date(),
+        });
+        paid += s.delta;
+      }
+
+      await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+
+      expect(all()).toBeCloseTo(paid, 2);
+    },
+  );
+
+  it("still refunds the declined line when its replacement was cancelled", async () => {
+    const e = await paidEvent("rejected");
+    const s = await swap(e, e.old.id, 2);
+    await prisma.eventAssetTransaction.update({
+      where: { id: s.to },
+      data: { status: "cancelled" },
+    });
+
+    await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+
+    expect(all()).toBeCloseTo(e.total, 2);
+  });
+
+  it("refunds a replaced line of an older invoice with no breakdown", async () => {
+    const e = await paidEvent("rejected");
+    await prisma.invoice.updateMany({
+      where: paidInvoice(e.intent),
+      data: { platformFeeSnapshot: Prisma.DbNull },
+    });
+    const s = await swap(e, e.old.id, 3);
+
+    await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+
+    expect(all()).toBeCloseTo(e.total + s.delta, 2);
+  });
+
+  it("refunds the rest of a booking paid in one payment after a cheaper swap", async () => {
+    const e = await paidEvent("approved");
+    // Billed by the booking itself, as POST /payments/create-intent does.
+    const { id } = await prisma.invoice.findFirstOrThrow({
+      where: paidInvoice(e.intent),
+    });
+    await prisma.invoiceItem.deleteMany({ where: { invoiceId: id } });
+    await prisma.invoiceItem.create({
+      data: {
+        invoiceId: id,
+        amount: e.total,
+        description: "booking",
+        sourceType: "booking",
+        sourceId: e.booking.id,
+      },
+    });
+    await swap(e, e.old.id, 1);
+
+    await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+
+    expect(all()).toBeCloseTo(e.total, 2);
+  });
+
+  it("makes no swap once the event is being cancelled", async () => {
+    const e = await paidEvent("approved");
+    const [cancelled, swapped] = await Promise.allSettled([
+      EventCheckoutSvc.cancelEvent(e.event.id, citizen),
+      swap(e, e.old.id, 1),
+    ]);
+    // Either the swap came first and the client tries again, or it was refused.
+    if (cancelled.status === "rejected") {
+      expect(swapped.status).toBe("fulfilled");
+      await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+    }
+    expect(all()).toBeCloseTo(e.total, 2);
   });
 
   it.each([

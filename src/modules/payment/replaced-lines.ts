@@ -1,4 +1,4 @@
-import { Prisma } from "@prisma/client";
+import { Prisma, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import type { EventChargeLine } from "./event-breakdown-snapshot";
 
@@ -12,15 +12,23 @@ export interface AppliedSwap {
   from: string;
   /** The line that took its place. */
   to: string;
-  /** What the swap added to (or took off) what the client pays. */
+  /**
+   * What the client really paid more for it, or was given back: a swap made
+   * before the Event was paid moved no money by itself.
+   */
   delta: Prisma.Decimal;
   /** The payment of the difference, when the price went up. */
   paidBy: string | null;
 }
 
-/** An Event's accepted swaps, by the line each one put in place. */
+/**
+ * An Event's accepted swaps, by the line each one put in place. `unlinked` is
+ * money paid on the booking beside its invoice and no swap's own payment: the
+ * rest of a balance that a swap raised before it was paid.
+ */
 export async function appliedSwaps(
   eventId: string,
+  unlinked: Prisma.Decimal = new Prisma.Decimal(0),
 ): Promise<Map<string, AppliedSwap>> {
   const rows = await prisma.eventEditProposal.findMany({
     where: {
@@ -30,24 +38,81 @@ export async function appliedSwaps(
       replacesTransactionId: { not: null },
       appliedTransactionId: { not: null },
     },
+    orderBy: [{ respondedAt: "asc" }, { id: "asc" }],
     select: {
+      id: true,
       replacesTransactionId: true,
       appliedTransactionId: true,
       priceDelta: true,
       deltaPaymentIntentId: true,
     },
   });
+  const lowered = rows.filter((r) => r.priceDelta.lt(0));
+  const givenBack = lowered.length
+    ? await prisma.refund.findMany({
+        where: {
+          status: { in: [RefundStatus.pending, RefundStatus.succeeded] },
+          OR: lowered.map((r) => ({
+            sendKey: { startsWith: swapRefundKey(r.id) },
+          })),
+        },
+        select: { amount: true, sendKey: true },
+      })
+    : [];
+  let rest = unlinked;
+  const moved = (r: (typeof rows)[number]): Prisma.Decimal => {
+    if (r.priceDelta.lt(0)) {
+      return givenBack
+        .filter((x) => x.sendKey?.startsWith(swapRefundKey(r.id)))
+        .reduce((sum, x) => sum.sub(x.amount), new Prisma.Decimal(0));
+    }
+    // Applied only once its difference had been paid.
+    if (r.deltaPaymentIntentId) return r.priceDelta;
+    const paid = Prisma.Decimal.min(r.priceDelta, rest);
+    rest = rest.sub(paid);
+    return paid;
+  };
   return new Map(
     rows.map((r) => [
       r.appliedTransactionId!,
       {
         from: r.replacesTransactionId!,
         to: r.appliedTransactionId!,
-        delta: r.priceDelta,
+        delta: moved(r),
         paidBy: r.deltaPaymentIntentId,
       },
     ]),
   );
+}
+
+/** Starts the key of every refund a cheaper swap sends (`EventEditSvc`). */
+export const swapRefundKey = (proposalId: string) =>
+  `event-edit-decrease-${proposalId}-`;
+
+/**
+ * The lines a live one took the place of. One whose replacements were all
+ * cancelled since still stands for what was paid.
+ */
+export function replacedLines(
+  swaps: ReadonlyMap<string, AppliedSwap>,
+  isLive: (id: string) => boolean,
+): Set<string> {
+  const next = new Map([...swaps.values()].map((s) => [s.from, s.to] as const));
+  const out = new Set<string>();
+  for (const from of next.keys()) {
+    const seen = new Set([from]);
+    for (
+      let to = next.get(from);
+      to && !seen.has(to);
+      seen.add(to), to = next.get(to)
+    ) {
+      if (isLive(to)) {
+        out.add(from);
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 /**
