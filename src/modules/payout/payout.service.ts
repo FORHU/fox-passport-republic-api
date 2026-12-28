@@ -17,6 +17,13 @@ import {
   eventBreakdownLines,
   type EventChargeLine,
 } from "../payment/event-breakdown-snapshot";
+import { appliedSwaps, withReplacements } from "../payment/replaced-lines";
+
+type ChargedTx = {
+  id: string;
+  agreedPrice: Prisma.Decimal;
+  commissionAmount: Prisma.Decimal | null;
+};
 
 /** Line statuses the client isn't paying for, so they earn no commission. */
 const UNPAID_LINE_STATUSES = new Set<TransactionStatus>([
@@ -1139,7 +1146,8 @@ export default class PayoutSvc {
    * The EventFoxer's commission for a booking (#264 T13.1). On an Event
    * paid through an invoice with the per-line breakdown, the commission the
    * client was actually charged on each line (`chargedLines`, from the
-   * invoice), so an item added after booking pays its commission too, and a
+   * invoice), so an item added after booking pays its commission too, a
+   * replacement pays the one it took over (api#922), and a
    * line that was never charged (or was rejected or cancelled since) pays
    * none. Otherwise (an older Event, or one paid through an older invoice)
    * the Event's markup, as before. The FoxPassport fee and processing fee
@@ -1167,17 +1175,22 @@ export default class PayoutSvc {
       );
   }
 
-  /** The lines a booking's paid Event invoice charged, by transaction id. */
+  /**
+   * The lines a booking's paid Event invoice charged, by transaction id, with
+   * the ones that replaced them since (api#922).
+   */
   private static async chargedLinesForBooking(booking: {
-    assetTransactions: { id: string }[];
-    serviceTransactions: { id: string }[];
-    venueTransactions: { id: string }[];
+    eventId: string;
+    assetTransactions: ChargedTx[];
+    serviceTransactions: ChargedTx[];
+    venueTransactions: ChargedTx[];
   }): Promise<Map<string, EventChargeLine>> {
-    const ids = [
+    const lines = [
       ...booking.assetTransactions,
       ...booking.serviceTransactions,
       ...booking.venueTransactions,
-    ].map((tx) => tx.id);
+    ];
+    const ids = lines.map((tx) => tx.id);
     if (ids.length === 0) return new Map();
     const invoice = await prisma.invoice.findFirst({
       where: {
@@ -1187,7 +1200,13 @@ export default class PayoutSvc {
       orderBy: { createdAt: "desc" },
       select: { platformFeeSnapshot: true },
     });
-    return eventBreakdownLines(invoice?.platformFeeSnapshot);
+    const charged = eventBreakdownLines(invoice?.platformFeeSnapshot);
+    if (charged.size === 0) return charged;
+    return withReplacements(
+      charged,
+      await appliedSwaps(booking.eventId),
+      lines,
+    );
   }
 
   /**

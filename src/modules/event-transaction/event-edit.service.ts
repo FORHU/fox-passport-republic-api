@@ -19,6 +19,7 @@ import {
   calculateBillingPeriods,
   toStripeCents,
 } from "../../utils/pricing";
+import { swapRefundKey } from "../payment/replaced-lines";
 import PaymentRepo from "../payment/payment.repository";
 import RefundSvc from "../refund/refund.service";
 import { queueRefund, sendRefunds } from "../refund/refund-outbox";
@@ -1362,8 +1363,8 @@ export default class EventEditSvc {
     const payments = (await PaymentRepo.getBookingPayments(p.bookingId))
       .filter(
         (x) =>
-          x.status === PaymentStatus.paid &&
-          x.providerReference?.startsWith("pi_"),
+          // One partly refunded by an earlier change still holds the rest.
+          RefundSvc.isRefundable(x) && x.providerReference?.startsWith("pi_"),
       )
       .sort((a, b) => (b.paidAt?.getTime() ?? 0) - (a.paidAt?.getTime() ?? 0));
     const refunded = await RefundSvc.refundedByPayment(
@@ -1668,7 +1669,7 @@ export default class EventEditSvc {
               amount: o.amount,
               currency: "PHP",
               reason: "Event change — price decreased",
-              sendKey: `event-edit-decrease-${p.id}-${o.paymentId}`,
+              sendKey: `${swapRefundKey(p.id)}${o.paymentId}`,
             }),
           );
         }

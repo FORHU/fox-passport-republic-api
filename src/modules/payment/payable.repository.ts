@@ -164,6 +164,26 @@ export default class PayableRepo {
   }
 
   /**
+   * The payments of an event booking that still hold money, from every way of
+   * paying it, newest first: a part refund leaves the rest to give back.
+   */
+  static async refundablePayments(bookingIds: readonly string[]) {
+    const invoiceIds = (
+      await Promise.all(
+        bookingIds.map((id) => PayableRepo.invoiceIdsForBooking(id)),
+      )
+    ).flat();
+    if (invoiceIds.length === 0) return [];
+    return prisma.payment.findMany({
+      where: {
+        invoiceId: { in: invoiceIds },
+        status: { in: [PaymentStatus.paid, PaymentStatus.partially_refunded] },
+      },
+      orderBy: { paidAt: "desc" },
+    });
+  }
+
+  /**
    * Every invoice that bills an event booking: its own (`booking`) and any
    * that bill its venue, gear or service lines (the event checkout).
    */
