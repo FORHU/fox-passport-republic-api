@@ -1738,8 +1738,9 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         });
 
         await reject(failed.id);
-        await expect(refund(e.kept.id, 1)).rejects.toThrow(/remaining: 0/);
-        expect(all()).toBe(0);
+        // Nothing went back, so all of it can still be refunded (api#965).
+        await refund(e.kept.id, 1);
+        expect(all()).toBe(1);
       });
 
       it("ends at zero when it is rejected and the money already went back", async () => {
@@ -1782,10 +1783,11 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         await reject(failed.id);
 
         const closed = await row(failed.id);
-        expect(Number(closed.amount)).toBe(round(line - 400));
+        expect(Number(closed.amount)).toBe(0);
+        expect(Number(closed.rejectedAmount)).toBe(line);
         expect(closed.supplierClawback).toBeNull();
         await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
-        expect(all()).toBeCloseTo(parts(2).lineTotal, 2);
+        expect(all()).toBeCloseTo(line - 400 + parts(2).lineTotal, 2);
       });
 
       it("isn't reopened by a late failure once it is rejected", async () => {

@@ -411,12 +411,18 @@ export default class PayoutDeductionRepo {
       select: {
         id: true,
         refund: {
-          select: { assetTransactionId: true, serviceTransactionId: true },
+          select: {
+            assetTransactionId: true,
+            serviceTransactionId: true,
+            venueTransactionId: true,
+          },
         },
       },
     });
     const lineOf = (d: (typeof open)[number]) =>
-      d.refund?.assetTransactionId ?? d.refund?.serviceTransactionId;
+      d.refund?.assetTransactionId ??
+      d.refund?.serviceTransactionId ??
+      d.refund?.venueTransactionId;
     const lines = open.flatMap((d) => lineOf(d) ?? []);
     if (lines.length === 0) return;
     const counted = await counts(lines);

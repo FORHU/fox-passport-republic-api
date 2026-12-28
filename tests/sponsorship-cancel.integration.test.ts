@@ -95,6 +95,9 @@ const Allocation = (await import("../src/modules/payment/payout.service"))
 const { sendDueRefunds, sendRefund } =
   await import("../src/modules/refund/refund-outbox");
 
+const { closeFailedRefund } =
+  await import("../src/modules/refund/close-failed-refund");
+
 describe("cancelling a sponsorship (api#956)", () => {
   const run = Math.random().toString(36).slice(2, 9);
   const users: string[] = [];
@@ -319,6 +322,17 @@ describe("cancelling a sponsorship (api#956)", () => {
     await expect(cancel(s)).rejects.toThrow("already been refunded");
     await allocate(s);
     expect(bank.sent - bank.back).toBe(0);
+  });
+
+  // api#965
+  it("takes nothing off the owner once its refund is rejected", async () => {
+    const s = await paid();
+    bank.answer = "failed";
+    await cancel(s);
+    const taken = { where: { sourceId: s.id } };
+    expect(await prisma.payoutDeduction.count(taken)).toBe(1);
+    await closeFailedRefund((await rowOf(s)).id, "Not owed");
+    expect(await prisma.payoutDeduction.count(taken)).toBe(0);
   });
 
   it("pays nobody when the payout and the cancellation meet", async () => {

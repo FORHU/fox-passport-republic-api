@@ -109,7 +109,6 @@ export async function clawBackLineRefund(refund: Refund): Promise<void> {
 /** Of an admin's refund of an event or venue booking (api#939). */
 async function takeOffBooking(refund: Refund): Promise<void> {
   const bookingId = refund.bookingId!;
-  const { dues, charged } = await PayoutSvc.duesForBookings([bookingId]);
   const lineId =
     refund.assetTransactionId ??
     refund.serviceTransactionId ??
@@ -117,6 +116,7 @@ async function takeOffBooking(refund: Refund): Promise<void> {
   await takeOff(refund, async (tx) => {
     // One at a time, as each counts what the ones before it took.
     await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`;
+    const { dues, charged } = await PayoutSvc.duesForBookings([bookingId], tx);
     if (refund.refundFor !== RefundFor.line) {
       return shareOut(
         refund,

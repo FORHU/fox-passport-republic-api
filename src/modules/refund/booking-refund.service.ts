@@ -31,6 +31,12 @@ export interface BookingRefundOrder {
 const total = (rows: { amount: Prisma.Decimal }[]) =>
   rows.reduce((s, r) => s.add(r.amount), new Prisma.Decimal(0));
 
+const isFor = (r: Refund, to: RefundTarget) =>
+  r.refundFor === to.kind &&
+  (to.kind !== "line" ||
+    (r.assetTransactionId ?? r.serviceTransactionId ?? r.venueTransactionId) ===
+      to.lineId);
+
 /**
  * An admin's refund of an event or venue booking (api#939), sent by Stripe: of
  * all of it, of one item, or borne by FoxPassport. The payouts are taken down
@@ -107,7 +113,8 @@ export default class BookingRefundSvc {
         if (again.length > 0) {
           if (
             again.some((r) => r.bookingId !== bookingId) ||
-            !total(again).eq(amount)
+            !total(again).eq(amount) ||
+            again.some((r) => !isFor(r, to))
           ) {
             throw conflict(
               "This Idempotency-Key was used for another refund",
@@ -152,7 +159,10 @@ export default class BookingRefundSvc {
           );
         }
 
-        const { dues, charged } = await PayoutSvc.duesForBookings([bookingId]);
+        const { dues, charged } = await PayoutSvc.duesForBookings(
+          [bookingId],
+          tx,
+        );
         const refunded = await RefundSvc.refundedByPayment(
           payments.map((p) => p.id),
           tx,

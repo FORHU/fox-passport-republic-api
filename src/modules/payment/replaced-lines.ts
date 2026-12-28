@@ -129,6 +129,7 @@ export async function paidBesideInvoice(
             { invoiceItemId: { not: null } },
             { assetTransactionId: { not: null } },
             { serviceTransactionId: { not: null } },
+            { venueTransactionId: { not: null } },
             { sendKey: { startsWith: SWAP_REFUND } },
           ],
         },

@@ -545,6 +545,10 @@ model Refund {
   /// Supplier of one line, everyone paid from the booking, or FoxPassport.
   refundFor RefundFor?
 
+  /// What it was for, when an admin rejected it: nothing went back, so `amount`
+  /// is 0 (api#965).
+  rejectedAmount Decimal? @db.Decimal(12, 2)
+
   /// The booking change this refund belongs to (api#851): the price of what was
   /// taken off, or a payment for a change that could no longer be applied.
   editRequest   BookingEditRequest? @relation(fields: [editRequestId], references: [id], onDelete: SetNull)

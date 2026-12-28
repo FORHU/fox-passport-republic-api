@@ -178,6 +178,7 @@ export async function moneyOf(
       status: true,
       clawedBackAt: true,
       refundFor: true,
+      review: { select: { closedAt: true } },
     },
   });
   const ofChange = (r: (typeof refunds)[number]) =>
@@ -185,7 +186,15 @@ export async function moneyOf(
   const paid = total(payments);
   return {
     paid,
-    given: total(refunds),
+    // What the client has back and FoxPassport didn't bear. One on its way may
+    // still fail.
+    given: total(
+      refunds.filter(
+        (r) =>
+          r.status === RefundStatus.succeeded &&
+          r.refundFor !== RefundFor.platform,
+      ),
+    ),
     price: paid.sub(total(refunds.filter(ofChange))),
     takenOff: total(
       refunds.filter(
@@ -194,6 +203,8 @@ export async function moneyOf(
           !ofChange(r) &&
           r.status === RefundStatus.succeeded &&
           r.clawedBackAt !== null &&
+          // Nobody gave anything back of one that waits to be assigned.
+          (!r.review || r.review.closedAt !== null) &&
           r.refundFor !== RefundFor.platform,
       ),
     ),

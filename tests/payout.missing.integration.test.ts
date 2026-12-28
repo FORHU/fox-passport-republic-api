@@ -246,6 +246,36 @@ describe("payouts a stop kept from being recorded (api#954)", () => {
     expect(paid()).toHaveLength(1);
   });
 
+  // api#965
+  it("doesn't work out who is paid again once the payouts are recorded", async () => {
+    const { id } = await kinds.event.make();
+    await kinds.event.complete(id);
+    await kinds.event.late(id);
+    const stop = vi
+      .spyOn(PayoutSvc as never, "fireTransfer" as never)
+      .mockRejectedValue(new Error("stopped") as never);
+    await PayoutSvc.payMissing(100);
+    stop.mockRestore();
+    expect(await prisma.payout.count({ where: { sourceId: id } })).toBe(1);
+    expect((await kinds.event.read(id)).payoutsDueAt).toBeNull();
+  });
+
+  it("doesn't pay the Event Foxer for a cancelled event", async () => {
+    const { id } = await kinds.event.make();
+    await kinds.event.complete(id);
+    await kinds.event.late(id);
+    await prisma.event.update({
+      where: { id: event },
+      data: { eventStatus: "cancelled" },
+    });
+    await PayoutSvc.payMissing(100);
+    await prisma.event.update({
+      where: { id: event },
+      data: { eventStatus: "ongoing" },
+    });
+    expect(await prisma.payout.count({ where: { sourceId: id } })).toBe(0);
+  });
+
   it("leaves a booking completed before this to the reconciliation report", async () => {
     const b = await kinds.asset.make("active");
     await prisma.assetBooking.update({

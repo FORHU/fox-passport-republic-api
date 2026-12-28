@@ -242,17 +242,7 @@ export default class PartnershipCheckoutSvc {
       const owner =
         proposal.targetEvent?.organizerId ?? proposal.targetVenue?.mayorId;
       if (owner) paidTo.add(owner);
-      await PayoutDeductionRepo.record(
-        [...paidTo].map((providerId) => ({
-          key: `sponsorship-cancel:${proposalId}:${providerId}`,
-          providerId,
-          sourceType: PayoutSourceType.sponsorship,
-          sourceId: proposalId,
-          amount: invoiceItem.amount,
-        })),
-        tx,
-      );
-      return queueRefund(tx, {
+      const refund = await queueRefund(tx, {
         target: {},
         paymentId: payment.id,
         intent: payment.providerReference,
@@ -261,6 +251,19 @@ export default class PartnershipCheckoutSvc {
         line: { invoiceItemId: invoiceItem.id },
         sendKey: `${SPONSORSHIP_CANCEL}${proposalId}`,
       });
+      await PayoutDeductionRepo.record(
+        [...paidTo].map((providerId) => ({
+          key: `sponsorship-cancel:${proposalId}:${providerId}`,
+          providerId,
+          sourceType: PayoutSourceType.sponsorship,
+          sourceId: proposalId,
+          amount: invoiceItem.amount,
+          // Undone with it, if the refund is rejected.
+          refundId: refund.id,
+        })),
+        tx,
+      );
+      return refund;
     });
     // From the refund just recorded. One that ends later moves it again, and
     // the refund sweep does what a stop here leaves (api#956).
