@@ -20,6 +20,7 @@ import BookingSvc from "../src/modules/booking/booking.service";
 import BookingRepo from "../src/modules/booking/booking.repository";
 import MatchSvc from "../src/modules/match/match.service";
 import AvailabilitySvc from "../src/modules/availability/availability.service";
+import { takesBookingBeforeLines } from "./helpers/lock-order";
 
 /**
  * Cancelling a paid booking frees its venue, gear and service dates, whatever
@@ -324,6 +325,23 @@ describe("cancelling a paid booking frees its dates (database)", () => {
       service: ["cancelled"],
     });
   });
+
+  // api#930: one order everywhere, or two of these at once deadlock.
+  it.each([
+    ["claimPaidCancellation", "confirmed"],
+    ["cancelAndFreeDates", "confirmed"],
+    ["cancelUnpaid", "pending"],
+  ] as const)(
+    "%s takes the booking before its lines",
+    async (action, status) => {
+      const b = await paidBooking(100);
+      await prisma.booking.update({ where: { id: b.id }, data: { status } });
+      expect(
+        await takesBookingBeforeLines(b.id, () => BookingRepo[action](b.id)),
+      ).toBe(true);
+      expect((await statuses(b.id)).venue).toEqual(["cancelled"]);
+    },
+  );
 
   it("claims no cancellation of a completed booking", async () => {
     const b = await paidBooking(100);

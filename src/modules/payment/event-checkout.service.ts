@@ -1101,6 +1101,8 @@ export default class EventCheckoutSvc {
         await InvoiceSvc.cancelInvoice(invoice.id);
       }
       await prisma.$transaction([
+        // The bookings before their lines, as every cancellation (api#930).
+        prisma.$executeRaw`SELECT id FROM bookings WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`,
         ...event.venueTransactions.map((tx) =>
           prisma.eventVenueTransaction.update({
             where: { id: tx.id },

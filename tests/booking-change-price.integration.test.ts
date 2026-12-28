@@ -10,6 +10,7 @@ import {
 } from "vitest";
 import { prisma } from "../src/utils/prisma";
 import { createTestToken } from "./setup";
+import { takesBookingBeforeLines } from "./helpers/lock-order";
 
 /**
  * api#851 through the real services and database, with Stripe played by a small
@@ -733,6 +734,15 @@ describe("booking changes keep accepted prices (api#851)", () => {
         // In all 10,500: the same as cancelling the whole 21,000 at 50%.
         { payment_intent: intent, amount: 525000 },
       ]);
+    });
+
+    it("takes the booking before its line when a change is applied (api#930)", async () => {
+      const { id, from } = await bookedHall();
+      const req = await ask("booking", id, { proposedEndDate: at(from + 1) });
+      expect(
+        await takesBookingBeforeLines(id, () => Edits.approve(req.id, foxer)),
+      ).toBe(true);
+      expect(await state(id)).toMatchObject({ total: 15750, agreed: 15000 });
     });
 
     it.each([0, 1, 2, 3])(

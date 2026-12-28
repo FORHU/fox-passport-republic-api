@@ -488,6 +488,9 @@ export default class BookingRepo {
   static async cancelAndFreeDates(id: string) {
     await this.retiring(
       prisma.$transaction(async (tx) => {
+        // The booking before its lines, the order every cancellation and change
+        // takes them in, so two of them can't deadlock (api#930).
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${id} FOR UPDATE`;
         const booking = await tx.booking.findUnique({
           where: { id },
           select: { status: true },
@@ -497,8 +500,6 @@ export default class BookingRepo {
           booking.status === BookingStatus.pending ||
           booking.status === BookingStatus.confirmed
         ) {
-          // Lines before the booking, the order a Supplier's answer takes
-          // them in (TransactionStatusSvc), so the two can't deadlock.
           const where = {
             bookingId: id,
             status: { in: [...RESERVING_TRANSACTION_STATUSES] },
@@ -543,7 +544,7 @@ export default class BookingRepo {
     const claimed = await this.retiring(
       prisma
         .$transaction(async (tx) => {
-          // The booking first, as an Event's cancellation takes it (api#930).
+          // The booking before its lines, as `cancelAndFreeDates`.
           await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${id} FOR UPDATE`;
           const booking = await tx.booking.findUnique({
             where: { id },
@@ -584,8 +585,8 @@ export default class BookingRepo {
     return this.retiring(
       prisma
         .$transaction(async (tx) => {
-          // Lines before the booking, the order a Supplier's answer takes them
-          // in (TransactionStatusSvc), so the two can't deadlock.
+          // The booking before its lines, as `cancelAndFreeDates`.
+          await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${id} FOR UPDATE`;
           const where = {
             bookingId: id,
             status: { in: [...RESERVING_TRANSACTION_STATUSES] },
