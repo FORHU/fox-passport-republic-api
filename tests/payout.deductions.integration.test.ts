@@ -275,6 +275,104 @@ describe("refunds taken off payouts (api#928, api#929)", () => {
     expect((await read(id)).reversedAmount.toNumber()).toBe(1000);
   });
 
+  it("holds equal refund deductions for admin review after an ambiguous dashboard reversal", async () => {
+    const id = source();
+    await pay(id);
+    const payout = await prisma.payout.findFirstOrThrow({
+      where: { sourceId: id, providerId: ready },
+    });
+    const transfer = bank.transfers.find(
+      (item) => item.metadata.payoutId === payout.id,
+    )!;
+    const refundRows = await Promise.all(
+      ["a", "b"].map((suffix) =>
+        prisma.refund.create({
+          data: {
+            amount: 400,
+            status: "succeeded",
+            providerReference: `re_ambiguous_${run}_${id}_${suffix}`,
+          },
+        }),
+      ),
+    );
+    let laterRefund: { id: string } | undefined;
+    try {
+      await Deductions.record(
+        refundRows.map((row) => ({
+          key: `refund:${row.id}:supplier`,
+          refundId: row.id,
+          providerId: ready,
+          sourceType,
+          sourceId: id,
+          amount: new Prisma.Decimal(400),
+        })),
+      );
+      bank.reversals.push({
+        transfer: transfer.id,
+        amount: 40000,
+        metadata: {},
+      });
+      await Deductions.reversedOutside(
+        payout.id,
+        `trr_ambiguous_${run}_${id}`,
+        new Prisma.Decimal(400),
+      );
+      laterRefund = await prisma.refund.create({
+        data: {
+          amount: 400,
+          status: "succeeded",
+          providerReference: `re_ambiguous_${run}_${id}_later`,
+        },
+      });
+      await Deductions.record([
+        {
+          key: `refund:${laterRefund.id}:supplier`,
+          refundId: laterRefund.id,
+          providerId: ready,
+          sourceType,
+          sourceId: id,
+          amount: new Prisma.Decimal(400),
+        },
+      ]);
+      await PayoutSvc.settleDeductions({
+        providerId: ready,
+        sourceType,
+        sourceId: id,
+      });
+
+      const current = await read(id);
+      expect(received()).toBe(600);
+      expect(current.reversedAmount.toNumber()).toBe(400);
+      expect(current.reversalError).toContain("admin review required");
+      expect(
+        await prisma.payoutDeduction.count({
+          where: {
+            refundId: {
+              in: [...refundRows.map((row) => row.id), laterRefund.id],
+            },
+            refusedNote: null,
+          },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.payoutDeduction.count({
+          where: { refundId: laterRefund.id, refusedNote: { not: null } },
+        }),
+      ).toBe(1);
+    } finally {
+      await prisma.refund.deleteMany({
+        where: {
+          id: {
+            in: [
+              ...refundRows.map((row) => row.id),
+              ...(laterRefund ? [laterRefund.id] : []),
+            ],
+          },
+        },
+      });
+    }
+  });
+
   it("finds a reversal whose answer was lost and doesn't make it again", async () => {
     const id = source();
     await pay(id);

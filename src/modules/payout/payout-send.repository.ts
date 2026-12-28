@@ -111,24 +111,46 @@ export default class PayoutSendRepo {
 
   /** Payouts a stopped process recorded but never sent, without held ones. */
   static async leftBehind(take: number): Promise<string[]> {
-    const held = await prisma.payoutHold.findMany({
-      where: { releasedAt: null, userId: { not: null } },
-      select: { userId: true },
-    });
-    const rows = await prisma.payout.findMany({
-      where: {
-        status: PayoutStatus.pending,
-        autoSend: true,
-        payoutAmount: { gt: 0 },
-        updatedAt: { lte: new Date(Date.now() - LEFT_BEHIND_MS) },
-        providerId: { notIn: held.flatMap((h) => h.userId ?? []) },
-        holds: { none: { releasedAt: null } },
-        sends: { none: { outcome: null } },
-      },
-      orderBy: { updatedAt: "asc" },
-      take,
-      select: { id: true },
-    });
+    const rows = await prisma.$queryRaw<{ id: string }[]>`
+      SELECT p.id
+        FROM payouts p
+       WHERE p.status = ${PayoutStatus.pending}::"PayoutStatus"
+         AND p."autoSend" = true AND p."payoutAmount" > 0
+         AND p."updatedAt" <= ${new Date(Date.now() - LEFT_BEHIND_MS)}
+         AND NOT EXISTS (
+           SELECT 1 FROM payout_holds h
+            WHERE h."payoutId" = p.id AND h."releasedAt" IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM payout_holds h
+            WHERE h."userId" = p."providerId" AND h."releasedAt" IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM payout_sends s
+            WHERE s."payoutId" = p.id AND s.outcome IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM refund_reviews rr
+           JOIN refunds r ON r.id = rr."refundId"
+            WHERE rr."closedAt" IS NULL AND r.status = 'succeeded'::"RefundStatus"
+              AND (
+                (p."sourceType" = 'sponsorship'::"PayoutSourceType"
+                  AND rr."sourceId" = p."sourceId")
+                OR p."sourceId" = ANY(rr."bookingIds")
+                OR p."sourceId" IN (
+                  SELECT t.id FROM event_asset_transactions t
+                   WHERE t."bookingId" = ANY(rr."bookingIds")
+                  UNION ALL
+                  SELECT t.id FROM event_service_transactions t
+                   WHERE t."bookingId" = ANY(rr."bookingIds")
+                  UNION ALL
+                  SELECT t.id FROM event_venue_transactions t
+                   WHERE t."bookingId" = ANY(rr."bookingIds")
+                )
+              )
+         )
+       ORDER BY p."updatedAt" ASC
+       LIMIT ${take}`;
     return rows.map((r) => r.id);
   }
 }
