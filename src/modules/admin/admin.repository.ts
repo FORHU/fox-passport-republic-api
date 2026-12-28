@@ -342,6 +342,9 @@ export default class AdminRepo {
       data: {
         status: "succeeded",
         reason: data.reason,
+        // The client got nothing back, so nobody pays for it (api#924).
+        supplierClawback: null,
+        commissionClawback: null,
       },
     });
   }

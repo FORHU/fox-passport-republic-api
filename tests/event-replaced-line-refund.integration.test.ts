@@ -922,6 +922,25 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       expect(takenBack(reverse)(s.to)).toBe(line.agreedPrice.toNumber());
     });
 
+    it("takes nothing back for a failed refund an admin rejected", async () => {
+      const e = await paidEvent("rejected");
+      const s = await swap(e, e.old.id, 3);
+      stripeState.refuses = e.intent;
+      const done = await refund(s.to, round(parts(2).lineTotal + s.delta));
+      expect(done.status).toBe("failed");
+      const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
+
+      await AdminSvc.resolveDispute(
+        done.id,
+        "reject",
+        { userId: admin, email: "a@example.com" } as never,
+        "Not owed after all",
+      );
+      await sendDueRefunds();
+
+      expect(takenBack(reverse)(s.to)).toBe(0);
+    });
+
     it("doesn't refund again when the request's result couldn't be saved", async () => {
       const e = await paidEvent("rejected");
       const s = await swap(e, e.old.id, 2);
