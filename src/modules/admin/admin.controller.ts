@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import OutsideRefundSvc from "../refund/outside-refund.service";
 import AdminSvc from "./admin.service";
 import {
   VenueStatus,
@@ -430,6 +431,45 @@ export default class AdminCtrl {
     } catch (e: unknown) {
       const error = e as Error;
       return sendClientError(res, error, 400, { success: true });
+    }
+  }
+
+  static async getUnassignedRefunds(_req: Request, res: Response) {
+    try {
+      const data = await OutsideRefundSvc.listUnassigned();
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  static async assignRefund(req: Request, res: Response) {
+    try {
+      const schema = Joi.object({
+        for: Joi.string().valid("line", "booking", "platform").required(),
+        lineId: Joi.string().max(100).when("for", {
+          is: "line",
+          then: Joi.required(),
+          otherwise: Joi.forbidden(),
+        }),
+      });
+      const { error, value } = schema.validate(req.body);
+      if (error) return sendClientError(res, error, 400);
+      const data = await OutsideRefundSvc.assign(
+        req.params.id,
+        value.for === "line"
+          ? { kind: "line", lineId: value.lineId }
+          : { kind: value.for },
+        { userId: req.user!.userId, email: req.user!.email },
+      );
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      if (e instanceof AppError) {
+        return res
+          .status(e.status)
+          .json({ success: false, message: e.message, code: e.code });
+      }
+      return sendServerError(res, e, { success: true });
     }
   }
 

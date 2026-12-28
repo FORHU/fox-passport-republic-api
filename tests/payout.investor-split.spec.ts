@@ -55,6 +55,24 @@ describe("PayoutSvc.resolveInvestorSplit", () => {
     expect(result).toEqual({ ownerAmount: 1000, investorCuts: [] });
   });
 
+  it("adds up the shares of an investor with several investments (api#955)", async () => {
+    const { db } = dbReturning([
+      { partnerId: "a", revenueSharePercent: 10 },
+      { partnerId: "b", revenueSharePercent: 5 },
+      { partnerId: "a", revenueSharePercent: 15 },
+    ]);
+    const result = await PayoutSvc.resolveInvestorSplit(db, 1000, {
+      targetVenueId: "v1",
+    });
+    expect(result).toEqual({
+      ownerAmount: 700,
+      investorCuts: [
+        { partnerId: "a", amount: 250 },
+        { partnerId: "b", amount: 50 },
+      ],
+    });
+  });
+
   it("cuts accepted shares from the owner's amount, capped at 100%", async () => {
     const { db } = dbReturning([
       { partnerId: "a", revenueSharePercent: 70 },

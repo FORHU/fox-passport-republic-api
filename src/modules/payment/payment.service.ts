@@ -62,6 +62,7 @@ import PayableRepo from "./payable.repository";
 import AssetBookingSvc from "../asset-booking/asset-booking.service";
 import ServiceBookingSvc from "../service-booking/service-booking.service";
 import PaymentAttemptSvc from "./payment-attempt.service";
+import OutsideRefundSvc from "../refund/outside-refund.service";
 import RefundSvc from "../refund/refund.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
 import SavedCardsSvc from "./saved-cards.service";
@@ -999,6 +1000,12 @@ export default class PaymentSvc {
         await this.markChargeRefunded(event.data.object as Stripe.Charge);
         break;
 
+      case "transfer.reversed":
+        await PayoutSvc.recordOutsideReversals(
+          (event.data.object as Stripe.Transfer).id,
+        );
+        break;
+
       case "refund.updated": {
         const refundUpdated = event.data.object as Stripe.Refund;
         if (refundUpdated.status === "failed") {
@@ -1319,21 +1326,14 @@ export default class PaymentSvc {
         ? charge.payment_intent
         : charge.payment_intent.id;
 
+    // One made in Stripe's dashboard has no refund of ours yet (api#938).
+    await OutsideRefundSvc.importFor(piId);
     const payment = await PaymentRepo.getPaymentByTransactionId(piId);
     if (!payment) return;
 
     const full = charge.refunded;
     const { count } = await PaymentRepo.markRefundStatus(payment.id, full);
-    // A cumulative partial refund can grow without changing Payment.status.
-    if (payment.assetBookingId || payment.serviceBookingId) {
-      await PayoutSvc.reconcileItemRefund(
-        payment,
-        new Prisma.Decimal(
-          fromStripeAmount(charge.amount_refunded, charge.currency),
-        ),
-      );
-      return;
-    }
+    if (payment.assetBookingId || payment.serviceBookingId) return;
     if (!full || count === 0) return;
 
     const bookingId = payment.invoice?.items[0]?.sourceId;

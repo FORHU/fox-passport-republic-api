@@ -42,6 +42,8 @@ export const refundRows = {
       Object.assign(row, rest, attempts && { attempts: row.attempts + 1 });
       return { count: 1 };
     },
+    // None was made in Stripe's dashboard.
+    count: async () => 0,
     findUniqueOrThrow: async ({ where }: { where: { id: string } }) => ({
       ...refundRows.rows.find((r) => r.id === where.id)!,
     }),

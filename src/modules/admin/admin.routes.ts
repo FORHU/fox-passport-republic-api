@@ -274,6 +274,20 @@ router.get(
   requirePermission("refunds:manage"),
   AdminCtrl.getFailedRefunds,
 );
+// Refunds made in Stripe's dashboard that may be for several payouts, and what
+// an admin says they were for (api#938).
+router.get(
+  "/refunds/unassigned",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.getUnassignedRefunds,
+);
+router.post(
+  "/refunds/:id/assign",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.assignRefund,
+);
 router.get(
   "/refunds/:id/failure-reason",
   authenticate,
