@@ -74,6 +74,7 @@ import {
 import { notifyDecision } from "../notifications/decision-notification";
 import { sendDecisionEmail } from "../notifications/decision-email";
 import { hasLocation, venueRequired } from "../event-template/package-venue";
+import { noticeItemBookingRuled } from "../payment/item-booking-notices";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import EventTemplateSvc from "../event-template/event-template.service";
 import { suppliersNotReadyMessage } from "../event-template/suppliers-not-ready";
@@ -970,6 +971,16 @@ export default class AdminSvc {
     await this.invalidateQueues();
     announceToUser(booking.userId, "bookings");
     announceToUser(booking.asset?.ownerId, "bookings");
+    noticeItemBookingRuled(
+      "asset",
+      {
+        id,
+        userId: booking.userId,
+        ownerId: booking.asset?.ownerId,
+        name: booking.asset?.name,
+      },
+      resolution === ItemBookingStatus.cancelled,
+    );
     return booking;
   }
 
@@ -1002,6 +1013,16 @@ export default class AdminSvc {
     await this.invalidateQueues();
     announceToUser(booking.userId, "bookings");
     announceToUser(booking.service?.ownerId, "bookings");
+    noticeItemBookingRuled(
+      "service",
+      {
+        id,
+        userId: booking.userId,
+        ownerId: booking.service?.ownerId,
+        name: booking.service?.name,
+      },
+      resolution === ItemBookingStatus.cancelled,
+    );
     return booking;
   }
 

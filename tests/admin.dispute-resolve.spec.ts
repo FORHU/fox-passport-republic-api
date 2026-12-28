@@ -22,6 +22,9 @@ vi.mock("../src/utils/redis.util", () => ({
   default: { getClient: () => null },
 }));
 
+const notices = vi.hoisted(() => ({ noticeItemBookingRuled: vi.fn() }));
+vi.mock("../src/modules/payment/item-booking-notices", () => notices);
+
 const refunds = vi.hoisted(() => ({ refundInFull: vi.fn(async () => {}) }));
 
 vi.mock("../src/modules/payout/payout.service", () => ({ default: payouts }));
@@ -73,6 +76,11 @@ describe("resolveAssetBookingDispute", () => {
     expect(db.bookings.get("b1")?.status).toBe("completed");
     expect(payouts.createPayoutsForAssetBooking).toHaveBeenCalledWith("b1");
     expect(refunds.refundInFull).not.toHaveBeenCalled();
+    expect(notices.noticeItemBookingRuled).toHaveBeenCalledWith(
+      "asset",
+      expect.objectContaining({ id: "b1", userId: "u1", ownerId: "owner-1" }),
+      false,
+    );
   });
 
   it("refunds the customer in full when the dispute goes their way", async () => {
@@ -86,6 +94,11 @@ describe("resolveAssetBookingDispute", () => {
       "Dispute resolved in the customer's favor",
     );
     expect(payouts.createPayoutsForAssetBooking).not.toHaveBeenCalled();
+    expect(notices.noticeItemBookingRuled).toHaveBeenCalledWith(
+      "asset",
+      expect.objectContaining({ id: "b3", userId: "u1" }),
+      true,
+    );
   });
 
   it("refuses a booking that was never disputed, and pays nothing", async () => {
@@ -98,5 +111,6 @@ describe("resolveAssetBookingDispute", () => {
     expect(db.bookings.get("b2")?.status).toBe("confirmed");
     expect(payouts.createPayoutsForAssetBooking).not.toHaveBeenCalled();
     expect(refunds.refundInFull).not.toHaveBeenCalled();
+    expect(notices.noticeItemBookingRuled).not.toHaveBeenCalled();
   });
 });
