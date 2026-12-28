@@ -83,7 +83,7 @@ describe("event payment switch-over (database)", () => {
           category: "beach_resort",
           capacity: 100,
           price: 10000,
-          billingRate: "hourly",
+          billingRate: "daily",
           address: "1 Test St",
           city: "City",
           state: "State",
@@ -104,7 +104,7 @@ describe("event payment switch-over (database)", () => {
           name: `Switchover ${category} ${runId}`,
           description: "desc",
           price,
-          billingRate: "hourly",
+          billingRate: "daily",
           status: "available",
         },
       });

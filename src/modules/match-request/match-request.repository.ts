@@ -41,6 +41,10 @@ export default class MatchRequestRepo {
     });
   }
 
+  static async setAgreedTotal(id: string, agreedTotal: number) {
+    await prisma.matchRequest.update({ where: { id }, data: { agreedTotal } });
+  }
+
   static async findById(id: string, tx: AppTransactionClient = prisma) {
     return tx.matchRequest.findUnique({
       where: { id: String(id) },

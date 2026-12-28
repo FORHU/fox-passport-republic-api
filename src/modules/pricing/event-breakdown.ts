@@ -367,6 +367,8 @@ interface Listing {
   id?: string;
   price?: MoneyInput;
   category?: string | null;
+  /** What a Supplier is paid by (api#858); needed to price a booking. */
+  billingRate?: string;
 }
 
 /** Gear also needs its rate: `flat` gear is priced once (api#859). */
@@ -481,6 +483,7 @@ export function eventTemplateLines(
       listingId: ts.service.id,
       foxerId: ts.service.ownerId,
       category: requireCategory(ts.service, "service"),
+      ...(ts.service.billingRate && { billingRate: ts.service.billingRate }),
       unitPrice: ts.service.price,
     });
   }
@@ -494,6 +497,7 @@ export function eventTemplateLines(
       listingId: tv.venue.id,
       foxerId: tv.venue.mayorId,
       category: requireCategory(tv.venue, "venue"),
+      ...(tv.venue.billingRate && { billingRate: tv.venue.billingRate }),
       unitPrice:
         (tv.venue.id !== undefined
           ? venuePrices?.get(tv.venue.id)

@@ -48,7 +48,7 @@ const line = (itemId: string, price: number) => ({
   processingFee: (price * 3) / 100,
   lineTotal: price * 1.18,
 });
-const pricing = vi.hoisted(() => ({ calculateEventBreakdown: vi.fn() }));
+const pricing = vi.hoisted(() => ({ calculatePackageBreakdown: vi.fn() }));
 vi.mock("../src/modules/pricing/pricing.service", () => ({
   default: pricing,
 }));
@@ -130,7 +130,7 @@ beforeEach(() => {
   templates.getPublicTemplateWithItemOwners.mockResolvedValue(
     structuredClone(TEMPLATE),
   );
-  pricing.calculateEventBreakdown.mockResolvedValue({
+  pricing.calculatePackageBreakdown.mockResolvedValue({
     lines: [line("ta1", 3000), line("ts1", 5000), line("tv1", 10000)],
     itemsTotal: 18000,
     commissionTotal: 1800,
@@ -195,11 +195,13 @@ describe("BookingSvc.bookFromTemplate reservations", () => {
   it("prices the Event with the breakdown and snapshots each included line (#264 T7/T8)", async () => {
     await book();
 
-    expect(pricing.calculateEventBreakdown).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "t1" }),
-      10,
-      expect.objectContaining({ excludedVenueIds: ["tv2"] }),
-      { eventFoxerId: "foxer", days: 1 },
+    expect(pricing.calculatePackageBreakdown).toHaveBeenCalledWith(
+      expect.objectContaining({
+        template: expect.objectContaining({ id: "t1" }),
+        commissionPct: 10,
+        exclusions: expect.objectContaining({ excludedVenueIds: ["tv2"] }),
+        eventFoxerId: "foxer",
+      }),
     );
     expect(eventRepo.createFromTemplate).toHaveBeenCalledWith(
       expect.objectContaining({

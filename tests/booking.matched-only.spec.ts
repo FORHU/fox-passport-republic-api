@@ -60,7 +60,7 @@ const line = (itemId: string, price: number) => ({
   processingFee: (price * 3) / 100,
   lineTotal: price * 1.18,
 });
-const pricing = vi.hoisted(() => ({ calculateEventBreakdown: vi.fn() }));
+const pricing = vi.hoisted(() => ({ calculatePackageBreakdown: vi.fn() }));
 vi.mock("../src/modules/pricing/pricing.service", () => ({
   default: pricing,
 }));
@@ -147,7 +147,7 @@ beforeEach(() => {
   templates.getPublicTemplateWithItemOwners.mockResolvedValue(
     structuredClone(TEMPLATE),
   );
-  pricing.calculateEventBreakdown.mockResolvedValue({
+  pricing.calculatePackageBreakdown.mockResolvedValue({
     lines: [line("ta1", 3000), line("ts1", 5000), line("tv1", 10000)],
     itemsTotal: 18000,
     commissionTotal: 1800,

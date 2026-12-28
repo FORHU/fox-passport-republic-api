@@ -52,6 +52,9 @@ model MatchRequest {
   startAt         DateTime
   endAt           DateTime
   guestCount      Int
+  /// A package's total the Citizen last saw or was told (api#858). A higher
+  /// one is never charged without telling them first.
+  agreedTotal     Decimal?          @db.Decimal(12, 2)
   note            String?
   state           MatchRequestState
   /// The Mayor asked, when the Venue's Mayor isn't the Foxer or a partner.

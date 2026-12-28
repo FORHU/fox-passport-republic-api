@@ -107,21 +107,41 @@ export default class EventTransactionSvc {
     // keeps its old prices.
     const snapshots = new Map<string, ReturnType<typeof lineSnapshot>>();
     if (event.commissionPct != null) {
-      const breakdown = await PricingSvc.calculateEventBreakdown(
-        template,
-        commissionPctOf(event.commissionPct),
-        undefined,
-        { eventFoxerId: template.ownerId },
-      );
+      const commissionPct = commissionPctOf(event.commissionPct);
+      // An Event priced before api#858 keeps the pricing it was quoted with.
+      const breakdown = event.packageBilling
+        ? await PricingSvc.calculatePackageBreakdown({
+            template,
+            commissionPct,
+            eventFoxerId: template.ownerId,
+            startAt: event.startAt,
+            endAt: event.endAt,
+            billing: event.packageBilling,
+            eventPrice: event.packagePrice,
+          })
+        : await PricingSvc.calculateEventBreakdown(
+            template,
+            commissionPct,
+            undefined,
+            { eventFoxerId: template.ownerId },
+          );
       for (const line of breakdown.lines) {
         if (line.itemId) snapshots.set(line.itemId, lineSnapshot(line));
       }
     }
 
     const dateRange = { start: event.startAt, end: event.endAt };
-    const assetItems = template.templateAssets.filter((item) => item.asset);
+    // A Supplier who left the package is neither priced nor booked.
+    const stays = (item: { supplierWithdrawnAt?: Date | null }) =>
+      !item.supplierWithdrawnAt;
+    const assetItems = template.templateAssets.filter(
+      (item) => item.asset && stays(item),
+    );
     const serviceItems = template.templateServices.filter(
-      (item) => item.service,
+      (item) => item.service && stays(item),
+    );
+    const venueItems = template.templateVenues.filter(
+      (item) => item.venue && stays(item),
     );
 
     const run = async (tx: AppTransactionClient) => {
@@ -140,13 +160,11 @@ export default class EventTransactionSvc {
         })),
         // Venues too, as bookFromTemplate does: a match used to leave its
         // venue free for the same dates (api#481).
-        ...template.templateVenues
-          .filter((item) => item.venue)
-          .map((item) => ({
-            kind: "venue" as const,
-            itemId: item.venueId!,
-            dateRange,
-          })),
+        ...venueItems.map((item) => ({
+          kind: "venue" as const,
+          itemId: item.venueId!,
+          dateRange,
+        })),
       ]);
 
       const created: unknown[] = [];
@@ -188,16 +206,15 @@ export default class EventTransactionSvc {
         );
       }
 
-      for (const item of template.templateVenues) {
-        if (!item.venue) continue;
+      for (const item of venueItems) {
         created.push(
           await EventTransactionRepo.createVenueTransaction(
             {
               eventId,
               bookingId,
               venueId: item.venueId!,
-              providerId: item.venue.mayorId,
-              agreedPrice: item.venue.price,
+              providerId: item.venue!.mayorId,
+              agreedPrice: item.venue!.price,
               ...snapshots.get(item.id),
               currency: item.currency,
               status: hasAgreed(item)

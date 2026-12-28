@@ -209,7 +209,11 @@ describe("price quotes", () => {
         currency: "PHP",
         itemsTotal: 2117.21,
       });
-      expect(three).toMatchObject({ periods: 3, itemsTotal: 6351.63 });
+      expect(three.periods).toBe(3);
+      // The customer pays three days; the one-time act is still paid once, so
+      // its Suppliers get 3 × (1000 + 2 × 333.33) + 450.55 (api#858).
+      expect(three.itemsTotal).toBe(5450.53);
+      expect(three.totalAmount).toBeCloseTo(one.totalAmount * 3, 1);
       addsUp(one);
       addsUp(three);
     });

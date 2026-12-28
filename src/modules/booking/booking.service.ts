@@ -44,7 +44,10 @@ import {
   EVENT_CURRENCY,
   type EventBreakdown,
   lineSnapshot,
+  eventTemplateLines,
 } from "../pricing/event-breakdown";
+import { PackagePriceTooLowError } from "../pricing/package-price";
+import PackageRepriceNoticeSvc from "../event-template/package-reprice-notice.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import EventConflictSvc from "../event-transaction/event-conflict.service";
@@ -89,6 +92,7 @@ import {
   Prisma,
   RefundStatus,
   TransactionStatus,
+  type PackageBilling,
   type Refund,
 } from "@prisma/client";
 import { can } from "../../types/permissions";
@@ -1931,8 +1935,11 @@ export default class BookingSvc {
   }
 
   /**
-   * What a package costs for these dates and choices. The price of a package
-   * is per day, so it counts once for each day (`bookingDays`).
+   * What a package costs for these dates and choices. A `per_day` package
+   * (the default) costs its price for each day (`bookingDays`); a
+   * `per_event` one costs it once, whatever the number of days (api#858).
+   * `days` is how many times the price is charged. The Suppliers are paid
+   * by their own rates, whatever the package sells for.
    */
   private static async pricePackage(
     template: PublicTemplateWithOwners,
@@ -1941,14 +1948,27 @@ export default class BookingSvc {
     endAt: Date,
   ) {
     const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
-    const days = bookingDays(startAt, endAt);
-    const breakdown = await PricingSvc.calculateEventBreakdown(
-      template,
-      commissionPct,
-      exclusions,
-      { eventFoxerId: template.ownerId, days },
-    );
-    return { breakdown, commissionPct, days };
+    const days =
+      template.billing === "per_event" ? 1 : bookingDays(startAt, endAt);
+    try {
+      const breakdown = await PricingSvc.calculatePackageBreakdown({
+        template,
+        commissionPct,
+        exclusions,
+        eventFoxerId: template.ownerId,
+        startAt,
+        endAt,
+        billing: template.billing,
+        eventPrice: template.eventPrice,
+      });
+      return { breakdown, commissionPct, days };
+    } catch (e) {
+      // Only the Event Foxer can fix it, so they are told (api#858).
+      if (e instanceof PackagePriceTooLowError) {
+        await PackageRepriceNoticeSvc.tellOwner(template, e, startAt, endAt);
+      }
+      throw e;
+    }
   }
 
   /** The quote for a package: the same lines and total its booking stores. */
@@ -1957,8 +1977,21 @@ export default class BookingSvc {
     days: number,
     startAt: Date,
     endAt: Date,
+    billing: PackageBilling = "per_day",
   ) {
-    const totals = breakdownTotals(breakdown);
+    const all = breakdownTotals(breakdown);
+    // A per-event price has its fees inside. What the Suppliers and fees take
+    // of it would tell the customer the Event Foxer's margin.
+    const totals =
+      billing === "per_event"
+        ? {
+            totalAmount: all.totalAmount,
+            itemsTotal: all.totalAmount,
+            hostMarkupAmount: 0,
+            platformFeeAmount: 0,
+            processingFeeAmount: 0,
+          }
+        : all;
     const subtotal = new Prisma.Decimal(totals.totalAmount).minus(
       totals.platformFeeAmount,
     );
@@ -1973,7 +2006,8 @@ export default class BookingSvc {
           totalAmount: totals.totalAmount,
         },
         currency: breakdown.currency,
-        billingRate: "daily",
+        // A per-event package is charged once, like a one-time rate.
+        billingRate: billing === "per_event" ? "one_time" : "daily",
         // Every line is a whole number of days, so this divides evenly
         // unless commission was rounded on the whole stay; it is for
         // display, and the totals are never rebuilt from it.
@@ -2006,10 +2040,18 @@ export default class BookingSvc {
     const { startAt, endAt } = input;
     const chosen = this.packageExclusions(template, input);
     const everything = this.packageExclusions(template, {});
-    const [now, full] = await Promise.all([
-      this.pricePackage(template, chosen, startAt, endAt),
-      this.pricePackage(template, everything, startAt, endAt),
-    ]);
+    const perEvent = template.billing === "per_event";
+    const now = await this.pricePackage(template, chosen, startAt, endAt);
+    // What the customer pays for each item. One price for the event covers
+    // whatever is kept, so there leaving an item out saves nothing.
+    const full = perEvent
+      ? null
+      : await PricingSvc.calculateEventBreakdown(
+          template,
+          now.commissionPct,
+          everything,
+          { eventFoxerId: template.ownerId, days: now.days },
+        );
     const optional = new Set(
       [...template.templateAssets, ...template.templateServices]
         .filter((line) => line.isOptional)
@@ -2017,14 +2059,23 @@ export default class BookingSvc {
     );
     const left = new Set(Object.values(chosen).flat());
     return {
-      ...this.packageQuote(now.breakdown, now.days, startAt, endAt),
-      fullTotalAmount: full.breakdown.total,
-      optionalItems: full.breakdown.lines
+      ...this.packageQuote(
+        now.breakdown,
+        now.days,
+        startAt,
+        endAt,
+        template.billing,
+      ),
+      fullTotalAmount: full?.total ?? now.breakdown.total,
+      optionalItems: (full
+        ? full.lines
+        : eventTemplateLines(template, everything)
+      )
         .filter((line) => line.itemId && optional.has(line.itemId))
         .map((line) => ({
           id: line.itemId!,
           kind: line.kind,
-          totalAmount: line.lineTotal,
+          totalAmount: "lineTotal" in line ? line.lineTotal : 0,
           included: !left.has(line.itemId!),
         })),
     };
@@ -2105,7 +2156,8 @@ export default class BookingSvc {
     // commission + the FoxPassport fee per category + the processing fee.
     // The rate used is stored on the Event (T8.2), so this Event's price
     // never moves when the EventFoxer later changes their rate.
-    // A package booked over several days costs its price for each day.
+    // A per-day package booked over several days costs its price for each
+    // day; a per-event package costs it once (api#858).
     const { breakdown, commissionPct, days } = await this.pricePackage(
       template,
       { excludedAssetIds, excludedServiceIds, excludedVenueIds },
@@ -2113,7 +2165,13 @@ export default class BookingSvc {
       input.endAt,
     );
     assertQuotedTotal(input.quotedTotal, () =>
-      this.packageQuote(breakdown, days, input.startAt, input.endAt),
+      this.packageQuote(
+        breakdown,
+        days,
+        input.startAt,
+        input.endAt,
+        template.billing,
+      ),
     );
     const {
       itemsTotal,
@@ -2189,6 +2247,11 @@ export default class BookingSvc {
             platformFeeAmount,
             processingFeeAmount,
             commissionPct,
+            // Kept with the Event, so changing the package later never
+            // reprices it (api#858).
+            packageBilling: template.billing,
+            packagePrice:
+              template.billing === "per_event" ? template.eventPrice : null,
             requestStatus: "approved",
             eventStatus: "pending",
             targetCity: template.targetCity ?? undefined,
