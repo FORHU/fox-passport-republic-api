@@ -1142,13 +1142,21 @@ export default class EventCheckoutSvc {
         payments: {
           where: {
             status: {
-              in: [PaymentStatus.paid, PaymentStatus.partially_refunded],
+              in: [
+                PaymentStatus.paid,
+                PaymentStatus.partially_refunded,
+                // Given back in full by an admin: the difference paid for a
+                // replacement may still hold money (api#924).
+                PaymentStatus.refunded,
+              ],
             },
           },
         },
       },
     });
-    const payment = fullInvoice?.payments[0];
+    const payment =
+      fullInvoice?.payments.find((p) => RefundSvc.isRefundable(p)) ??
+      fullInvoice?.payments[0];
     if (!fullInvoice || !payment) {
       throw new AppError(
         "No successful payment found for this event's invoice.",
@@ -1269,6 +1277,9 @@ export default class EventCheckoutSvc {
         r.assetTransactionId ??
         r.serviceTransactionId;
       if (txId) add(refundedByTx, txId, r.amount);
+    }
+    if (!RefundSvc.isRefundable(payment)) {
+      refundedByPayment.set(payment.id, payment.amount);
     }
 
     for (const tx of allTx) {
