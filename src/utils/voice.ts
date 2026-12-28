@@ -14,6 +14,16 @@ export const VOICE_MAX_SECONDS = 120;
 export const VOICE_MAX_BYTES = 5 * 1024 * 1024;
 const TOLERANCE_SEC = 0.5;
 
+/**
+ * Stored voice notes are mono AAC at 24 kbit/s, about 3 KB a second: half
+ * of the 48 kbit/s used before, to cut S3 storage and CloudFront transfer.
+ * The sample rate drops with it, to 24 kHz: speech sits well under its
+ * 12 kHz ceiling, and the encoder then spends its bits where the voice is.
+ * Notes saved before this keep their old encoding.
+ */
+export const VOICE_BITRATE_KBPS = 24;
+export const VOICE_SAMPLE_RATE = 24_000;
+
 const unreadable = () =>
   new AppError(
     "We couldn't read that recording. Try again.",
@@ -60,11 +70,11 @@ export async function convertVoice(input: Buffer) {
             "-c:a",
             "aac",
             "-b:a",
-            "48k",
+            `${VOICE_BITRATE_KBPS}k`,
             "-ac",
             "1",
             "-ar",
-            "44100",
+            String(VOICE_SAMPLE_RATE),
             "-movflags",
             "+faststart",
             output,
