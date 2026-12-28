@@ -308,6 +308,13 @@ router.post(
   requirePermission("refunds:manage"),
   AdminCtrl.resolveManualRefund,
 );
+// An event or venue booking: all of it, one item, or borne by FoxPassport.
+router.post(
+  "/bookings/:id/refund",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.refundBooking,
+);
 // Itemized (single asset/service transaction) refund — Phase B marketplace
 // admin capability, sent by Stripe.
 router.post(

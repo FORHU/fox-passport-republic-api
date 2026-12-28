@@ -73,6 +73,27 @@ export default class PayoutDeductionRepo {
   }
 
   /**
+   * What refunds took off, or will take off, everyone paid from each source,
+   * without the refund [except]. Investors' parts are on the same source.
+   */
+  static async takenBySource(
+    sourceIds: string[],
+    except: string,
+    db: AppTransactionClient = prisma,
+  ): Promise<Map<string, Prisma.Decimal>> {
+    const rows = await db.payoutDeduction.groupBy({
+      by: ["sourceId"],
+      where: {
+        sourceId: { in: sourceIds },
+        AND: [{ refundId: { not: null } }, { refundId: { not: except } }],
+        NOT: { key: { startsWith: SENT_BEFORE } },
+      },
+      _sum: { amount: true },
+    });
+    return new Map(rows.map((r) => [r.sourceId, r._sum.amount ?? ZERO]));
+  }
+
+  /**
    * An investor's share is of what is left after refunds (api#937), so what
    * comes off the owner's payout is split between them in the proportions the
    * payouts were made in. Those never change, whatever happened since to the

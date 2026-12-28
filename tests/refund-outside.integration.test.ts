@@ -772,6 +772,171 @@ describe("partial refunds and refunds made in Stripe (api#938)", () => {
       expect(atStripe()).toBe(550 * all.length);
     });
 
+    describe("made by an admin in FoxPassport (api#939)", () => {
+      const refund = (
+        e: Booked,
+        body: object,
+        key = `key-${Math.random()}`,
+        as = token("admin"),
+      ) =>
+        request(app)
+          .post(`/api/v1/admin/bookings/${e.booking}/refund`)
+          .set("Authorization", as)
+          .set("Idempotency-Key", key)
+          .send({ reason: "Goodwill", ...body });
+      const reject = async (id: string, reason: string) => {
+        const res = await request(app)
+          .patch(`/api/v1/admin/disputes/${id}/resolve`)
+          .set("Authorization", token("admin"))
+          .send({ action: "reject", reason });
+        expect(res.status).toBe(200);
+      };
+      const sent = (e: Booked) =>
+        bank.refunds
+          .filter((r) => r.payment_intent === e.intent)
+          .reduce((s, r) => s + r.amount / 100, 0);
+
+      it.each(["before", "after"])(
+        "takes a refund of the whole booking off everyone, made %s the payouts",
+        async (when) => {
+          const e = await booked();
+          if (when === "after") await pay(e);
+          const res = await refund(e, { amount: 360, for: "booking" });
+          expect(res.status).toBe(201);
+          expect(res.body.data).toMatchObject({ sent: 360, failed: 0 });
+          if (when === "before") await pay(e);
+
+          expect(sent(e)).toBe(360);
+          expect(await shares(e)).toEqual([900, 1800, 270]);
+          expect(atStripe()).toBe(2970);
+          expect(
+            await prisma.auditLog.findMany({ where: { targetId: e.booking } }),
+          ).toMatchObject([{ action: "refund.booking", outcome: "allowed" }]);
+        },
+      );
+
+      it("takes a refund of the venue off its owner and the commission", async () => {
+        const e = await booked();
+        await pay(e);
+        const body = { amount: 1200, for: "line", lineId: e.hall };
+        expect((await refund(e, body)).status).toBe(201);
+        expect(await shares(e)).toEqual([1000, 1000, 200]);
+
+        const more = await refund(e, { ...body, amount: 1200.01 });
+        expect(more.body).toMatchObject({
+          code: "REFUND_MORE_THAN_LEFT",
+          message: expect.stringContaining("1200.00"),
+        });
+        expect(sent(e)).toBe(1200);
+      });
+
+      it("takes it off nobody when FoxPassport bears it", async () => {
+        const e = await booked();
+        await pay(e);
+        const res = await refund(e, { amount: 500, for: "platform" });
+        expect(res.status).toBe(201);
+        expect(sent(e)).toBe(500);
+        expect(await shares(e)).toEqual([1000, 2000, 300]);
+      });
+
+      it("takes nothing twice off a Supplier whose item was refunded before", async () => {
+        const e = await booked();
+        await pay(e);
+        const gear = { amount: 1200, for: "line", lineId: e.gear };
+        expect((await refund(e, gear)).status).toBe(201);
+        expect(await shares(e)).toEqual([0, 2000, 200]);
+        // A tenth of the 2,400 that is left.
+        await refund(e, { amount: 240, for: "booking" });
+        expect(await shares(e)).toEqual([0, 1800, 180]);
+        expect(atStripe()).toBe(1980);
+      });
+
+      it("never takes off more than was refunded", async () => {
+        const e = await booked();
+        await pay(e);
+        await refund(e, { amount: 1800, for: "platform" });
+        await refund(e, { amount: 1800, for: "booking" });
+        const kept = (await shares(e)).reduce((s: number, x) => s + x!, 0);
+        expect(kept).toBeGreaterThanOrEqual(3300 - 1800);
+        expect(sent(e)).toBe(3600);
+        const over = await refund(e, { amount: 1, for: "booking" });
+        expect(over.body.code).toBe("NOTHING_TO_REFUND");
+      });
+
+      it("sends the same request once, and no other with its key", async () => {
+        const e = await booked();
+        const body = { amount: 360, for: "booking" };
+        const all = await Promise.all(
+          [1, 2, 3].map(() => refund(e, body, "k")),
+        );
+        expect(all.map((r) => r.status)).toEqual([201, 201, 201]);
+        expect(sent(e)).toBe(360);
+        const other = await refund(e, { ...body, amount: 100 }, "k");
+        expect(other.body.code).toBe("IDEMPOTENCY_KEY_REUSED");
+      });
+
+      it("never refunds more than was paid when several admins refund at once", async () => {
+        const e = await booked();
+        const all = await Promise.all(
+          [1, 2, 3].map(() => refund(e, { amount: 2000, for: "booking" })),
+        );
+        expect(all.map((r) => r.status).sort()).toEqual([201, 400, 400]);
+        expect(sent(e)).toBe(2000);
+      });
+
+      it("refuses other people, a wrong item and a bad request", async () => {
+        const e = await booked();
+        const another = await booked();
+        const body = { amount: 100, for: "booking" };
+        const status = async (r: ReturnType<typeof refund>) => (await r).status;
+        expect(
+          await status(refund(e, body, "x", token("citizen", "user"))),
+        ).toBe(403);
+        expect(
+          await status(
+            refund(e, { amount: 100, for: "line", lineId: another.hall }),
+          ),
+        ).toBe(404);
+        for (const bad of [
+          { amount: 0 },
+          { amount: -5 },
+          { amount: 1.005 },
+          { for: "line" },
+          { for: "nobody" },
+          { reason: " " },
+        ]) {
+          expect(await status(refund(e, { ...body, ...bad }))).toBe(400);
+        }
+        expect(sent(e)).toBe(0);
+      });
+
+      it("waits for a refund that failed before", async () => {
+        const e = await booked();
+        const payment = await prisma.payment.findUniqueOrThrow({
+          where: { providerReference: e.intent },
+        });
+        const failed = await prisma.refund.create({
+          data: { paymentId: payment.id, amount: 100, status: "failed" },
+        });
+        const body = { amount: 100, for: "booking" };
+        expect((await refund(e, body)).body.code).toBe("REFUND_FAILED_BEFORE");
+        await reject(failed.id, "It is not owed any more");
+        expect((await refund(e, body)).status).toBe(201);
+      });
+
+      it("closes a pending refund that has nothing to send", async () => {
+        const e = await booked();
+        const stuck = await prisma.refund.create({
+          data: { bookingId: e.booking, amount: 100, status: "pending" },
+        });
+        await reject(stuck.id, "Already paid in cash");
+        expect(
+          await prisma.refund.findUnique({ where: { id: stuck.id } }),
+        ).toMatchObject({ status: "succeeded" });
+        await prisma.refund.delete({ where: { id: stuck.id } });
+      });
+    });
+
     it("keeps a sponsorship's fees out of what its owner gives back", async () => {
       const proposal = `proposal-${run}`;
       const intent = `pi_sponsor_${run}`;

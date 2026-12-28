@@ -1,7 +1,6 @@
 import Stripe from "stripe";
 import {
   InvoiceSourceType,
-  PaymentStatus,
   PayoutSourceType,
   Prisma,
   type Refund,
@@ -9,39 +8,33 @@ import {
 } from "@prisma/client";
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import { STRIPE_SECRET_KEY } from "../../config";
-import { AppError, conflict, notFound } from "../../utils/errors";
+import { conflict, notFound } from "../../utils/errors";
 import { fromStripeAmount } from "../../utils/currency";
 import { announceToAdmins } from "../../infrastructure/socket/invalidate";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import type { EventChargeLine } from "../payment/event-breakdown-snapshot";
-import PayableRepo from "../payment/payable.repository";
 import PaymentRepo from "../payment/payment.repository";
-import { swapRefundKey } from "../payment/replaced-lines";
 import PayoutDeductionRepo, {
   type DeductionOrder,
 } from "../payout/payout-deduction.repository";
 import PayoutSvc, { type EventDue } from "../payout/payout.service";
 import { clawBackLineRefund } from "./line-refund-clawback";
 import RefundReviewRepo from "./refund-review.repository";
+import {
+  isLine,
+  moneyOf,
+  orderOf,
+  type RefundTarget,
+  shareOut,
+  targetColumns,
+} from "./refund-share";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
 });
 
-const ZERO = new Prisma.Decimal(0);
-const total = (rows: { amount: Prisma.Decimal }[]) =>
-  rows.reduce((s, r) => s.add(r.amount), ZERO);
-
 /** How far back the sweep looks for refunds whose webhook never came. */
 const MISSED_DAYS = 7;
-
-/** What an admin says a refund was for. */
-export type RefundFor =
-  | { kind: "line"; lineId: string }
-  /** All of the booking: everyone gives back their part of it. */
-  | { kind: "booking" }
-  /** Nobody gives anything back: FoxPassport bears it. */
-  | { kind: "platform" };
 
 /** What a Stripe payment paid for. */
 interface Paid {
@@ -269,14 +262,7 @@ export default class OutsideRefundSvc {
       return dues.map((d) => orderOf(refund, d, d.amount));
     }
     if (lines.length > 1) return null;
-    return this.share(
-      refund,
-      dues,
-      charged,
-      { kind: "booking" },
-      bookingIds,
-      tx,
-    );
+    return shareOut(refund, dues, charged, { kind: "booking" }, bookingIds, tx);
   }
 
   private static async offSponsorship(
@@ -299,61 +285,6 @@ export default class OutsideRefundSvc {
         refund.amount.mul(net).div(payout.allocationAmount),
       ),
     ];
-  }
-
-  /** What everyone it was for gives back of [refund]. */
-  private static async share(
-    refund: Refund,
-    dues: EventDue[],
-    charged: Map<string, EventChargeLine>,
-    to: RefundFor,
-    bookingIds: string[],
-    tx: AppTransactionClient,
-  ): Promise<DeductionOrder[]> {
-    if (to.kind === "platform") return [];
-    if (to.kind === "booking") {
-      // What the client paid once changes to the price are settled.
-      const { price } = await moneyOf(bookingIds, tx);
-      const part = price.gt(0)
-        ? Prisma.Decimal.min(1, refund.amount.div(price))
-        : new Prisma.Decimal(1);
-      return dues.map((d) => orderOf(refund, d, d.amount.mul(part)));
-    }
-    const due = dues.find((d) => isLine(d) && d.sourceId === to.lineId);
-    if (!due) throw notFound("Booking item");
-    const line = charged.get(to.lineId);
-    const most = line ? new Prisma.Decimal(line.lineTotal) : due.amount;
-    if (refund.amount.gt(most)) {
-      throw new AppError(
-        `This refund is more than the client paid for that item (${most.toFixed(2)}). Assign it to the whole booking instead`,
-        400,
-        "REFUND_MORE_THAN_ITEM",
-      );
-    }
-    if (!line) return [orderOf(refund, due, refund.amount)];
-    // The same split as an admin's refund of one item: fees are FoxPassport's.
-    const of = (value: number) => refund.amount.mul(value).div(line.lineTotal);
-    const host = await this.hostOf(to.lineId, dues, tx);
-    return [
-      orderOf(refund, due, of(line.price)),
-      ...(host ? [orderOf(refund, host, of(line.commission))] : []),
-    ];
-  }
-
-  /** The commission of the booking a line is on. */
-  private static async hostOf(
-    lineId: string,
-    dues: EventDue[],
-    tx: AppTransactionClient,
-  ): Promise<EventDue | undefined> {
-    const hosts = dues.filter((d) => !isLine(d));
-    if (hosts.length === 1) return hosts[0];
-    const of = { where: { id: lineId }, select: { bookingId: true } };
-    const row =
-      (await tx.eventAssetTransaction.findUnique(of)) ??
-      (await tx.eventServiceTransaction.findUnique(of)) ??
-      (await tx.eventVenueTransaction.findUnique(of));
-    return hosts.find((d) => d.sourceId === row?.bookingId);
   }
 
   /** The refunds that wait for an admin, with the items each may be for. */
@@ -389,7 +320,7 @@ export default class OutsideRefundSvc {
   /** An admin says what a dashboard refund was for. Once per refund. */
   static async assign(
     refundId: string,
-    to: RefundFor,
+    to: RefundTarget,
     actor: AuditActor,
   ): Promise<Refund> {
     const audit = (
@@ -451,7 +382,7 @@ export default class OutsideRefundSvc {
             orders = off;
           }
         } else {
-          orders = await this.share(
+          orders = await shareOut(
             refund,
             dues,
             charged,
@@ -461,19 +392,10 @@ export default class OutsideRefundSvc {
           );
         }
         await PayoutDeductionRepo.record(orders, tx);
-        const type = orders[0]?.sourceType;
-        // On the item, so later refunds of it count this one.
-        const updated =
-          to.kind === "line" &&
-          type !== PayoutSourceType.event_venue_transaction
-            ? await tx.refund.update({
-                where: { id: refundId },
-                data:
-                  type === PayoutSourceType.event_asset_transaction
-                    ? { assetTransactionId: to.lineId }
-                    : { serviceTransactionId: to.lineId },
-              })
-            : refund;
+        const updated = await tx.refund.update({
+          where: { id: refundId },
+          data: targetColumns(to, dues),
+        });
         return { refund: updated, orders };
       });
       await audit("allowed", { amount: refund.amount.toString() });
@@ -494,51 +416,6 @@ export default class OutsideRefundSvc {
 /** Went through, and wasn't made by a refund of ours, which name themselves. */
 const isOutside = (r: Stripe.Refund) =>
   r.status === "succeeded" && !r.metadata?.refundId;
-
-const isLine = (d: EventDue) =>
-  d.sourceType !== PayoutSourceType.event_host_markup;
-
-const orderOf = (
-  refund: Refund,
-  to: Pick<EventDue, "providerId" | "sourceType" | "sourceId">,
-  amount: Prisma.Decimal,
-): DeductionOrder => ({
-  key: `refund:${refund.id}:${to.sourceType}:${to.sourceId}`,
-  refundId: refund.id,
-  providerId: to.providerId,
-  sourceType: to.sourceType,
-  sourceId: to.sourceId,
-  amount,
-});
-
-/**
- * What was paid on these bookings, what went back of it, and their price: what
- * was paid without what a change to the booking gave back.
- */
-async function moneyOf(bookingIds: string[], tx: AppTransactionClient) {
-  const payments = await PayableRepo.refundablePayments(bookingIds, tx, [
-    PaymentStatus.refunded,
-  ]);
-  const refunds = await tx.refund.findMany({
-    where: {
-      paymentId: { in: payments.map((p) => p.id) },
-      status: { not: RefundStatus.failed },
-    },
-    select: { amount: true, editRequestId: true, sendKey: true },
-  });
-  const paid = total(payments);
-  return {
-    paid,
-    given: total(refunds),
-    price: paid.sub(
-      total(
-        refunds.filter(
-          (r) => r.editRequestId || r.sendKey?.startsWith(swapRefundKey("")),
-        ),
-      ),
-    ),
-  };
-}
 
 async function settle(orders: DeductionOrder[]): Promise<void> {
   for (const { providerId, sourceType, sourceId } of orders) {

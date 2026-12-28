@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import BookingRefundSvc from "../refund/booking-refund.service";
 import OutsideRefundSvc from "../refund/outside-refund.service";
 import AdminSvc from "./admin.service";
 import {
@@ -435,6 +436,52 @@ export default class AdminCtrl {
     } catch (e: unknown) {
       const error = e as Error;
       return sendClientError(res, error, 400, { success: true });
+    }
+  }
+
+  // An event or venue booking, sent by Stripe (api#939).
+  static async refundBooking(req: Request, res: Response) {
+    try {
+      const idempotencyKey = req.header("Idempotency-Key");
+      if (!idempotencyKey) {
+        return res.status(400).json({
+          success: false,
+          message: "Idempotency-Key header is required",
+        });
+      }
+      const schema = Joi.object({
+        amount: Joi.number().greater(0).precision(2).strict().required(),
+        reason: Joi.string().trim().max(500).required(),
+        for: Joi.string().valid("line", "booking", "platform").required(),
+        lineId: Joi.string().max(100).when("for", {
+          is: "line",
+          then: Joi.required(),
+          otherwise: Joi.forbidden(),
+        }),
+      });
+      const { error, value } = schema.validate(req.body);
+      if (error) return sendClientError(res, error, 400);
+      const data = await BookingRefundSvc.refund(
+        {
+          bookingId: req.params.id,
+          amount: new Prisma.Decimal(value.amount),
+          reason: value.reason,
+          to:
+            value.for === "line"
+              ? { kind: "line", lineId: value.lineId }
+              : { kind: value.for },
+          idempotencyKey,
+        },
+        { userId: req.user!.userId, email: req.user!.email },
+      );
+      return res.status(201).json({ success: true, data });
+    } catch (e: unknown) {
+      if (e instanceof AppError) {
+        return res
+          .status(e.status)
+          .json({ success: false, message: e.message, code: e.code });
+      }
+      return sendServerError(res, e, { success: true });
     }
   }
 

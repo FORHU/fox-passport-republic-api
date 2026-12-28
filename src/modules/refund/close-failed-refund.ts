@@ -49,7 +49,18 @@ export async function closeFailedRefund(
       commissionClawback: null,
     };
     const { count } = await tx.refund.updateMany({
-      where: { id, status: RefundStatus.failed },
+      where: {
+        id,
+        OR: [
+          { status: RefundStatus.failed },
+          // One of a payment that wasn't Stripe's can never be sent.
+          {
+            status: RefundStatus.pending,
+            providerIntent: null,
+            providerReference: null,
+          },
+        ],
+      },
       data,
     });
     if (count === 0) {
