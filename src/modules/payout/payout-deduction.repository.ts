@@ -61,6 +61,35 @@ const unshared = {
 
 /** The ledger of what refunds take off payouts (api#928, api#929). */
 export default class PayoutDeductionRepo {
+  /** Dashboard reversals already consumed by a payout deduction. */
+  static async recordedOutsideReversalIds(
+    payoutId: string,
+    reversalIds: string[],
+  ): Promise<Set<string>> {
+    if (reversalIds.length === 0) return new Set();
+    const payout = await prisma.payout.findUniqueOrThrow({
+      where: { id: payoutId },
+      select: { providerId: true, sourceType: true, sourceId: true },
+    });
+    const rows = await prisma.payoutDeduction.findMany({
+      where: {
+        ...payout,
+        key: { in: reversalIds.map((id) => `stripe-reversal:${id}`) },
+      },
+      select: { key: true },
+    });
+    return new Set(rows.map(({ key }) => key.slice("stripe-reversal:".length)));
+  }
+
+  static async hasOpenDeduction(deductionId: string): Promise<boolean> {
+    return Boolean(
+      await prisma.payoutDeduction.findFirst({
+        where: { id: deductionId, settledAt: null },
+        select: { id: true },
+      }),
+    );
+  }
+
   static async record(
     orders: DeductionOrder[],
     db: AppTransactionClient = prisma,
@@ -373,8 +402,8 @@ export default class PayoutDeductionRepo {
     payoutId: string,
     reversalId: string,
     amount: Prisma.Decimal,
-  ): Promise<void> {
-    await prisma.$transaction(async (tx) => {
+  ): Promise<boolean> {
+    return prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT id FROM payouts WHERE id = ${payoutId} FOR UPDATE`;
       const payout = await tx.payout.findUniqueOrThrow({
         where: { id: payoutId },
@@ -414,7 +443,7 @@ export default class PayoutDeductionRepo {
         ],
         skipDuplicates: true,
       });
-      if (count === 0) return;
+      if (count === 0) return false;
       if (match) {
         await tx.payoutDeduction.updateMany({
           where: { id: match.id, settledAt: null },
@@ -442,6 +471,7 @@ export default class PayoutDeductionRepo {
           }),
         },
       });
+      return true;
     });
   }
 

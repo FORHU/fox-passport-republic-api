@@ -10,9 +10,20 @@ import { exec, limiter } from "./video";
  * so each clip is re-encoded to mono AAC in an .m4a, which all of them play.
  */
 
-export const VOICE_MAX_SECONDS = 120;
+/** The longest voice note in a chat or a comment; a hello has its own. */
+export const VOICE_MAX_SECONDS = 30;
 export const VOICE_MAX_BYTES = 5 * 1024 * 1024;
 const TOLERANCE_SEC = 0.5;
+
+/**
+ * Stored voice notes are mono AAC at 24 kbit/s, about 3 KB a second: half
+ * of the 48 kbit/s used before, to cut S3 storage and CloudFront transfer.
+ * The sample rate drops with it, to 24 kHz: speech sits well under its
+ * 12 kHz ceiling, and the encoder then spends its bits where the voice is.
+ * Notes saved before this keep their old encoding.
+ */
+export const VOICE_BITRATE_KBPS = 24;
+export const VOICE_SAMPLE_RATE = 24_000;
 
 const unreadable = () =>
   new AppError(
@@ -60,11 +71,11 @@ export async function convertVoice(input: Buffer) {
             "-c:a",
             "aac",
             "-b:a",
-            "48k",
+            `${VOICE_BITRATE_KBPS}k`,
             "-ac",
             "1",
             "-ar",
-            "44100",
+            String(VOICE_SAMPLE_RATE),
             "-movflags",
             "+faststart",
             output,
@@ -93,7 +104,7 @@ export async function convertVoice(input: Buffer) {
       if (!(durationSec > 0)) throw unreadable();
       if (durationSec > VOICE_MAX_SECONDS + TOLERANCE_SEC) {
         throw new AppError(
-          `Voice messages can be at most ${VOICE_MAX_SECONDS / 60} minutes.`,
+          `Voice messages can be at most ${VOICE_MAX_SECONDS} seconds.`,
           400,
           "VOICE_TOO_LONG",
         );

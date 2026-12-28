@@ -371,7 +371,7 @@ export default class AdminRepo {
     return prisma.assetBooking.update({
       where: { id, status: ItemBookingStatus.disputed },
       data: statusChange(status),
-      include: { asset: { select: { ownerId: true } } },
+      include: { asset: { select: { ownerId: true, name: true } } },
     });
   }
 
@@ -382,7 +382,7 @@ export default class AdminRepo {
     return prisma.serviceBooking.update({
       where: { id, status: ItemBookingStatus.disputed },
       data: statusChange(status),
-      include: { service: { select: { ownerId: true } } },
+      include: { service: { select: { ownerId: true, name: true } } },
     });
   }
 

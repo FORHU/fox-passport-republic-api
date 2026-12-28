@@ -993,20 +993,27 @@ export default class PayoutSvc {
     r: Reversal,
   ): Promise<void> {
     try {
-      const outside = (
+      const dashboardReversals = (
         await stripe.transfers.listReversals(r.transferId, { limit: 100 })
       ).data.filter(
         (reversal) =>
           !reversal.metadata?.deductionId &&
           reversal.amount === toStripeAmount(r.amount.toNumber(), r.currency),
       );
+      const recorded = await PayoutDeductionRepo.recordedOutsideReversalIds(
+        payoutId,
+        dashboardReversals.map(({ id }) => id),
+      );
+      const outside = dashboardReversals.filter(({ id }) => !recorded.has(id));
       if (outside.length === 1) {
-        await PayoutDeductionRepo.reversedOutside(
+        const recorded = await PayoutDeductionRepo.reversedOutside(
           payoutId,
           outside[0].id,
           r.amount,
         );
-        return;
+        if (recorded) return;
+        if (!(await PayoutDeductionRepo.hasOpenDeduction(r.deductionId)))
+          return;
       }
       if (outside.length > 1) {
         await PayoutDeductionRepo.ambiguousOutside(

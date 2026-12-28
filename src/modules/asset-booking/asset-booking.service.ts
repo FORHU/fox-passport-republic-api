@@ -24,6 +24,10 @@ import PricingSvc from "../pricing/pricing.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
+import {
+  noticeItemBookingDisputed,
+  noticeItemBookingPaid,
+} from "../payment/item-booking-notices";
 import { AppError, notFound } from "../../utils/errors";
 import { assertQuotedTotal, itemPriceQuote } from "../pricing/price-quote";
 import { originalPriceLines } from "../pricing/booking-price-lines";
@@ -449,6 +453,11 @@ export default class AssetBookingSvc {
     }
 
     announceBookingChanged(booking.userId, booking.asset?.ownerId);
+    noticeItemBookingPaid("asset", {
+      id,
+      ownerId: booking.asset?.ownerId,
+      name: booking.asset?.name,
+    });
 
     // Fire-and-forget, mirroring BookingSvc.confirmBookingPayment — a failed
     // send must never fail a payment confirmation that already succeeded.
@@ -627,6 +636,11 @@ export default class AssetBookingSvc {
     announceBookingChanged(booking.userId, booking.asset?.ownerId);
     // This is the only way a row reaches /admin/asset-bookings/disputes.
     announceToAdmins("disputes");
+    noticeItemBookingDisputed(
+      "asset",
+      { id, ownerId: booking.asset?.ownerId, name: booking.asset?.name },
+      reason,
+    );
     return disputed;
   }
 

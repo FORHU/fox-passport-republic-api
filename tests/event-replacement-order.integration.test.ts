@@ -5,7 +5,8 @@ import { prisma } from "../src/utils/prisma";
 /**
  * api#914: replacement suggestions are ordered by what each line would cost
  * for the event, and cut off after that, not by unit price. Propose and
- * accept find any qualifying listing, not only the cheapest 20.
+ * accept find any qualifying listing, not only the cheapest 20. api#921: every
+ * listing of the category is ranked, however many there are.
  */
 vi.mock("../src/modules/notifications/user-notification.service", () => ({
   default: { create: vi.fn().mockResolvedValue({}) },
@@ -199,4 +200,168 @@ describe("replacement order and lookup (api#914)", () => {
       ).rejects.toMatchObject({ status: 400 });
     }
   }, 60_000);
+
+  // api#921: nothing is cut off before partners, distance and dates are known.
+  describe("past the cheapest 100", () => {
+    const at = { lat: 14.55, lng: 121.02 };
+    const crowd = (cat: string, count: number, extra: object) =>
+      prisma.asset.createMany({
+        data: Array.from({ length: count }, (_, i) => ({
+          ownerId: supplier,
+          category: cat,
+          name: `Crowd ${run} ${i}`,
+          description: "x",
+          quantity: 5,
+          price: new Prisma.Decimal(10 + i),
+          billingRate: "hourly" as const,
+          status: "available" as const,
+          ...extra,
+        })),
+      });
+    const venue = async (
+      price: number,
+      billingRate: "hourly" | "daily",
+      state: string,
+      extra: object = {},
+    ) =>
+      (
+        await prisma.venue.create({
+          data: {
+            name: `Hall ${run} ${++n}`,
+            description: "x",
+            category: "function_hall",
+            capacity: 100,
+            price,
+            billingRate,
+            address: "1 Test St",
+            city: "City",
+            state,
+            country: "Philippines",
+            mayorId: supplier,
+            status: "available",
+            ...extra,
+          },
+        })
+      ).id;
+    /** A declined line of `cat`, for an event held at `at`. */
+    const lineAt = async (cat: string, quantity = 1) => {
+      const old = await declinedLine();
+      await prisma.asset.update({
+        where: { id: old.assetId! },
+        data: { category: cat },
+      });
+      await prisma.eventVenueTransaction.create({
+        data: {
+          eventId: old.eventId,
+          bookingId: old.bookingId,
+          venueId: await venue(1000, "daily", "State", at),
+          providerId: supplier,
+          agreedPrice: 1000,
+          status: "approved",
+        },
+      });
+      return prisma.eventAssetTransaction.update({
+        where: { id: old.id },
+        data: { quantity },
+      });
+    };
+    const cat = (tag: string) => `${tag}921${run}`;
+
+    afterAll(async () => {
+      await prisma.eventTemplate.deleteMany({ where: { ownerId: host } });
+      await prisma.eventVenueTransaction.deleteMany({
+        where: { providerId: supplier },
+      });
+      await prisma.venue.deleteMany({ where: { mayorId: supplier } });
+      await prisma.eventAssetTransaction.deleteMany({
+        where: { providerId: supplier },
+      });
+      await prisma.asset.deleteMany({ where: { ownerId: supplier } });
+    });
+
+    it("offers a partner first however dear it is", async () => {
+      const c = cat("partner");
+      const old = await lineAt(c);
+      await crowd(c, 120, {});
+      const partner = await gear(900, "hourly", c);
+      await prisma.eventTemplate.create({
+        data: {
+          ownerId: host,
+          name: `Package ${run}`,
+          description: "x",
+          category: "corporate",
+          templateAssets: {
+            create: [
+              {
+                assetId: partner,
+                matched: true,
+                matchRequestStatus: "accepted",
+              },
+            ],
+          },
+        },
+      });
+
+      const { candidates } = await EventEditSvc.replacements(
+        host,
+        "asset",
+        old.id,
+      );
+
+      expect(candidates).toHaveLength(20);
+      expect(candidates[0]).toMatchObject({ itemId: partner, partner: true });
+      expect(candidates[1].partner).toBe(false);
+    }, 60_000);
+
+    it("finds a near listing behind 120 cheaper far ones", async () => {
+      const c = cat("near");
+      const old = await lineAt(c);
+      await crowd(c, 120, { lat: at.lat + 1, lng: at.lng });
+      const near = await gear(900, "hourly", c);
+      await prisma.asset.update({ where: { id: near }, data: at });
+
+      const out = await EventEditSvc.replacements(host, "asset", old.id);
+
+      expect(out.candidates.map((x) => x.itemId)).toEqual([near]);
+      expect(out.outsideRadius).toBe(100);
+    }, 60_000);
+
+    it("looks past 120 listings that are taken", async () => {
+      const c = cat("taken");
+      const old = await lineAt(c, 2);
+      // One piece each, and the event needs two.
+      await crowd(c, 120, { quantity: 1 });
+      const free = [await gear(800, "hourly", c), await gear(900, "hourly", c)];
+
+      const out = await EventEditSvc.replacements(host, "asset", old.id);
+
+      expect(out.candidates.map((x) => x.itemId)).toEqual(free);
+    }, 60_000);
+
+    it("orders a package's venues by their cost for the event", async () => {
+      const old = await lineAt(cat("venue"));
+      await prisma.event.update({
+        where: { id: old.eventId },
+        data: { packageBilling: "per_day" },
+      });
+      const line = await prisma.eventVenueTransaction.findFirstOrThrow({
+        where: { eventId: old.eventId },
+      });
+      // 8 hours at 2 an hour is 16; a day is 9.
+      const hourly = await venue(2, "hourly", "State", at);
+      const daily = await venue(9, "daily", "State", at);
+
+      const { candidates } = await EventEditSvc.replacements(
+        host,
+        "venue",
+        line.id,
+      );
+
+      const ours = candidates.filter((x) => [hourly, daily].includes(x.itemId));
+      expect(ours.map((x) => [x.itemId, Number(x.price)])).toEqual([
+        [daily, 9],
+        [hourly, 16],
+      ]);
+    }, 60_000);
+  });
 });

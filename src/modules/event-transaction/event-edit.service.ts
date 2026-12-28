@@ -119,6 +119,13 @@ export interface ReplacementCandidate {
 /** The radius suggestions are limited to, unless the host asks wider. */
 export const DEFAULT_REPLACEMENT_RADIUS_KM = 10;
 
+/** How many replacements are offered at a time. */
+const SHOWN = 20;
+/** Listings beyond the radius whose dates are checked, only to count them. */
+const OUTSIDE_CHECKED = 100;
+/** Date checks run side by side; each holds a database connection. */
+const CHECKED_AT_ONCE = 5;
+
 /** Straight-line distance in km between two coordinates. */
 export function distanceKm(
   a: { lat: number; lng: number },
@@ -338,37 +345,32 @@ export default class EventEditSvc {
   ): Promise<{
     candidates: ReplacementCandidate[];
     radiusKm: number | null;
-    /** How many free listings were left out for being beyond the radius. */
+    /**
+     * How many free listings were left out for being beyond the radius, of
+     * the `OUTSIDE_CHECKED` cheapest.
+     */
     outsideRadius: number;
   }> {
     const row = await this.line(kind, transactionId, hostId);
     const venue = await this.eventLocation(row, hostId);
-    // Look further than 20, as the radius drops some of them.
-    const candidates = await this.listingsLike(kind, row, hostId, 100);
-    const kept: ReplacementCandidate[] = [];
-    let outsideRadius = 0;
-    for (const c of candidates) {
-      if (!(await this.isFree(kind, c.itemId, row))) continue;
-      const hasPlace = c.lat != null && c.lng != null;
+    const near: ReplacementCandidate[] = [];
+    const far: ReplacementCandidate[] = [];
+    for (const c of await this.listingsLike(kind, row, hostId)) {
+      const { lat, lng, ...rest } = c;
       const km =
-        venue && hasPlace
-          ? distanceKm(venue, { lat: c.lat!, lng: c.lng! })
+        venue && lat != null && lng != null
+          ? distanceKm(venue, { lat, lng })
           : null;
-      const { lat: _lat, lng: _lng, ...rest } = c;
       const out =
         !c.partner && km !== null && radiusKm !== null && km > radiusKm;
-      if (out) {
-        outsideRadius++;
-        continue;
-      }
-      kept.push({
+      (out ? far : near).push({
         ...rest,
         distanceKm: km === null ? null : Math.round(km * 10) / 10,
       });
     }
     // Partners first; then the nearer ones, those with no saved location
     // last (api#653), each group cheapest first.
-    kept.sort((x, y) => {
+    near.sort((x, y) => {
       if (x.partner !== y.partner) return x.partner ? -1 : 1;
       const xn = x.distanceKm == null;
       const yn = y.distanceKm == null;
@@ -378,7 +380,37 @@ export default class EventEditSvc {
       }
       return x.price.comparedTo(y.price);
     });
-    return { candidates: kept.slice(0, 20), radiusKm, outsideRadius };
+    // Dates are checked in the order shown, so a full page of taken or far
+    // listings never hides a free one further down (api#921).
+    const candidates = await this.firstFree(kind, near, row, SHOWN);
+    const outside = await this.firstFree(
+      kind,
+      far.slice(0, OUTSIDE_CHECKED),
+      row,
+    );
+    return { candidates, radiusKm, outsideRadius: outside.length };
+  }
+
+  /** The first `take` of `list` that are free on the event's dates, in order. */
+  private static async firstFree(
+    kind: ConflictKind,
+    list: readonly ReplacementCandidate[],
+    row: LineRow,
+    take = Infinity,
+  ): Promise<ReplacementCandidate[]> {
+    const free: ReplacementCandidate[] = [];
+    for (
+      let i = 0;
+      i < list.length && free.length < take;
+      i += CHECKED_AT_ONCE
+    ) {
+      const some = list.slice(i, i + CHECKED_AT_ONCE);
+      const ok = await Promise.all(
+        some.map((c) => this.isFree(kind, c.itemId, row)),
+      );
+      free.push(...some.filter((_, n) => ok[n]));
+    }
+    return free.slice(0, take);
   }
 
   /**
@@ -444,7 +476,9 @@ export default class EventEditSvc {
 
   /**
    * Same-category listings that could replace `row`, partners first, then by
-   * what each would cost for this event, cut to `take` after that (api#914).
+   * what each would cost for this event (api#914). All of them: the order a
+   * host sees also depends on who is a partner and how far each one is, so a
+   * cut by price here would drop some that belong at the top (api#921).
    * With `itemId`, just that listing, if it qualifies: propose and accept
    * find any listing the host was shown, not only the cheapest few.
    */
@@ -452,36 +486,31 @@ export default class EventEditSvc {
     kind: ConflictKind,
     row: LineRow,
     hostId: string,
-    take = 20,
     itemId?: string,
   ): Promise<ReplacementCandidate[]> {
     const id = itemId
       ? { not: row.listingId, equals: itemId }
       : { not: row.listingId };
     if (kind === "asset") {
-      const rows = await this.cheapestPerRate(take, itemId, (rate, n) =>
-        prisma.asset.findMany({
-          where: {
-            category: row.category,
-            status: "available",
-            deletedAt: null,
-            id,
-            ...(rate ? { billingRate: rate } : {}),
-          },
-          orderBy: [{ price: "asc" }, { id: "asc" }],
-          take: n,
-          select: {
-            id: true,
-            name: true,
-            category: true,
-            price: true,
-            billingRate: true,
-            lat: true,
-            lng: true,
-            owner: { select: { name: true } },
-          },
-        }),
-      );
+      const rows = await prisma.asset.findMany({
+        where: {
+          category: row.category,
+          status: "available",
+          deletedAt: null,
+          id,
+        },
+        orderBy: [{ price: "asc" }, { id: "asc" }],
+        select: {
+          id: true,
+          name: true,
+          category: true,
+          price: true,
+          billingRate: true,
+          lat: true,
+          lng: true,
+          owner: { select: { name: true } },
+        },
+      });
       const matched = await this.acceptedMatches(
         hostId,
         "asset",
@@ -503,34 +532,28 @@ export default class EventEditSvc {
           lat: r.lat,
           lng: r.lng,
         }))
-        .sort(partnersFirst)
-        .slice(0, take);
+        .sort(partnersFirst);
     }
     if (kind === "service") {
-      const rows = await this.cheapestPerRate(take, itemId, (rate, n) =>
-        prisma.service.findMany({
-          where: {
-            category:
-              row.category as Prisma.EnumServiceCategoryFilter["equals"],
-            status: "available",
-            deletedAt: null,
-            id,
-            ...(rate ? { billingRate: rate } : {}),
-          },
-          orderBy: [{ price: "asc" }, { id: "asc" }],
-          take: n,
-          select: {
-            id: true,
-            name: true,
-            category: true,
-            price: true,
-            billingRate: true,
-            lat: true,
-            lng: true,
-            owner: { select: { name: true } },
-          },
-        }),
-      );
+      const rows = await prisma.service.findMany({
+        where: {
+          category: row.category as Prisma.EnumServiceCategoryFilter["equals"],
+          status: "available",
+          deletedAt: null,
+          id,
+        },
+        orderBy: [{ price: "asc" }, { id: "asc" }],
+        select: {
+          id: true,
+          name: true,
+          category: true,
+          price: true,
+          billingRate: true,
+          lat: true,
+          lng: true,
+          owner: { select: { name: true } },
+        },
+      });
       const matched = await this.acceptedMatches(
         hostId,
         "service",
@@ -547,10 +570,8 @@ export default class EventEditSvc {
           lat: r.lat,
           lng: r.lng,
         }))
-        .sort(partnersFirst)
-        .slice(0, take);
+        .sort(partnersFirst);
     }
-    // A venue's line cost is its (agreed) price, so the price order holds.
     const rows = await prisma.venue.findMany({
       where: {
         category: row.category,
@@ -558,7 +579,6 @@ export default class EventEditSvc {
         id,
       },
       orderBy: [{ price: "asc" }, { id: "asc" }],
-      take: itemId ? 1 : take,
       select: {
         id: true,
         name: true,
@@ -596,22 +616,6 @@ export default class EventEditSvc {
         };
       })
       .sort(partnersFirst);
-  }
-
-  /**
-   * The cheapest `take` listings of each billing rate. Within one rate the
-   * unit price orders the lines as their cost for the event does; across
-   * rates it doesn't (a daily 3,000 can cost less than an hourly 500), so
-   * the caller prices them all before it sorts and cuts (api#914).
-   */
-  private static async cheapestPerRate<T>(
-    take: number,
-    itemId: string | undefined,
-    find: (rate: BillingRate | null, take: number) => Promise<T[]>,
-  ): Promise<T[]> {
-    if (itemId) return find(null, 1);
-    const rates = Object.values(BillingRate);
-    return (await Promise.all(rates.map((rate) => find(rate, take)))).flat();
   }
 
   /**
@@ -822,7 +826,6 @@ export default class EventEditSvc {
       input.kind,
       row,
       hostId,
-      1,
       input.itemId,
     );
     if (!candidate) {
@@ -1087,7 +1090,7 @@ export default class EventEditSvc {
     const kind = p.kind as ConflictKind;
     const row = await this.line(kind, p.replacesTransactionId, p.proposedById);
     const [candidate] = p.itemId
-      ? await this.listingsLike(kind, row, p.proposedById, 1, p.itemId)
+      ? await this.listingsLike(kind, row, p.proposedById, p.itemId)
       : [];
     if (!candidate) {
       throw new AppError("That listing is no longer available", 409);
