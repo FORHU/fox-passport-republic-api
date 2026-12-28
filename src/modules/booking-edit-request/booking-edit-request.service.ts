@@ -38,6 +38,11 @@ import { RESCHEDULE_MIN_LEAD_HOURS } from "../event-transaction/event-reschedule
 import PricingSvc from "../pricing/pricing.service";
 import { PRICE_CHANGED } from "../pricing/price-quote";
 import { billedQuantity } from "../../utils/pricing";
+import {
+  readSessions,
+  sessionSpan,
+  type ServiceSession,
+} from "../service-booking/service-sessions";
 import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
 import { AppError } from "../../utils/errors";
 import { bookingCache } from "../../utils/cache-namespaces";
@@ -82,6 +87,8 @@ interface ChangeInput {
   proposedGuestCount?: number;
   proposedStartDate?: string;
   proposedEndDate?: string;
+  /** A service booking's sessions after the change, all of them (api#910). */
+  proposedSessions?: { startAt: string; endAt: string }[];
 }
 
 interface CreateInput extends ChangeInput {
@@ -137,6 +144,8 @@ export interface BookingChangeQuote {
   priceDelta: number;
   newTotal: number;
   paymentRequired: boolean;
+  /** A service booking's sessions after the change, in time order (api#910). */
+  sessions?: { startAt: string; endAt: string }[];
   lines: QuoteLine[];
 }
 
@@ -168,7 +177,39 @@ interface LoadedBooking {
   /** Venue bookings: the event and Supplier line that mirror it. */
   eventId: string | null;
   venueLineId: string | null;
+  /**
+   * Service bookings: whether its sessions are stored as rows (api#857). One
+   * made before them has none, and its span is what it reserves.
+   */
+  hasSessionRows: boolean;
 }
+
+const sameSession = (a: ServiceSession, b: ServiceSession) =>
+  a.startAt.getTime() === b.startAt.getTime() &&
+  a.endAt.getTime() === b.endAt.getTime();
+
+/** api#910: the sessions a change takes away, and the ones it adds. */
+function sessionDiff(from: ServiceSession[], to: ServiceSession[]) {
+  return {
+    removed: from.filter((s) => !to.some((t) => sameSession(s, t))),
+    added: to.filter((t) => !from.some((s) => sameSession(s, t))),
+  };
+}
+
+/** The sessions a change request stored, or null when it keeps them. */
+function storedSessions(v: Prisma.JsonValue | null): ServiceSession[] | null {
+  if (!Array.isArray(v)) return null;
+  return (v as { startAt: string; endAt: string }[]).map((x) => ({
+    startAt: new Date(x.startAt),
+    endAt: new Date(x.endAt),
+  }));
+}
+
+const isoSessions = (sessions: ServiceSession[]) =>
+  sessions.map((x) => ({
+    startAt: x.startAt.toISOString(),
+    endAt: x.endAt.toISOString(),
+  }));
 
 const pricedAs = (kind: BookingKind) =>
   kind === "booking" ? ("venue" as const) : ("item" as const);
@@ -236,6 +277,7 @@ export default class BookingEditRequestSvc {
         policy: b.asset.cancellationPolicy ?? null,
         eventId: null,
         venueLineId: null,
+        hasSessionRows: false,
       };
     }
 
@@ -259,6 +301,16 @@ export default class BookingEditRequestSvc {
           endAt: b.endDate ?? b.scheduledDate,
           quantity: 1,
           guestCount: b.guestCount,
+          // api#910: priced by its sessions; one made before them is its span.
+          sessions:
+            b.sessions.length > 0
+              ? b.sessions
+              : [
+                  {
+                    startAt: b.scheduledDate,
+                    endAt: b.endDate ?? b.scheduledDate,
+                  },
+                ],
         },
         offer: { price: b.service.price, billingRate: b.service.billingRate },
         offerCurrency: b.service.currency,
@@ -274,6 +326,7 @@ export default class BookingEditRequestSvc {
         policy: b.service.cancellationPolicy ?? null,
         eventId: null,
         venueLineId: null,
+        hasSessionRows: b.sessions.length > 0,
       };
     }
 
@@ -354,6 +407,7 @@ export default class BookingEditRequestSvc {
       policy: venue.cancellationPolicy,
       eventId: b.eventId,
       venueLineId: line.id,
+      hasSessionRows: false,
     };
   }
 
@@ -506,6 +560,15 @@ export default class BookingEditRequestSvc {
    * from the front only gives some back, which the cancellation policy covers.
    */
   private static assertCanMove(b: LoadedBooking, proposed: BookedScope) {
+    const current = b.scope.sessions;
+    if (
+      current &&
+      proposed.sessions &&
+      (current.length > 1 || proposed.sessions.length > 1)
+    ) {
+      this.assertCanMoveSessions(current, proposed.sessions);
+      return;
+    }
     const { startAt, endAt } = b.scope;
     if (proposed.startAt.getTime() === startAt.getTime()) return;
     if (startAt.getTime() <= Date.now()) {
@@ -526,6 +589,123 @@ export default class BookingEditRequestSvc {
     }
   }
 
+  /**
+   * api#910: the same rule, session by session. A session that has started
+   * stays as it is. Moving or adding one needs the notice before both its old
+   * and its new start; removing one only gives some back, which the
+   * cancellation policy covers.
+   */
+  private static assertCanMoveSessions(
+    from: ServiceSession[],
+    to: ServiceSession[],
+  ) {
+    const diff = sessionDiff(from, to);
+    // A session cut short keeps its start: a reduction, as on a one-session
+    // booking, which needs no notice and may be under way.
+    const shortened = (a: ServiceSession, r: ServiceSession) =>
+      a.startAt.getTime() === r.startAt.getTime() && a.endAt <= r.endAt;
+    const removed = diff.removed.filter(
+      (r) => !diff.added.some((a) => shortened(a, r)),
+    );
+    const added = diff.added.filter(
+      (a) => !diff.removed.some((r) => shortened(a, r)),
+    );
+    const now = Date.now();
+    if (removed.some((x) => x.startAt.getTime() <= now)) {
+      throw new AppError(
+        "A session that has started can't be moved or removed.",
+        409,
+        "CHANGE_TOO_LATE",
+      );
+    }
+    if (added.length === 0) return;
+    const earliest = now + RESCHEDULE_MIN_LEAD_HOURS * HOUR;
+    const starts = [...added, ...removed].map((x) => x.startAt.getTime());
+    if (Math.min(...starts) < earliest) {
+      throw new AppError(
+        `Moving or adding a session needs at least ${RESCHEDULE_MIN_LEAD_HOURS} hours' notice, before both its current and its new start.`,
+        409,
+        "RESCHEDULE_NOTICE",
+      );
+    }
+  }
+
+  /**
+   * api#910: the sessions a change takes time off, each with what the policy
+   * gives back from its own start, weighted by the time it gives up. A session
+   * cut short gives up its end. Only for a booking changed session by session.
+   */
+  private static sessionRefunds(
+    b: LoadedBooking,
+    proposed: BookedScope,
+    policy: Parameters<typeof RefundSvc.computeRefund>[1],
+  ): { weight: number; refundPercent: number }[] | undefined {
+    const current = b.scope.sessions;
+    if (
+      b.kind !== "service" ||
+      !current ||
+      !proposed.sessions ||
+      (current.length < 2 && proposed.sessions.length < 2)
+    ) {
+      return undefined;
+    }
+    const { removed, added } = sessionDiff(current, proposed.sessions);
+    return removed.map((r) => {
+      const kept = added.find(
+        (a) =>
+          a.startAt.getTime() === r.startAt.getTime() && a.endAt <= r.endAt,
+      );
+      return {
+        // The whole session, or the end it gives up when cut short.
+        weight: r.endAt.getTime() - (kept ? kept.endAt : r.startAt).getTime(),
+        refundPercent: RefundSvc.computeRefund(r.startAt, policy).refundPercent,
+      };
+    });
+  }
+
+  /**
+   * What a booking would be after a change. A service booking's sessions come
+   * along: the ones asked for, or else its one session (or older span), which
+   * moves with the booking's dates (api#910).
+   */
+  private static scopeFor(
+    b: LoadedBooking,
+    change: {
+      startAt: Date | null;
+      endAt: Date | null;
+      quantity: number | null;
+      guestCount: number | null;
+      sessions: ServiceSession[] | null;
+    },
+  ): BookedScope {
+    const quantity =
+      b.kind === "asset"
+        ? (change.quantity ?? b.scope.quantity)
+        : b.scope.quantity;
+    const guestCount = change.guestCount ?? b.scope.guestCount;
+    if (change.sessions) {
+      return {
+        ...sessionSpan(change.sessions),
+        quantity,
+        guestCount,
+        sessions: change.sessions,
+      };
+    }
+    const startAt = change.startAt ?? b.scope.startAt;
+    const endAt = endOf(b, startAt, change.endAt);
+    const moved =
+      startAt.getTime() !== b.scope.startAt.getTime() ||
+      endAt.getTime() !== b.scope.endAt.getTime();
+    return {
+      startAt,
+      endAt,
+      quantity,
+      guestCount,
+      sessions:
+        b.scope.sessions && (moved ? [{ startAt, endAt }] : b.scope.sessions),
+    };
+  }
+
   /** The checks and the price of a change, the same for a preview and a request. */
   private static async priceChange(input: ChangeInput) {
     const { bookingKind: kind, proposedGuestCount } = input;
@@ -535,16 +715,32 @@ export default class BookingEditRequestSvc {
     if (b.citizenId !== input.requestedById) throw new Error("Unauthorized");
     if (!isActive(b.status))
       throw new Error("This booking can no longer be edited");
-    // api#857: a change is priced over one start and end, which would charge
-    // a booking of separate sessions for the gaps between them.
+    const datesGiven = !!(input.proposedStartDate || input.proposedEndDate);
+    if (input.proposedSessions) {
+      if (kind !== "service") {
+        throw new AppError(
+          "Only a service booking has sessions to change.",
+          400,
+          "INVALID_SESSIONS",
+        );
+      }
+      if (datesGiven) {
+        throw new AppError(
+          "Send the new sessions, or a new start and end, not both.",
+          400,
+          "INVALID_SESSIONS",
+        );
+      }
+    }
+    // api#857: one start and end would charge a booking of separate sessions
+    // for the gaps between them, so it changes session by session (api#910).
     if (
       kind === "service" &&
-      (await prisma.serviceBookingSession.count({
-        where: { bookingId: b.id },
-      })) > 1
+      datesGiven &&
+      (b.scope.sessions?.length ?? 0) > 1
     ) {
       throw new AppError(
-        "A booking with separate sessions can't be changed here yet. Message the provider, or cancel and book again.",
+        "This booking has separate sessions. Choose which sessions to move, add or remove.",
         409,
         "SESSIONS_CHANGE_UNSUPPORTED",
       );
@@ -574,32 +770,44 @@ export default class BookingEditRequestSvc {
       );
     }
 
-    const startAt = input.proposedStartDate
-      ? new Date(input.proposedStartDate)
-      : b.scope.startAt;
-    const proposed: BookedScope = {
-      startAt,
-      endAt: endOf(
-        b,
-        startAt,
-        input.proposedEndDate ? new Date(input.proposedEndDate) : null,
-      ),
-      quantity:
-        kind === "asset"
-          ? (input.proposedQuantity ?? b.scope.quantity)
-          : b.scope.quantity,
-      guestCount: proposedGuestCount ?? b.scope.guestCount,
-    };
+    const proposed = this.scopeFor(b, {
+      startAt: input.proposedStartDate
+        ? new Date(input.proposedStartDate)
+        : null,
+      endAt: input.proposedEndDate ? new Date(input.proposedEndDate) : null,
+      quantity: input.proposedQuantity ?? null,
+      guestCount: proposedGuestCount ?? null,
+      sessions: input.proposedSessions
+        ? readSessions({ sessions: input.proposedSessions })
+        : null,
+    });
     if (b.stock !== null && proposed.quantity > b.stock)
       throw new Error(`Only ${b.stock} unit(s) available`);
 
     const expiresAt = this.answerBy(b, proposed);
     this.assertCanMove(b, proposed);
 
-    const { refundPercent, reason: refundReason } = RefundSvc.computeRefund(
-      b.scope.startAt,
-      agreedPolicy(b.policySnapshot, b.policy),
-    );
+    const policy = agreedPolicy(b.policySnapshot, b.policy);
+    const booked = RefundSvc.computeRefund(b.scope.startAt, policy);
+    const refundParts = this.sessionRefunds(b, proposed, policy);
+    // Each removed session is given back under the policy from its own start;
+    // the quote shows their average, by the time each gives up.
+    const weights = refundParts?.reduce((sum, p) => sum + p.weight, 0) ?? 0;
+    const { refundPercent, reason: refundReason } =
+      refundParts && weights > 0
+        ? {
+            refundPercent: Number(
+              (
+                refundParts.reduce(
+                  (sum, p) => sum + p.refundPercent * p.weight,
+                  0,
+                ) / weights
+              ).toFixed(2),
+            ),
+            reason:
+              "Each session taken off is refunded under the cancellation policy from its own start.",
+          }
+        : booked;
     const fee = await this.feeNow(b);
     const lines = await this.linesOf(b, fee);
     const priced = priceBookingChange({
@@ -609,7 +817,8 @@ export default class BookingEditRequestSvc {
       proposed,
       offer: b.offer,
       feePercent: fee.percent,
-      refundPercent,
+      refundPercent: booked.refundPercent,
+      refundParts,
     });
 
     const payable = await PayableRepo.find(b.id);
@@ -653,6 +862,9 @@ export default class BookingEditRequestSvc {
       priceDelta: n(priced.delta),
       newTotal: n(b.total.plus(priced.delta)),
       paymentRequired: priced.delta.gt(0),
+      ...(kind === "service" &&
+        (b.hasSessionRows || input.proposedSessions) &&
+        proposed.sessions && { sessions: isoSessions(proposed.sessions) }),
       lines: priced.lines.map((l) => ({
         ...l,
         units: n(l.units),
@@ -666,7 +878,7 @@ export default class BookingEditRequestSvc {
         refundPercent: l.refundPercent == null ? null : n(l.refundPercent),
       })),
     };
-    return { b, quote, delta: priced.delta, lines, expiresAt };
+    return { b, quote, delta: priced.delta, lines, expiresAt, proposed };
   }
 
   /**
@@ -678,6 +890,27 @@ export default class BookingEditRequestSvc {
     b: LoadedBooking,
     proposed: BookedScope,
   ) {
+    const current = b.scope.sessions;
+    if (b.kind === "service" && current && proposed.sessions) {
+      // api#910: each new session on its own, never the gaps. Shortening a
+      // session needs nothing free, as below.
+      const needed = sessionDiff(current, proposed.sessions).added.filter(
+        (a) =>
+          !current.some((s) => s.startAt <= a.startAt && a.endAt <= s.endAt),
+      );
+      if (needed.length === 0) return;
+      await AvailabilitySvc.reserve(
+        tx,
+        needed.map((x) => ({
+          kind: "service" as const,
+          itemId: b.listingId,
+          dateRange: { start: x.startAt, end: x.endAt },
+          location: b.location,
+          excludeItemBookingId: b.id,
+        })),
+      );
+      return;
+    }
     const inside =
       proposed.startAt >= b.scope.startAt && proposed.endAt <= b.scope.endAt;
     if (inside && proposed.quantity <= b.scope.quantity) return;
@@ -706,13 +939,13 @@ export default class BookingEditRequestSvc {
     b: LoadedBooking,
     request: BookingEditRequest,
   ): BookedScope {
-    const startAt = request.proposedStartDate ?? b.scope.startAt;
-    return {
-      startAt,
-      endAt: endOf(b, startAt, request.proposedEndDate),
-      quantity: request.proposedQuantity ?? b.scope.quantity,
-      guestCount: request.proposedGuestCount ?? b.scope.guestCount,
-    };
+    return this.scopeFor(b, {
+      startAt: request.proposedStartDate,
+      endAt: request.proposedEndDate,
+      quantity: request.proposedQuantity,
+      guestCount: request.proposedGuestCount,
+      sessions: storedSessions(request.proposedSessions),
+    });
   }
 
   /** What a change would cost, before it is asked for. */
@@ -722,7 +955,9 @@ export default class BookingEditRequestSvc {
 
   static async create(input: CreateInput) {
     const { bookingKind, bookingId, requestedById, reason } = input;
-    const { b, quote, delta, lines, expiresAt } = await this.priceChange(input);
+    const { b, quote, delta, lines, expiresAt, proposed } =
+      await this.priceChange(input);
+    const sessions = input.proposedSessions ? proposed.sessions! : null;
     if (
       input.quotedDelta !== undefined &&
       !D(input.quotedDelta).toDecimalPlaces(2).equals(delta)
@@ -775,12 +1010,18 @@ export default class BookingEditRequestSvc {
             bookingKind === "asset" ? (input.proposedQuantity ?? null) : null,
           proposedGuestCount:
             bookingKind === "asset" ? null : (input.proposedGuestCount ?? null),
-          proposedStartDate: input.proposedStartDate
-            ? new Date(input.proposedStartDate)
-            : null,
-          proposedEndDate: input.proposedEndDate
-            ? new Date(input.proposedEndDate)
-            : null,
+          // With sessions, the dates are their span, for whoever reads only those.
+          proposedStartDate: sessions
+            ? proposed.startAt
+            : input.proposedStartDate
+              ? new Date(input.proposedStartDate)
+              : null,
+          proposedEndDate: sessions
+            ? proposed.endAt
+            : input.proposedEndDate
+              ? new Date(input.proposedEndDate)
+              : null,
+          ...(sessions && { proposedSessions: isoSessions(sessions) }),
           currentTotalAmount: b.total,
           proposedTotalAmount: b.total.plus(delta),
           priceDelta: delta,
@@ -1240,7 +1481,10 @@ export default class BookingEditRequestSvc {
           where,
           data: {
             guestCount: request.proposedGuestCount ?? undefined,
-            scheduledDate: request.proposedStartDate ?? undefined,
+            scheduledDate:
+              to.startAt.getTime() === b.scope.startAt.getTime()
+                ? undefined
+                : to.startAt,
             endDate:
               to.endAt.getTime() === b.scope.endAt.getTime()
                 ? undefined
@@ -1249,11 +1493,29 @@ export default class BookingEditRequestSvc {
           },
         }),
       );
-      // api#857: its one session moves with it (several are refused above).
-      await tx.serviceBookingSession.updateMany({
-        where: { bookingId: b.id },
-        data: { startAt: to.startAt, endAt: to.endAt },
-      });
+      // api#857/#910: the sessions change with the span. One made before
+      // session rows keeps none unless the change names its sessions.
+      const from = b.scope.sessions ?? [];
+      const sessions =
+        b.hasSessionRows || request.proposedSessions != null
+          ? to.sessions
+          : null;
+      if (sessions) {
+        const { removed, added } = sessionDiff(from, sessions);
+        if (removed.length > 0 || added.length > 0) {
+          await tx.serviceBookingSession.deleteMany({
+            where: { bookingId: b.id },
+          });
+          await tx.serviceBookingSession.createMany({
+            data: sessions.map((x, position) => ({
+              bookingId: b.id,
+              position,
+              startAt: x.startAt,
+              endAt: x.endAt,
+            })),
+          });
+        }
+      }
       return;
     }
 

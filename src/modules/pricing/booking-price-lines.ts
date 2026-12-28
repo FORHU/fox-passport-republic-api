@@ -3,6 +3,7 @@ import { AppError } from "../../utils/errors";
 import { bookingDays } from "../../utils/booking-days";
 import { billedQuantity, calculateBillingPeriods } from "../../utils/pricing";
 import { venuePeriods } from "./venue-price";
+import { sessionPeriods } from "../service-booking/service-sessions";
 
 /**
  * What a gear, service or direct venue booking was agreed at, and what a change
@@ -127,6 +128,11 @@ export interface BookedScope {
   endAt: Date;
   quantity: number;
   guestCount: number;
+  /**
+   * A service booking's sessions (api#910). When given, the time priced is the
+   * sessions', each counted on its own as booking counts them, never the gaps.
+   */
+  sessions?: { startAt: Date; endAt: Date }[];
 }
 
 /** The listing as it is offered today: prices additions only. */
@@ -150,6 +156,14 @@ export interface BookingChangePrice {
 /** The time a booking is priced for: whole started days at a venue. */
 const spanOf = (kind: "item" | "venue", s: BookedScope) => {
   if (kind === "venue") return bookingDays(s.startAt, s.endAt) * DAY;
+  if (s.sessions) {
+    return s.sessions.reduce((sum, x) => {
+      if (x.endAt.getTime() < x.startAt.getTime()) {
+        throw new AppError("The end can't be before the start", 400);
+      }
+      return sum + x.endAt.getTime() - x.startAt.getTime();
+    }, 0);
+  }
   if (s.endAt.getTime() < s.startAt.getTime()) {
     throw new AppError("The end can't be before the start", 400);
   }
@@ -166,7 +180,10 @@ export const billedPeriods = (
   kind: "item" | "venue",
   rate: string,
   scope: BookedScope,
-) => periodsOf(kind, rate, spanOf(kind, scope));
+) =>
+  kind === "item" && scope.sessions
+    ? sessionPeriods(scope.sessions, rate as BillingRate)
+    : periodsOf(kind, rate, spanOf(kind, scope));
 
 /** How much of a purchase row is still booked. */
 function remainingUnits(line: StoredPriceLine, all: StoredPriceLine[]) {
@@ -194,6 +211,13 @@ export function priceBookingChange(input: {
   feePercent: Amount;
   /** What the agreed cancellation policy gives back right now, 0-100. */
   refundPercent: Amount;
+  /**
+   * api#910: the parts of the booking being taken off, each with what the
+   * policy gives back for it, such as a service's removed sessions, each from
+   * its own start. The time taken off is shared out by [weight]; without
+   * parts, all of it gets [refundPercent].
+   */
+  refundParts?: { weight: number; refundPercent: Amount }[];
 }): BookingChangePrice {
   const { kind, lines, current, proposed, offer } = input;
   const purchases = lines.filter((l) => l.kind !== "reduction");
@@ -205,8 +229,8 @@ export function priceBookingChange(input: {
 
   const span = spanOf(kind, current);
   const newSpan = spanOf(kind, proposed);
-  const periods = periodsOf(kind, agreedRate, span);
-  const newPeriods = periodsOf(kind, agreedRate, newSpan);
+  const periods = billedPeriods(kind, agreedRate, current);
+  const newPeriods = billedPeriods(kind, agreedRate, proposed);
   const keptPeriods = Math.min(periods, newPeriods);
   // Units charged: flat-rate gear is one, whatever the quantity (api#859).
   const bookedUnits = billedQuantity(agreedRate, current.quantity);
@@ -225,14 +249,22 @@ export function priceBookingChange(input: {
 
   // Added time and units, counted in today's billing unit. When the listing
   // changed its unit since, only the time beyond what is booked is counted.
+  // Sessions are counted one by one in today's unit too (api#910).
+  const bySessions = kind === "item" && current.sessions && proposed.sessions;
+  const offerPeriods = (s: BookedScope) =>
+    billedPeriods(kind, offer.billingRate, s);
   const addedPeriods = sameRate
     ? newPeriods - keptPeriods
-    : newSpan > span
-      ? periodsOf(kind, offer.billingRate, newSpan - span)
-      : 0;
+    : bySessions
+      ? Math.max(0, offerPeriods(proposed) - offerPeriods(current))
+      : newSpan > span
+        ? periodsOf(kind, offer.billingRate, newSpan - span)
+        : 0;
   const keptInOffer = sameRate
     ? keptPeriods
-    : periodsOf(kind, offer.billingRate, Math.min(span, newSpan));
+    : bySessions
+      ? Math.min(offerPeriods(proposed), offerPeriods(current))
+      : periodsOf(kind, offer.billingRate, Math.min(span, newSpan));
   const addedBase =
     addedPeriods * offerUnits +
     keptInOffer * Math.max(0, offerUnits - keptInOfferUnits);
@@ -315,15 +347,23 @@ export function priceBookingChange(input: {
   add("base", addedBase, offer.price);
   add("extra_guest", addedExtra, offer.extraGuestRate ?? ZERO);
 
-  const percent = D(input.refundPercent);
-  const giveBack = (item: PriceLineItem, removed: Decimal) => {
+  // Still booked of a purchase, after what this change already gives back.
+  const leftNow = (line: StoredPriceLine) =>
+    out
+      .filter((l) => l.kind === "reduction" && l.reversesId === line.id)
+      .reduce((left, l) => left.plus(l.units), remainingUnits(line, lines));
+  const giveBack = (
+    item: PriceLineItem,
+    removed: Decimal,
+    percent = D(input.refundPercent),
+  ) => {
     let need = removed;
     const newestFirst = purchases
       .filter((l) => l.item === item)
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
     for (const line of newestFirst) {
       if (need.lte(0)) break;
-      const units = Prisma.Decimal.min(need, remainingUnits(line, lines));
+      const units = Prisma.Decimal.min(need, leftNow(line));
       if (units.lte(0)) continue;
       need = need.minus(units);
       const part = units.div(line.units).mul(percent).div(100);
@@ -351,7 +391,22 @@ export function priceBookingChange(input: {
       });
     }
   };
-  giveBack("base", D(removedBase));
+  const parts = (input.refundParts ?? []).filter((p) => p.weight > 0);
+  const weights = parts.reduce((sum, p) => sum + p.weight, 0);
+  if (parts.length > 0 && removedBase > 0) {
+    // Shared out by weight, to 4 places; the last part takes what is left.
+    let left = D(removedBase);
+    parts.forEach((p, i) => {
+      const units =
+        i === parts.length - 1
+          ? left
+          : D(removedBase).mul(p.weight).div(weights).toDecimalPlaces(4);
+      left = left.minus(units);
+      giveBack("base", units, D(p.refundPercent));
+    });
+  } else {
+    giveBack("base", D(removedBase));
+  }
   giveBack("extra_guest", removedExtra);
 
   const sum = (kindOf: PriceLineTerms["kind"]) =>
