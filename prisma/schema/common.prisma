@@ -38,7 +38,17 @@ enum RoleType {
   venueFoxer
   eventFoxer
   investor
-  organizer
+  providerFoxer
+}
+
+/// Application kinds are separate from account roles. Event Coordinators are
+/// Providers with a specialty, but their reviewed application keeps its own
+/// identity and data.
+enum RoleApplicationType {
+  venueFoxer
+  eventFoxer
+  investor
+  eventCoordinator
   providerFoxer
 }
 

@@ -252,7 +252,7 @@ model UserActivity {
 model RoleRequest {
   id                       String                    @id @default(uuid())
   userId                   String
-  roleType                 RoleType
+  roleType                 RoleApplicationType
   status                   RequestStatus             @default(pending)
   reviewedBy               String?
   reviewedAt               DateTime?

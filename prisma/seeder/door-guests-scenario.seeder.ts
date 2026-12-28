@@ -5,6 +5,7 @@ import { PrismaPg } from "@prisma/adapter-pg";
 import { hashPassword } from "../../src/utils/password";
 import { EVENT_ORGANIZER_PERMISSIONS } from "../../src/types/permissions";
 import { assertSchemaIsMigrated } from "../preflight";
+import { makeApprovedCoordinator } from "./coordinator.seeder";
 import { withSeedMarker } from "./seed-marker";
 import {
   assertNotProductionSeed,
@@ -81,7 +82,7 @@ const DAY = 24 * HOUR;
 const CAST = {
   mayor: { name: "Mila Mayor", roleType: ["venueFoxer"] },
   owner: { name: "Omar Owner", roleType: ["eventFoxer"] },
-  organizer: { name: "Odette Organizer", roleType: ["organizer"] },
+  organizer: { name: "Odette Organizer", roleType: ["providerFoxer"] },
   host: { name: "Hana Host", roleType: [] },
   ana: { name: "Ana Guest", roleType: [] },
   open: { name: "Oscar Open", roleType: [] },
@@ -380,6 +381,7 @@ async function main() {
   console.log("Seeding the Door Guests scenario…");
 
   const u = await seedCast();
+  await makeApprovedCoordinator(prisma, u.organizer, null);
   const venueId = await seedVenue(u.mayor);
   const now = Date.now();
 

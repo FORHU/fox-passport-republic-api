@@ -88,7 +88,7 @@ describe("after the investor role is removed", () => {
 describe("Investor permissions never come from Provider status or a specialty", () => {
   it.each([
     [{ systemRole: "user", roleType: ["providerFoxer"] }],
-    [{ systemRole: "user", roleType: ["providerFoxer", "organizer"] }],
+    [{ systemRole: "user", roleType: ["providerFoxer"] }],
     [{ systemRole: "admin_secretary", roleType: ["providerFoxer"] }],
   ])("refuses partnership:propose to %j", (subject) => {
     expect(can(subject, "partnership:propose")).toBe(false);

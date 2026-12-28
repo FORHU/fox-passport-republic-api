@@ -346,9 +346,9 @@ describe("changing role types", () => {
     });
   });
 
-  // api#463: Event Coordinator comes from an approved application only.
-  describe("Event Coordinator (organizer)", () => {
-    it("can't be newly assigned by an admin, and the refusal is recorded", async () => {
+  // api#917: Event Coordinator is no longer an account RoleType.
+  describe("retired Organizer account role", () => {
+    it("rejects the retired role type and records the refusal", async () => {
       await expect(
         RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
           "providerFoxer",
@@ -356,47 +356,14 @@ describe("changing role types", () => {
         ]),
       ).rejects.toMatchObject({
         status: 400,
-        reason: "not_admin_assignable",
+        reason: "unknown_role_type",
       });
       expect(lastAudit()).toMatchObject({ outcome: "refused" });
       expect(db.users.find((u) => u.id === "user-1")!.roleType).toEqual([]);
     });
 
-    it("stays with someone who already holds it when other roles change", async () => {
-      db.users.find((u) => u.id === "user-1")!.roleType = ["organizer"];
-
-      const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
-        "organizer",
-        "venueFoxer",
-      ]);
-
-      expect(r.target.roleType).toEqual(["organizer", "venueFoxer"]);
-    });
-
-    it("can still be removed", async () => {
-      db.users.find((u) => u.id === "user-1")!.roleType = [
-        "organizer",
-        "providerFoxer",
-      ];
-
-      const r = await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", [
-        "providerFoxer",
-      ]);
-
-      expect(r.target.roleType).toEqual(["providerFoxer"]);
-      expect(appointments.endForRevokedOrganizer).toHaveBeenCalledWith(
-        "user-1",
-        "admin-1",
-      );
-    });
-
-    // api#527: a Coordinator is a Provider with the event_coordinators
-    // specialty; the legacy role decides nothing.
-    it("leaves a Provider with the specialty a Coordinator when only the legacy role goes", async () => {
-      db.users.find((u) => u.id === "user-1")!.roleType = [
-        "organizer",
-        "providerFoxer",
-      ];
+    it("keeps Coordinator appointments while the migrated Provider role remains", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = ["providerFoxer"];
       db.specialties = [
         {
           userId: "user-1",
@@ -413,11 +380,8 @@ describe("changing role types", () => {
       expect(appointments.endForRevokedOrganizer).not.toHaveBeenCalled();
     });
 
-    it("ends a Coordinator's Appointments when Provider goes", async () => {
-      db.users.find((u) => u.id === "user-1")!.roleType = [
-        "organizer",
-        "providerFoxer",
-      ];
+    it("ends a Coordinator's Appointments when the migrated Provider role goes", async () => {
+      db.users.find((u) => u.id === "user-1")!.roleType = ["providerFoxer"];
       db.specialties = [
         {
           userId: "user-1",
@@ -426,7 +390,7 @@ describe("changing role types", () => {
         },
       ];
 
-      await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", ["organizer"]);
+      await RoleAssignmentSvc.changeRoleTypes(admin, "user-1", []);
 
       expect(appointments.endForRevokedOrganizer).toHaveBeenCalledWith(
         "user-1",

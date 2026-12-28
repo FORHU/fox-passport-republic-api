@@ -320,8 +320,8 @@ const GRANTS: Record<SystemRole, readonly Permission[]> = {
  * permission — the "two competing authorization mechanisms" the architecture
  * spec warns against.
  *
- * Typed `Record<RoleType, …>` for the same reason as `GRANTS`: a sixth
- * `RoleType` fails to compile until someone decides what it may do.
+ * Typed `Record<RoleType, …>` for the same reason as `GRANTS`: every current
+ * account role must have an explicit permissions entry.
  */
 const ROLE_TYPE_GRANTS: Record<RoleType, readonly Permission[]> = {
   venueFoxer: ["venue:manage", "payouts:onboard", "promotions:manage-own"],
@@ -339,12 +339,6 @@ const ROLE_TYPE_GRANTS: Record<RoleType, readonly Permission[]> = {
   // (see PayoutSvc.resolveInvestorSplit) — an investor now needs a Connect
   // account to actually receive that money, same as any other payout role.
   investor: ["partnership:propose", "payouts:onboard"],
-  // Deliberately empty — see docs/adr/0005-organizer-role-and-appointments.md.
-  // Holding the role only makes a person eligible to be Appointed; every
-  // permission an Organizer has comes from an accepted Appointment, scoped to
-  // that one Venue or Event. No `payouts:onboard` either: Organizers are paid
-  // privately by the Mayor or Event Owner, not through the platform.
-  organizer: [],
   // Consolidated supply role: combines equipment/gear, services, and live
   // performance talent capabilities into a unified provider persona.
   providerFoxer: [

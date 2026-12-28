@@ -153,7 +153,7 @@ beforeEach(() => {
       name: "Standard User",
       username: "user1",
       systemRole: "user",
-      roleType: ["organizer", "venueFoxer"],
+      roleType: ["providerFoxer", "venueFoxer"],
     },
   ];
   db.audits = [];

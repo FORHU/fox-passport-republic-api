@@ -257,23 +257,8 @@ export default class RoleAssignmentSvc {
       );
     }
 
-    // Event Coordinator (`organizer`) is a Provider who runs an event when its
-    // Event Foxer is absent, granted only by approving that application (its
-    // background clearance is the point). An admin can't hand it out here
-    // (api#463); someone who already holds it keeps it, and it can be removed.
-    const added = unique.filter((r) => !previous.includes(r as RoleType));
-    if (added.includes(RoleType.organizer)) {
-      await refuse(
-        actor,
-        action,
-        target.id,
-        target.email,
-        "not_admin_assignable",
-        "Event Coordinator can't be assigned here. It comes from an approved Event Coordinator application.",
-        { previous, attempted: unique },
-      );
-    }
-
+    // Event Coordinator status comes from an approved application, Provider
+    // role, specialty and clearance; it is not an assignable account role.
     // Partner role rules (api#537). The database holds both as well
     // (api#628); refusing here first gives a clear message and an audit row.
     if (lacksProviderForInvestor(unique)) {
@@ -313,10 +298,8 @@ export default class RoleAssignmentSvc {
     const lost = (role: RoleType) =>
       previous.includes(role) && !unique.includes(role);
     // Coordinators are Providers with a specialty (api#527). Their
-    // Appointments end when they stop being one: losing Provider does that.
-    // Removing only the legacy `organizer` role tidies it up and leaves a
-    // Provider who holds the specialty a Coordinator, Appointments and all.
-    if (lost(RoleType.organizer) || lost(RoleType.providerFoxer)) {
+    // Appointments end when they stop being a Provider or lose that specialty.
+    if (lost(RoleType.providerFoxer)) {
       // The specialty test, not the full approval check (api#608): ending
       // Appointments follows losing Provider or the specialty, as before, so
       // existing Appointments aren't ended by the stricter rule for new ones.

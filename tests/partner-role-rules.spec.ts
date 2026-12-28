@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { RoleType } from "@prisma/client";
+import { RoleApplicationType, RoleType } from "@prisma/client";
 
 /**
  * api#537 phase 2: an Investor is a Provider Foxer that also funds, and an
@@ -124,7 +124,7 @@ describe("Event Coordinator as a Provider specialty", () => {
   const approved = [
     {
       status: "approved",
-      roleType: "organizer",
+      roleType: "eventCoordinator",
       organizerApplication: {
         backgroundClearanceFile: { uploadedBy: "u1", deletedAt: null },
       },
@@ -144,7 +144,7 @@ describe("Event Coordinator as a Provider specialty", () => {
     expect(
       isEventCoordinator({
         id: "u1",
-        roleType: ["organizer"],
+        roleType: ["providerFoxer"],
         foxerSpecializations: [],
         roleRequests: approved,
       }),
@@ -249,7 +249,7 @@ describe("Event Coordinator as a Provider specialty", () => {
     findUserById.mockResolvedValue({ id: "u1", roleType: [] });
     findPendingRequest.mockResolvedValue(null);
     await expect(
-      RoleRequestService.submitApplication("u1", RoleType.organizer, {}),
+      RoleRequestService.submitApplication("u1", RoleApplicationType.eventCoordinator, {}),
     ).rejects.toThrow(COORDINATOR_IS_A_SPECIALTY);
   });
 });

@@ -111,10 +111,9 @@ export default class AppointmentRepo {
     limit: number;
   }) {
     const q = filter.q?.trim();
-    // Coordinators are Providers with the event_coordinators specialty
-    // (api#527). Specialties declared on the old Organizer application stay
-    // under `organizer`, so both are searched and shown.
-    const tagRoles = { in: [RoleType.organizer, RoleType.providerFoxer] };
+    // Event Coordinator categories are stored as Provider specialties
+    // (api#527/#917), including the re-tagged legacy category rows.
+    const tagRoles = { in: [RoleType.providerFoxer] };
     return prisma.user.findMany({
       where: {
         roleType: { has: RoleType.providerFoxer },

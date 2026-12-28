@@ -61,10 +61,7 @@ function view(r: VoiceRequest) {
 
 function person(p: VoicePerson) {
   // Event Coordinator isn't shown on a Voice card, as before (api#897).
-  const roles = p.roleType
-    .filter((r) => r !== "organizer")
-    .map((r) => ROLE_LABELS[r])
-    .filter(Boolean);
+  const roles = p.roleType.map((r) => ROLE_LABELS[r]).filter(Boolean);
   return {
     id: p.id,
     name: p.name,

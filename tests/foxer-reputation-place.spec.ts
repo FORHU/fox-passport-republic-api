@@ -125,7 +125,7 @@ describe("a Foxer's place on the leaderboard", () => {
   });
 
   it("is null, and asks nothing, for someone with no Foxer role", async () => {
-    state.place = { city: "Manila", roleType: ["organizer"] };
+    state.place = { city: "Manila", roleType: [] };
 
     const rep = await FoxerScoreService.getPublicReputation("f1");
 

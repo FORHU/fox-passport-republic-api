@@ -77,7 +77,7 @@ describe("who can post on Republic, and with how much (HTTP)", () => {
 
   beforeAll(async () => {
     citizen = await makeUser("citizen");
-    coordinator = await makeUser("coordinator", ["organizer"]);
+    coordinator = await makeUser("coordinator");
     admin = await makeUser("admin", [], "admin");
     venue = await makeUser("venue", ["venueFoxer"]);
     oldPostId = await oldPost(citizen.id);
@@ -131,7 +131,7 @@ describe("who can post on Republic, and with how much (HTTP)", () => {
     expect(within.status).toBe(200);
   });
 
-  it("gives a role that isn't a Foxer role a citizen's limit", async () => {
+  it("gives a person without a Foxer role a citizen's limit", async () => {
     expect((await publish(coordinator, photos(4))).status).toBe(201);
     expect((await publish(coordinator, photos(5))).status).toBe(400);
   });
