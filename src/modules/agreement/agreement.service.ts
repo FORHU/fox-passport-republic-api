@@ -34,7 +34,7 @@ import {
   definitionProblems,
   type TermDefinition,
 } from "./agreement.terms";
-import { EVENT_FOXER_DRAFT } from "./event-foxer.draft";
+import { STANDARD_DRAFTS } from "./foxer-drafts";
 
 export interface VersionContent {
   title: string;
@@ -137,8 +137,7 @@ export default class AgreementSvc {
     content: VersionContent | undefined,
     actor: AuditActor,
   ) {
-    const start =
-      content ?? (role === RoleType.eventFoxer ? EVENT_FOXER_DRAFT : undefined);
+    const start = content ?? STANDARD_DRAFTS[role];
     if (!start) {
       throw badRequest(
         "There is no standard draft for this role yet. Send the title, clauses and terms.",

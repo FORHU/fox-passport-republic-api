@@ -172,10 +172,23 @@ describe("template versions", () => {
     expect(res.body.code).toBe("TEXT_UNFINISHED");
   });
 
-  it("has no standard text for the other roles, and none for a Coordinator", async () => {
+  it.each(["venueFoxer", "providerFoxer", "investor"])(
+    "makes the standard text for %s as a draft that can't be published yet",
+    async (role) => {
+      const path = `${ADMIN}/template-versions`;
+      const res = await call(admin, "post", path, { role });
+      expect(res.status).toBe(201);
+      const { id, clauses } = res.body.data;
+      const text = JSON.stringify(clauses);
+      expect(text).toContain("[TO BE DECIDED");
+      expect(text).not.toContain("Event Foxer role");
+      const published = await call(admin, "post", `${path}/${id}/publish`);
+      expect(published.status).toBe(422);
+    },
+  );
+
+  it("has no agreement for a Coordinator", async () => {
     const path = `${ADMIN}/template-versions`;
-    const res = await call(admin, "post", path, { role: "investor" });
-    expect(res.body.code).toBe("NO_STANDARD_DRAFT");
     const organizer = await call(admin, "post", path, { role: "organizer" });
     expect(organizer.status).toBe(400);
   });
