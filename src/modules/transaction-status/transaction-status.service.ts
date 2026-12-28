@@ -135,6 +135,7 @@ interface TransitionArgs {
 
 export default class TransactionStatusSvc {
   static async transition(tx: AppTransactionClient, args: TransitionArgs) {
+    await this.lockBooking(tx, args);
     const updated = await this.transitionLine(tx, args);
     const answered =
       args.action === "confirm" ||
@@ -150,6 +151,26 @@ export default class TransactionStatusSvc {
       });
     }
     return updated;
+  }
+
+  /**
+   * The booking before its line, the order every cancellation takes them in, so
+   * an answer and a cancellation can't deadlock (api#930). The line is read
+   * again once it is locked too.
+   */
+  private static async lockBooking(
+    tx: AppTransactionClient,
+    { kind, id }: TransitionArgs,
+  ) {
+    const query = { where: { id }, select: { bookingId: true } };
+    const line =
+      kind === "asset"
+        ? await tx.eventAssetTransaction.findUnique(query)
+        : kind === "service"
+          ? await tx.eventServiceTransaction.findUnique(query)
+          : await tx.eventVenueTransaction.findUnique(query);
+    if (!line?.bookingId) return;
+    await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${line.bookingId} FOR UPDATE`;
   }
 
   private static async transitionLine(

@@ -4,6 +4,7 @@ import BookingSvc, {
   BookingError,
 } from "../src/modules/booking/booking.service";
 import TransactionStatusSvc from "../src/modules/transaction-status/transaction-status.service";
+import { takesBookingBeforeLines } from "./helpers/lock-order";
 
 describe("BookingSvc.addAdHocItem — ad-hoc marketplace item add, authorization, idempotency", () => {
   const runId = Math.random().toString(36).substring(7);
@@ -387,6 +388,55 @@ describe("BookingSvc.addAdHocItem — ad-hoc marketplace item add, authorization
         idempotencyKey: `huge-${Math.random()}`,
       }),
     ).rejects.toMatchObject({ status: 400, code: "LINE_TOO_LARGE" });
+    expect(
+      await prisma.eventAssetTransaction.count({
+        where: { bookingId: booking.id },
+      }),
+    ).toBe(0);
+  });
+
+  // api#930: checkout and a Supplier swap hold the booking, then a listing.
+  it("takes the booking before the listing it adds", async () => {
+    const { booking } = await makeBooking();
+    const asset = await makeAsset();
+    expect(
+      await takesBookingBeforeLines(
+        booking.id,
+        () =>
+          BookingSvc.addAdHocItem({
+            bookingId: booking.id,
+            userId: ownerId,
+            kind: "asset",
+            itemId: asset.id,
+            quantity: 1,
+            idempotencyKey: `order-${Math.random()}`,
+          }),
+        { kind: "asset", id: asset.id },
+      ),
+    ).toBe(true);
+  });
+
+  it("adds nothing to a booking that closed while it waited (api#930)", async () => {
+    const { booking } = await makeBooking();
+    const asset = await makeAsset();
+    let adding: Promise<unknown> = Promise.resolve();
+    await prisma.$transaction(async (tx) => {
+      await tx.booking.update({
+        where: { id: booking.id },
+        data: { status: "cancelled" },
+      });
+      adding = BookingSvc.addAdHocItem({
+        bookingId: booking.id,
+        userId: ownerId,
+        kind: "asset",
+        itemId: asset.id,
+        quantity: 1,
+        idempotencyKey: `closed-${Math.random()}`,
+      });
+      adding.catch(() => {}); // awaited below
+      await new Promise((r) => setTimeout(r, 500));
+    });
+    await expect(adding).rejects.toThrow(/pending payment/);
     expect(
       await prisma.eventAssetTransaction.count({
         where: { bookingId: booking.id },

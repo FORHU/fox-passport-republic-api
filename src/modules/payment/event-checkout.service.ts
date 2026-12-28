@@ -1101,14 +1101,9 @@ export default class EventCheckoutSvc {
         await InvoiceSvc.cancelInvoice(invoice.id);
       }
       await prisma.$transaction([
-        // The bookings before their lines, as every cancellation (api#930).
+        // The bookings before their lines, and those as gear, services, venues,
+        // as every cancellation (api#930).
         prisma.$executeRaw`SELECT id FROM bookings WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`,
-        ...event.venueTransactions.map((tx) =>
-          prisma.eventVenueTransaction.update({
-            where: { id: tx.id },
-            data: { status: TransactionStatus.cancelled },
-          }),
-        ),
         ...event.assetTransactions.map((tx) =>
           prisma.eventAssetTransaction.update({
             where: { id: tx.id },
@@ -1117,6 +1112,12 @@ export default class EventCheckoutSvc {
         ),
         ...event.serviceTransactions.map((tx) =>
           prisma.eventServiceTransaction.update({
+            where: { id: tx.id },
+            data: { status: TransactionStatus.cancelled },
+          }),
+        ),
+        ...event.venueTransactions.map((tx) =>
+          prisma.eventVenueTransaction.update({
             where: { id: tx.id },
             data: { status: TransactionStatus.cancelled },
           }),
@@ -1432,9 +1433,9 @@ export default class EventCheckoutSvc {
             where: { eventId },
             data: { status: TransactionStatus.cancelled },
           };
-          await db.eventVenueTransaction.updateMany(cancelled);
           await db.eventAssetTransaction.updateMany(cancelled);
           await db.eventServiceTransaction.updateMany(cancelled);
+          await db.eventVenueTransaction.updateMany(cancelled);
           // With the cancellation itself: a stop after it can't leave the
           // voucher used, and one that fails doesn't free it (api#936).
           await PromotionSvc.releaseInvoiceRedemptions(fullInvoice.id, db);

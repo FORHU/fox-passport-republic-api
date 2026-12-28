@@ -933,6 +933,8 @@ export default class PaymentSvc {
   private static async approveBookingTransactions(bookingId: string) {
     try {
       await prisma.$transaction([
+        // The booking before its lines, as every cancellation (api#930).
+        prisma.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`,
         prisma.eventAssetTransaction.updateMany({
           where: {
             bookingId,
