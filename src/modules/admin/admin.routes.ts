@@ -262,6 +262,7 @@ router.get(
   requirePermission("disputes:resolve"),
   PayoutCtrl.listPaymentDisputes,
 );
+// Retired, answers 410 (api#939): refunds are sent by Stripe.
 router.post(
   "/refunds/manual",
   authenticate,
@@ -286,6 +287,7 @@ router.post(
   requirePermission("refunds:manage"),
   AdminCtrl.retryRefund,
 );
+// Retired, answers 410 (api#939): retry or reject the refund instead.
 router.post(
   "/refunds/:id/resolve-manual",
   authenticate,
@@ -293,7 +295,7 @@ router.post(
   AdminCtrl.resolveManualRefund,
 );
 // Itemized (single asset/service transaction) refund — Phase B marketplace
-// admin capability, distinct from the whole-booking /refunds/manual above.
+// admin capability, sent by Stripe.
 router.post(
   "/transactions/:id/refund",
   authenticate,

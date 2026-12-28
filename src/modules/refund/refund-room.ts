@@ -104,8 +104,9 @@ async function paidForLine(
 /**
  * How much of a failed refund can still go back without giving back more than
  * was paid (api#927). A failed refund keeps its amount reserved, so that is all
- * of it, unless the same money has gone back another way since: by hand, or
- * before failed refunds were counted.
+ * of it, unless the same money has gone back another way since: one an
+ * admin recorded by hand before api#939, or one made before failed refunds were
+ * counted.
  */
 export async function roomLeft(
   refund: Row,

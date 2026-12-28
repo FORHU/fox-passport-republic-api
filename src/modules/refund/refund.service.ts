@@ -12,7 +12,6 @@ import { stillBookedShare } from "../pricing/booking-price-lines";
 import { sendRefund, nextSendKey } from "./refund-outbox";
 import { clawBackLineRefund } from "./line-refund-clawback";
 import { hasRoomToRetry } from "./refund-room";
-import { closeFailedRefund } from "./close-failed-refund";
 import { itemPayments } from "./item-booking-refund";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
@@ -409,7 +408,7 @@ export default class RefundSvc {
   }
 
   static async getFailedRefunds() {
-    // No separate "resolved" flag any more — `retryRefund`/`resolveManual`
+    // No separate "resolved" flag any more — sending it again and rejecting it
     // both move a refund's status away from `failed` on success, so a plain
     // status filter already is the unresolved list.
     return prisma.refund.findMany({
@@ -576,34 +575,6 @@ export default class RefundSvc {
         "REFUND_MAYBE_SENT",
       );
     }
-  }
-
-  static async resolveManual(refundId: string, adminId: string, notes: string) {
-    const refund = await prisma.refund.findUnique({
-      where: { id: refundId },
-      include: { payment: true },
-    });
-    if (!refund) throw new Error("Refund not found");
-
-    // No `resolved`/`resolvedBy`/`resolvedAt`/`adminNotes` columns any more —
-    // moving status to `succeeded` is itself the resolution (see
-    // `getFailedRefunds`); the admin id and note are audit-logged only.
-    console.log(
-      `Refund ${refundId} manually resolved by admin ${adminId}: ${notes}`,
-    );
-
-    const updated = await closeFailedRefund(refundId, { given: true });
-
-    if (refund.payment) {
-      await PaymentRepo.markRefundStatusFromRefunds(refund.payment.id);
-    }
-    // At zero the same money went back in another refund, which has done this.
-    if (updated.amount.gt(0)) {
-      await PayoutSvc.reconcileItemRefund(updated);
-      await clawBackLineRefund(updated);
-    }
-
-    return updated;
   }
 
   /**

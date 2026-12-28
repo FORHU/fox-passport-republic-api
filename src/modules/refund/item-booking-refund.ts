@@ -245,7 +245,8 @@ export async function queueChangeRefund(
   const { target, payments, editRequestId, amount, currency, reason } = input;
   if (amount.lte(0)) return [];
   if (payments.length === 0) {
-    // Paid outside Stripe: an admin gives it back by hand.
+    // No Stripe payment holds this money, so Stripe can't send it back. The row
+    // keeps what is owed on record, with the failed refunds.
     return [
       await tx.refund.create({
         data: {

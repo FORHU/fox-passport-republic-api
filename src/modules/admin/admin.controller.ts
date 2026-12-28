@@ -363,45 +363,49 @@ export default class AdminCtrl {
     }
   }
 
+  // Retired (api#939): they recorded money as given back without sending it.
   static async manualRefund(req: Request, res: Response) {
-    try {
-      const schema = Joi.object({
-        bookingId: Joi.string().required(),
-        // Positive and in centavos: a refund is capped at what is left on
-        // the payment (DEC-004), checked in the service under a lock.
-        amount: Joi.number().positive().precision(2).strict().required(),
-        reason: Joi.string().trim().min(1).required(),
-        paymentId: Joi.string().optional(),
-      });
-      const { error, value } = schema.validate(req.body);
-      if (error) return sendClientError(res, error, 400);
+    const { bookingId, amount } = req.body ?? {};
+    return AdminCtrl.refuseManualRefund(
+      req,
+      res,
+      "refund.manual",
+      typeof bookingId === "string" ? bookingId.slice(0, 100) : "unknown",
+      typeof amount === "number" ? { amount: String(amount) } : {},
+    );
+  }
 
-      // Optional: a client that sends one gets a double-submit recorded once.
-      const idempotencyKey = req.header("Idempotency-Key") || undefined;
-      const refund = await AdminSvc.createManualRefund({
-        bookingId: value.bookingId,
-        amount: value.amount,
-        reason: value.reason,
-        paymentId: value.paymentId,
-        adminId: req.user!.userId,
-        adminEmail: req.user!.email,
-        idempotencyKey,
-      });
-      return res.status(201).json({ success: true, data: refund });
+  static async resolveManualRefund(req: Request, res: Response) {
+    return AdminCtrl.refuseManualRefund(
+      req,
+      res,
+      "refund.resolve_manual",
+      req.params.id,
+    );
+  }
+
+  private static async refuseManualRefund(
+    req: Request,
+    res: Response,
+    action: "refund.manual" | "refund.resolve_manual",
+    targetId: string,
+    metadata: Record<string, unknown> = {},
+  ) {
+    try {
+      return await AdminSvc.refuseManualRefund(
+        action,
+        targetId,
+        { userId: req.user!.userId, email: req.user!.email },
+        metadata,
+      );
     } catch (e: unknown) {
-      if (e instanceof AppError) {
-        return res
-          .status(e.status)
-          .json({ success: false, message: e.message, code: e.code });
-      }
-      const error = e as Error;
-      return sendServerError(res, error, { success: true });
+      return sendServerError(res, e, { success: true });
     }
   }
 
-  // Itemized refund for a single asset/service transaction — distinct from
-  // the whole-booking `manualRefund` above. Requires an Idempotency-Key so
-  // a double-click can't submit two refunds for the same item.
+  // Itemized refund for a single asset/service transaction, sent by Stripe.
+  // Requires an Idempotency-Key so a double-click can't submit two refunds
+  // for the same item.
   static async itemizedRefund(req: Request, res: Response) {
     try {
       const idempotencyKey = req.header("Idempotency-Key");
@@ -824,27 +828,6 @@ export default class AdminCtrl {
       const result = await AdminSvc.retryRefund(
         req.params.id,
         req.user!.userId,
-      );
-      return res.status(200).json({ success: true, data: result });
-    } catch (e: unknown) {
-      const error = e as Error;
-      return sendClientError(res, error, 400, { success: true });
-    }
-  }
-
-  static async resolveManualRefund(req: Request, res: Response) {
-    try {
-      const schema = Joi.object({
-        notes: Joi.string().required(),
-      });
-      const { error, value } = schema.validate(req.body);
-      if (error) return sendClientError(res, error, 400);
-
-      const result = await AdminSvc.resolveManualRefund(
-        req.params.id,
-        req.user!.userId,
-        value.notes,
-        req.user!.email,
       );
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
