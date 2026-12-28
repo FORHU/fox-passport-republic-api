@@ -20,6 +20,9 @@ import BookingSvc from "../src/modules/booking/booking.service";
 import BookingRepo from "../src/modules/booking/booking.repository";
 import MatchSvc from "../src/modules/match/match.service";
 import AvailabilitySvc from "../src/modules/availability/availability.service";
+import HostDecline from "../src/modules/booking/booking-host-decline.service";
+import PaymentSvc from "../src/modules/payment/payment.service";
+import TransactionStatusSvc from "../src/modules/transaction-status/transaction-status.service";
 import { takesBookingBeforeLines } from "./helpers/lock-order";
 
 /**
@@ -342,6 +345,106 @@ describe("cancelling a paid booking frees its dates (database)", () => {
       expect((await statuses(b.id)).venue).toEqual(["cancelled"]);
     },
   );
+
+  const answers = (["asset", "service", "venue"] as const).flatMap((kind) =>
+    (["confirm", "reject", "expire", "cancel", "decline"] as const).map(
+      (action) => [kind, action] as const,
+    ),
+  );
+  it.each(answers)(
+    "a %s line's %s takes the booking before the line",
+    async (kind, action) => {
+      const b = await paidBooking(100);
+      const query = { where: { bookingId: b.id } };
+      await prisma.booking.update({
+        where: { id: b.id },
+        data: { status: "pending" },
+      });
+      const line = await (kind === "asset"
+        ? prisma.eventAssetTransaction.findFirstOrThrow(query)
+        : kind === "service"
+          ? prisma.eventServiceTransaction.findFirstOrThrow(query)
+          : prisma.eventVenueTransaction.findFirstOrThrow(query));
+      if (["confirm", "reject", "expire"].includes(action)) {
+        const change = {
+          where: { id: line.id },
+          data: {
+            status: "pending_provider_confirmation" as const,
+            confirmationDeadline: new Date(
+              Date.now() + (action === "expire" ? -HOUR : HOUR),
+            ),
+          },
+        };
+        if (kind === "asset") await prisma.eventAssetTransaction.update(change);
+        else if (kind === "service")
+          await prisma.eventServiceTransaction.update(change);
+        else await prisma.eventVenueTransaction.update(change);
+      }
+      expect(
+        await takesBookingBeforeLines(b.id, () =>
+          prisma.$transaction(
+            (tx) =>
+              TransactionStatusSvc.transition(tx, {
+                id: line.id,
+                kind,
+                action,
+                actorId: action === "cancel" ? citizen : line.providerId,
+              }),
+            { timeout: 15_000 },
+          ),
+        ),
+      ).toBe(true);
+      expect((await statuses(b.id))[kind]).toEqual([
+        action === "confirm"
+          ? "approved"
+          : action === "cancel"
+            ? "cancelled"
+            : "rejected",
+      ]);
+    },
+  );
+
+  it("the host's decline takes the booking before its lines", async () => {
+    const b = await paidBooking(100);
+    await prisma.booking.update({
+      where: { id: b.id },
+      data: { status: "pending" },
+    });
+    await prisma.event.update({
+      where: { id: b.eventId },
+      data: { organizerId: owner },
+    });
+    expect(
+      await takesBookingBeforeLines(b.id, () =>
+        HostDecline.decline(b.id, owner),
+      ),
+    ).toBe(true);
+    expect(await statuses(b.id)).toEqual({
+      venue: ["cancelled"],
+      asset: ["cancelled"],
+      service: ["cancelled"],
+    });
+  });
+
+  it("approving a paid booking's lines takes the booking first", async () => {
+    const b = await paidBooking(100);
+    const pending = {
+      where: { bookingId: b.id },
+      data: { status: "pending" as const },
+    };
+    await prisma.eventAssetTransaction.updateMany(pending);
+    await prisma.eventServiceTransaction.updateMany(pending);
+    await prisma.eventVenueTransaction.updateMany(pending);
+    const svc = PaymentSvc as unknown as {
+      approveBookingTransactions(id: string): Promise<void>;
+    };
+    expect(
+      await takesBookingBeforeLines(b.id, () =>
+        svc.approveBookingTransactions(b.id),
+      ),
+    ).toBe(true);
+    expect((await statuses(b.id)).venue).toEqual(["approved"]);
+  });
 
   it("claims no cancellation of a completed booking", async () => {
     const b = await paidBooking(100);

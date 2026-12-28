@@ -919,6 +919,8 @@ export default class BookingEditRequestSvc {
       dateRange: { start: proposed.startAt, end: proposed.endAt },
     };
     if (b.kind === "booking") {
+      // The booking before its venue, as checkout takes them (api#930).
+      await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${b.id} FOR UPDATE`;
       await AvailabilitySvc.validateForCheckout(tx, b.id, [
         { ...item, kind: "venue" },
       ]);
