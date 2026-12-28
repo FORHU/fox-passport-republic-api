@@ -69,7 +69,8 @@ vi.mock("stripe", () => ({
         const same = stripeState.refunds.find(
           (r) => r.key && r.key === o?.idempotencyKey,
         );
-        if (same) return same;
+        // Stripe repeats its first answer, whatever happened since.
+        if (same) return { ...same, status: "succeeded" };
         if (stripeState.silent) throw new Error("no answer");
         if (stripeState.refuses === a.payment_intent)
           throw Object.assign(new Error("refused"), {
@@ -96,8 +97,12 @@ vi.mock("stripe", () => ({
         if (stripeState.lost) throw new Error("socket hang up");
         return made;
       },
+      retrieve: async (id: string) =>
+        stripeState.refunds.find((r) => r.id === id),
       list: async (a: { payment_intent: string }) => ({
-        data: stripeState.refunds.filter((r) => r.intent === a.payment_intent),
+        data: stripeState.refunds
+          .filter((r) => r.intent === a.payment_intent)
+          .map((r) => ({ ...r, amount: Math.round(r.amount * 100) })),
       }),
     };
     transfers = { createReversal: vi.fn() };
@@ -772,7 +777,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       expect(foxer).toBeLessThan(3);
       // Still owed, so it is sent again and not refunded anew (api#927).
       await expect(refund(s.to, 0.01)).rejects.toThrow(
-        `remaining: 0). ${parts(2).lineTotal} of it failed before`,
+        `${parts(2).lineTotal.toFixed(2)} of this item failed before`,
       );
     });
 
@@ -838,8 +843,9 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       });
       expect(main.status).toBe("partially_refunded");
 
-      await refund(s.to, 0.5);
+      await expect(refund(s.to, 0.5)).rejects.toThrow(/still owed/);
       await RefundSvc.retryRefund(half.id, admin);
+      await refund(s.to, 0.5);
 
       expect(all()).toBeCloseTo(e.total + s.delta, 2);
       expect(sent(s.intent)).toBe(round(s.delta));
@@ -1049,7 +1055,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         const { e, failed } = await refused();
 
         await expect(refund(e.kept.id, line)).rejects.toThrow(
-          /remaining: 0\).*failed before and is still owed/,
+          /failed before and is still owed/,
         );
         const tries = await Promise.allSettled([
           RefundSvc.retryRefund(failed.id, admin),
@@ -1177,6 +1183,175 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
           status: "pending",
           providerReference: null,
         });
+      });
+
+      const reject = (id: string) =>
+        AdminSvc.resolveDispute(
+          id,
+          "reject",
+          { userId: admin, email: "a@example.com" } as never,
+          "Not owed after all",
+        );
+      const row = (id: string) =>
+        prisma.refund.findUniqueOrThrow({ where: { id } });
+
+      it("refuses even a small new refund of the item until it is dealt with", async () => {
+        const { e, failed } = await refused();
+        await expect(refund(e.kept.id, 1)).rejects.toMatchObject({
+          code: "REFUND_FAILED_BEFORE",
+        });
+
+        await reject(failed.id);
+        await expect(refund(e.kept.id, 1)).rejects.toThrow(/remaining: 0/);
+        expect(all()).toBe(0);
+      });
+
+      it.each(["by hand", "rejected"])(
+        "ends at zero when the money already went back (%s)",
+        async (how) => {
+          const { e, failed } = await refused();
+          await prisma.refund.create({
+            data: {
+              paymentId: failed.paymentId,
+              invoiceItemId: failed.invoiceItemId,
+              assetTransactionId: e.kept.id,
+              amount: line,
+              status: "succeeded",
+            },
+          });
+
+          await (how === "by hand"
+            ? RefundSvc.resolveManual(failed.id, admin, "went back in May")
+            : reject(failed.id));
+
+          expect(await row(failed.id)).toMatchObject({
+            status: "succeeded",
+            amount: new Prisma.Decimal(0),
+            supplierClawback: null,
+            commissionClawback: null,
+          });
+          // The other line is still given back in full.
+          await EventCheckoutSvc.cancelEvent(e.event.id, citizen);
+          expect(all()).toBeCloseTo(parts(2).lineTotal, 2);
+        },
+      );
+
+      it("isn't reopened by a late failure once it is settled by hand", async () => {
+        const { failed } = await refused();
+        await prisma.refund.update({
+          where: { id: failed.id },
+          data: { providerReference: `re_922_gone_${run}` },
+        });
+        await RefundSvc.resolveManual(failed.id, admin, "paid in cash");
+
+        await RefundSvc.handleWebhookRefundFailed({
+          data: { object: { id: `re_922_gone_${run}` } },
+        } as never);
+
+        expect((await row(failed.id)).status).toBe("succeeded");
+      });
+
+      it("doesn't take Stripe's repeated first answer for a refund that failed since", async () => {
+        const e = await paidEvent("approved");
+        stripeState.lost = true;
+        await refund(e.kept.id, line);
+        stripeState.lost = false;
+        const made = stripeState.refunds[stripeState.refunds.length - 1];
+        made.status = "failed";
+        const queued = await prisma.refund.findFirstOrThrow({
+          where: { assetTransactionId: e.kept.id },
+        });
+        await prisma.refund.update({
+          where: { id: queued.id },
+          data: { nextAttemptAt: new Date(0) },
+        });
+
+        await sendDueRefunds();
+
+        expect((await row(queued.id)).status).toBe("failed");
+      });
+
+      it("checks a late success with Stripe before it counts", async () => {
+        const { failed } = await refused();
+        const old = {
+          id: `re_922_late_${run}`,
+          intent: failed.providerIntent!,
+          amount: line,
+          status: "failed",
+          metadata: { refundId: failed.id },
+        };
+        stripeState.refunds.push(old);
+        await prisma.refund.update({
+          where: { id: failed.id },
+          data: { providerReference: old.id },
+        });
+        const tell = () =>
+          RefundSvc.handleWebhookRefundSucceeded({
+            data: { object: { ...old, status: "succeeded" } },
+          } as never);
+
+        await tell();
+        expect((await row(failed.id)).status).toBe("failed");
+
+        // Nor is it taken for the one sent since.
+        await prisma.refund.update({
+          where: { id: failed.id },
+          data: { status: "pending", providerReference: null },
+        });
+        await tell();
+        expect(await row(failed.id)).toMatchObject({
+          status: "pending",
+          providerReference: null,
+        });
+
+        old.status = "succeeded";
+        await tell();
+        expect(await row(failed.id)).toMatchObject({
+          status: "succeeded",
+          providerReference: old.id,
+        });
+      });
+
+      it("isn't sent when Stripe has one like it that we don't know", async () => {
+        const { failed } = await refused();
+        stripeState.refunds.push({
+          id: `re_922_dashboard_${run}`,
+          intent: failed.providerIntent!,
+          amount: line,
+          status: "succeeded",
+        });
+
+        await expect(
+          RefundSvc.retryRefund(failed.id, admin),
+        ).rejects.toMatchObject({ code: "REFUND_MAYBE_SENT" });
+        expect(all()).toBe(line);
+      });
+
+      it("queues once when the same request runs again after a crash", async () => {
+        const e = await paidEvent("approved");
+        const key = `ev922-again-${run}-${++n}`;
+        const ask = () =>
+          AdminSvc.createItemizedRefund({
+            kind: "asset",
+            transactionId: e.kept.id,
+            amount: 10,
+            reason: "test",
+            adminId: admin,
+            idempotencyKey: key,
+          });
+        await ask();
+        // The process died before it could save the answer.
+        await prisma.requestIdempotencyKey.deleteMany({
+          where: { requesterId: admin, idempotencyKey: key },
+        });
+        await ask();
+
+        expect(all()).toBe(10);
+        expect(
+          await prisma.refund.count({
+            where: { assetTransactionId: e.kept.id },
+          }),
+        ).toBe(1);
       });
 
       it("can't be closed by hand or rejected while it is being sent", async () => {

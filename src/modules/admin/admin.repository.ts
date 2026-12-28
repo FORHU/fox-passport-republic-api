@@ -1,5 +1,5 @@
+import { closeFailedRefund } from "../refund/close-failed-refund";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
-import { conflict } from "../../utils/errors";
 import { REAL_BOOKING } from "../../utils/seed-activity";
 import {
   venueCache,
@@ -338,24 +338,7 @@ export default class AdminRepo {
     // moving status to `succeeded` is itself the resolution (see
     // `RefundSvc.getFailedRefunds`); the note is folded into `reason`, the
     // one surviving free-text field, rather than dropped.
-    // Only a failed one: a retry may have just sent it (api#927).
-    const { count } = await prisma.refund.updateMany({
-      where: { id, status: "failed" },
-      data: {
-        status: "succeeded",
-        reason: data.reason,
-        // The client got nothing back, so nobody pays for it (api#924).
-        supplierClawback: null,
-        commissionClawback: null,
-      },
-    });
-    if (count === 0) {
-      throw conflict(
-        "This refund is already settled or on its way",
-        "REFUND_NOT_FAILED",
-      );
-    }
-    return prisma.refund.findUniqueOrThrow({ where: { id } });
+    return closeFailedRefund(id, { given: false, reason: data.reason });
   }
 
   static async createManualRefund(

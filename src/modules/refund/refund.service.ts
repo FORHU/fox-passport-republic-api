@@ -4,6 +4,7 @@ import {
   ItemBookingStatus,
   Prisma,
   PaymentStatus,
+  Refund,
   RefundStatus,
 } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
@@ -11,11 +12,13 @@ import { stillBookedShare } from "../pricing/booking-price-lines";
 import { sendRefund, nextSendKey } from "./refund-outbox";
 import { clawBackLineRefund } from "./line-refund-clawback";
 import { hasRoomToRetry } from "./refund-room";
+import { closeFailedRefund } from "./close-failed-refund";
 import { itemPayments } from "./item-booking-refund";
 import PaymentRepo from "../payment/payment.repository";
 import PayoutSvc from "../payout/payout.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict } from "../../utils/errors";
+import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
 import { formatCurrency } from "../../utils/pricing";
 import {
   ITEM_OVER_CANCEL_MESSAGE,
@@ -487,10 +490,12 @@ export default class RefundSvc {
     const providerReference =
       refund.payment?.providerReference ??
       refund.assetBooking?.paymentTransactionId ??
-      refund.serviceBooking?.paymentTransactionId;
+      refund.serviceBooking?.paymentTransactionId ??
+      refund.providerIntent;
     if (!providerReference?.startsWith("pi_")) {
       throw new Error("No Stripe PaymentIntent to refund");
     }
+    await RefundSvc.refuseIfSentUnseen(refund, providerReference);
 
     // The retry wins before any money moves: a second one at the same moment
     // finds the refund no longer failed and refunds nothing (api#788). From here
@@ -537,6 +542,42 @@ export default class RefundSvc {
     return updated;
   }
 
+  /**
+   * One made in Stripe's dashboard, or before refunds carried our id, may be
+   * this very money: only a person can tell (api#927).
+   */
+  private static async refuseIfSentUnseen(refund: Refund, intent: string) {
+    const { data } = await stripe.refunds.list({
+      payment_intent: intent,
+      limit: 100,
+    });
+    const amount = toStripeAmount(
+      refund.amount.toNumber(),
+      refund.currency ?? DEFAULT_CURRENCY,
+    );
+    const unnamed = data.filter(
+      (r) =>
+        r.amount === amount &&
+        r.status !== "failed" &&
+        r.status !== "canceled" &&
+        !r.metadata?.refundId,
+    );
+    if (unnamed.length === 0) return;
+    const known = await prisma.refund.findMany({
+      where: { providerReference: { in: unnamed.map((r) => r.id) } },
+      select: { providerReference: true },
+    });
+    const stray = unnamed.find(
+      (r) => !known.some((k) => k.providerReference === r.id),
+    );
+    if (stray) {
+      throw conflict(
+        `Stripe already has a refund of the same amount that isn't in our records (${stray.id}). Check it in Stripe: if it is this one, settle this refund by hand.`,
+        "REFUND_MAYBE_SENT",
+      );
+    }
+  }
+
   static async resolveManual(refundId: string, adminId: string, notes: string) {
     const refund = await prisma.refund.findUnique({
       where: { id: refundId },
@@ -551,33 +592,16 @@ export default class RefundSvc {
       `Refund ${refundId} manually resolved by admin ${adminId}: ${notes}`,
     );
 
-    // One that is being sent settles by itself: closing it by hand as well
-    // could pay it twice (api#927). One with nothing to send is given by hand.
-    const { count } = await prisma.refund.updateMany({
-      where: {
-        id: refundId,
-        OR: [
-          { status: RefundStatus.failed },
-          { status: RefundStatus.pending, providerIntent: null },
-        ],
-      },
-      data: { status: RefundStatus.succeeded, nextAttemptAt: null },
-    });
-    if (count === 0) {
-      throw conflict(
-        "This refund is already settled or on its way",
-        "REFUND_NOT_FAILED",
-      );
-    }
-    const updated = await prisma.refund.findUniqueOrThrow({
-      where: { id: refundId },
-    });
+    const updated = await closeFailedRefund(refundId, { given: true });
 
     if (refund.payment) {
       await PaymentRepo.markRefundStatusFromRefunds(refund.payment.id);
     }
-    await PayoutSvc.reconcileItemRefund(refund);
-    await clawBackLineRefund(refund);
+    // At zero the same money went back in another refund, which has done this.
+    if (updated.amount.gt(0)) {
+      await PayoutSvc.reconcileItemRefund(updated);
+      await clawBackLineRefund(updated);
+    }
 
     return updated;
   }
@@ -729,13 +753,21 @@ export default class RefundSvc {
     const refund = event.data.object as Stripe.Refund;
     if (!refund.id) return;
 
-    await this.linkQueued(refund);
-    const existing = await this.findEnrichedRefund(refund.id);
+    let existing = await this.findEnrichedRefund(refund.id);
+    if (!existing || existing.status === RefundStatus.failed) {
+      if (!existing && !refund.metadata?.refundId) return;
+      // Late or out of order: the refund may have failed since, and ours been
+      // sent again. Only what Stripe says now counts (api#927).
+      const live = await stripe.refunds.retrieve(refund.id);
+      if (live.status !== "succeeded") return;
+      await this.linkQueued(refund);
+      existing = await this.findEnrichedRefund(refund.id);
+    }
     if (!existing) return;
 
     await prisma.refund.update({
       where: { id: existing.id },
-      data: { status: RefundStatus.succeeded },
+      data: { status: RefundStatus.succeeded, nextAttemptAt: null },
     });
 
     if (existing.payment) {
