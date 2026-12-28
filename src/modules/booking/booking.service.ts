@@ -2924,7 +2924,8 @@ export default class BookingSvc {
               paymentId: payment.id,
               amount,
               reason: matchedRuleInfo,
-              // Money that didn't come through Stripe is given back by hand.
+              // Stripe can't send back money that didn't come through it: the
+              // row keeps what is owed on record.
               status: amount.gt(0)
                 ? RefundStatus.pending
                 : RefundStatus.succeeded,

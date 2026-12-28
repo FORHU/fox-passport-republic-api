@@ -16,7 +16,6 @@ import AdminRepo, { queuePage } from "./admin.repository";
 import EventRequestSvc from "../event-request/event-request.service";
 import RefundSvc from "../refund/refund.service";
 import { queueRefund, sendRefunds } from "../refund/refund-outbox";
-import PayableRepo from "../payment/payable.repository";
 import { eventBreakdownLines } from "../payment/event-breakdown-snapshot";
 import {
   appliedSwaps,
@@ -347,7 +346,7 @@ export default class AdminSvc {
     }
   }
 
-  /** Approve retries the refund at Stripe; reject settles it by hand. */
+  /** Approve sends the refund again through Stripe; reject closes it unsent. */
   static async resolveDispute(
     id: string,
     action: "approve" | "reject",
@@ -406,251 +405,37 @@ export default class AdminSvc {
     return result;
   }
 
-  static async resolveManualRefund(
-    id: string,
-    adminId: string,
-    notes: string,
-    adminEmail = "",
-  ) {
-    const audit = (
-      outcome: "allowed" | "refused",
-      metadata: Record<string, unknown> = {},
-    ) =>
-      recordAudit({
-        actorId: adminId,
-        actorEmail: adminEmail,
-        action: "refund.resolve_manual",
-        targetId: id,
-        outcome,
-        metadata: { notes, ...metadata },
-      });
-    let result;
-    try {
-      result = await RefundSvc.resolveManual(id, adminId, notes);
-    } catch (err) {
-      await audit("refused", { refusedBecause: (err as Error).message });
-      throw err;
-    }
-    await audit("allowed", {
-      bookingId: result.bookingId,
-      amount: result.amount.toString(),
-    });
-    await this.announceRefundChanged(result.bookingId);
-    return result;
-  }
-
   /**
-   * A whole-booking bookkeeping refund: no Stripe call (DEC-004 keeps it a
-   * record), but it may never say more went back than was paid. The amount
-   * is capped at the payment's remaining refundable balance — what was
-   * captured, minus refunds that succeeded or are still pending — read under
-   * a lock on the payment row, so concurrent requests see each other's
-   * refunds. Every attempt, allowed or refused, is written to the audit log.
+   * Refunds are only sent through Stripe (api#939): one recorded by hand left
+   * the client unpaid and still came off the Suppliers' payouts. The attempt is
+   * audited under the name past ones have.
    */
-  static async createManualRefund(data: {
-    bookingId: string;
-    amount: number;
-    reason: string;
-    adminId: string;
-    adminEmail?: string;
-    paymentId?: string;
-    idempotencyKey?: string;
-  }) {
-    if (!data.idempotencyKey) return this.executeManualRefund(data);
-
-    const endpoint = "POST /admin/refunds/manual";
-    const claim = await IdempotencySvc.claim({
-      endpoint,
-      idempotencyKey: data.idempotencyKey,
-      requesterId: data.adminId,
-      requestPayload: {
-        bookingId: data.bookingId,
-        paymentId: data.paymentId ?? null,
-        amount: data.amount,
-      },
+  static async refuseManualRefund(
+    action: "refund.manual" | "refund.resolve_manual",
+    targetId: string,
+    actor: AuditActor,
+    metadata: Record<string, unknown> = {},
+  ): Promise<never> {
+    await recordAudit({
+      actorId: actor.userId,
+      actorEmail: actor.email,
+      action,
+      targetId,
+      outcome: "refused",
+      metadata: { ...metadata, refusedBecause: "MANUAL_REFUND_RETIRED" },
     });
-    if (claim.status === "cached") return claim.responseBody;
-    if (claim.status === "in_progress") {
-      throw new AppError(
-        "A refund request with this idempotency key is already in progress",
-        409,
-      );
-    }
-    try {
-      const result = await this.executeManualRefund(data);
-      await IdempotencySvc.complete({
-        endpoint,
-        idempotencyKey: data.idempotencyKey,
-        executionToken: claim.executionToken,
-        status: "succeeded",
-        responseBody: result,
-      });
-      return result;
-    } catch (err) {
-      await IdempotencySvc.complete({
-        endpoint,
-        idempotencyKey: data.idempotencyKey,
-        executionToken: claim.executionToken,
-        status: "failed",
-      });
-      throw err;
-    }
-  }
-
-  private static async executeManualRefund(data: {
-    bookingId: string;
-    amount: number;
-    reason: string;
-    adminId: string;
-    adminEmail?: string;
-    paymentId?: string;
-  }) {
-    const amount = new Prisma.Decimal(data.amount);
-    const audit = (
-      outcome: "allowed" | "refused",
-      metadata: Record<string, unknown>,
-    ) =>
-      recordAudit({
-        actorId: data.adminId,
-        actorEmail: data.adminEmail ?? "",
-        action: "refund.manual",
-        targetId: data.bookingId,
-        outcome,
-        metadata: { amount: amount.toString(), ...metadata },
-      });
-
-    let refused: Record<string, unknown> | null = null;
-    try {
-      if (amount.lte(0)) {
-        throw new AppError("Refund amount must be greater than zero", 400);
-      }
-
-      // A booking's payments hang off its invoices.
-      const invoiceIds = await PayableRepo.invoiceIdsForBooking(data.bookingId);
-      const refund = await prisma.$transaction(async (tx) => {
-        // The booking first, in the order a cancellation takes them (api#930).
-        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${data.bookingId} FOR UPDATE`;
-        // `Refund.paymentId` is required: an admin picks a booking (and, when
-        // it has more than one paid payment, which one), not a payment row.
-        const paid = await tx.payment.findMany({
-          where: { invoiceId: { in: invoiceIds }, status: PaymentStatus.paid },
-          select: { id: true },
-          orderBy: { createdAt: "desc" },
-        });
-        if (paid.length === 0) {
-          throw new AppError("This booking has no paid payment to refund", 409);
-        }
-        let paymentId = data.paymentId;
-        if (paymentId) {
-          if (!paid.some((p) => p.id === paymentId)) {
-            throw new AppError(
-              "That payment is not a paid payment of this booking",
-              409,
-            );
-          }
-        } else if (paid.length > 1) {
-          throw new AppError(
-            "This booking has more than one paid payment: name the payment to refund",
-            409,
-          );
-        } else {
-          paymentId = paid[0].id;
-        }
-
-        // Lock, then read fresh: a concurrent refund that got here first has
-        // committed, and its amount is in the sum below.
-        await tx.$executeRaw`SELECT id FROM payments WHERE id = ${paymentId} FOR UPDATE`;
-        const payment = await tx.payment.findUniqueOrThrow({
-          where: { id: paymentId },
-          select: {
-            id: true,
-            amount: true,
-            status: true,
-            invoice: { select: { currency: true } },
-          },
-        });
-        const currency = payment.invoice?.currency ?? "PHP";
-        if (payment.status !== PaymentStatus.paid) {
-          throw new AppError("This payment is no longer paid", 409);
-        }
-        // One that failed is still owed and can still be sent, so what is given
-        // by hand is recorded on it, not beside it (api#927).
-        const failed = await tx.refund.findFirst({
-          where: { paymentId, status: RefundStatus.failed },
-          select: { id: true },
-        });
-        if (failed) {
-          throw conflict(
-            "A refund of this payment failed and is still owed. Approve it to send it again, or reject it, first",
-            "REFUND_FAILED_BEFORE",
-          );
-        }
-        const refunded = await tx.refund.aggregate({
-          _sum: { amount: true },
-          where: {
-            paymentId,
-            status: { in: [RefundStatus.succeeded, RefundStatus.pending] },
-          },
-        });
-        // Legacy rows can already exceed the payment (refunds recorded before
-        // this cap existed); report that as nothing left, not a negative.
-        const remaining = Prisma.Decimal.max(
-          payment.amount.sub(refunded._sum.amount ?? 0),
-          0,
-        );
-        if (amount.gt(remaining)) {
-          refused = {
-            paymentId,
-            paid: payment.amount.toString(),
-            currency,
-            remaining: remaining.toString(),
-          };
-          throw new AppError(
-            `Refund amount exceeds the remaining refundable balance for this payment (remaining: ${remaining.toFixed(2)} ${currency})`,
-            409,
-            "REFUND_EXCEEDS_REMAINING",
-          );
-        }
-
-        const created = await AdminRepo.createManualRefund(
-          {
-            bookingId: data.bookingId,
-            paymentId,
-            amount: data.amount,
-            reason: data.reason,
-          },
-          tx,
-        );
-        return {
-          created,
-          meta: {
-            paymentId,
-            refundId: created.id,
-            paid: payment.amount.toString(),
-            currency,
-            remainingAfter: remaining.sub(amount).toString(),
-          },
-        };
-      });
-
-      await audit("allowed", refund.meta);
-      await this.announceRefundChanged(refund.created.bookingId);
-      return refund.created;
-    } catch (err) {
-      await audit("refused", {
-        paymentId: data.paymentId ?? null,
-        ...(refused ?? {}),
-        error: (err as Error).message,
-      });
-      throw err;
-    }
+    throw new AppError(
+      action === "refund.manual"
+        ? "Refunds can't be recorded by hand any more. Refund the item through Stripe with POST /admin/transactions/:id/refund."
+        : "Refunds can't be settled by hand any more. Approve the refund to send it again through Stripe, or reject it to close it without sending money.",
+      410,
+      "MANUAL_REFUND_RETIRED",
+    );
   }
 
   /**
-   * Itemized refund for a single asset/service transaction — distinct from
-   * `createManualRefund` above, which is a whole-booking bookkeeping record
-   * with no Stripe call and no remaining-balance check. This is the Phase B
-   * marketplace admin capability: refund amount validated against what's
+   * Itemized refund for a single asset/service transaction. This is the Phase
+   * B marketplace admin capability: refund amount validated against what's
    * actually left refundable on this one line item, and an actual Stripe
    * refund is issued, not just recorded.
    *

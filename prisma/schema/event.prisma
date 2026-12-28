@@ -394,6 +394,8 @@ model EventVenueTransaction {
   /// api#710: the cancellation policy agreed when this line was paid for.
   cancellationPolicySnapshot Json?
 
+  refunds Refund[]
+
   @@map("event_venue_transactions")
 }
 

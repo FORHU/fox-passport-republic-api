@@ -488,6 +488,12 @@ model PaymentDispute {
   @@map("payment_disputes")
 }
 
+enum RefundFor {
+  line
+  booking
+  platform
+}
+
 model Refund {
   id                String       @id @default(uuid())
   // Nullable: an Asset/Service booking refund settles against that booking's
@@ -532,6 +538,12 @@ model Refund {
   serviceTransactionId String?
   initiatedByAdmin     User?                    @relation("RefundInitiatedByAdmin", fields: [initiatedByAdminId], references: [id], onDelete: SetNull)
   initiatedByAdminId   String?
+  venueTransaction     EventVenueTransaction?   @relation(fields: [venueTransactionId], references: [id], onDelete: SetNull)
+  venueTransactionId   String?
+
+  /// Who bears a refund an admin made of a booking, or assigned (api#939): the
+  /// Supplier of one line, everyone paid from the booking, or FoxPassport.
+  refundFor RefundFor?
 
   /// The booking change this refund belongs to (api#851): the price of what was
   /// taken off, or a payment for a change that could no longer be applied.

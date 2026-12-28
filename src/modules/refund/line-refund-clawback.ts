@@ -2,13 +2,15 @@ import {
   PayoutSourceType,
   Prisma,
   type Refund,
+  RefundFor,
   RefundStatus,
 } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import PayoutSvc from "../payout/payout.service";
 import PayoutDeductionRepo, {
   type DeductionOrder,
 } from "../payout/payout-deduction.repository";
+import { shareOut } from "./refund-share";
 
 /**
  * What the owner of a gear or service booking gives back of a refund of it
@@ -64,6 +66,7 @@ export async function clawBackLineRefund(refund: Refund): Promise<void> {
   if (refund.assetBookingId || refund.serviceBookingId) {
     return takeOff(refund, await offItemBooking(refund));
   }
+  if (refund.refundFor && refund.bookingId) return takeOffBooking(refund);
   const sourceId = refund.assetTransactionId ?? refund.serviceTransactionId;
   if (!sourceId || !refund.supplierClawback) return;
   const line = {
@@ -103,10 +106,45 @@ export async function clawBackLineRefund(refund: Refund): Promise<void> {
   await takeOff(refund, owed);
 }
 
-async function takeOff(refund: Refund, owed: DeductionOrder[]): Promise<void> {
+/** Of an admin's refund of an event or venue booking (api#939). */
+async function takeOffBooking(refund: Refund): Promise<void> {
+  const bookingId = refund.bookingId!;
+  const { dues, charged } = await PayoutSvc.duesForBookings([bookingId]);
+  const lineId =
+    refund.assetTransactionId ??
+    refund.serviceTransactionId ??
+    refund.venueTransactionId;
+  await takeOff(refund, async (tx) => {
+    // One at a time, as each counts what the ones before it took.
+    await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`;
+    if (refund.refundFor !== RefundFor.line) {
+      return shareOut(
+        refund,
+        dues,
+        charged,
+        { kind: refund.refundFor! },
+        [bookingId],
+        tx,
+      );
+    }
+    // Cancelled since, so nobody is paid for it.
+    if (!lineId || !dues.some((d) => d.sourceId === lineId)) return [];
+    const to = { kind: "line", lineId } as const;
+    return shareOut(refund, dues, charged, to, [bookingId], tx);
+  });
+}
+
+async function takeOff(
+  refund: Refund,
+  orders:
+    | DeductionOrder[]
+    | ((tx: AppTransactionClient) => Promise<DeductionOrder[]>),
+): Promise<void> {
+  let owed: DeductionOrder[] = [];
   // Recorded with the claim, so neither is lost if we stop here: the sweep
   // takes off what is still open.
   const claimed = await prisma.$transaction(async (tx) => {
+    owed = typeof orders === "function" ? await orders(tx) : orders;
     const { count } = await tx.refund.updateMany({
       where: { id: refund.id, clawedBackAt: null },
       data: { clawedBackAt: new Date() },
@@ -142,6 +180,7 @@ export async function clawBackMissed(take: number): Promise<void> {
         },
         { assetBookingId: { not: null } },
         { serviceBookingId: { not: null } },
+        { refundFor: { not: null }, bookingId: { not: null } },
       ],
     },
     take,
