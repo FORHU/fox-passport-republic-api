@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import Stripe from "stripe";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import {
   PayoutFailureReason,
   PayoutSourceType,
@@ -968,11 +968,16 @@ export default class PayoutSvc {
         eventId: true,
         assetTransactions: select,
         serviceTransactions: select,
+        venueTransactions: select,
       },
     });
     if (!booking) return new Set(lines);
     const paid = new Set(
-      [...booking.assetTransactions, ...booking.serviceTransactions]
+      [
+        ...booking.assetTransactions,
+        ...booking.serviceTransactions,
+        ...booking.venueTransactions,
+      ]
         .filter((tx) => tx.included && !UNPAID_LINE_STATUSES.has(tx.status))
         .map((tx) => tx.id),
     );
@@ -1084,17 +1089,16 @@ export default class PayoutSvc {
     }
   }
 
-  private static async createAndFire(data: PayoutOrder) {
-    await this.payTogether([data]);
-  }
-
   /**
    * Records all of [orders] before sending any, so a refund that comes in
    * between finds everyone it is shared by (api#937), and a stopped process
    * leaves none out. Recording the same ones again changes nothing: they are
    * unique by (sourceType, sourceId, providerId), so nobody is paid twice.
    */
-  private static async payTogether(orders: PayoutOrder[]): Promise<void> {
+  private static async payTogether(
+    orders: PayoutOrder[],
+    of: { kind: BookingKind; id: string },
+  ): Promise<void> {
     // Nothing to pay (a Direct venue booking's ₱0 EventFoxer markup, a
     // commission on lines that were never charged): no row, since Stripe
     // would refuse the transfer and it would sit in the admin list.
@@ -1108,11 +1112,11 @@ export default class PayoutSvc {
       }
     }
     const rows = await Promise.all(
-      due.map(async ({ paymentReference, amount, ...of }) => ({
-        ...of,
+      due.map(async ({ paymentReference, amount, ...to }) => ({
+        ...to,
         allocationAmount: amount,
         payoutAmount: amount,
-        currency: await PayableRepo.chargedCurrency(of.sourceId),
+        currency: await PayableRepo.chargedCurrency(to.sourceId),
         sourceChargeId: charges.get(paymentReference ?? "") ?? null,
         autoSend: true,
       })),
@@ -1124,7 +1128,15 @@ export default class PayoutSvc {
     // One statement: all of them or none. In one order, so two at once wait
     // for each other instead of blocking.
     rows.sort((a, b) => (payoutKey(a) < payoutKey(b) ? -1 : 1));
-    await prisma.payout.createMany({ data: rows, skipDuplicates: true });
+    // The mark goes with them: a stop while they are sent must not work out
+    // who is paid a second time (api#965). The sweep sends what is left.
+    await prisma.$transaction([
+      prisma.payout.createMany({ data: rows, skipDuplicates: true }),
+      this.dueTable(of.kind).updateMany({
+        where: { id: of.id },
+        data: { payoutsDueAt: null },
+      }),
+    ]);
     const payouts = await prisma.payout.findMany({
       where: {
         OR: rows.map(({ providerId, sourceType, sourceId }) => ({
@@ -1305,16 +1317,21 @@ export default class PayoutSvc {
     if (!due) return;
     const { providerId, sourceType, sourceId, amount, stripePaymentId } = due;
     const results = await Promise.allSettled([
-      this.createAndFire({
-        providerId,
-        sourceType,
-        sourceId,
-        amount: amount.toNumber(),
-        paymentReference: await this.itemBookingPaymentReference({
-          stripePaymentId,
-          assetBookingId: bookingId,
-        }),
-      }),
+      this.payTogether(
+        [
+          {
+            providerId,
+            sourceType,
+            sourceId,
+            amount: amount.toNumber(),
+            paymentReference: await this.itemBookingPaymentReference({
+              stripePaymentId,
+              assetBookingId: bookingId,
+            }),
+          },
+        ],
+        { kind: "asset", id: bookingId },
+      ),
     ]);
     await this.recorded("asset", bookingId, results);
   }
@@ -1325,16 +1342,21 @@ export default class PayoutSvc {
     if (!due) return;
     const { providerId, sourceType, sourceId, amount, stripePaymentId } = due;
     const results = await Promise.allSettled([
-      this.createAndFire({
-        providerId,
-        sourceType,
-        sourceId,
-        amount: amount.toNumber(),
-        paymentReference: await this.itemBookingPaymentReference({
-          stripePaymentId,
-          serviceBookingId: bookingId,
-        }),
-      }),
+      this.payTogether(
+        [
+          {
+            providerId,
+            sourceType,
+            sourceId,
+            amount: amount.toNumber(),
+            paymentReference: await this.itemBookingPaymentReference({
+              stripePaymentId,
+              serviceBookingId: bookingId,
+            }),
+          },
+        ],
+        { kind: "service", id: bookingId },
+      ),
     ]);
     await this.recorded("service", bookingId, results);
   }
@@ -1432,12 +1454,15 @@ export default class PayoutSvc {
    * The lines a booking's paid Event invoice charged, by transaction id, with
    * the ones that replaced them since (api#922).
    */
-  private static async chargedLinesForBooking(booking: {
-    eventId: string;
-    assetTransactions: ChargedTx[];
-    serviceTransactions: ChargedTx[];
-    venueTransactions: ChargedTx[];
-  }): Promise<Map<string, EventChargeLine>> {
+  private static async chargedLinesForBooking(
+    booking: {
+      eventId: string;
+      assetTransactions: ChargedTx[];
+      serviceTransactions: ChargedTx[];
+      venueTransactions: ChargedTx[];
+    },
+    db: AppTransactionClient = prisma,
+  ): Promise<Map<string, EventChargeLine>> {
     const lines = [
       ...booking.assetTransactions,
       ...booking.serviceTransactions,
@@ -1445,9 +1470,9 @@ export default class PayoutSvc {
     ];
     const ids = lines.map((tx) => tx.id);
     if (ids.length === 0) return new Map();
-    const invoice = await prisma.invoice.findFirst({
+    const invoice = await db.invoice.findFirst({
       where: {
-        status: { in: ["paid", "partially_refunded"] },
+        status: { in: ["paid", "partially_refunded", "refunded"] },
         items: { some: { sourceId: { in: ids } } },
       },
       orderBy: { createdAt: "desc" },
@@ -1457,7 +1482,7 @@ export default class PayoutSvc {
     if (charged.size === 0) return charged;
     return withReplacements(
       charged,
-      await appliedSwaps(booking.eventId),
+      await appliedSwaps(booking.eventId, undefined, db),
       lines,
     );
   }
@@ -1565,8 +1590,11 @@ export default class PayoutSvc {
     };
   }
 
-  private static async bookingWithLines(bookingId: string) {
-    return prisma.booking.findUnique({
+  private static async bookingWithLines(
+    bookingId: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    return db.booking.findUnique({
       where: { id: bookingId },
       include: {
         event: true,
@@ -1588,6 +1616,7 @@ export default class PayoutSvc {
    */
   private static async duesOf(
     booking: NonNullable<Awaited<ReturnType<typeof this.bookingWithLines>>>,
+    db: AppTransactionClient = prisma,
   ): Promise<EventDue[]> {
     // A Supplier who declined (`rejected`) or was replaced (`cancelled`) did
     // not do the work and the client isn't paying for that line: no payout,
@@ -1616,7 +1645,7 @@ export default class PayoutSvc {
       !(await this.isProviderFundedDiscount(booking.event.voucherId))
         ? booking.event.discountAmount
         : new Prisma.Decimal(0);
-    const chargedLines = await this.chargedLinesForBooking(booking);
+    const chargedLines = await this.chargedLinesForBooking(booking, db);
     return [
       ...earning(booking.assetTransactions).map((tx) =>
         line(PayoutSourceType.event_asset_transaction, tx),
@@ -1653,17 +1682,20 @@ export default class PayoutSvc {
   }
 
   /** `duesOf` several bookings, and what each line was charged at. */
-  static async duesForBookings(bookingIds: string[]): Promise<{
+  static async duesForBookings(
+    bookingIds: string[],
+    db: AppTransactionClient = prisma,
+  ): Promise<{
     dues: EventDue[];
     charged: Map<string, EventChargeLine>;
   }> {
     const dues: EventDue[] = [];
     const charged = new Map<string, EventChargeLine>();
     for (const id of bookingIds) {
-      const booking = await this.bookingWithLines(id);
+      const booking = await this.bookingWithLines(id, db);
       if (!booking) continue;
-      dues.push(...(await this.duesOf(booking)));
-      for (const [k, v] of await this.chargedLinesForBooking(booking)) {
+      dues.push(...(await this.duesOf(booking, db)));
+      for (const [k, v] of await this.chargedLinesForBooking(booking, db)) {
         charged.set(k, v);
       }
     }
@@ -1704,7 +1736,9 @@ export default class PayoutSvc {
       });
     }
 
-    const results = await Promise.allSettled([this.payTogether(orders)]);
+    const results = await Promise.allSettled([
+      this.payTogether(orders, { kind: "event", id: bookingId }),
+    ]);
     await this.recorded("event", bookingId, results);
   }
 
@@ -1783,6 +1817,9 @@ export default class PayoutSvc {
         where: {
           payoutsDueAt: { lte: new Date(Date.now() - PAYOUTS_LATE_MS) },
           status: "completed",
+          ...(kind === "event" && {
+            event: { eventStatus: { not: "cancelled" } },
+          }),
         },
         orderBy: { payoutsDueAt: "asc" },
         take,

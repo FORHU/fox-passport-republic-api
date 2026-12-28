@@ -161,7 +161,6 @@ export default class OutsideRefundSvc {
     paid: Paid,
   ): Promise<void> {
     const amount = new Prisma.Decimal(fromStripeAmount(sr.amount, sr.currency));
-    const { dues, charged } = await PayoutSvc.duesForBookings(paid.bookingIds);
     const done = await prisma.$transaction(
       async (tx) => {
         // In the order every refund takes them (api#930).
@@ -174,6 +173,11 @@ export default class OutsideRefundSvc {
         }
         if (paid.paymentId)
           await PaymentRepo.lockPayments([paid.paymentId], tx);
+        if (await this.linkByHand(sr, intent, paid, amount, tx)) return null;
+        const { dues, charged } = await PayoutSvc.duesForBookings(
+          paid.bookingIds,
+          tx,
+        );
         const { count } = await tx.refund.createMany({
           data: [
             {
@@ -237,6 +241,67 @@ export default class OutsideRefundSvc {
     }
     await clawBackLineRefund(done.refund);
     await settle(done.orders);
+  }
+
+  /**
+   * Admins used to refund in the dashboard and then record it by hand, which
+   * took it off the payouts already: the same money, so the same refund.
+   */
+  private static async linkByHand(
+    sr: Stripe.Refund,
+    intent: string,
+    paid: Paid,
+    amount: Prisma.Decimal,
+    tx: AppTransactionClient,
+  ): Promise<boolean> {
+    const seen = await tx.refund.count({
+      where: { providerReference: sr.id },
+    });
+    if (seen > 0) return false;
+    const whose: Prisma.RefundWhereInput[] = [
+      ...(paid.paymentId ? [{ paymentId: paid.paymentId }] : []),
+      // Older ones name only the booking.
+      ...(paid.bookingIds.length > 0
+        ? [{ paymentId: null, bookingId: { in: paid.bookingIds } }]
+        : []),
+      ...(paid.assetBookingId ? [{ assetBookingId: paid.assetBookingId }] : []),
+      ...(paid.serviceBookingId
+        ? [{ serviceBookingId: paid.serviceBookingId }]
+        : []),
+    ];
+    if (whose.length === 0) return false;
+    const byHand = await tx.refund.findMany({
+      where: {
+        OR: whose,
+        amount,
+        status: RefundStatus.succeeded,
+        providerReference: null,
+        rejectedAmount: null,
+      },
+      orderBy: { createdAt: "asc" },
+      select: { id: true },
+    });
+    if (byHand.length === 0) return false;
+    // One an admin rejected before that was told apart sent nothing.
+    const rejected = await tx.auditLog.findMany({
+      where: {
+        action: "refund.dispute.reject",
+        outcome: "allowed",
+        targetId: { in: byHand.map((r) => r.id) },
+      },
+      select: { targetId: true },
+    });
+    const row = byHand.find((r) => !rejected.some((a) => a.targetId === r.id));
+    if (!row) return false;
+    await tx.refund.update({
+      where: { id: row.id },
+      data: {
+        providerReference: sr.id,
+        providerIntent: intent,
+        external: true,
+      },
+    });
+    return true;
   }
 
   /** Null when it isn't clear what it was for. */
@@ -340,10 +405,15 @@ export default class OutsideRefundSvc {
         where: { refundId },
       });
       if (!review) throw notFound("Refund to assign");
-      const { dues, charged } = await PayoutSvc.duesForBookings(
-        review.bookingIds,
-      );
-      const { refund, orders } = await prisma.$transaction(async (tx) => {
+      const { refund, orders, dues } = await prisma.$transaction(async (tx) => {
+        // One at a time, as each counts what the ones before it took.
+        if (review.bookingIds.length > 0) {
+          await tx.$executeRaw`SELECT id FROM bookings WHERE id IN (${Prisma.join(review.bookingIds)}) ORDER BY id FOR UPDATE`;
+        }
+        const { dues, charged } = await PayoutSvc.duesForBookings(
+          review.bookingIds,
+          tx,
+        );
         const closed = await RefundReviewRepo.close(
           { refundId },
           {
@@ -396,7 +466,7 @@ export default class OutsideRefundSvc {
           where: { id: refundId },
           data: targetColumns(to, dues),
         });
-        return { refund: updated, orders };
+        return { refund: updated, orders, dues };
       });
       await audit("allowed", { amount: refund.amount.toString() });
       await settle(orders);

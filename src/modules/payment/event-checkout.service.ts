@@ -1292,6 +1292,11 @@ export default class EventCheckoutSvc {
                     in: event.serviceTransactions.map((t) => t.id),
                   },
                 },
+                {
+                  venueTransactionId: {
+                    in: event.venueTransactions.map((t) => t.id),
+                  },
+                },
               ],
             },
             select: {
@@ -1300,6 +1305,7 @@ export default class EventCheckoutSvc {
               invoiceItemId: true,
               assetTransactionId: true,
               serviceTransactionId: true,
+              venueTransactionId: true,
             },
           });
           const txIdOfItem = new Map(
@@ -1320,7 +1326,8 @@ export default class EventCheckoutSvc {
             const txId =
               (r.invoiceItemId && txIdOfItem.get(r.invoiceItemId)) ??
               r.assetTransactionId ??
-              r.serviceTransactionId;
+              r.serviceTransactionId ??
+              r.venueTransactionId;
             if (txId) add(refundedByTx, txId, r.amount);
           }
           if (!RefundSvc.isRefundable(payment)) {

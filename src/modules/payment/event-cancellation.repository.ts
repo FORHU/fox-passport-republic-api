@@ -17,6 +17,7 @@ const CANCELLED = Prisma.sql`
   JOIN events e ON e.id = COALESCE(a."eventId", s."eventId", v."eventId")
   WHERE r."assetTransactionId" IS NULL
     AND r."serviceTransactionId" IS NULL
+    AND r."venueTransactionId" IS NULL
     AND e."eventStatus" = 'cancelled'`;
 
 /** Starts the key of the refund a sponsorship's cancellation sends. */

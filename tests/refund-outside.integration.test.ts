@@ -120,6 +120,11 @@ const PayoutSvc = (await import("../src/modules/payout/payout.service"))
 const Outside = (await import("../src/modules/refund/outside-refund.service"))
   .default;
 const AdminSvc = (await import("../src/modules/admin/admin.service")).default;
+const { sendDueRefunds } = await import("../src/modules/refund/refund-outbox");
+const { roomLeft } = await import("../src/modules/refund/refund-room");
+const EventCheckoutSvc = (
+  await import("../src/modules/payment/event-checkout.service")
+).default;
 const { cancelItemBooking } =
   await import("../src/modules/refund/item-booking-refund");
 const { eventBreakdownSnapshot } =
@@ -989,6 +994,138 @@ describe("partial refunds and refunds made in Stripe (api#938)", () => {
         expect((await refund(e, body)).body.code).toBe("REFUND_FAILED_BEFORE");
         await reject(failed.id, "It is not owed any more");
         expect((await refund(e, body)).status).toBe(201);
+      });
+
+      const failedRefund = (e: Booked, amount: number, extra: object = {}) =>
+        prisma.payment
+          .findUniqueOrThrow({ where: { providerReference: e.intent } })
+          .then((p) =>
+            prisma.refund.create({
+              data: { paymentId: p.id, amount, status: "failed", ...extra },
+            }),
+          );
+
+      // api#965
+      it("takes nothing off anyone for a refund that was rejected", async () => {
+        const e = await booked();
+        await pay(e);
+        const failed = await failedRefund(e, 360, {
+          bookingId: e.booking,
+          refundFor: "booking",
+        });
+        await reject(failed.id, "It is not owed any more");
+        await sendDueRefunds();
+        expect(await shares(e)).toEqual([1000, 2000, 300]);
+        expect(
+          await prisma.refund.findUniqueOrThrow({ where: { id: failed.id } }),
+        ).toMatchObject({
+          amount: new Prisma.Decimal(0),
+          rejectedAmount: new Prisma.Decimal(360),
+        });
+        // And all of it can still be refunded.
+        const all = await refund(e, { amount: e.total, for: "booking" });
+        expect(all.status).toBe(201);
+      });
+
+      it.each(["platform", "failed"])(
+        "doesn't take every payout back after a dashboard refund, when an earlier one was %s",
+        async (earlier) => {
+          const e = await booked();
+          await pay(e);
+          if (earlier === "platform") {
+            await refund(e, { amount: 1800, for: "platform" });
+          } else {
+            await failedRefund(e, 1800, { bookingId: e.booking });
+          }
+          const r = inDashboard(e.intent, 1800);
+          await told(e.intent, e.total);
+          expect(await shares(e)).toEqual([1000, 2000, 300]);
+          const { id } = await imported(r);
+          expect(
+            await prisma.refundReview.findUnique({ where: { refundId: id } }),
+          ).toMatchObject({ closedAt: null });
+        },
+      );
+
+      it("counts a dashboard refund an admin had recorded by hand once", async () => {
+        const e = await booked();
+        await pay(e);
+        const { id } = await failedRefund(e, 1200, {
+          status: "succeeded",
+          assetTransactionId: e.gear,
+          clawedBackAt: new Date(),
+        });
+        const r = inDashboard(e.intent, 1200);
+        await told(e.intent, e.total);
+        await told(e.intent, e.total);
+        expect((await imported(r)).id).toBe(id);
+        expect(await shares(e)).toEqual([1000, 2000, 300]);
+        // Another of the same amount is another refund.
+        const second = inDashboard(e.intent, 1200);
+        await told(e.intent, e.total);
+        expect((await imported(second)).id).not.toBe(id);
+      });
+
+      it("doesn't refund the venue again when the event is cancelled", async () => {
+        const e = await booked();
+        const body = { amount: 1200, for: "line", lineId: e.hall };
+        expect((await refund(e, body)).status).toBe(201);
+        await prisma.booking.update({
+          where: { id: e.booking },
+          data: { status: "confirmed" },
+        });
+        const { eventId } = await prisma.booking.findUniqueOrThrow({
+          where: { id: e.booking },
+        });
+        await EventCheckoutSvc.cancelEvent(eventId, ids.citizen);
+        expect(sent(e)).toBeLessThanOrEqual(e.total);
+        expect(sent(e)).toBeGreaterThan(1200);
+        const ofHall = await prisma.refund.findMany({
+          where: {
+            OR: [
+              { venueTransactionId: e.hall },
+              { invoiceItem: { sourceId: e.hall } },
+            ],
+          },
+        });
+        expect(
+          ofHall.reduce((s, x) => s + x.amount.toNumber(), 0),
+        ).toBeLessThanOrEqual(2400);
+      });
+
+      it("doesn't retry a venue's refund once the money went back another way", async () => {
+        const e = await booked();
+        const failed = await failedRefund(e, 2400, {
+          venueTransactionId: e.hall,
+          refundFor: "line",
+        });
+        await failedRefund(e, 1000, {
+          status: "succeeded",
+          venueTransactionId: e.hall,
+        });
+        expect((await roomLeft(failed)).toNumber()).toBe(1400);
+      });
+
+      it("shares two refunds assigned at once like one after the other", async () => {
+        const e = await booked();
+        await pay(e);
+        const rs = [inDashboard(e.intent, 360), inDashboard(e.intent, 360)];
+        await told(e.intent, e.total);
+        const found = await Promise.all(rs.map(imported));
+        const done = await Promise.all(
+          found.map((r) => assign(r.id, { for: "booking" })),
+        );
+        expect(done.map((d) => d.status)).toEqual([200, 200]);
+        expect(await shares(e)).toEqual([800, 1600, 240]);
+      });
+
+      it("refuses the same key for another item", async () => {
+        const e = await booked();
+        const body = { amount: 100, for: "line" };
+        await refund(e, { ...body, lineId: e.gear }, "same");
+        const other = await refund(e, { ...body, lineId: e.hall }, "same");
+        expect(other.body.code).toBe("IDEMPOTENCY_KEY_REUSED");
+        expect(sent(e)).toBe(100);
       });
 
       it("closes a pending refund that has nothing to send", async () => {
