@@ -135,7 +135,6 @@ async function settled(row: Refund) {
   if (row.paymentId) {
     await PaymentRepo.markRefundStatusFromRefunds(row.paymentId);
   }
-  await PayoutSvc.reconcileItemRefund(row);
   await clawBackLineRefund(row);
 }
 

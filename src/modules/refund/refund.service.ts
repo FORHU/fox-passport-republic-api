@@ -10,12 +10,12 @@ import {
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { stillBookedShare } from "../pricing/booking-price-lines";
 import { sendRefund, nextSendKey } from "./refund-outbox";
+import OutsideRefundSvc from "./outside-refund.service";
 import { clawBackLineRefund } from "./line-refund-clawback";
 import { hasRoomToRetry } from "./refund-room";
 import { closeFailedRefund } from "./close-failed-refund";
 import { itemPayments } from "./item-booking-refund";
 import PaymentRepo from "../payment/payment.repository";
-import PayoutSvc from "../payout/payout.service";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict } from "../../utils/errors";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
@@ -599,7 +599,6 @@ export default class RefundSvc {
     }
     // At zero the same money went back in another refund, which has done this.
     if (updated.amount.gt(0)) {
-      await PayoutSvc.reconcileItemRefund(updated);
       await clawBackLineRefund(updated);
     }
 
@@ -754,6 +753,13 @@ export default class RefundSvc {
     if (!refund.id) return;
 
     let existing = await this.findEnrichedRefund(refund.id);
+    // Made in Stripe's dashboard, and only now gone through (api#938).
+    const intent = refund.payment_intent;
+    if (!existing && !refund.metadata?.refundId && intent) {
+      return OutsideRefundSvc.importFor(
+        typeof intent === "string" ? intent : intent.id,
+      );
+    }
     if (!existing || existing.status === RefundStatus.failed) {
       if (!existing && !refund.metadata?.refundId) return;
       // Late or out of order: the refund may have failed since, and ours been
@@ -779,7 +785,6 @@ export default class RefundSvc {
     if (existing.payment) {
       await PaymentRepo.markRefundStatusFromRefunds(existing.payment.id);
     }
-    await PayoutSvc.reconcileItemRefund(existing);
     await clawBackLineRefund(existing);
 
     const recipient = this.resolveRefundRecipient(existing);

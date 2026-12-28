@@ -130,11 +130,27 @@ async function queueItemRefund(
   tx: AppTransactionClient,
   kind: ItemKind,
   booking: CancelledItem,
-  { amount, reason }: ItemRefundOrder,
+  { amount: owed, reason }: ItemRefundOrder,
 ): Promise<Refund[]> {
   const target = itemKey(kind, booking.id);
   const payments = await itemPayments(kind, booking, tx);
   if (payments.length === 0) return [];
+  // An admin may have given some back in Stripe's dashboard already (api#938).
+  const outside = await tx.refund.count({
+    where: { ...target, external: true, status: RefundStatus.succeeded },
+  });
+  const amount = outside
+    ? Prisma.Decimal.max(
+        0,
+        Prisma.Decimal.min(
+          owed,
+          [...(await refundedOn(target, null, tx)).values()].reduce(
+            (left, given) => left.minus(given),
+            payments.reduce((sum, p) => sum.plus(p.amount), ZERO),
+          ),
+        ),
+      )
+    : owed;
   if (amount.lte(0)) {
     return [
       await tx.refund.create({

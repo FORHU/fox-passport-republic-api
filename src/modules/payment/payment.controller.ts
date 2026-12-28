@@ -403,6 +403,8 @@ export default class PaymentController {
       event.type === "payment_intent.payment_failed" ||
       event.type === "charge.refunded" ||
       event.type === "refund.updated" ||
+      // A transfer taken back in Stripe's dashboard (api#938).
+      event.type === "transfer.reversed" ||
       // A Foxer's Connect account changed (onboarding finished): it can
       // retry their payouts, so it must run once per event.
       event.type === "account.updated" ||

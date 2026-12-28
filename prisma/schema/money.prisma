@@ -556,9 +556,36 @@ model Refund {
   clawedBackAt       DateTime?
   payoutDeductions   PayoutDeduction[]
 
+  /// Found at Stripe and not made by a refund of ours: an admin refunded it in
+  /// Stripe's dashboard (api#938).
+  external Boolean       @default(false)
+  review   RefundReview?
+
   @@index([editRequestId])
   @@index([status, nextAttemptAt])
   @@map("refunds")
+}
+
+/// A refund made in Stripe's dashboard of which it isn't clear what it was for
+/// (api#938). While it is open, payouts of these bookings wait. Closed by an
+/// admin's decision, or once everything paid was given back.
+model RefundReview {
+  id         String    @id @default(uuid())
+  refund     Refund    @relation(fields: [refundId], references: [id], onDelete: Cascade)
+  refundId   String    @unique
+  bookingIds String[]
+  /// A sponsorship's proposal instead of bookings.
+  sourceId   String?
+  openedAt   DateTime  @default(now())
+  closedAt   DateTime?
+  /// The admin; also in the audit log (`refund.assign`). Null when it closed by itself.
+  closedById String?
+  /// `line`, `booking`, `platform`, `all_refunded` or `rejected`.
+  decision   String?
+  lineId     String?
+
+  @@index([closedAt])
+  @@map("refund_reviews")
 }
 
 model PaymentProviderEvent {

@@ -293,6 +293,44 @@ export default class PayoutDeductionRepo {
     });
   }
 
+  /** A reversal somebody made in Stripe's dashboard, counted once (api#938). */
+  static async reversedOutside(
+    payoutId: string,
+    reversalId: string,
+    amount: Prisma.Decimal,
+  ): Promise<void> {
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM payouts WHERE id = ${payoutId} FOR UPDATE`;
+      const payout = await tx.payout.findUniqueOrThrow({
+        where: { id: payoutId },
+      });
+      const { count } = await tx.payoutDeduction.createMany({
+        data: [
+          {
+            key: `stripe-reversal:${reversalId}`,
+            providerId: payout.providerId,
+            sourceType: payout.sourceType,
+            sourceId: payout.sourceId,
+            amount,
+            reverseAmount: amount,
+            settledAt: new Date(),
+          },
+        ],
+        skipDuplicates: true,
+      });
+      if (count === 0) return;
+      await tx.payout.update({
+        where: { id: payoutId },
+        data: {
+          reversedAmount: Prisma.Decimal.min(
+            payout.payoutAmount,
+            payout.reversedAmount.add(amount),
+          ),
+        },
+      });
+    });
+  }
+
   /** Stripe refused it for good: an admin settles it in Stripe. */
   static async refused(payoutId: string, r: Reversal, note: string) {
     await prisma.$transaction(async (tx) => {

@@ -2,6 +2,7 @@ import { Prisma, Refund, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { conflict } from "../../utils/errors";
 import { roomLeft } from "./refund-room";
+import RefundReviewRepo from "./refund-review.repository";
 
 /**
  * Closes a refund that won't be sent: the client got the money another way
@@ -76,6 +77,11 @@ export async function closeFailedRefund(
         "REFUND_NOT_FAILED",
       );
     }
+    await RefundReviewRepo.close(
+      { refundId: id },
+      { decision: "rejected" },
+      tx,
+    );
     if (!how.given) {
       // It went through once, was taken off payouts, and failed after that.
       await tx.payoutDeduction.deleteMany({
