@@ -9,7 +9,11 @@ import { formatCurrency } from "../../utils/pricing";
 import NotificationService from "../notifications/user-notification.service";
 import EventRequestSvc from "../event-request/event-request.service";
 import EventChatSvc from "../event-chat/event-chat.service";
-import { recordChangeBy } from "../audit/audit.service";
+import {
+  recordAudit,
+  recordChangeBy,
+  type AuditActor,
+} from "../audit/audit.service";
 import AppointmentAccess from "../appointment/appointment.access";
 import { can } from "../../types/permissions";
 import crypto from "crypto";
@@ -545,6 +549,28 @@ export default class PaymentSvc {
     }
 
     throw notFound("Payment");
+  }
+
+  /** Only Stripe says what was paid or given back; the attempt is audited (api#939). */
+  static async refuseManualRecord(
+    action: "payment.create_manual" | "payment.update_manual",
+    targetId: string,
+    actor: AuditActor,
+    metadata: Record<string, unknown>,
+  ): Promise<never> {
+    await recordAudit({
+      actorId: actor.userId,
+      actorEmail: actor.email,
+      action,
+      targetId,
+      outcome: "refused",
+      metadata: { ...metadata, refusedBecause: "MANUAL_PAYMENT_RETIRED" },
+    });
+    throw new AppError(
+      "Payments can't be recorded or changed by hand any more. Stripe records what is paid and refunded.",
+      410,
+      "MANUAL_PAYMENT_RETIRED",
+    );
   }
 
   // CREATE PAYMENT

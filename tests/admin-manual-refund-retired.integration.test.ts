@@ -169,17 +169,17 @@ describe("manual refunds are retired (api#939)", () => {
     return { bookingId: booking.id, lineId: line.id, payment, refund };
   }
 
+  const tokenOf = (systemRole: "user" | "admin") =>
+    signTestSession({
+      userId: systemRole === "admin" ? adminId : payerId,
+      email: `${systemRole}@test.com`,
+      systemRole,
+    });
+
   const post = (path: string, body: object, systemRole?: "user" | "admin") => {
     const req = request(app).post(`/api/v1/admin${path}`).send(body);
     return systemRole
-      ? req.set(
-          "Authorization",
-          `Bearer ${signTestSession({
-            userId: systemRole === "admin" ? adminId : payerId,
-            email: `${systemRole}@test.com`,
-            systemRole,
-          })}`,
-        )
+      ? req.set("Authorization", `Bearer ${tokenOf(systemRole)}`)
       : req;
   };
 
@@ -254,6 +254,59 @@ describe("manual refunds are retired (api#939)", () => {
     const res = await post("/refunds/manual", {}, "admin");
     expect(res.status).toBe(410);
   });
+
+  it.each([
+    [
+      "POST /payments/create",
+      "payment.create_manual",
+      (b: Awaited<ReturnType<typeof makeBooking>>) =>
+        request(app).post("/api/v1/payments/create").send({
+          bookingId: b.bookingId,
+          amount: 500,
+          paymentMethod: "cash",
+          paymentType: "full",
+          paymentStatus: "paid",
+        }),
+      (b: Awaited<ReturnType<typeof makeBooking>>) => b.bookingId,
+    ],
+    [
+      "PUT /payments/:id",
+      "payment.update_manual",
+      (b: Awaited<ReturnType<typeof makeBooking>>) =>
+        request(app)
+          .put(`/api/v1/payments/${b.payment.id}`)
+          .send({ paymentStatus: "refunded" }),
+      (b: Awaited<ReturnType<typeof makeBooking>>) => b.payment.id,
+    ],
+  ] as const)(
+    "%s is refused to everyone, writes nothing and audits an admin's attempt",
+    async (_, action, call, target) => {
+      const b = await makeBooking({ amount: 400, status: "failed" });
+      const as = (role: "user" | "admin") =>
+        call(b).set("Authorization", `Bearer ${tokenOf(role)}`);
+      const payments = () =>
+        prisma.payment.findMany({
+          where: {
+            invoice: {
+              items: { some: { sourceId: { in: [b.lineId, b.bookingId] } } },
+            },
+          },
+          orderBy: { id: "asc" },
+        });
+      const before = await payments();
+
+      expect((await call(b)).status).toBe(401);
+      expect((await as("user")).status).toBe(403);
+      const res = await as("admin");
+
+      expect(res.status).toBe(410);
+      expect(res.body.code).toBe("MANUAL_PAYMENT_RETIRED");
+      expect(await payments()).toEqual(before);
+      expect(
+        await prisma.auditLog.findMany({ where: { targetId: target(b) } }),
+      ).toMatchObject([{ action, outcome: "refused", actorId: adminId }]);
+    },
+  );
 
   it("still counts an old manual refund against what can be refunded", async () => {
     const { lineId, refund } = await makeBooking({

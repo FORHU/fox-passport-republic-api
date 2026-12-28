@@ -1,21 +1,13 @@
 import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
-import { PaymentStatus, Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import PaymentSvc from "./payment.service";
 import SavedCardsSvc from "./saved-cards.service";
 import WebhookSvc from "./webhook.service";
 import VoiceShopService from "../voice/voice-shop.service";
 import Stripe from "stripe";
 import { constructStripeEvent } from "../../utils/stripe-webhook";
-
-/**
- * The statuses a hand-written payment record may carry, read from the enum.
- * The list used to be typed out and included `"completed"`, which isn't a
- * `PaymentStatus`, and left out `paid`, so marking a payment paid by hand
- * failed with a 500.
- */
-const PAYMENT_STATUSES = Object.values(PaymentStatus);
 
 /** The Checkout Session of a Token or voice package purchase, if it is one. */
 function walletCheckout(event: Stripe.Event) {
@@ -114,73 +106,46 @@ export default class PaymentController {
     }
   }
 
-  // CREATE PAYMENT (manual record)
+  // Retired (api#939): they changed what a booking had paid or got back
+  // without any money moving.
   static async createPayment(req: Request, res: Response) {
-    try {
-      const schema = Joi.object({
-        bookingId: Joi.string().uuid().required(),
-        amount: Joi.number().min(0).required(),
-        currency: Joi.string().length(3).uppercase().optional(),
-        paymentMethod: Joi.string().required(),
-        paymentType: Joi.string().valid("deposit", "full").required(),
-        paymentStatus: Joi.string()
-          .valid(...PAYMENT_STATUSES)
-          .optional(),
-        gatewayResponse: Joi.string().optional(),
-      });
-
-      const { error, value } = schema.validate(req.body);
-      if (error) {
-        return sendClientError(res, error, 400);
-      }
-
-      const { paymentMethod, ...rest } = value;
-      const payment = await PaymentSvc.createPayment({
-        ...rest,
-        method: paymentMethod,
-      });
-      return res.status(201).json({
-        success: true,
-        message: "Payment created successfully",
-        data: payment,
-      });
-    } catch (e: unknown) {
-      return sendServerError(res, e, { success: true });
-    }
+    const { bookingId, amount } = req.body ?? {};
+    return PaymentController.refuseManualRecord(
+      req,
+      res,
+      "payment.create_manual",
+      typeof bookingId === "string" ? bookingId.slice(0, 100) : "unknown",
+      typeof amount === "number" ? { amount: String(amount) } : {},
+    );
   }
 
-  // UPDATE PAYMENT
   static async updatePayment(req: Request, res: Response) {
+    const { paymentStatus } = req.body ?? {};
+    return PaymentController.refuseManualRecord(
+      req,
+      res,
+      "payment.update_manual",
+      req.params.id,
+      typeof paymentStatus === "string"
+        ? { paymentStatus: paymentStatus.slice(0, 40) }
+        : {},
+    );
+  }
+
+  private static async refuseManualRecord(
+    req: Request,
+    res: Response,
+    action: "payment.create_manual" | "payment.update_manual",
+    targetId: string,
+    metadata: Record<string, unknown>,
+  ) {
     try {
-      const paramsSchema = Joi.object({
-        id: Joi.string().uuid().required(),
-      });
-
-      const { error: paramsError, value: params } = paramsSchema.validate(
-        req.params,
+      return await PaymentSvc.refuseManualRecord(
+        action,
+        targetId,
+        { userId: req.user!.userId, email: req.user!.email },
+        metadata,
       );
-      if (paramsError) {
-        return res.status(400).json({ message: paramsError.message });
-      }
-
-      const bodySchema = Joi.object({
-        paymentStatus: Joi.string()
-          .valid(...PAYMENT_STATUSES)
-          .optional(),
-        gatewayResponse: Joi.string().optional(),
-      });
-
-      const { error: bodyError, value: body } = bodySchema.validate(req.body);
-      if (bodyError) {
-        return res.status(400).json({ message: bodyError.message });
-      }
-
-      const payment = await PaymentSvc.updatePayment(params.id, body);
-      return res.status(200).json({
-        success: true,
-        message: "Payment updated successfully",
-        data: payment,
-      });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
     }
