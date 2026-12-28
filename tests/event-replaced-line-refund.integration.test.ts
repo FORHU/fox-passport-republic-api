@@ -87,7 +87,6 @@ type Internals = {
     k: string,
     row: unknown,
     host: string,
-    take: number,
     itemId: string,
   ): Promise<{ itemId: string }[]>;
   priceReplacement(
@@ -278,7 +277,7 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
       charge: Prisma.Decimal;
     };
     const candidate = (
-      await internals.listingsLike("asset", row, host, 20, itemId)
+      await internals.listingsLike("asset", row, host, itemId)
     ).find((c) => c.itemId === itemId);
     expect(candidate, "the replacement is offered").toBeDefined();
     const { charge } = await internals.priceReplacement(
