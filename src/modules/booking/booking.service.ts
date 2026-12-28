@@ -103,6 +103,8 @@ import {
 } from "../availability/foxer-unavailability";
 import { fingerprint } from "../../utils/cache.util";
 import { closedDayKeys } from "../availability/blocked-days";
+import { packageSupplierClosedDays } from "../availability/package-supplier-days";
+import { payByOf, withPayBy } from "./booking-pay-by";
 import {
   announceAdminQueueChanged,
   announceToAdmins,
@@ -1170,17 +1172,18 @@ export default class BookingSvc {
       AVAILABILITY_TTL,
       async () => {
         const now = new Date();
-        const [bookings, venueTaken, ownerBlocked] = await Promise.all([
-          BookingRepo.findBookedStartsByTemplate(templateId),
-          BookingRepo.findVenueTakenByTemplate(templateId),
-          // Days the package's Event Foxer marked themselves unavailable.
-          // Blocking or unblocking clears this cache (FoxerAvailabilitySvc).
-          BookingRepo.findTemplateOwnerBlocked(
-            templateId,
-            now,
-            new Date(now.getFullYear() + 3, 0, 1),
-          ),
-        ]);
+        const horizon = new Date(now.getFullYear() + 3, 0, 1);
+        const [bookings, venueTaken, ownerBlocked, supplierDays] =
+          await Promise.all([
+            BookingRepo.findBookedStartsByTemplate(templateId),
+            BookingRepo.findVenueTakenByTemplate(templateId),
+            // Days the package's Event Foxer marked themselves unavailable.
+            // Blocking or unblocking clears this cache (FoxerAvailabilitySvc).
+            BookingRepo.findTemplateOwnerBlocked(templateId, now, horizon),
+            // Days a service or gear Supplier in the package is booked or off
+            // (api#815), so "Every Supplier is free that day" is true.
+            packageSupplierClosedDays(templateId, { from: now, to: horizon }),
+          ]);
         // Every day this package's venue is taken elsewhere or blocked, so
         // the date picker closes it up front instead of the booking failing
         // with AVAILABILITY_CONFLICT. Past days are dropped here; the
@@ -1202,6 +1205,7 @@ export default class BookingSvc {
               ...bookings.map((b) => dayKey(b.startAt)),
               ...venueDays,
               ...blockedDayKeys(ownerBlocked, { from: today }),
+              ...supplierDays,
             ]),
           ].sort(),
         };
@@ -1270,9 +1274,27 @@ export default class BookingSvc {
       !!userId &&
       (booking.userId === userId ||
         booking.attendees.some((a) => "userId" in a && a.userId === userId));
-    if (!isParty || !booking.eventId) return booking;
+    // The deadline is for whoever pays: the citizen who booked (api#815).
+    const payBy =
+      !!userId && booking.userId === userId
+        ? {
+            payBy:
+              (
+                await payByOf([
+                  {
+                    id: booking.id,
+                    status: booking.status,
+                    expiresAt:
+                      "expiresAt" in booking ? booking.expiresAt : null,
+                  },
+                ])
+              ).get(booking.id) ?? null,
+          }
+        : {};
+    if (!isParty || !booking.eventId) return { ...booking, ...payBy };
     return {
       ...booking,
+      ...payBy,
       doorTeam: await AppointmentAccess.doorTeam(booking.eventId),
     };
   }
@@ -1597,7 +1619,10 @@ export default class BookingSvc {
         return { bookings: bookings.map(withPlace), total };
       },
     );
-    return { bookings: await this.withPlaces(bookings, viewer), total };
+    return {
+      bookings: await withPayBy(await this.withPlaces(bookings, viewer)),
+      total,
+    };
   }
 
   static async getUpcomingBookings(userId: string) {
@@ -1607,7 +1632,7 @@ export default class BookingSvc {
       async () =>
         (await BookingRepo.findUpcomingByUserId(userId)).map(withPlace),
     );
-    return this.withPlaces(bookings, { userId });
+    return withPayBy(await this.withPlaces(bookings, { userId }));
   }
 
   // The same lifecycle as gear and service bookings (utils/booking-status.ts).
