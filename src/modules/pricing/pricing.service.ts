@@ -1,5 +1,10 @@
 import { prisma } from "../../utils/prisma";
-import { PlatformFeeConfig, Prisma } from "@prisma/client";
+import {
+  Prisma,
+  type BillingRate,
+  type PackageBilling,
+  type PlatformFeeConfig,
+} from "@prisma/client";
 import { PLATFORM_FEE_PERCENT, PROCESSING_FEE_PERCENT } from "../../config";
 import {
   buildEventBreakdown,
@@ -10,6 +15,9 @@ import {
   type EventTemplateForBreakdown,
 } from "./event-breakdown";
 import { AppError } from "../../utils/errors";
+import { bookingDays } from "../../utils/booking-days";
+import { calculateBillingPeriods } from "../../utils/pricing";
+import { PACKAGE_REPRICE_REQUIRED, settlePackagePrice } from "./package-price";
 import {
   EVENT_ITEM_TRANSACTION_TYPE,
   type EventItemFeeInput,
@@ -306,6 +314,80 @@ export default class PricingSvc {
         options,
       ),
     );
+  }
+
+  /**
+   * What booking a package for these dates costs and pays (api#858). The
+   * customer's price is the package's: per day for each day booked, or
+   * `eventPrice` once. Each Supplier's price is their own rate over the time
+   * they are reserved, and the Event Foxer keeps the rest. Throws
+   * `PackagePriceTooLowError` when the price doesn't cover the Suppliers and
+   * fees. Every booking of a package is priced here.
+   */
+  static async calculatePackageBreakdown(input: {
+    template: EventTemplateForBreakdown;
+    commissionPct: number;
+    exclusions?: EventBreakdownExclusions;
+    eventFoxerId?: string;
+    startAt: Date;
+    endAt: Date;
+    billing?: PackageBilling | null;
+    eventPrice?: Prisma.Decimal.Value | null;
+  }): Promise<EventBreakdown> {
+    const { template, exclusions, eventFoxerId, startAt, endAt } = input;
+    // Also refuses dates the wrong way round and stays over the maximum.
+    const days = bookingDays(startAt, endAt);
+    const perEvent = input.billing === "per_event";
+    if (perEvent && input.eventPrice == null) {
+      throw new AppError(
+        "This package has no event price yet, so it can't be booked.",
+        409,
+        PACKAGE_REPRICE_REQUIRED,
+      );
+    }
+    const agreed = await this.fetchAffiliationVenuePrices([
+      { template, eventFoxerId },
+    ]);
+    const lines = eventTemplateLines(
+      template,
+      exclusions,
+      eventFoxerId ? agreed.get(eventFoxerId) : undefined,
+    );
+    const rules = lines.length > 0 ? await this.fetchEventItemRules() : [];
+    const times = (line: EventBreakdownInputLine, n: number) => ({
+      ...line,
+      unitPrice: new Prisma.Decimal(line.unitPrice?.toString() ?? 0).mul(n),
+    });
+    const periods = lines.map((line) => {
+      if (!line.billingRate) {
+        throw new AppError(
+          `The ${line.kind} was loaded without its billing rate, so it can't be priced.`,
+          500,
+        );
+      }
+      return calculateBillingPeriods(
+        startAt,
+        endAt,
+        line.billingRate as BillingRate,
+      );
+    });
+
+    const selling = perEvent
+      ? null
+      : this.breakdownFromRules(
+          rules,
+          lines.map((line) => times(line, days)),
+          input.commissionPct,
+        );
+    // Every Supplier is paid by the day: the price is made of what they earn.
+    if (selling && periods.every((n) => n === days)) return selling;
+
+    const costs = this.breakdownFromRules(
+      rules,
+      lines.map((line, i) => times(line, periods[i])),
+      0,
+    );
+    return settlePackagePrice(selling?.total ?? input.eventPrice!, costs);
   }
 
   /**

@@ -89,6 +89,7 @@ const PUBLIC_TEMPLATE_LITE_SELECT = {
   images: { take: 1, select: { url: true } },
   // Per day or per event (api#858): cards show it beside the price.
   billing: true,
+  eventPrice: true,
   // Every item, with what the price breakdown needs (#264 T6): the
   // card's price is the whole Event's, not the first venue's alone.
   // The venue's `city` is still selected for the card's location.
@@ -168,6 +169,7 @@ export default class EventTemplateRepo {
     videoFileId?: string | null;
     maxAttendees?: number;
     billing?: PackageBilling;
+    eventPrice?: number | null;
     priorityOpenAt?: Date | null;
     publicOpenAt?: Date | null;
   }) {

@@ -44,7 +44,10 @@ import {
   EVENT_CURRENCY,
   type EventBreakdown,
   lineSnapshot,
+  eventTemplateLines,
 } from "../pricing/event-breakdown";
+import { PackagePriceTooLowError } from "../pricing/package-price";
+import PackageRepriceNoticeSvc from "../event-template/package-reprice-notice.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import EventConflictSvc from "../event-transaction/event-conflict.service";
@@ -1935,7 +1938,8 @@ export default class BookingSvc {
    * What a package costs for these dates and choices. A `per_day` package
    * (the default) costs its price for each day (`bookingDays`); a
    * `per_event` one costs it once, whatever the number of days (api#858).
-   * `days` is how many times the price is charged.
+   * `days` is how many times the price is charged. The Suppliers are paid
+   * by their own rates, whatever the package sells for.
    */
   private static async pricePackage(
     template: PublicTemplateWithOwners,
@@ -1944,17 +1948,27 @@ export default class BookingSvc {
     endAt: Date,
   ) {
     const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
-    // Always counted: it also refuses dates the wrong way round and stays
-    // over MAX_BOOKING_DAYS, for a per-event package too.
-    const bookedDays = bookingDays(startAt, endAt);
-    const days = template.billing === "per_event" ? 1 : bookedDays;
-    const breakdown = await PricingSvc.calculateEventBreakdown(
-      template,
-      commissionPct,
-      exclusions,
-      { eventFoxerId: template.ownerId, days },
-    );
-    return { breakdown, commissionPct, days };
+    const days =
+      template.billing === "per_event" ? 1 : bookingDays(startAt, endAt);
+    try {
+      const breakdown = await PricingSvc.calculatePackageBreakdown({
+        template,
+        commissionPct,
+        exclusions,
+        eventFoxerId: template.ownerId,
+        startAt,
+        endAt,
+        billing: template.billing,
+        eventPrice: template.eventPrice,
+      });
+      return { breakdown, commissionPct, days };
+    } catch (e) {
+      // Only the Event Foxer can fix it, so they are told (api#858).
+      if (e instanceof PackagePriceTooLowError) {
+        await PackageRepriceNoticeSvc.tellOwner(template, e, startAt, endAt);
+      }
+      throw e;
+    }
   }
 
   /** The quote for a package: the same lines and total its booking stores. */
@@ -2014,10 +2028,18 @@ export default class BookingSvc {
     const { startAt, endAt } = input;
     const chosen = this.packageExclusions(template, input);
     const everything = this.packageExclusions(template, {});
-    const [now, full] = await Promise.all([
-      this.pricePackage(template, chosen, startAt, endAt),
-      this.pricePackage(template, everything, startAt, endAt),
-    ]);
+    const perEvent = template.billing === "per_event";
+    const now = await this.pricePackage(template, chosen, startAt, endAt);
+    // What the customer pays for each item. One price for the event covers
+    // whatever is kept, so there leaving an item out saves nothing.
+    const full = perEvent
+      ? null
+      : await PricingSvc.calculateEventBreakdown(
+          template,
+          now.commissionPct,
+          everything,
+          { eventFoxerId: template.ownerId, days: now.days },
+        );
     const optional = new Set(
       [...template.templateAssets, ...template.templateServices]
         .filter((line) => line.isOptional)
@@ -2032,13 +2054,16 @@ export default class BookingSvc {
         endAt,
         template.billing,
       ),
-      fullTotalAmount: full.breakdown.total,
-      optionalItems: full.breakdown.lines
+      fullTotalAmount: full?.total ?? now.breakdown.total,
+      optionalItems: (full
+        ? full.lines
+        : eventTemplateLines(template, everything)
+      )
         .filter((line) => line.itemId && optional.has(line.itemId))
         .map((line) => ({
           id: line.itemId!,
           kind: line.kind,
-          totalAmount: line.lineTotal,
+          totalAmount: "lineTotal" in line ? line.lineTotal : 0,
           included: !left.has(line.itemId!),
         })),
     };
@@ -2213,6 +2238,8 @@ export default class BookingSvc {
             // Kept with the Event, so changing the package later never
             // reprices it (api#858).
             packageBilling: template.billing,
+            packagePrice:
+              template.billing === "per_event" ? template.eventPrice : null,
             requestStatus: "approved",
             eventStatus: "pending",
             targetCity: template.targetCity ?? undefined,

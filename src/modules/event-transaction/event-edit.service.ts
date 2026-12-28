@@ -1,7 +1,13 @@
 import PlaceAccessSvc from "../place/place-access.service";
 import Stripe from "stripe";
 import { stampEventLinePolicies } from "../cancellation-policy/agreed-policy";
-import { BillingRate, PaymentStatus, Prisma, Refund } from "@prisma/client";
+import {
+  BillingRate,
+  PaymentStatus,
+  Prisma,
+  Refund,
+  type PackageBilling,
+} from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import {
   bookingLink,
@@ -21,6 +27,10 @@ import { AppError, notFound } from "../../utils/errors";
 import NotificationSvc from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
 import { commissionPctOf, lineSnapshot } from "../pricing/event-breakdown";
+import {
+  PackagePriceTooLowError,
+  settlePackagePrice,
+} from "../pricing/package-price";
 import AvailabilitySvc from "../availability/availability.service";
 import { AvailabilityConflictError } from "../availability/availability.types";
 import EventConflictSvc, {
@@ -147,6 +157,8 @@ interface LineRow {
     startAt: Date;
     endAt: Date;
     commissionPct: Prisma.Decimal | null;
+    /** Null for an event booked before api#858, or not from a package. */
+    packageBilling: PackageBilling | null;
   };
 }
 
@@ -159,6 +171,7 @@ const EVENT_FIELDS = {
     startAt: true,
     endAt: true,
     commissionPct: true,
+    packageBilling: true,
   },
 } as const;
 
@@ -413,13 +426,19 @@ export default class EventEditSvc {
     billingRate: BillingRate,
     price: Prisma.Decimal,
   ): Pick<ReplacementCandidate, "price" | "billing"> {
-    if (row.periods == null) return { price };
+    // A package's own item is paid by its rate too since api#858; before, it
+    // kept its price as listed.
+    if (row.periods == null && !row.event.packageBilling) return { price };
     const periods = calculateBillingPeriods(
       row.event.startAt,
       row.event.endAt,
       billingRate,
     );
-    return { price: price.mul(periods), billing: { billingRate, periods } };
+    return {
+      price: price.mul(periods),
+      // Only an added item stores them: it is how the two are told apart.
+      ...(row.periods != null && { billing: { billingRate, periods } }),
+    };
   }
 
   private static async listingsLike(
@@ -524,6 +543,7 @@ export default class EventEditSvc {
         name: true,
         category: true,
         price: true,
+        billingRate: true,
         lat: true,
         lng: true,
         mayor: { select: { name: true } },
@@ -544,7 +564,11 @@ export default class EventEditSvc {
           category: r.category,
           // The Mayor's agreed price for this Event Foxer replaces the
           // listing price, as it does when a template is priced.
-          price: deal && deal.gte(0) ? deal : r.price,
+          ...this.ownRate(
+            row,
+            r.billingRate,
+            deal && deal.gte(0) ? deal : r.price,
+          ),
           partner: deal !== undefined || matched.has(r.id),
           lat: r.lat,
           lng: r.lng,
@@ -608,17 +632,35 @@ export default class EventEditSvc {
     }
     // `candidate.price` is already the whole line (per unit × quantity, or
     // once for flat-rate gear), so it is priced as one line.
-    const breakdown = await PricingSvc.calculateEventBreakdownForLines(
-      [
-        {
-          kind,
-          listingId: candidate.itemId,
-          category: candidate.category,
-          unitPrice: candidate.price,
-        },
-      ],
-      commissionPctOf(row.event.commissionPct),
-    );
+    const priced = (commissionPct: number) =>
+      PricingSvc.calculateEventBreakdownForLines(
+        [
+          {
+            kind,
+            listingId: candidate.itemId,
+            category: candidate.category,
+            unitPrice: candidate.price,
+          },
+        ],
+        commissionPct,
+      );
+    if (row.event.packageBilling === "per_event" && row.periods == null) {
+      // The event was sold for one price, which never moves: the replacement
+      // takes this item's share of it, and the Event Foxer bears the
+      // difference (api#858).
+      try {
+        const held = settlePackagePrice(row.charge, await priced(0));
+        return { snapshot: lineSnapshot(held.lines[0]), charge: row.charge };
+      } catch (e) {
+        if (!(e instanceof PackagePriceTooLowError)) throw e;
+        throw new PackagePriceTooLowError(
+          e.sellingPrice,
+          e.cost,
+          "This listing costs more than its share of the package price, and the customer's price can't go up. Pick one that costs less.",
+        );
+      }
+    }
+    const breakdown = await priced(commissionPctOf(row.event.commissionPct));
     const snapshot = {
       ...lineSnapshot(breakdown.lines[0]),
       // An added item's replacement keeps its rate and periods (api#911).

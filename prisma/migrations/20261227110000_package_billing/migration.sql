@@ -4,7 +4,9 @@
 CREATE TYPE "PackageBilling" AS ENUM ('per_day', 'per_event');
 
 -- AlterTable
-ALTER TABLE "event_templates" ADD COLUMN     "billing" "PackageBilling" NOT NULL DEFAULT 'per_day';
+ALTER TABLE "event_templates" ADD COLUMN     "billing" "PackageBilling" NOT NULL DEFAULT 'per_day',
+ADD COLUMN     "eventPrice" DECIMAL(12,2);
 
 -- AlterTable
-ALTER TABLE "events" ADD COLUMN     "packageBilling" "PackageBilling";
+ALTER TABLE "events" ADD COLUMN     "packageBilling" "PackageBilling",
+ADD COLUMN     "packagePrice" DECIMAL(12,2);

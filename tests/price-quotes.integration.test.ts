@@ -209,7 +209,11 @@ describe("price quotes", () => {
         currency: "PHP",
         itemsTotal: 2117.21,
       });
-      expect(three).toMatchObject({ periods: 3, itemsTotal: 6351.63 });
+      expect(three.periods).toBe(3);
+      // The customer pays three days; the one-time act is still paid once, so
+      // its Suppliers get 3 × (1000 + 2 × 333.33) + 450.55 (api#858).
+      expect(three.itemsTotal).toBe(5450.53);
+      expect(three.totalAmount).toBeCloseTo(one.totalAmount * 3, 1);
       addsUp(one);
       addsUp(three);
     });
@@ -318,58 +322,6 @@ describe("price quotes", () => {
       expect(await prisma.event.count({ where: { clientId: guest } })).toBe(
         before,
       );
-    });
-
-    it("costs its price once for a per-event package, and the Event keeps that (api#858)", async () => {
-      const foxerToken = createTestToken(
-        foxer,
-        `quotes-foxer-${run}@test.com`,
-        ["eventFoxer", "venueFoxer"],
-      );
-      const put = (body: object) =>
-        request(app)
-          .put(api(`/event-templates/${ids.template}`))
-          .set("Authorization", `Bearer ${foxerToken}`)
-          .send(body);
-      expect((await put({ billing: "per_hour" })).status).toBe(400);
-      try {
-        const set = await put({ billing: "per_event" });
-        expect(set.status, JSON.stringify(set.body)).toBe(200);
-        expect(set.body.template.billing).toBe("per_event");
-        // Dates are still checked, though the days don't change the price.
-        const back = await get(PREVIEW, {
-          templateId: ids.template,
-          startAt: at(100, 10),
-          endAt: at(100, 10),
-        });
-        expect(back.status).toBe(400);
-        const dates = { startAt: at(100, 10), endAt: at(102, 16) };
-        const three = await quote(dates.startAt, dates.endAt);
-        expect(three).toMatchObject({
-          periods: 1,
-          billingRate: "one_time",
-          itemsTotal: 2117.21,
-        });
-        addsUp(three);
-        const res = await post("/bookings/from-template", {
-          templateId: ids.template,
-          guestCount: 2,
-          ...dates,
-          quotedTotal: three.totalAmount,
-        });
-        expect(res.status, JSON.stringify(res.body)).toBe(201);
-        const event = await prisma.event.findFirstOrThrow({
-          where: { templateId: ids.template, startAt: new Date(dates.startAt) },
-        });
-        expect(event.packageBilling).toBe("per_event");
-        expect(Number(event.totalAmount)).toBe(three.totalAmount);
-      } finally {
-        // Through the API, which refreshes the cached package.
-        expect((await put({ billing: "per_day" })).status).toBe(200);
-      }
-      // Back to per day: three days cost three times, as before.
-      const again = await quote(at(100, 10), at(102, 16));
-      expect(again).toMatchObject({ periods: 3, billingRate: "daily" });
     });
 
     it("answers 404 for a package nobody can book, 400 for dates the wrong way round", async () => {

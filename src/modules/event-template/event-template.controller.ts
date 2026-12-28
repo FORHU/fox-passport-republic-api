@@ -58,6 +58,8 @@ export default class EventTemplateCtrl {
       billing: Joi.string()
         .valid(...Object.values(PackageBilling))
         .optional(),
+      // What a per-event package sells for, fees included.
+      eventPrice: priceJoi().greater(0).allow(null).optional(),
       // Booking windows (api#675), ISO dates in UTC; the service checks them
       // as a pair.
       priorityOpenAt: Joi.date().iso().allow(null).optional(),
@@ -114,6 +116,7 @@ export default class EventTemplateCtrl {
       billing: Joi.string()
         .valid(...Object.values(PackageBilling))
         .optional(),
+      eventPrice: priceJoi().greater(0).allow(null).optional(),
       // Booking windows (api#675); null clears one. The service checks the
       // pair the package will hold after the save.
       priorityOpenAt: Joi.date().iso().allow(null).optional(),

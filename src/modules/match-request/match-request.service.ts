@@ -9,6 +9,8 @@ import {
 import { prisma } from "../../utils/prisma";
 import { bookingCache, eventTemplateCache } from "../../utils/cache-namespaces";
 import MatchRequestRepo from "./match-request.repository";
+import { PackagePriceTooLowError } from "../pricing/package-price";
+import PackageRepriceNoticeSvc from "../event-template/package-reprice-notice.service";
 import EventRequestSvc from "../event-request/event-request.service";
 import EventTransactionSvc from "../event-transaction/event-transaction.service";
 import BookingRepo from "../booking/booking.repository";
@@ -372,6 +374,7 @@ export default class MatchRequestSvc {
       throw conflict("This request isn't waiting for you.", "REQUEST_CHANGED");
 
     if (accept) {
+      if (r.kind === "package") await this.assertPackageCoversItsCosts(r);
       const to: MatchRequestState =
         r.kind === "package" ? "accepted" : "awaiting_quote";
       await this.move(r.id, "awaiting_foxer", to, foxerId);
@@ -395,6 +398,29 @@ export default class MatchRequestSvc {
       );
     }
     return present((await MatchRequestRepo.findById(r.id))!);
+  }
+
+  /**
+   * A package request is paid at its package's price, so one that price can't
+   * cover isn't accepted: the Foxer reprices it first, instead of the Citizen
+   * finding out when paying (api#858).
+   */
+  private static async assertPackageCoversItsCosts(r: {
+    templateId: string | null;
+    startAt: Date;
+    endAt: Date;
+  }) {
+    if (!r.templateId) return;
+    try {
+      await EventRequestSvc.pricePackageRequest(r.templateId, r);
+    } catch (e) {
+      if (!(e instanceof PackagePriceTooLowError)) throw e;
+      throw new PackagePriceTooLowError(
+        e.sellingPrice,
+        e.cost,
+        `Your package would sell for PHP ${e.sellingPrice.toFixed(2)} on these dates, but its Suppliers and fees come to PHP ${e.cost.toFixed(2)}. Raise its price, then accept this request.`,
+      );
+    }
   }
 
   /** The Citizen withdraws a request they haven't started paying for. */
@@ -734,6 +760,25 @@ export default class MatchRequestSvc {
       : null;
 
     if (!made) {
+      if (fromPackage) {
+        // The package may have changed since it was accepted: tell its Foxer.
+        try {
+          await EventRequestSvc.pricePackageRequest(r.templateId!, r);
+        } catch (e) {
+          if (e instanceof PackagePriceTooLowError)
+            await PackageRepriceNoticeSvc.tellOwner(
+              {
+                id: r.templateId!,
+                name: r.template?.name ?? "your package",
+                ownerId: r.foxerId,
+              },
+              e,
+              r.startAt,
+              r.endAt,
+            );
+          throw e;
+        }
+      }
       made = await prisma.$transaction(async (tx) => {
         const event = quote
           ? // The accepted quotation's prices and fees, exactly as sent. No

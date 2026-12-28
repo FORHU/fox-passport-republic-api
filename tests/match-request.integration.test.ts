@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { RoleType } from "@prisma/client";
 import { prisma } from "../src/utils/prisma";
 import MatchRequestSvc, {
@@ -146,7 +154,7 @@ describe("a match request", () => {
           name: `Catering ${run}`,
           description: "desc",
           price: 500,
-          billingRate: "hourly",
+          billingRate: "daily",
           status: "available",
         },
       })
@@ -481,6 +489,60 @@ describe("a match request", () => {
       expect((await MatchRequestSvc.get(r.id, ids.client)).state).toBe(
         "expired",
       );
+    });
+  });
+
+  describe("a package whose price can't cover its Suppliers (api#858)", () => {
+    const setRate = (billingRate: "hourly" | "daily") =>
+      prisma.service.update({
+        where: { id: ids.service },
+        data: { billingRate },
+      });
+    afterEach(() => setRate("daily"));
+    const endAt = new Date(startAt.getTime() + 10 * HOUR);
+
+    it("isn't accepted until it is repriced, and says both amounts", async () => {
+      await setRate("hourly");
+      const r = await submit({ templateId: ids.svcPkg, endAt });
+      await MatchRequestSvc.mayorRespond(r.id, ids.mayor, true);
+      await expect(
+        MatchRequestSvc.foxerRespond(r.id, ids.foxer, true),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: "PACKAGE_REPRICE_REQUIRED",
+        message: expect.stringMatching(/Raise its price, then accept/),
+      });
+      expect((await MatchRequestSvc.get(r.id, ids.client)).state).toBe(
+        "awaiting_foxer",
+      );
+      await setRate("daily");
+      expect(
+        (await MatchRequestSvc.foxerRespond(r.id, ids.foxer, true)).state,
+      ).toBe("accepted");
+    });
+
+    it("isn't booked if it stops covering them before payment", async () => {
+      const r = await submit({ templateId: ids.svcPkg, endAt });
+      await MatchRequestSvc.mayorRespond(r.id, ids.mayor, true);
+      await MatchRequestSvc.foxerRespond(r.id, ids.foxer, true);
+      await setRate("hourly");
+      await expect(MatchRequestSvc.pay(r.id, ids.client)).rejects.toMatchObject(
+        {
+          status: 409,
+          code: "PACKAGE_REPRICE_REQUIRED",
+          message: expect.not.stringMatching(/PHP/),
+        },
+      );
+      expect(
+        await prisma.event.count({
+          where: { clientId: ids.client, templateId: ids.svcPkg },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.notification.count({
+          where: { userId: ids.foxer, type: "PACKAGE_REPRICE_REQUIRED" },
+        }),
+      ).toBe(1);
     });
   });
 

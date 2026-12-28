@@ -107,12 +107,24 @@ export default class EventTransactionSvc {
     // keeps its old prices.
     const snapshots = new Map<string, ReturnType<typeof lineSnapshot>>();
     if (event.commissionPct != null) {
-      const breakdown = await PricingSvc.calculateEventBreakdown(
-        template,
-        commissionPctOf(event.commissionPct),
-        undefined,
-        { eventFoxerId: template.ownerId },
-      );
+      const commissionPct = commissionPctOf(event.commissionPct);
+      // An Event priced before api#858 keeps the pricing it was quoted with.
+      const breakdown = event.packageBilling
+        ? await PricingSvc.calculatePackageBreakdown({
+            template,
+            commissionPct,
+            eventFoxerId: template.ownerId,
+            startAt: event.startAt,
+            endAt: event.endAt,
+            billing: event.packageBilling,
+            eventPrice: event.packagePrice,
+          })
+        : await PricingSvc.calculateEventBreakdown(
+            template,
+            commissionPct,
+            undefined,
+            { eventFoxerId: template.ownerId },
+          );
       for (const line of breakdown.lines) {
         if (line.itemId) snapshots.set(line.itemId, lineSnapshot(line));
       }
