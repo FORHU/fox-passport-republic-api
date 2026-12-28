@@ -69,11 +69,15 @@ describe("Payout holds (api#609)", () => {
     providerId: string,
     sourceType: PayoutSourceType = PayoutSourceType.sponsorship,
   ) =>
-    PayoutSvc.createPayoutRecord({
-      providerId,
-      sourceType,
-      sourceId: `src_${runId}_${Math.random().toString(36).slice(2)}`,
-      amount: 1000,
+    prisma.payout.create({
+      data: {
+        providerId,
+        sourceType,
+        sourceId: `src_${runId}_${Math.random().toString(36).slice(2)}`,
+        allocationAmount: 1000,
+        payoutAmount: 1000,
+        autoSend: true,
+      },
     });
 
   const row = (id: string) =>

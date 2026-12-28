@@ -14,6 +14,7 @@ import { conflict, notFound } from "../../utils/errors";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import PayoutHoldRepo from "./payout-hold.repository";
 import PayoutDeductionRepo, {
+  SHARED_WITH_INVESTORS,
   type Reversal,
 } from "./payout-deduction.repository";
 import PayoutSendRepo from "./payout-send.repository";
@@ -45,6 +46,20 @@ const UNPAID_LINE_STATUSES = new Set<TransactionStatus>([
   TransactionStatus.rejected,
   TransactionStatus.cancelled,
 ]);
+
+/** One recipient's part of a booking, to be recorded and sent. */
+interface PayoutOrder {
+  providerId: string;
+  sourceType: PayoutSourceType;
+  sourceId: string;
+  amount: number;
+  /** The client's payment this is funded from; see `fireTransfer`. */
+  paymentReference?: string | null;
+}
+
+const payoutKey = (
+  p: Pick<PayoutOrder, "providerId" | "sourceType" | "sourceId">,
+) => `${p.sourceType}:${p.sourceId}:${p.providerId}`;
 
 const messageOf = (e: unknown) => (e as Error).message ?? "unknown error";
 
@@ -219,45 +234,6 @@ export default class PayoutSvc {
   }
 
   /**
-   * Idempotency guard: the @@unique([sourceType, sourceId, providerId])
-   * constraint means calling this twice for the same provider/source is a
-   * no-op the second time (update: {}), so updateStatus(completed) being
-   * called more than once never double-pays anyone. There is no `role` on
-   * the current `Payout` model — `sourceType` alone already disambiguates
-   * which capacity the provider is being paid in.
-   */
-  static async createPayoutRecord(data: {
-    providerId: string;
-    sourceType: PayoutSourceType;
-    sourceId: string;
-    amount: number;
-    /** The charge it is funded from, when it is known already. */
-    sourceChargeId?: string | null;
-  }) {
-    const currency = await PayableRepo.chargedCurrency(data.sourceId);
-    return prisma.payout.upsert({
-      where: {
-        sourceType_sourceId_providerId: {
-          sourceType: data.sourceType,
-          sourceId: data.sourceId,
-          providerId: data.providerId,
-        },
-      },
-      create: {
-        providerId: data.providerId,
-        sourceType: data.sourceType,
-        sourceId: data.sourceId,
-        allocationAmount: data.amount,
-        payoutAmount: data.amount,
-        currency,
-        sourceChargeId: data.sourceChargeId,
-        autoSend: true,
-      },
-      update: {}, // already exists — no-op, this is the idempotency guard
-    });
-  }
-
-  /**
    * Fires the actual Stripe Transfer for an existing (pending) Payout row.
    * Never throws: a failure is recorded on the row (`failureReason`,
    * `failureMessage`) or logged, never raised to the caller.
@@ -305,7 +281,7 @@ export default class PayoutSvc {
     const currency = await PayableRepo.chargedCurrency(payout.sourceId);
     if (!this.isPayable(payout.payoutAmount, currency)) {
       // Stripe refuses a ₱0 transfer. New ₱0 payouts aren't created
-      // (createAndFire); this covers rows created before that, which stay as
+      // (payTogether); this covers rows created before that, which stay as
       // they are rather than being marked paid with no transfer.
       console.warn(
         `Payout ${payoutId}: amount ${payout.payoutAmount.toString()} is nothing to send`,
@@ -815,7 +791,7 @@ export default class PayoutSvc {
         providerId: userId,
         status: PayoutStatus.failed,
         failureReason: PayoutFailureReason.not_onboarded,
-        // A ₱0 row from before createAndFire skipped them: nothing to send.
+        // A ₱0 row from before payTogether skipped them: nothing to send.
         payoutAmount: { gt: 0 },
       },
       select: { id: true },
@@ -964,11 +940,29 @@ export default class PayoutSvc {
     sourceType: PayoutSourceType;
     sourceId: string;
   }): Promise<void> {
-    const payout = await prisma.payout.findUnique({
-      where: { sourceType_sourceId_providerId: of },
+    const payouts = await prisma.payout.findMany({
+      where: {
+        OR: [
+          of,
+          // Investors give back their part of it (api#937).
+          ...(SHARED_WITH_INVESTORS.includes(of.sourceType)
+            ? [
+                {
+                  sourceId: of.sourceId,
+                  sourceType: PayoutSourceType.investor_revenue_share,
+                },
+              ]
+            : []),
+        ],
+      },
       select: { id: true },
+      orderBy: { id: "asc" },
     });
-    if (payout) await this.applyDeductions(payout.id);
+    // One that fails doesn't keep the others from giving back theirs.
+    const done = await Promise.allSettled(
+      payouts.map((p) => this.applyDeductions(p.id)),
+    );
+    for (const d of done) if (d.status === "rejected") throw d.reason;
   }
 
   /** The sweep's: deductions that were interrupted, or got no answer. */
@@ -985,7 +979,11 @@ export default class PayoutSvc {
       where: { id: payoutId },
       select: { sourceType: true, sourceId: true },
     });
-    if (of?.sourceType === PayoutSourceType.event_host_markup) {
+    // Before it is shared: an investor's is on the same booking.
+    if (
+      of?.sourceType === PayoutSourceType.event_host_markup ||
+      of?.sourceType === PayoutSourceType.investor_revenue_share
+    ) {
       await PayoutDeductionRepo.dropUncounted(of.sourceId, (lines) =>
         this.linesWithCommission(of.sourceId, lines),
       );
@@ -1107,27 +1105,57 @@ export default class PayoutSvc {
     }
   }
 
-  private static async createAndFire(data: {
-    providerId: string;
-    sourceType: PayoutSourceType;
-    sourceId: string;
-    amount: number;
-    /** The client's payment this is funded from; see `fireTransfer`. */
-    paymentReference?: string | null;
-  }) {
-    const { paymentReference, ...record } = data;
+  private static async createAndFire(data: PayoutOrder) {
+    await this.payTogether([data]);
+  }
+
+  /**
+   * Records all of [orders] before sending any, so a refund that comes in
+   * between finds everyone it is shared by (api#937), and a stopped process
+   * leaves none out. Recording the same ones again changes nothing: they are
+   * unique by (sourceType, sourceId, providerId), so nobody is paid twice.
+   */
+  private static async payTogether(orders: PayoutOrder[]): Promise<void> {
     // Nothing to pay (a Direct venue booking's ₱0 EventFoxer markup, a
     // commission on lines that were never charged): no row, since Stripe
     // would refuse the transfer and it would sit in the admin list.
-    if (!this.isPayable(record.amount)) return;
-    const payout = await this.createPayoutRecord({
-      ...record,
-      // Kept with the payout, so the sweep can send it the same way.
-      sourceChargeId: paymentReference?.match(/^(ch|py)_/)
-        ? paymentReference
-        : null,
+    const due = orders.filter((o) => this.isPayable(o.amount));
+    if (due.length === 0) return;
+    const rows = await Promise.all(
+      due.map(async ({ paymentReference, amount, ...of }) => ({
+        ...of,
+        allocationAmount: amount,
+        payoutAmount: amount,
+        currency: await PayableRepo.chargedCurrency(of.sourceId),
+        // Kept with the payout, so the sweep can send it the same way.
+        sourceChargeId: paymentReference?.match(/^(ch|py)_/)
+          ? paymentReference
+          : null,
+        autoSend: true,
+      })),
+    );
+    const refs = new Map(
+      due.map((o) => [payoutKey(o), o.paymentReference ?? null]),
+    );
+    // One statement: all of them or none. In one order, so two at once wait
+    // for each other instead of blocking.
+    rows.sort((a, b) => (payoutKey(a) < payoutKey(b) ? -1 : 1));
+    await prisma.payout.createMany({ data: rows, skipDuplicates: true });
+    const payouts = await prisma.payout.findMany({
+      where: {
+        OR: rows.map(({ providerId, sourceType, sourceId }) => ({
+          providerId,
+          sourceType,
+          sourceId,
+        })),
+      },
+      select: { id: true, providerId: true, sourceType: true, sourceId: true },
     });
-    await this.fireTransfer(payout.id, { paymentReference });
+    await Promise.all(
+      payouts.map((p) =>
+        this.fireTransfer(p.id, { paymentReference: refs.get(payoutKey(p)) }),
+      ),
+    );
   }
 
   /**
@@ -1156,7 +1184,7 @@ export default class PayoutSvc {
    * which is never earlier than the payment.
    *
    * Read-only: does not create or fire any Payout. Callers own that, since
-   * one fires a Stripe transfer immediately (`createAndFire`) and the other
+   * one fires a Stripe transfer immediately (`payTogether`) and the other
    * defers it until after its own DB transaction commits.
    */
   static async resolveInvestorSplit(
@@ -1197,15 +1225,14 @@ export default class PayoutSvc {
   }
 
   /**
-   * This file's own callers all want the immediate-fire behavior every
-   * other payout in `createPayoutsForEventBooking` uses — this wraps
-   * `resolveInvestorSplit` with that, so callers here stay one-liners.
+   * `resolveInvestorSplit`, adding the investors' cuts to the booking's other
+   * payouts: `payTogether` records and sends them all.
    */
   private static async splitForInvestors(
     amount: number,
     target: { targetVenueId: string } | { targetEventId: string },
     sourceId: string,
-    jobs: Promise<void>[],
+    orders: PayoutOrder[],
     paymentReference: string | null,
     paidAt: Date,
   ): Promise<number> {
@@ -1216,20 +1243,18 @@ export default class PayoutSvc {
       paidAt,
     );
     for (const cut of investorCuts) {
-      jobs.push(
-        this.createAndFire({
-          providerId: cut.partnerId,
-          sourceType: PayoutSourceType.investor_revenue_share,
-          // Same sourceId as the owner's own payout for this transaction —
-          // the (sourceType, sourceId, providerId) unique constraint still
-          // holds because providerId (this investor) differs, and keeping
-          // sourceId unqualified means it still points straight at the
-          // originating transaction/booking row for later lookups.
-          sourceId,
-          amount: cut.amount,
-          paymentReference,
-        }),
-      );
+      orders.push({
+        providerId: cut.partnerId,
+        sourceType: PayoutSourceType.investor_revenue_share,
+        // Same sourceId as the owner's own payout for this transaction —
+        // the (sourceType, sourceId, providerId) unique constraint still
+        // holds because providerId (this investor) differs, and keeping
+        // sourceId unqualified means it still points straight at the
+        // originating transaction/booking row for later lookups.
+        sourceId,
+        amount: cut.amount,
+        paymentReference,
+      });
     }
     return ownerAmount;
   }
@@ -1561,7 +1586,7 @@ export default class PayoutSvc {
     });
     if (!booking) return;
 
-    const jobs: Promise<void>[] = [];
+    const orders: PayoutOrder[] = [];
     const payments = await this.eventPaymentReferences(booking);
     const lineRef = (lineId: string) =>
       payments.byLine.get(lineId) ?? payments.latest;
@@ -1579,26 +1604,22 @@ export default class PayoutSvc {
     // on the (sourceType, sourceId, providerId) unique constraint and silently
     // drop the second item's payout.
     for (const tx of earning(booking.assetTransactions)) {
-      jobs.push(
-        this.createAndFire({
-          providerId: tx.providerId,
-          sourceType: PayoutSourceType.event_asset_transaction,
-          sourceId: tx.id,
-          amount: tx.agreedPrice.toNumber(),
-          paymentReference: lineRef(tx.id),
-        }),
-      );
+      orders.push({
+        providerId: tx.providerId,
+        sourceType: PayoutSourceType.event_asset_transaction,
+        sourceId: tx.id,
+        amount: tx.agreedPrice.toNumber(),
+        paymentReference: lineRef(tx.id),
+      });
     }
     for (const tx of earning(booking.serviceTransactions)) {
-      jobs.push(
-        this.createAndFire({
-          providerId: tx.providerId,
-          sourceType: PayoutSourceType.event_service_transaction,
-          sourceId: tx.id,
-          amount: tx.agreedPrice.toNumber(),
-          paymentReference: lineRef(tx.id),
-        }),
-      );
+      orders.push({
+        providerId: tx.providerId,
+        sourceType: PayoutSourceType.event_service_transaction,
+        sourceId: tx.id,
+        amount: tx.agreedPrice.toNumber(),
+        paymentReference: lineRef(tx.id),
+      });
     }
     // A direct venue booking (the only case Event.voucherId is ever set —
     // see its schema comment) has exactly one venueTransaction and no
@@ -1629,19 +1650,17 @@ export default class PayoutSvc {
         agreedPriceForPayout.toNumber(),
         { targetVenueId: tx.venueId },
         tx.id,
-        jobs,
+        orders,
         venueRef(tx.id),
         paidAt,
       );
-      jobs.push(
-        this.createAndFire({
-          providerId: tx.providerId,
-          sourceType: PayoutSourceType.event_venue_transaction,
-          sourceId: tx.id,
-          amount: ownerAmount,
-          paymentReference: venueRef(tx.id),
-        }),
-      );
+      orders.push({
+        providerId: tx.providerId,
+        sourceType: PayoutSourceType.event_venue_transaction,
+        sourceId: tx.id,
+        amount: ownerAmount,
+        paymentReference: venueRef(tx.id),
+      });
     }
     // Host's own cut — one per booking (sourceId = booking.id is fine here, there's
     // only ever one Host per Event).
@@ -1650,21 +1669,19 @@ export default class PayoutSvc {
       this.eventFoxerCommission(booking, chargedLines).toNumber(),
       { targetEventId: booking.eventId },
       booking.id,
-      jobs,
+      orders,
       payments.latest,
       paidAt,
     );
-    jobs.push(
-      this.createAndFire({
-        providerId: booking.event.organizerId,
-        sourceType: PayoutSourceType.event_host_markup,
-        sourceId: booking.id,
-        amount: hostAmount,
-        paymentReference: payments.latest,
-      }),
-    );
+    orders.push({
+      providerId: booking.event.organizerId,
+      sourceType: PayoutSourceType.event_host_markup,
+      sourceId: booking.id,
+      amount: hostAmount,
+      paymentReference: payments.latest,
+    });
 
-    const results = await Promise.allSettled(jobs);
+    const results = await Promise.allSettled([this.payTogether(orders)]);
     this.logFailures(results, "booking", bookingId);
   }
 

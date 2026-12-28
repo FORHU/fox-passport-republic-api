@@ -76,11 +76,15 @@ describe("Stripe payout setup (api#363)", () => {
     signTestSession({ userId: paidRecipient, systemRole: "user" });
 
   const newPayout = (providerId: string, amount = 1000) =>
-    PayoutSvc.createPayoutRecord({
-      providerId,
-      sourceType: PayoutSourceType.sponsorship,
-      sourceId: `src_${runId}_${Math.random().toString(36).slice(2)}`,
-      amount,
+    prisma.payout.create({
+      data: {
+        providerId,
+        sourceType: PayoutSourceType.sponsorship,
+        sourceId: `src_${runId}_${Math.random().toString(36).slice(2)}`,
+        allocationAmount: amount,
+        payoutAmount: amount,
+        autoSend: true,
+      },
     });
 
   const postWebhook = (event: {
