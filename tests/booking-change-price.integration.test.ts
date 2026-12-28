@@ -745,6 +745,20 @@ describe("booking changes keep accepted prices (api#851)", () => {
       expect(await state(id)).toMatchObject({ total: 15750, agreed: 15000 });
     });
 
+    it("takes the booking before its venue when longer dates are checked (api#930)", async () => {
+      const { id, from } = await bookedHall();
+      const req = await ask("booking", id, { proposedEndDate: at(from + 3) });
+      const { venueId } = await prisma.eventVenueTransaction.findFirstOrThrow({
+        where: { bookingId: id },
+      });
+      expect(
+        await takesBookingBeforeLines(id, () => Edits.approve(req.id, foxer), {
+          kind: "venue",
+          id: venueId,
+        }),
+      ).toBe(true);
+    });
+
     it.each([0, 1, 2, 3])(
       "gives back the same whether a removed day or a cancellation gets there first (%i)",
       async (n) => {

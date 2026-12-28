@@ -87,14 +87,7 @@ export async function stampEventLinePolicies(
       },
     }),
   ]);
-  for (const l of venues) {
-    await db.eventVenueTransaction.update({
-      where: { id: l.id },
-      data: {
-        cancellationPolicySnapshot: snapshotOf(l.venue.cancellationPolicy),
-      },
-    });
-  }
+  // Gear, services, venues: the order every change locks them in (api#930).
   for (const l of assets) {
     await db.eventAssetTransaction.update({
       where: { id: l.id },
@@ -108,6 +101,14 @@ export async function stampEventLinePolicies(
       where: { id: l.id },
       data: {
         cancellationPolicySnapshot: snapshotOf(l.service.cancellationPolicy),
+      },
+    });
+  }
+  for (const l of venues) {
+    await db.eventVenueTransaction.update({
+      where: { id: l.id },
+      data: {
+        cancellationPolicySnapshot: snapshotOf(l.venue.cancellationPolicy),
       },
     });
   }
