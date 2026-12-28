@@ -765,10 +765,16 @@ export default class RefundSvc {
     }
     if (!existing) return;
 
-    await prisma.refund.update({
-      where: { id: existing.id },
+    // As it was read: a failure or a retry that landed since wins (api#927).
+    const { count } = await prisma.refund.updateMany({
+      where: {
+        id: existing.id,
+        providerReference: refund.id,
+        status: existing.status,
+      },
       data: { status: RefundStatus.succeeded, nextAttemptAt: null },
     });
+    if (count === 0) return;
 
     if (existing.payment) {
       await PaymentRepo.markRefundStatusFromRefunds(existing.payment.id);

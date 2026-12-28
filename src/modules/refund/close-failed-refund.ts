@@ -1,15 +1,15 @@
 import { Prisma, Refund, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { conflict } from "../../utils/errors";
-import { hasRoomToRetry } from "./refund-room";
+import { roomLeft } from "./refund-room";
 
 /**
  * Closes a refund that won't be sent: the client got the money another way
  * (`given`), or an admin decided it isn't owed. One that is being sent settles
  * by itself, so closing it here as well could pay it twice (api#927).
  *
- * When the same money already went back in another refund, this one ends at
- * zero: counted at its amount too, it would hold back money still owed.
+ * What already went back in another refund is taken off this one, down to
+ * zero: counted here too, it would hold back money that is still owed.
  */
 export async function closeFailedRefund(
   id: string,
@@ -21,9 +21,15 @@ export async function closeFailedRefund(
     if (refund.paymentId) {
       await tx.$executeRaw`SELECT id FROM payments WHERE id = ${refund.paymentId} FOR UPDATE`;
     }
-    const covered =
-      refund.status === RefundStatus.failed &&
-      !(await hasRoomToRetry(refund, tx));
+    const room =
+      refund.status === RefundStatus.failed
+        ? await roomLeft(refund, tx)
+        : refund.amount;
+    const covered = refund.amount.sub(room);
+    const share = (of: Prisma.Decimal | null) =>
+      of && room.gt(0)
+        ? of.mul(room).div(refund.amount).toDecimalPlaces(2)
+        : null;
     const wasStripes = refund.providerReference
       ? ` Stripe's failed refund: ${refund.providerReference}.`
       : "";
@@ -34,18 +40,16 @@ export async function closeFailedRefund(
       // reopen this.
       providerReference: null,
       ...(how.reason && { reason: how.reason }),
-      ...(covered
+      ...(covered.gt(0)
         ? {
-            amount: 0,
-            lastError: `Closed at zero: ${refund.amount.toFixed(2)} already went back in another refund.${wasStripes}`,
+            amount: room,
+            lastError: `Closed at ${room.toFixed(2)}: ${covered.toFixed(2)} of ${refund.amount.toFixed(2)} already went back in another refund.${wasStripes}`,
           }
         : wasStripes && { lastError: `Closed by an admin.${wasStripes}` }),
       // Nobody gives back a share of money the client didn't get, or that
       // another refund already took back (api#924).
-      ...((covered || !how.given) && {
-        supplierClawback: null,
-        commissionClawback: null,
-      }),
+      supplierClawback: how.given ? share(refund.supplierClawback) : null,
+      commissionClawback: how.given ? share(refund.commissionClawback) : null,
     };
     const { count } = await tx.refund.updateMany({
       where: {
