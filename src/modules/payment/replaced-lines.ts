@@ -58,7 +58,7 @@ export async function appliedSwaps(
   const givenBack = lowered.length
     ? await db.refund.findMany({
         where: {
-          status: { in: [RefundStatus.pending, RefundStatus.succeeded] },
+          // One that failed is still owed, and waits to be sent (api#927).
           OR: lowered.map((r) => ({
             sendKey: { startsWith: swapRefundKey(r.id) },
           })),
@@ -177,6 +177,12 @@ const SWAP_REFUND = "event-edit-decrease-";
 /** Starts the key of every refund a cheaper swap sends (`EventEditSvc`). */
 export const swapRefundKey = (proposalId: string) =>
   `${SWAP_REFUND}${proposalId}-`;
+
+/** The swap a refund's send key names, if a cheaper swap sent it. */
+export const swapOfRefundKey = (key: string | null): string | null =>
+  key?.startsWith(SWAP_REFUND)
+    ? key.slice(SWAP_REFUND.length, SWAP_REFUND.length + 36)
+    : null;
 
 /**
  * The lines a live one took the place of. One whose replacements were all

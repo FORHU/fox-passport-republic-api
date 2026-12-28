@@ -223,13 +223,9 @@ describe("what already went back is not refunded twice", () => {
 
     expect(out.estimatedRefund.toNumber()).toBe(700);
     expect(out.stillBooked).toBe(700);
+    // Whatever its status: one that failed is still owed (api#927).
     expect(m.refunded.mock.calls[0][0].where).toEqual({
       paymentId: { in: ["pay1"] },
-      OR: [
-        { status: { in: ["succeeded", "pending"] } },
-        // A change's refund that failed is still owed (api#851).
-        { status: "failed", editRequestId: { not: null } },
-      ],
     });
   });
 

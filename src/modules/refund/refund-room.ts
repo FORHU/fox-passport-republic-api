@@ -1,0 +1,184 @@
+import {
+  InvoiceSourceType,
+  PaymentStatus,
+  Prisma,
+  RefundStatus,
+} from "@prisma/client";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
+import { eventBreakdownLines } from "../payment/event-breakdown-snapshot";
+import {
+  appliedSwaps,
+  invoicedLine,
+  paidBesideInvoice,
+  swapOfRefundKey,
+  withReplacements,
+} from "../payment/replaced-lines";
+
+/** Each refund is stored to the cent, so a line's parts can differ by one. */
+const ROUNDING = new Prisma.Decimal("0.02");
+
+/** Money that went back, or is on its way. */
+const GIVEN: RefundStatus[] = [RefundStatus.pending, RefundStatus.succeeded];
+
+const TOOK_MONEY: PaymentStatus[] = [
+  PaymentStatus.paid,
+  PaymentStatus.partially_refunded,
+  PaymentStatus.refunded,
+];
+
+type Row = Prisma.RefundGetPayload<object>;
+
+const sum = (rows: { amount: Prisma.Decimal }[]) =>
+  rows.reduce((s, r) => s.add(r.amount), new Prisma.Decimal(0));
+
+/**
+ * What the client paid for an Event's invoiced line, moved by the Supplier
+ * swaps since, and the ids it has had. Null when it can't be told.
+ */
+async function paidForLine(
+  invoiceItemId: string,
+  db: AppTransactionClient,
+): Promise<{ paid: Prisma.Decimal; ids: string[] } | null> {
+  const item = await db.invoiceItem.findUnique({
+    where: { id: invoiceItemId },
+    include: {
+      invoice: {
+        include: { payments: { where: { status: { in: TOOK_MONEY } } } },
+      },
+    },
+  });
+  if (!item) return null;
+  const query = {
+    where: { id: item.sourceId },
+    select: { eventId: true },
+  } as const;
+  const found =
+    item.sourceType === InvoiceSourceType.event_asset_transaction
+      ? await db.eventAssetTransaction.findUnique(query)
+      : item.sourceType === InvoiceSourceType.event_service_transaction
+        ? await db.eventServiceTransaction.findUnique(query)
+        : item.sourceType === InvoiceSourceType.event_venue_transaction
+          ? await db.eventVenueTransaction.findUnique(query)
+          : null;
+  if (!found) return null;
+  const linesOf = { where: { eventId: found.eventId } };
+  const lines =
+    item.sourceType === InvoiceSourceType.event_asset_transaction
+      ? await db.eventAssetTransaction.findMany(linesOf)
+      : item.sourceType === InvoiceSourceType.event_service_transaction
+        ? await db.eventServiceTransaction.findMany(linesOf)
+        : await db.eventVenueTransaction.findMany(linesOf);
+  const bookingIds = [
+    ...new Set(lines.flatMap((l) => (l.bookingId ? [l.bookingId] : []))),
+  ];
+  const { swaps } = await paidBesideInvoice(
+    found.eventId,
+    bookingIds,
+    item.invoice.payments[0]?.id ?? "",
+    db,
+  );
+  const ids = [item.sourceId];
+  // Oldest swap first, so this follows the line to its last one.
+  for (const s of swaps.values()) {
+    if (s.from === ids[ids.length - 1]) ids.push(s.to);
+  }
+  const current = ids[ids.length - 1];
+  const line = withReplacements(
+    eventBreakdownLines(item.invoice.platformFeeSnapshot),
+    swaps,
+    lines,
+  ).get(current);
+  const delta = invoicedLine(
+    current,
+    swaps,
+    (id) => id === item.sourceId,
+  )?.delta;
+  return {
+    paid: line
+      ? new Prisma.Decimal(line.lineTotal)
+      : item.amount.add(delta ?? 0),
+    ids,
+  };
+}
+
+/**
+ * Whether a failed refund can still be sent without giving back more than was
+ * paid (api#927). A failed refund keeps its amount reserved, so there is room,
+ * unless the same money has gone back another way since: by hand, or before
+ * failed refunds were counted.
+ */
+export async function hasRoomToRetry(
+  refund: Row,
+  db: AppTransactionClient = prisma,
+): Promise<boolean> {
+  if (refund.paymentId) {
+    const payment = await db.payment.findUnique({
+      where: { id: refund.paymentId },
+      select: { amount: true },
+    });
+    const others = await db.refund.findMany({
+      where: {
+        paymentId: refund.paymentId,
+        id: { not: refund.id },
+        status: { in: GIVEN },
+      },
+      select: { amount: true },
+    });
+    if (
+      payment &&
+      sum(others).add(refund.amount).gt(payment.amount.add(ROUNDING))
+    ) {
+      return false;
+    }
+  }
+
+  const itemId = refund.invoiceItemId ?? (await swappedItem(refund, db));
+  const line = itemId ? await paidForLine(itemId, db) : null;
+  if (!itemId || !line) return true;
+  const others = await db.refund.findMany({
+    where: {
+      id: { not: refund.id },
+      status: { in: GIVEN },
+      OR: [
+        { invoiceItemId: itemId },
+        { assetTransactionId: { in: line.ids } },
+        { serviceTransactionId: { in: line.ids } },
+      ],
+    },
+    select: { amount: true },
+  });
+  // What a cheaper swap gives back is already off what was paid.
+  const own = refund.invoiceItemId ? refund.amount : new Prisma.Decimal(0);
+  return sum(others).add(own).lte(line.paid.add(ROUNDING));
+}
+
+/** The invoice item behind a cheaper Supplier swap's refund. */
+async function swappedItem(
+  refund: Row,
+  db: AppTransactionClient,
+): Promise<string | null> {
+  const proposalId = swapOfRefundKey(refund.sendKey);
+  if (!proposalId) return null;
+  const swap = await db.eventEditProposal.findUnique({
+    where: { id: proposalId },
+    select: { eventId: true, replacesTransactionId: true },
+  });
+  if (!swap?.replacesTransactionId) return null;
+  const swaps = await appliedSwaps(swap.eventId, undefined, db);
+  const ids = [swap.replacesTransactionId];
+  for (
+    let s = swaps.get(ids[0]);
+    s && !ids.includes(s.from);
+    s = swaps.get(s.from)
+  ) {
+    ids.push(s.from);
+  }
+  const item = await db.invoiceItem.findFirst({
+    where: {
+      sourceId: { in: ids },
+      invoice: { payments: { some: { status: { in: TOOK_MONEY } } } },
+    },
+    select: { id: true },
+  });
+  return item?.id ?? null;
+}

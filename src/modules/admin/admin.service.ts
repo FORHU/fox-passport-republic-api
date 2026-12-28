@@ -826,26 +826,15 @@ export default class AdminSvc {
         (id) => id === invoiceItem.sourceId,
       )!;
 
-      // Counts `pending` refunds too, not just `succeeded` — the Stripe
-      // confirmation that flips a refund to `succeeded` happens AFTER this
-      // transaction commits (never call Stripe while holding a lock), so a
-      // refund is already committing that amount the moment its row is
-      // created here, same principle as AvailabilitySvc's reserving-status
-      // set. Counting only `succeeded` left a real window where two
-      // concurrent admin refunds could each see the full balance still
-      // available — caught by this module's own concurrency test, not
-      // assumed safe.
-      const countedStatuses: RefundStatus[] = [
-        RefundStatus.pending,
-        RefundStatus.succeeded,
-      ];
-      // Every refund already on this line: an admin's (tagged with the
-      // transaction) and an Event cancellation's (tagged with the invoice
-      // item), so the same money is never refunded twice.
-      const alreadyRefunded = await tx.refund.aggregate({
-        _sum: { amount: true },
+      // Every refund already on this line, so the same money never goes back
+      // twice: an admin's (tagged with the transaction) and an Event
+      // cancellation's (tagged with the invoice item). `pending` ones count,
+      // as Stripe is only called after this transaction, and `failed` ones
+      // too: they are still owed and are sent again from the failed refunds
+      // (api#927).
+      const earlier = await tx.refund.findMany({
+        select: { amount: true, status: true },
         where: {
-          status: { in: countedStatuses },
           OR: [
             { invoiceItemId: invoiceItem.id },
             data.kind === "asset"
@@ -854,6 +843,11 @@ export default class AdminSvc {
           ],
         },
       });
+      const total = (rows: typeof earlier) =>
+        rows.reduce((sum, r) => sum.add(r.amount), new Prisma.Decimal(0));
+      const stillOwed = total(
+        earlier.filter((r) => r.status === RefundStatus.failed),
+      );
       // What the client was charged for this line, from the invoice they
       // paid: with the per-line breakdown (#264), the Foxer price plus its
       // commission, FoxPassport fee and processing fee, all refundable
@@ -867,7 +861,7 @@ export default class AdminSvc {
       const linePaid = line
         ? new Prisma.Decimal(line.lineTotal)
         : origin.delta.add(invoiceItem.amount);
-      const lineLeft = linePaid.sub(alreadyRefunded._sum?.amount ?? 0);
+      const lineLeft = linePaid.sub(total(earlier));
 
       const own = RefundSvc.isRefundable(invoicePayment)
         ? [invoicePayment]
@@ -895,7 +889,11 @@ export default class AdminSvc {
       ).toNumber();
       if (data.amount > remaining) {
         throw new Error(
-          `Refund amount exceeds the remaining refundable balance for this item (remaining: ${remaining})`,
+          `Refund amount exceeds the remaining refundable balance for this item (remaining: ${remaining})${
+            stillOwed.gt(0)
+              ? `. ${stillOwed.toString()} of it failed before and is still owed: send that one again from the failed refunds`
+              : ""
+          }`,
         );
       }
 
