@@ -131,7 +131,7 @@ async function atStripe(row: Refund): Promise<Stripe.Refund> {
     );
     if (mine) return mine;
   }
-  return stripe.refunds.create(
+  const made = await stripe.refunds.create(
     {
       payment_intent: row.providerIntent!,
       amount: toStripeAmount(
@@ -142,6 +142,9 @@ async function atStripe(row: Refund): Promise<Stripe.Refund> {
     },
     { idempotencyKey: row.sendKey ?? `refund-${row.id}` },
   );
+  // For a key it has seen Stripe repeats its first answer, so a refund that
+  // failed since would still read as succeeded (api#927).
+  return row.attempts > 1 ? stripe.refunds.retrieve(made.id) : made;
 }
 
 /** What follows from a refund that went through. Safe to repeat. */
@@ -175,10 +178,16 @@ export async function sendRefund(id: string): Promise<Refund> {
   const row = await prisma.refund.findUniqueOrThrow({ where: { id } });
   if (count === 0) return row;
 
-  // A webhook may have settled it meanwhile, so only a pending row is written.
+  // A webhook may have settled it meanwhile, or an admin sent it again, so only
+  // the try this call made is written.
   const write = async (data: Prisma.RefundUpdateManyMutationInput) => {
     await prisma.refund.updateMany({
-      where: { id, status: RefundStatus.pending },
+      where: {
+        id,
+        status: RefundStatus.pending,
+        attempts: row.attempts,
+        sendKey: row.sendKey,
+      },
       data,
     });
     return prisma.refund.findUniqueOrThrow({ where: { id } });
@@ -227,6 +236,7 @@ export async function sendRefund(id: string): Promise<Refund> {
         ? new Date(now.getTime() + SETTLING_MS)
         : null,
   });
+  if (after.status === RefundStatus.failed) announceToAdmins("disputes");
   if (after.status === RefundStatus.succeeded) {
     await settled(after).catch((e) =>
       console.error(`Couldn't follow up refund ${id}`, e),

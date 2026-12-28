@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   AssetStatus,
   EventTemplateStatus,
@@ -25,9 +26,9 @@ import {
   withReplacements,
 } from "../payment/replaced-lines";
 import { shareOf } from "../pricing/event-breakdown";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import IdempotencySvc from "../idempotency/idempotency.service";
-import { AppError } from "../../utils/errors";
+import { AppError, conflict } from "../../utils/errors";
 import { requireRejectionReason } from "../../utils/rejection-reason";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import AppointmentService from "../appointment/appointment.service";
@@ -570,6 +571,18 @@ export default class AdminSvc {
         if (payment.status !== PaymentStatus.paid) {
           throw new AppError("This payment is no longer paid", 409);
         }
+        // One that failed is still owed and can still be sent, so what is given
+        // by hand is recorded on it, not beside it (api#927).
+        const failed = await tx.refund.findFirst({
+          where: { paymentId, status: RefundStatus.failed },
+          select: { id: true },
+        });
+        if (failed) {
+          throw conflict(
+            "A refund of this payment failed and is still owed. Send it again or settle it by hand from the failed refunds first",
+            "REFUND_FAILED_BEFORE",
+          );
+        }
         const refunded = await tx.refund.aggregate({
           _sum: { amount: true },
           where: {
@@ -700,7 +713,14 @@ export default class AdminSvc {
     amount: number;
     reason: string;
     adminId: string;
+    idempotencyKey: string;
   }) {
+    // On the refunds themselves, so a request that is run again after a crash
+    // finds what the first one queued (api#927).
+    const request = `admin-refund-${createHash("sha256")
+      .update(`${data.adminId}:${data.idempotencyKey}`)
+      .digest("hex")
+      .slice(0, 40)}-`;
     if (data.amount <= 0)
       throw new Error("Refund amount must be greater than zero");
 
@@ -710,6 +730,17 @@ export default class AdminSvc {
     // actually left — the second one's own recompute, done after the first
     // has committed, sees the reduced remaining balance. Its booking is locked
     // first, as a Supplier swap does, so none is applied meanwhile (api#924).
+    const paidOutAlready = async (tx: AppTransactionClient) =>
+      !!(await tx.payout.findFirst({
+        where: {
+          sourceType:
+            data.kind === "asset"
+              ? "event_asset_transaction"
+              : "event_service_transaction",
+          sourceId: data.transactionId,
+        },
+        select: { id: true },
+      }));
     const { queued, alreadyPaidOut } = await prisma.$transaction(async (tx) => {
       const found =
         data.kind === "asset"
@@ -739,6 +770,14 @@ export default class AdminSvc {
               where: { id: data.transactionId },
             });
       if (!row) throw new Error("Transaction not found");
+
+      const again = await tx.refund.findMany({
+        where: { sendKey: { startsWith: request } },
+        orderBy: { createdAt: "asc" },
+      });
+      if (again.length > 0) {
+        return { queued: again, alreadyPaidOut: await paidOutAlready(tx) };
+      }
 
       // The Event's lines of this kind: a replacement is always the same
       // kind as the line it replaced.
@@ -827,26 +866,15 @@ export default class AdminSvc {
         (id) => id === invoiceItem.sourceId,
       )!;
 
-      // Counts `pending` refunds too, not just `succeeded` — the Stripe
-      // confirmation that flips a refund to `succeeded` happens AFTER this
-      // transaction commits (never call Stripe while holding a lock), so a
-      // refund is already committing that amount the moment its row is
-      // created here, same principle as AvailabilitySvc's reserving-status
-      // set. Counting only `succeeded` left a real window where two
-      // concurrent admin refunds could each see the full balance still
-      // available — caught by this module's own concurrency test, not
-      // assumed safe.
-      const countedStatuses: RefundStatus[] = [
-        RefundStatus.pending,
-        RefundStatus.succeeded,
-      ];
-      // Every refund already on this line: an admin's (tagged with the
-      // transaction) and an Event cancellation's (tagged with the invoice
-      // item), so the same money is never refunded twice.
-      const alreadyRefunded = await tx.refund.aggregate({
-        _sum: { amount: true },
+      // Every refund already on this line, so the same money never goes back
+      // twice: an admin's (tagged with the transaction) and an Event
+      // cancellation's (tagged with the invoice item). `pending` ones count,
+      // as Stripe is only called after this transaction, and `failed` ones
+      // too: they are still owed and are sent again from the failed refunds
+      // (api#927).
+      const earlier = await tx.refund.findMany({
+        select: { amount: true, status: true },
         where: {
-          status: { in: countedStatuses },
           OR: [
             { invoiceItemId: invoiceItem.id },
             data.kind === "asset"
@@ -855,6 +883,19 @@ export default class AdminSvc {
           ],
         },
       });
+      const total = (rows: typeof earlier) =>
+        rows.reduce((sum, r) => sum.add(r.amount), new Prisma.Decimal(0));
+      const stillOwed = total(
+        earlier.filter((r) => r.status === RefundStatus.failed),
+      );
+      // Sent again as well as refunded anew, the money could go back twice, so
+      // the failed one comes first.
+      if (stillOwed.gt(0)) {
+        throw conflict(
+          `${stillOwed.toFixed(2)} of this item failed before and is still owed. Send it again or settle it from the failed refunds, then refund the rest`,
+          "REFUND_FAILED_BEFORE",
+        );
+      }
       // What the client was charged for this line, from the invoice they
       // paid: with the per-line breakdown (#264), the Foxer price plus its
       // commission, FoxPassport fee and processing fee, all refundable
@@ -868,7 +909,7 @@ export default class AdminSvc {
       const linePaid = line
         ? new Prisma.Decimal(line.lineTotal)
         : origin.delta.add(invoiceItem.amount);
-      const lineLeft = linePaid.sub(alreadyRefunded._sum?.amount ?? 0);
+      const lineLeft = linePaid.sub(total(earlier));
 
       const own = RefundSvc.isRefundable(invoicePayment)
         ? [invoicePayment]
@@ -928,6 +969,7 @@ export default class AdminSvc {
             intent: part.from.providerReference,
             amount: part.amount,
             reason: data.reason,
+            sendKey: `${request}${part.from.id}`,
             line: {
               invoiceItemId: invoiceItem.id,
               initiatedByAdminId: data.adminId,
@@ -941,23 +983,7 @@ export default class AdminSvc {
         );
       }
 
-      // Reported to the admin: a payout that already went out is reversed
-      // once the refund goes through, best effort (a failed reversal is logged, not retried).
-      const paidOut = await tx.payout.findFirst({
-        where: {
-          sourceType:
-            data.kind === "asset"
-              ? "event_asset_transaction"
-              : "event_service_transaction",
-          sourceId: data.transactionId,
-        },
-        select: { id: true },
-      });
-
-      return {
-        queued: refunds,
-        alreadyPaidOut: !!paidOut,
-      };
+      return { queued: refunds, alreadyPaidOut: await paidOutAlready(tx) };
     });
 
     // Usually one refund. A replacement that cost more was paid by two

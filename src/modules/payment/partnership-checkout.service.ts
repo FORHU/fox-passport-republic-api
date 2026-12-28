@@ -1,14 +1,13 @@
 import { AppError, notFound } from "../../utils/errors";
-import Stripe from "stripe";
 import { prisma } from "../../utils/prisma";
 import { partnershipsLink } from "../../utils/notification-links";
 import InvoiceSvc from "./invoice.service";
 import CheckoutSvc from "./checkout.service";
 import PromotionSvc from "../promotion/promotion.service";
 import PayoutSvc from "../payout/payout.service";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import NotificationService from "../notifications/user-notification.service";
-import { STRIPE_SECRET_KEY } from "../../config";
-import { toStripeCents, formatCurrency } from "../../utils/pricing";
+import { formatCurrency } from "../../utils/pricing";
 import {
   InvoiceSourceType,
   PartnershipType,
@@ -16,10 +15,6 @@ import {
 } from "@prisma/client";
 
 const REUSABLE_STATUSES = ["pending", "processing"] as const;
-
-const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-08-27.basil",
-});
 
 export default class PartnershipCheckoutSvc {
   /**
@@ -183,38 +178,28 @@ export default class PartnershipCheckoutSvc {
       );
     }
 
-    let stripeRefundId: string | null = null;
-    let status: RefundStatus = RefundStatus.succeeded;
-    try {
-      const sr = await stripe.refunds.create({
-        payment_intent: payment.providerReference!,
-        amount: toStripeCents(invoiceItem.amount.toNumber()),
+    // Claimed and recorded before Stripe is called, so a second cancellation
+    // at the same moment refunds nothing, and a refund with no answer is sent
+    // again with the same key (api#927).
+    const queued = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.invoice.updateMany({
+        where: { id: invoice.id, status: "paid" },
+        data: { status: "partially_refunded" },
       });
-      status =
-        sr.status === "succeeded"
-          ? RefundStatus.succeeded
-          : sr.status === "failed"
-            ? RefundStatus.failed
-            : RefundStatus.pending;
-      stripeRefundId = sr.id;
-    } catch (e: unknown) {
-      const err = e as Error;
-      status = RefundStatus.failed;
-      console.error(
-        `Sponsorship cancellation refund failed for proposal ${proposalId}: ${err.message}`,
-      );
-    }
-
-    const refund = await prisma.refund.create({
-      data: {
+      if (claimed.count === 0) {
+        throw new AppError("This sponsorship has already been refunded.", 409);
+      }
+      return queueRefund(tx, {
+        target: {},
         paymentId: payment.id,
-        invoiceItemId: invoiceItem.id,
+        intent: payment.providerReference!,
         amount: invoiceItem.amount,
-        providerReference: stripeRefundId,
-        status,
         reason: "Sponsorship cancelled by partner",
-      },
+        line: { invoiceItemId: invoiceItem.id },
+        sendKey: `sponsorship-cancel-${proposalId}`,
+      });
     });
+    const [refund] = await sendRefunds([queued]);
 
     await PayoutSvc.reversePayoutForSource(
       proposalId,
@@ -227,7 +212,9 @@ export default class PartnershipCheckoutSvc {
       where: { id: invoice.id },
       data: {
         status:
-          status === RefundStatus.succeeded ? "refunded" : "partially_refunded",
+          refund.status === RefundStatus.succeeded
+            ? "refunded"
+            : "partially_refunded",
       },
     });
 

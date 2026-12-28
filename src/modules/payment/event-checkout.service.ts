@@ -3,7 +3,6 @@ import {
   agreedPolicy,
   stampAgreedPolicies,
 } from "../cancellation-policy/agreed-policy";
-import Stripe from "stripe";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import InvoiceSvc from "./invoice.service";
 import {
@@ -29,9 +28,9 @@ import PricingSvc from "../pricing/pricing.service";
 import RefundSvc from "../refund/refund.service";
 import PromotionSvc from "../promotion/promotion.service";
 import PayoutSvc from "../payout/payout.service";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import NotificationService from "../notifications/user-notification.service";
 import AvailabilitySvc from "../availability/availability.service";
-import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
 import { currencyForCountry, DEFAULT_CURRENCY } from "../../utils/currency";
 import {
@@ -150,10 +149,6 @@ function vouchersNotOffered() {
     "VOUCHERS_NOT_OFFERED_ON_EVENTS",
   );
 }
-
-const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-08-27.basil",
-});
 
 export default class EventCheckoutSvc {
   /**
@@ -1202,7 +1197,7 @@ export default class EventCheckoutSvc {
       });
     });
 
-    const refunds = [];
+    const refunds: Refund[] = [];
     // Issued or pending: a wallet refund (GCash, Maya) often comes back
     // `pending`, and it's still money on its way back to the client.
     let totalRefunded = new Prisma.Decimal(0);
@@ -1232,7 +1227,7 @@ export default class EventCheckoutSvc {
     // payment they came from may be empty by now, and so not listed here.
     const earlier = await prisma.refund.findMany({
       where: {
-        status: { in: COUNTED_REFUND_STATUSES },
+        // One that failed is still owed and waits to be sent again (api#927).
         OR: [
           {
             paymentId: {
@@ -1255,6 +1250,7 @@ export default class EventCheckoutSvc {
       select: {
         paymentId: true,
         amount: true,
+        status: true,
         invoiceItemId: true,
         assetTransactionId: true,
         serviceTransactionId: true,
@@ -1265,13 +1261,20 @@ export default class EventCheckoutSvc {
     );
     const refundedByTx = new Map<string, Prisma.Decimal>();
     const refundedByPayment = new Map<string, Prisma.Decimal>();
+    // Without the ones that failed: what the invoices say went back.
+    const givenByPayment = new Map<string, Prisma.Decimal>();
     const add = (
       map: Map<string, Prisma.Decimal>,
       key: string,
       amount: Prisma.Decimal,
     ) => map.set(key, (map.get(key) ?? new Prisma.Decimal(0)).add(amount));
     for (const r of earlier) {
-      if (r.paymentId) add(refundedByPayment, r.paymentId, r.amount);
+      if (r.paymentId) {
+        add(refundedByPayment, r.paymentId, r.amount);
+        if (COUNTED_REFUND_STATUSES.includes(r.status)) {
+          add(givenByPayment, r.paymentId, r.amount);
+        }
+      }
       const txId =
         (r.invoiceItemId && txIdOfItem.get(r.invoiceItemId)) ??
         r.assetTransactionId ??
@@ -1280,6 +1283,7 @@ export default class EventCheckoutSvc {
     }
     if (!RefundSvc.isRefundable(payment)) {
       refundedByPayment.set(payment.id, payment.amount);
+      givenByPayment.set(payment.id, payment.amount);
     }
 
     for (const tx of allTx) {
@@ -1337,61 +1341,52 @@ export default class EventCheckoutSvc {
         parts.push({ from: payment, amount: new Prisma.Decimal(0) });
       }
 
-      // What really went back (or is on its way) for this line.
-      let sent = new Prisma.Decimal(0);
-      for (const { from, amount } of parts) {
-        const own = from.id === payment.id;
-        let stripeRefundId: string | null = null;
-        let status: RefundStatus = RefundStatus.succeeded;
-
-        if (amount.gt(0)) {
-          try {
-            // One cancellation refunds a line once, even if it is retried
-            // (api#786).
-            const stripeRefund = await stripe.refunds.create(
-              {
-                payment_intent: from.providerReference!,
-                amount: toStripeCents(amount.toNumber()),
-              },
-              {
-                idempotencyKey: own
+      // Recorded before Stripe is called, and sent by the refund queue: one
+      // with no answer stays pending and is sent again with the same key
+      // (api#927).
+      const rows = await prisma.$transaction(async (db) => {
+        const out: Refund[] = [];
+        for (const { from, amount } of parts) {
+          if (amount.lte(0)) {
+            out.push(
+              await db.refund.create({
+                data: {
+                  paymentId: from.id,
+                  invoiceItemId: invoiceItem.id,
+                  amount,
+                  status: RefundStatus.succeeded,
+                  reason: policyReason,
+                },
+              }),
+            );
+            continue;
+          }
+          add(refundedByPayment, from.id, amount);
+          out.push(
+            await queueRefund(db, {
+              target: {},
+              paymentId: from.id,
+              intent: from.providerReference!,
+              amount,
+              reason: policyReason,
+              line: { invoiceItemId: invoiceItem.id },
+              // One cancellation refunds a line once, even if it is retried
+              // (api#786).
+              sendKey:
+                from.id === payment.id
                   ? `event-cancel-${eventId}-${invoiceItem.id}`
                   : `event-cancel-${eventId}-${invoiceItem.id}-${from.id}`,
-              },
-            );
-            status =
-              stripeRefund.status === "succeeded"
-                ? RefundStatus.succeeded
-                : stripeRefund.status === "failed"
-                  ? RefundStatus.failed
-                  : RefundStatus.pending;
-            stripeRefundId = stripeRefund.id;
-          } catch (e: unknown) {
-            const err = e as Error;
-            status = RefundStatus.failed;
-            console.error(
-              `Event cancellation refund failed for invoice item ${invoiceItem.id} (event ${eventId}): ${err.message}`,
-            );
-          }
+            }),
+          );
         }
-
-        const refundRow = await prisma.refund.create({
-          data: {
-            paymentId: from.id,
-            invoiceItemId: invoiceItem.id,
-            amount,
-            providerReference: stripeRefundId,
-            status,
-            reason: policyReason,
-          },
-        });
-        refunds.push(refundRow);
-        if (COUNTED_REFUND_STATUSES.includes(status)) {
-          sent = sent.add(amount);
-          add(refundedByPayment, from.id, amount);
-        }
+        return out;
+      });
+      for (const row of await sendRefunds(rows)) {
+        refunds.push(row);
+        if (row.status === RefundStatus.failed) continue;
+        totalRefunded = totalRefunded.add(row.amount);
+        add(givenByPayment, row.paymentId!, row.amount);
       }
-      totalRefunded = totalRefunded.add(sent);
 
       // Only the Foxer's share of the refund is clawed back from their payout.
       const foxerRefund = line
@@ -1419,7 +1414,7 @@ export default class EventCheckoutSvc {
           ? "partially_refunded"
           : "paid";
     const givenBack = (id: string) =>
-      refundedByPayment.get(id) ?? new Prisma.Decimal(0);
+      givenByPayment.get(id) ?? new Prisma.Decimal(0);
     const differencesByInvoice = new Map<string, typeof differencePayments>();
     for (const p of differencePayments) {
       if (!p.invoiceId) continue;

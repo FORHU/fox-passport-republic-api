@@ -1,3 +1,4 @@
+import { closeFailedRefund } from "../refund/close-failed-refund";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { REAL_BOOKING } from "../../utils/seed-activity";
 import {
@@ -337,16 +338,7 @@ export default class AdminRepo {
     // moving status to `succeeded` is itself the resolution (see
     // `RefundSvc.getFailedRefunds`); the note is folded into `reason`, the
     // one surviving free-text field, rather than dropped.
-    return prisma.refund.update({
-      where: { id },
-      data: {
-        status: "succeeded",
-        reason: data.reason,
-        // The client got nothing back, so nobody pays for it (api#924).
-        supplierClawback: null,
-        commissionClawback: null,
-      },
-    });
+    return closeFailedRefund(id, { given: false, reason: data.reason });
   }
 
   static async createManualRefund(

@@ -238,7 +238,7 @@ describe("AdminSvc.createManualRefund — capped at the remaining refundable amo
     });
   });
 
-  it("does not count a failed refund", async () => {
+  it("waits for a failed refund to be dealt with, which can still be sent (api#927)", async () => {
     const { bookingId, payments } = await makeBooking([
       { amount: 1000, status: "paid" },
     ]);
@@ -250,8 +250,11 @@ describe("AdminSvc.createManualRefund — capped at the remaining refundable amo
         status: "failed",
       },
     });
-    await refund(bookingId, 1000);
-    expect(await refundedOn(payments[0].id)).toBe(1000);
+    await expect(refund(bookingId, 1000)).rejects.toMatchObject({
+      status: 409,
+      code: "REFUND_FAILED_BEFORE",
+    });
+    expect(await refundedOn(payments[0].id)).toBe(0);
   });
 
   it("lets only as many concurrent requests through as the balance covers", async () => {

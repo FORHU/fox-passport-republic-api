@@ -38,6 +38,7 @@ vi.mock("stripe", () => ({
     refunds = {
       create: stripeMock.refundsCreate,
       list: stripeMock.refundsList,
+      retrieve: async (id: string) => ({ id, status: "succeeded" }),
     };
     transfers = { createReversal: vi.fn() };
     webhooks = { constructEvent: vi.fn() };
