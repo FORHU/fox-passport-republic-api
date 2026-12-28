@@ -204,6 +204,7 @@ const ALLOW_LIST = new Set([
   // 404 for anyone else's. Applicants sign before they hold a role, so no
   // capability permission applies.
   "agreement.routes.ts GET /",
+  "agreement.routes.ts GET /:id/pdf",
   "agreement.routes.ts GET /:id",
   "agreement.routes.ts POST /:id/accept",
   "agreement.routes.ts POST /:id/decline",

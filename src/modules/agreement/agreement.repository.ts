@@ -276,7 +276,13 @@ export default class AgreementRepo {
           { status: { in: OPEN_STATUSES }, signBy: { lte: now } },
         ],
       },
-      select: { id: true, status: true },
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+        expiresAt: true,
+        signBy: true,
+      },
     });
   }
 }

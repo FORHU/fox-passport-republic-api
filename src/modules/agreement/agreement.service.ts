@@ -34,7 +34,8 @@ import {
   definitionProblems,
   type TermDefinition,
 } from "./agreement.terms";
-import { EVENT_FOXER_DRAFT } from "./event-foxer.draft";
+import { STANDARD_DRAFTS } from "./foxer-drafts";
+import NotificationService from "../notifications/user-notification.service";
 
 export interface VersionContent {
   title: string;
@@ -50,6 +51,27 @@ export interface PrepareInput {
   terms: Record<string, unknown>;
   effectiveAt: Date;
   expiresAt?: Date | null;
+}
+
+/** Notifications must not turn a committed signature/state change into a 500. */
+async function notifyFoxer(
+  userId: string,
+  agreementId: string,
+  type: string,
+  title: string,
+  message: string,
+) {
+  try {
+    await NotificationService.create({
+      userId,
+      type,
+      title,
+      message,
+      metadata: { agreementId },
+    });
+  } catch (error) {
+    console.error("Could not notify Foxer about agreement", agreementId, error);
+  }
 }
 
 /** Where a signature came from, as the sign-in sessions already record it. */
@@ -83,6 +105,8 @@ export const SIGNING_DEADLINE_DAYS = 30;
 
 const REASON_REPLACED = "Another agreement for this role became active.";
 const REASON_NOT_SIGNED = "Not signed by both sides in time.";
+const REASON_EXPIRED =
+  "Agreement reached its end date before signing was complete.";
 
 const DAY_MS = 86_400_000;
 
@@ -137,8 +161,7 @@ export default class AgreementSvc {
     content: VersionContent | undefined,
     actor: AuditActor,
   ) {
-    const start =
-      content ?? (role === RoleType.eventFoxer ? EVENT_FOXER_DRAFT : undefined);
+    const start = content ?? STANDARD_DRAFTS[role];
     if (!start) {
       throw badRequest(
         "There is no standard draft for this role yet. Send the title, clauses and terms.",
@@ -370,14 +393,14 @@ export default class AgreementSvc {
   /** Shows it to the Foxer. From here its text and terms are fixed. */
   static async send(id: string, actor: AuditActor) {
     await this.assertNotOwn(id, "agreement.send", actor);
-    const now = new Date();
     await AgreementRepo.transaction(async (tx) => {
       const agreement = await this.lockIn(tx, id, AgreementStatus.draft);
-      if (ended(agreement.expiresAt, now)) throw pastItsEnd();
       const version = await AgreementRepo.shareVersion(
         tx,
         agreement.templateVersionId,
       );
+      const now = new Date();
+      if (ended(agreement.expiresAt, now)) throw pastItsEnd();
       if (version.status !== AgreementTemplateVersionStatus.published) {
         throw conflict(
           "A newer version of this agreement was published. Withdraw this one and prepare it again.",
@@ -406,7 +429,15 @@ export default class AgreementSvc {
       );
     });
     await recordChange(actor, "agreement.send", id, {});
-    return this.get(id);
+    const result = await this.get(id);
+    await notifyFoxer(
+      result.userId,
+      id,
+      "FOXER_AGREEMENT_SENT",
+      "FoxPassport agreement ready",
+      "A FoxPassport agreement is ready for you to read and respond to.",
+    );
+    return result;
   }
 
   static async withdraw(id: string, reason: string, actor: AuditActor) {
@@ -418,7 +449,15 @@ export default class AgreementSvc {
       });
     });
     await recordChange(actor, "agreement.withdraw", id, { reason });
-    return this.get(id);
+    const result = await this.get(id);
+    await notifyFoxer(
+      result.userId,
+      id,
+      "FOXER_AGREEMENT_WITHDRAWN",
+      "Agreement withdrawn",
+      `FoxPassport withdrew this agreement. Reason: ${reason}`,
+    );
+    return result;
   }
 
   static async terminate(id: string, reason: string, actor: AuditActor) {
@@ -430,7 +469,15 @@ export default class AgreementSvc {
       });
     });
     await recordChange(actor, "agreement.terminate", id, { reason });
-    return this.get(id);
+    const result = await this.get(id);
+    await notifyFoxer(
+      result.userId,
+      id,
+      "FOXER_AGREEMENT_TERMINATED",
+      "Agreement terminated",
+      `FoxPassport terminated this agreement. Reason: ${reason}`,
+    );
+    return result;
   }
 
   /**
@@ -452,7 +499,6 @@ export default class AgreementSvc {
       "agreement.countersign",
       actor,
     );
-    const now = new Date();
     const withdrawn = await AgreementRepo.transaction(async (tx) => {
       await AgreementRepo.lockPersonRole(tx, userId, role);
       const agreement = await this.lockIn(
@@ -460,6 +506,7 @@ export default class AgreementSvc {
         id,
         AgreementStatus.awaiting_countersignature,
       );
+      const now = new Date();
       assertCanStillSign(agreement, now);
       const foxer = await AgreementRepo.findUser(userId, tx);
       if (!foxer || foxer.deletedAt) throw accountDeleted();
@@ -474,6 +521,7 @@ export default class AgreementSvc {
         );
       }
       await this.makeRoom(tx, agreement, actor.userId, now);
+      assertCanStillSign(agreement, new Date());
       await this.sign(
         tx,
         id,
@@ -492,7 +540,24 @@ export default class AgreementSvc {
         activated: id,
       });
     }
-    return this.get(id);
+    const result = await this.get(id);
+    for (const other of withdrawn) {
+      await notifyFoxer(
+        result.userId,
+        other,
+        "FOXER_AGREEMENT_REPLACED",
+        "Agreement replaced",
+        "Another agreement for this role became active and replaced this one.",
+      );
+    }
+    await notifyFoxer(
+      result.userId,
+      id,
+      "FOXER_AGREEMENT_COUNTERSIGNED",
+      "Agreement active",
+      "FoxPassport countersigned your agreement. It is now active.",
+    );
+    return result;
   }
 
   private static async withdrawOthers(
@@ -581,7 +646,8 @@ export default class AgreementSvc {
     const agreement = this.assertMine(await AgreementRepo.findById(id), userId);
     const closed =
       agreement.status === AgreementStatus.withdrawn ||
-      agreement.status === AgreementStatus.terminated;
+      agreement.status === AgreementStatus.terminated ||
+      agreement.status === AgreementStatus.expired;
     return {
       id: agreement.id,
       status: agreement.status,
@@ -686,8 +752,15 @@ export default class AgreementSvc {
    */
   static async closeDue(now = new Date()): Promise<number> {
     let closed = 0;
-    for (const { id, status } of await AgreementRepo.listDue(now)) {
+    for (const {
+      id,
+      userId,
+      status,
+      expiresAt,
+      signBy,
+    } of await AgreementRepo.listDue(now)) {
       const active = status === AgreementStatus.active;
+      const expired = expiresAt !== null && expiresAt <= now;
       try {
         const moved = await AgreementRepo.transaction((tx) =>
           AgreementRepo.move(
@@ -695,10 +768,30 @@ export default class AgreementSvc {
             id,
             status,
             active ? AgreementStatus.expired : AgreementStatus.withdrawn,
-            { actorId: null, reason: active ? undefined : REASON_NOT_SIGNED },
+            {
+              actorId: null,
+              reason: active
+                ? undefined
+                : expired
+                  ? REASON_EXPIRED
+                  : REASON_NOT_SIGNED,
+            },
           ),
         );
-        if (moved) closed += 1;
+        if (moved) {
+          closed += 1;
+          await notifyFoxer(
+            userId,
+            id,
+            expired
+              ? "FOXER_AGREEMENT_EXPIRED"
+              : "FOXER_AGREEMENT_SIGNING_DEADLINE_MISSED",
+            expired ? "Agreement expired" : "Agreement signing deadline missed",
+            expired
+              ? "Your FoxPassport agreement has reached its end date."
+              : `The agreement was not signed by the deadline${signBy ? ` of ${signBy.toISOString()}` : ""}.`,
+          );
+        }
       } catch (e) {
         // One bad row must not keep the others open.
         console.error("Closing an agreement failed", id, e);
