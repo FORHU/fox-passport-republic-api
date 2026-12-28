@@ -19,6 +19,9 @@ export default class PaymentPayoutSvc {
   static async allocatePayouts(invoiceId: string) {
     let paymentReference: string | null = null;
     const payoutIds = await prisma.$transaction(async (tx) => {
+      // A cancellation claims the invoice: it either finds these payouts, or
+      // is seen here and none are made (api#929).
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id = ${invoiceId} FOR UPDATE`;
       const invoice = await tx.invoice.findUnique({
         where: { id: invoiceId },
         include: { items: true, payments: { where: { status: "paid" } } },

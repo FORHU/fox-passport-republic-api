@@ -8,3 +8,14 @@ export function isStripeRefusal(e: unknown): boolean {
     ![408, 409, 429].includes(status)
   );
 }
+
+/** Refusals that pass by themselves: our balance is short, or our key is wrong. */
+export function isPassingRefusal(e: unknown): boolean {
+  const { code, statusCode } = e as { code?: string; statusCode?: number };
+  return (
+    code === "balance_insufficient" ||
+    code === "insufficient_funds" ||
+    statusCode === 401 ||
+    statusCode === 403
+  );
+}

@@ -76,6 +76,18 @@ export async function closeFailedRefund(
         "REFUND_NOT_FAILED",
       );
     }
+    if (!how.given) {
+      // It went through once, was taken off payouts, and failed after that.
+      await tx.payoutDeduction.deleteMany({
+        where: { refundId: id, settledAt: null, reversalTriedAt: null },
+      });
+      const taken = await tx.payoutDeduction.count({ where: { refundId: id } });
+      if (taken > 0) {
+        console.error(
+          `[PAYMENT-ATTENTION] Refund ${id} was rejected after it was taken off a payout: pay that share back by hand`,
+        );
+      }
+    }
     return tx.refund.findUniqueOrThrow({ where: { id } });
   });
 }

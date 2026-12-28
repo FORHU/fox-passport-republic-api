@@ -10,6 +10,8 @@ CREATE TABLE "payout_deductions" (
     "refundId" TEXT,
     "reverseAmount" DECIMAL(12,2),
     "reversalTriedAt" TIMESTAMP(3),
+    "refusals" INTEGER NOT NULL DEFAULT 0,
+    "refusedNote" TEXT,
     "settledAt" TIMESTAMP(3),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 

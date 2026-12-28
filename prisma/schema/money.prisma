@@ -363,6 +363,11 @@ model PayoutDeduction {
   refundId        String?
   reverseAmount   Decimal?         @db.Decimal(12, 2)
   reversalTriedAt DateTime?
+  // Refusals that pass by themselves (a short balance); part of the
+  // idempotency key, as Stripe repeats a refusal for a key it has seen.
+  refusals        Int              @default(0)
+  // Stripe refused it for good: an admin settles it in Stripe.
+  refusedNote     String?
   settledAt       DateTime?
   createdAt       DateTime         @default(now())
 

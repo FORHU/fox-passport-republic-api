@@ -15,7 +15,7 @@ import PayoutHoldRepo from "./payout-hold.repository";
 import PayoutDeductionRepo, {
   type Reversal,
 } from "./payout-deduction.repository";
-import { isStripeRefusal } from "../../utils/stripe-errors";
+import { isPassingRefusal, isStripeRefusal } from "../../utils/stripe-errors";
 import {
   DEFAULT_CURRENCY,
   fromStripeAmount,
@@ -661,6 +661,8 @@ export default class PayoutSvc {
           id: payoutId,
           status: PayoutStatus.failed,
           itemRefundAmount: null,
+          // As read: a refund that voided it meanwhile wins (api#928).
+          failureReason: payout.failureReason,
         },
         data: {
           status: PayoutStatus.pending,
@@ -848,17 +850,63 @@ export default class PayoutSvc {
   }
 
   private static async applyDeductions(payoutId: string): Promise<void> {
+    const of = await prisma.payout.findUnique({
+      where: { id: payoutId },
+      select: { sourceType: true, sourceId: true },
+    });
+    if (of?.sourceType === PayoutSourceType.event_host_markup) {
+      await PayoutDeductionRepo.dropUncounted(of.sourceId, (lines) =>
+        this.linesWithCommission(of.sourceId, lines),
+      );
+    }
     const done = await PayoutDeductionRepo.apply(payoutId);
-    if (done.kind === "voided" && done.sentMaybe) {
+    if (done.kind === "maybeSent") {
       // An earlier attempt may have sent a transfer and failed to record it
       // (the row stayed pending). Find it by its payout id and pull it back.
       const payout = await prisma.payout.findUniqueOrThrow({
         where: { id: payoutId },
       });
-      await this.reverseUnrecordedTransfer(payout);
+      if (await this.reverseUnrecordedTransfer(payout)) {
+        await PayoutDeductionRepo.searched(done.deductionIds);
+      }
     }
     if (done.kind !== "reverse") return;
     for (const r of done.reversals) await this.reversePart(payoutId, r);
+  }
+
+  /**
+   * Which of [lines] the Event Foxer's payout for a booking has commission of:
+   * the ones that were delivered, or whose replacement was. The same lines
+   * `eventFoxerCommission` adds up.
+   */
+  private static async linesWithCommission(
+    bookingId: string,
+    lines: string[],
+  ): Promise<Set<string>> {
+    const select = { select: { id: true, status: true, included: true } };
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        eventId: true,
+        assetTransactions: select,
+        serviceTransactions: select,
+      },
+    });
+    if (!booking) return new Set(lines);
+    const paid = new Set(
+      [...booking.assetTransactions, ...booking.serviceTransactions]
+        .filter((tx) => tx.included && !UNPAID_LINE_STATUSES.has(tx.status))
+        .map((tx) => tx.id),
+    );
+    const swaps = [...(await appliedSwaps(booking.eventId)).values()];
+    return new Set(
+      lines.filter((line) => {
+        let current = line;
+        // Oldest swap first, so this follows the line to its last one.
+        for (const s of swaps) if (s.from === current) current = s.to;
+        return paid.has(current);
+      }),
+    );
   }
 
   /** Reverses part of a sent transfer at Stripe, once. */
@@ -880,41 +928,44 @@ export default class PayoutSvc {
             amount: toStripeAmount(r.amount.toNumber(), r.currency),
             metadata: { deductionId: r.deductionId },
           },
-          { idempotencyKey: `payout-deduction:${r.deductionId}` },
+          {
+            idempotencyKey: `payout-deduction:${r.deductionId}:${r.refusals}`,
+          },
         );
       }
     } catch (e: unknown) {
       const message = (e as Error).message ?? "unknown error";
       const refused = isStripeRefusal(e);
+      const passes = refused && isPassingRefusal(e);
       console.error(
         `Payout reversal ${refused ? "refused" : "unanswered"} for ${payoutId} (transfer ${r.transferId}): ${message}`,
       );
       const what = `Reversing ${r.amount.toString()} ${r.currency} of transfer ${r.transferId}`;
-      if (refused) {
+      if (refused && !passes) {
         await PayoutDeductionRepo.refused(
           payoutId,
           r,
           `${what} failed, reconcile it in Stripe: ${message}`,
         );
       } else {
-        await prisma.payout.update({
-          where: { id: payoutId },
-          data: {
-            reversalError: `${what} got no answer and is tried again by itself: ${message}`,
-          },
-        });
+        await PayoutDeductionRepo.later(
+          payoutId,
+          r,
+          `${what} ${passes ? "was refused" : "got no answer"} and is tried again by itself: ${message}`,
+          passes,
+        );
       }
       return;
     }
     await PayoutDeductionRepo.reversed(payoutId, r);
   }
 
-  /** See reversePayoutForSource. Never throws. */
+  /** Never throws. False when Stripe couldn't be asked. */
   private static async reverseUnrecordedTransfer(payout: {
     id: string;
     sourceId: string;
     providerId: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     try {
       const recipient = await prisma.user.findUnique({
         where: { id: payout.providerId },
@@ -926,17 +977,19 @@ export default class PayoutSvc {
       const destination =
         recipient?.paymentAccount?.stripeAccountId ||
         recipient?.stripeAccountId;
-      if (!destination) return;
+      if (!destination) return true;
       const sent = await this.findSentTransfer(
         payout.id,
         payout.sourceId,
         destination,
       );
       if (sent) await this.reverseSentTransfer(payout.id, sent.id);
+      return true;
     } catch (e: unknown) {
       console.error(
         `Payout ${payout.id}: couldn't check Stripe for a transfer sent before its line was cancelled: ${(e as Error).message ?? "unknown error"}`,
       );
+      return false;
     }
   }
 

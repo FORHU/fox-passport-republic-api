@@ -1,10 +1,11 @@
 import {
   PayoutFailureReason,
-  type PayoutSourceType,
+  PayoutSourceType,
   PayoutStatus,
   Prisma,
 } from "@prisma/client";
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
+import { fromStripeAmount, toStripeAmount } from "../../utils/currency";
 
 export interface DeductionOrder {
   /** What it is for: a second one with the same key is not recorded. */
@@ -24,12 +25,17 @@ export interface Reversal {
   currency: string;
   /** Asked before without an answer: it may have been made. */
   triedBefore: boolean;
+  /** How often Stripe refused it for a reason that passes. */
+  refusals: number;
 }
 
 export type Applied =
   | { kind: "none" }
-  /** Nothing is left to pay. `sentMaybe`: an attempt may have sent it. */
-  | { kind: "voided"; sentMaybe: boolean }
+  /**
+   * Nothing is left to pay, but an earlier attempt may have sent it. What voided
+   * it stays open until that is known: `searched` closes it.
+   */
+  | { kind: "maybeSent"; deductionIds: string[] }
   | { kind: "reverse"; reversals: Reversal[] };
 
 const ZERO = new Prisma.Decimal(0);
@@ -86,7 +92,14 @@ export default class PayoutDeductionRepo {
         for (const d of open) {
           let amount = d.reverseAmount;
           if (!amount) {
-            amount = Prisma.Decimal.max(0, Prisma.Decimal.min(d.amount, left));
+            // Stripe takes whole units of the currency only.
+            const asked = new Prisma.Decimal(
+              fromStripeAmount(
+                toStripeAmount(d.amount.toNumber(), payout.currency),
+                payout.currency,
+              ),
+            );
+            amount = Prisma.Decimal.max(0, Prisma.Decimal.min(asked, left));
             left = left.sub(amount);
           }
           if (amount.lte(0) || !transferId) {
@@ -103,6 +116,7 @@ export default class PayoutDeductionRepo {
             transferId,
             currency: payout.currency,
             triedBefore: d.reversalTriedAt !== null,
+            refusals: d.refusals,
           });
         }
         return reversals.length > 0
@@ -110,9 +124,14 @@ export default class PayoutDeductionRepo {
           : { kind: "none" };
       }
 
-      await settle(open.map((d) => d.id));
+      const ids = open.map((d) => d.id);
+      const maybeSent = payout.transferAttempts > 0;
       // Voided before: it is never paid, so there is nothing more to take.
       if (payout.failureReason === PayoutFailureReason.source_refunded) {
+        if (maybeSent && !payout.providerReference) {
+          return { kind: "maybeSent", deductionIds: ids };
+        }
+        await settle(ids);
         return { kind: "none" };
       }
       const left = open.reduce(
@@ -124,6 +143,7 @@ export default class PayoutDeductionRepo {
           where: { id: payoutId },
           data: { payoutAmount: left },
         });
+        await settle(ids);
         return { kind: "none" };
       }
       await tx.payout.update({
@@ -134,37 +154,124 @@ export default class PayoutDeductionRepo {
           failureMessage: "The booking line was cancelled or refunded",
         },
       });
-      return { kind: "voided", sentMaybe: payout.transferAttempts > 0 };
+      if (maybeSent) return { kind: "maybeSent", deductionIds: ids };
+      await settle(ids);
+      return { kind: "none" };
+    });
+  }
+
+  /** Stripe was searched for a transfer of a voided payout. */
+  static async searched(ids: string[]): Promise<void> {
+    await prisma.payoutDeduction.updateMany({
+      where: { id: { in: ids }, settledAt: null },
+      data: { settledAt: new Date() },
     });
   }
 
   /** Records a reversal Stripe made, once, however often it is reported. */
   static async reversed(payoutId: string, r: Reversal): Promise<void> {
     await prisma.$transaction(async (tx) => {
+      // The payout first, as `apply` does.
+      await tx.$executeRaw`SELECT id FROM payouts WHERE id = ${payoutId} FOR UPDATE`;
       const { count } = await tx.payoutDeduction.updateMany({
         where: { id: r.deductionId, settledAt: null },
         data: { settledAt: new Date() },
       });
       if (count === 0) return;
+      const payout = await tx.payout.update({
+        where: { id: payoutId },
+        data: { reversedAmount: { increment: r.amount } },
+      });
+      // An earlier one Stripe refused still needs an admin: its note stays.
+      const refused = await tx.payoutDeduction.findFirst({
+        where: {
+          sourceType: payout.sourceType,
+          sourceId: payout.sourceId,
+          providerId: payout.providerId,
+          refusedNote: { not: null },
+        },
+        orderBy: { createdAt: "asc" },
+        select: { refusedNote: true },
+      });
       await tx.payout.update({
         where: { id: payoutId },
-        data: { reversedAmount: { increment: r.amount }, reversalError: null },
+        data: { reversalError: refused?.refusedNote ?? null },
       });
     });
   }
 
   /** Stripe refused it for good: an admin settles it in Stripe. */
   static async refused(payoutId: string, r: Reversal, note: string) {
-    await prisma.$transaction([
-      prisma.payoutDeduction.updateMany({
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM payouts WHERE id = ${payoutId} FOR UPDATE`;
+      const { count } = await tx.payoutDeduction.updateMany({
         where: { id: r.deductionId, settledAt: null },
-        data: { settledAt: new Date() },
-      }),
-      prisma.payout.update({
+        data: { settledAt: new Date(), refusedNote: note },
+      });
+      if (count === 0) return;
+      await tx.payout.update({
         where: { id: payoutId },
         data: { reversalError: note },
-      }),
-    ]);
+      });
+    });
+  }
+
+  /** It is tried again by the sweep, under a new key if Stripe refused it. */
+  static async later(
+    payoutId: string,
+    r: Reversal,
+    note: string,
+    refused: boolean,
+  ) {
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM payouts WHERE id = ${payoutId} FOR UPDATE`;
+      const { count } = await tx.payoutDeduction.updateMany({
+        where: { id: r.deductionId, settledAt: null, refusals: r.refusals },
+        data: refused
+          ? { refusals: { increment: 1 } }
+          : { reversalTriedAt: new Date() },
+      });
+      if (count === 0) return;
+      await tx.payout.update({
+        where: { id: payoutId },
+        data: { reversalError: note },
+      });
+    });
+  }
+
+  /**
+   * Refunds of lines whose commission a payout doesn't hold take nothing off
+   * it. [counts] says whether it holds a line's.
+   */
+  static async dropUncounted(
+    bookingId: string,
+    counts: (open: string[]) => Promise<Set<string>>,
+  ): Promise<void> {
+    const open = await prisma.payoutDeduction.findMany({
+      where: {
+        sourceType: PayoutSourceType.event_host_markup,
+        sourceId: bookingId,
+        settledAt: null,
+        reversalTriedAt: null,
+        refundId: { not: null },
+      },
+      select: {
+        id: true,
+        refund: {
+          select: { assetTransactionId: true, serviceTransactionId: true },
+        },
+      },
+    });
+    const lineOf = (d: (typeof open)[number]) =>
+      d.refund?.assetTransactionId ?? d.refund?.serviceTransactionId;
+    const lines = open.flatMap((d) => lineOf(d) ?? []);
+    if (lines.length === 0) return;
+    const counted = await counts(lines);
+    const none = open.filter((d) => {
+      const line = lineOf(d);
+      return line && !counted.has(line);
+    });
+    await this.searched(none.map((d) => d.id));
   }
 
   /**
@@ -208,7 +315,7 @@ export default class PayoutDeductionRepo {
     });
   }
 
-  /** Payouts with something still to be taken off, oldest first. */
+  /** Payouts with something still to be taken off, the longest untried first. */
   static async payoutsWithOpen(take: number): Promise<string[]> {
     const rows = await prisma.$queryRaw<{ id: string }[]>`
       SELECT p.id
@@ -219,7 +326,7 @@ export default class PayoutDeductionRepo {
        AND p."providerId" = d."providerId"
       WHERE d."settledAt" IS NULL
       GROUP BY p.id
-      ORDER BY MIN(d."createdAt")
+      ORDER BY MIN(d."reversalTriedAt") ASC NULLS FIRST, MIN(d."createdAt")
       LIMIT ${take}`;
     return rows.map((r) => r.id);
   }

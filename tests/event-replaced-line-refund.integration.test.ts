@@ -791,6 +791,29 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         expect(of(e.booking.id)?.amount).toBeCloseTo(parts(2).commission, 2);
       });
 
+      it("takes no commission for a refunded line that was never delivered", async () => {
+        const e = await paidEvent("rejected");
+        await refund(e.old.id, parts(2).lineTotal);
+        await PayoutSvc.createPayoutsForEventBooking(e.booking.id);
+
+        const of = await payouts(e);
+        expect(of(e.old.id)).toBeUndefined();
+        expect(of(e.booking.id)?.amount).toBeCloseTo(parts(1000).commission, 2);
+      });
+
+      it("takes a line's commission when its replacement was delivered", async () => {
+        const e = await paidEvent("approved");
+        const half = round(parts(2).lineTotal / 2);
+        await refund(e.old.id, half);
+        await swap(e, e.old.id, 2);
+        await PayoutSvc.createPayoutsForEventBooking(e.booking.id);
+
+        expect((await payouts(e))(e.booking.id)?.amount).toBeCloseTo(
+          parts(1000).commission + parts(2).commission / 2,
+          2,
+        );
+      });
+
       it("takes it off once when the refund lands as the payouts are made", async () => {
         const e = await paidEvent("approved");
         await Promise.all([

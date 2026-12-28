@@ -38,6 +38,10 @@ const bank = vi.hoisted(() => ({
   /** Stripe does it, but the answer is lost. */
   lost: false,
   refuses: false,
+  /** Why it refuses; a short balance passes by itself. */
+  why: undefined as string | undefined,
+  /** Listing transfers fails. */
+  blind: false,
 }));
 vi.mock("stripe", () => ({
   default: class {
@@ -49,14 +53,20 @@ vi.mock("stripe", () => ({
         await bank.sending?.();
         return t;
       },
-      list: async () => ({ data: bank.transfers }),
+      list: async () => {
+        if (bank.blind) throw new Error("no answer");
+        return { data: bank.transfers };
+      },
       createReversal: async (
         transfer: string,
         a: { amount?: number; metadata?: { deductionId?: string } },
         o?: { idempotencyKey?: string },
       ) => {
         if (bank.refuses)
-          throw Object.assign(new Error("no balance"), { statusCode: 400 });
+          throw Object.assign(new Error("no balance"), {
+            statusCode: 400,
+            code: bank.why,
+          });
         const t = bank.transfers.find((x) => x.id === transfer)!;
         if (!bank.reversals.some((r) => r.key === o?.idempotencyKey)) {
           bank.reversals.push({
@@ -154,6 +164,8 @@ describe("refunds taken off payouts (api#928, api#929)", () => {
     bank.sending = null;
     bank.lost = false;
     bank.refuses = false;
+    bank.why = undefined;
+    bank.blind = false;
   });
   afterAll(async () => {
     await prisma.payoutDeduction.deleteMany({
@@ -161,6 +173,7 @@ describe("refunds taken off payouts (api#928, api#929)", () => {
     });
     for (const id of [ready, waiting]) {
       await prisma.payoutHold.deleteMany({ where: { userId: only(id) } });
+      await prisma.auditLog.deleteMany({ where: { actorId: only(id) } });
       await prisma.payout.deleteMany({ where: { providerId: only(id) } });
       await prisma.user.deleteMany({ where: { id: only(id) } });
     }
@@ -304,6 +317,97 @@ describe("refunds taken off payouts (api#928, api#929)", () => {
     expect(p.reversalError).toContain("reconcile it in Stripe");
     expect(p.reversedAmount.toNumber()).toBe(0);
     expect(received()).toBe(1000);
+  });
+
+  it("keeps a refused reversal in front of the admin after a later one works", async () => {
+    const id = source();
+    await pay(id);
+    bank.refuses = true;
+    await refund(id, 300, "refused");
+    bank.refuses = false;
+    await refund(id, 200, "fine");
+
+    const p = await read(id);
+    expect(p.reversedAmount.toNumber()).toBe(200);
+    expect(p.reversalError).toContain("Reversing 300");
+  });
+
+  it("tries again a reversal refused for a short balance, under a new key", async () => {
+    const id = source();
+    await pay(id);
+    bank.refuses = true;
+    bank.why = "balance_insufficient";
+    await refund(id, 300, "short");
+    expect((await read(id)).reversalError).toContain("tried again");
+    bank.refuses = false;
+    await PayoutSvc.settleOpenDeductions(1000);
+
+    expect(received()).toBe(700);
+    expect((await read(id)).reversalError).toBeNull();
+    expect(bank.reversals[0].key).toMatch(/:1$/);
+  });
+
+  it("looks again for a transfer it couldn't ask about when the payout was voided", async () => {
+    const id = source();
+    const p = await make(id, { transferAttempts: 1 });
+    bank.transfers.push({
+      id: `tr_unrecorded_${id}`,
+      amount: 100000,
+      metadata: { payoutId: p.id },
+    });
+    bank.blind = true;
+    await refund(id, 1000, "all");
+    expect((await read(id)).failureReason).toBe("source_refunded");
+    expect(received()).toBe(1000);
+    bank.blind = false;
+    await PayoutSvc.settleOpenDeductions(1000);
+
+    expect(received()).toBe(0);
+  });
+
+  it("isn't revived by an admin's retry that read it before the refund", async () => {
+    const id = source();
+    const p = await make(id, {
+      status: PayoutStatus.failed,
+      failureReason: PayoutFailureReason.stripe_error,
+    });
+    const update = prisma.payout.updateMany.bind(prisma.payout);
+    const between = vi
+      .spyOn(prisma.payout, "updateMany")
+      .mockImplementationOnce((async (args: never) => {
+        await refund(id, 1000, "all");
+        return update(args);
+      }) as never);
+    await PayoutSvc.retryPayout(p.id, {
+      userId: ready,
+      email: "a@example.com",
+    } as never);
+    between.mockRestore();
+
+    expect(bank.transfers).toHaveLength(0);
+    expect((await read(id)).failureReason).toBe("source_refunded");
+  });
+
+  it("reverses whole units of a currency without cents, up to all of it", async () => {
+    const id = source();
+    await make(id, {
+      status: PayoutStatus.paid,
+      currency: "JPY",
+      payoutAmount: 101,
+      providerReference: `tr_yen_${id}`,
+    });
+    bank.transfers.push({
+      id: `tr_yen_${id}`,
+      amount: 101,
+      metadata: { payoutId: "" },
+    });
+    await refund(id, 0.4, "tiny");
+    for (const k of ["a", "b", "c"]) await refund(id, 33.5, k);
+
+    expect(bank.reversals.map((r) => r.amount)).toEqual([34, 34, 33]);
+    const p = await read(id);
+    expect(p.reversedAmount.toNumber()).toBe(101);
+    expect(p.reversalError).toBeNull();
   });
 
   it("takes off what a stopped process recorded before an admin sends it", async () => {
