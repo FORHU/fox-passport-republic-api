@@ -15,6 +15,7 @@ import { clawBackLineRefund } from "./line-refund-clawback";
 import { hasRoomToRetry } from "./refund-room";
 import { itemPayments } from "./item-booking-refund";
 import PaymentRepo from "../payment/payment.repository";
+import EventCancellationRepo from "../payment/event-cancellation.repository";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict } from "../../utils/errors";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
@@ -458,6 +459,7 @@ export default class RefundSvc {
             where: { id: refundId },
             data: { status: RefundStatus.succeeded },
           });
+          await EventCancellationRepo.refundChanged(refund);
           await clawBackLineRefund(refund);
         }
       } catch {
@@ -529,6 +531,7 @@ export default class RefundSvc {
     if (claimed.count === 0) {
       throw new Error("Only failed refunds can be retried");
     }
+    await EventCancellationRepo.refundChanged(refund);
 
     const updated = await sendRefund(refundId);
     if (updated.lastError) {
@@ -699,6 +702,7 @@ export default class RefundSvc {
 
     const existing = await this.findEnrichedRefund(refund.id);
     if (!existing) return;
+    await EventCancellationRepo.refundChanged(existing);
     const recipient = this.resolveRefundRecipient(existing);
     if (!recipient) return;
 
@@ -757,6 +761,7 @@ export default class RefundSvc {
     if (existing.payment) {
       await PaymentRepo.markRefundStatusFromRefunds(existing.payment.id);
     }
+    await EventCancellationRepo.refundChanged(existing);
     await clawBackLineRefund(existing);
 
     const recipient = this.resolveRefundRecipient(existing);

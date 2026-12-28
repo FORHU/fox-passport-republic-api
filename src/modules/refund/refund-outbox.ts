@@ -4,6 +4,7 @@ import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
 import PaymentRepo from "../payment/payment.repository";
+import EventCancellationRepo from "../payment/event-cancellation.repository";
 import PayoutSvc from "../payout/payout.service";
 import { isPassingRefusal, isStripeRefusal } from "../../utils/stripe-errors";
 import { clawBackLineRefund, clawBackMissed } from "./line-refund-clawback";
@@ -199,7 +200,10 @@ export async function sendRefund(id: string): Promise<Refund> {
             ...(refused && { sendKey: nextSendKey(row, now) }),
           }),
     });
-    if (giveUp) announceToAdmins("disputes");
+    if (giveUp) {
+      announceToAdmins("disputes");
+      await EventCancellationRepo.refundChanged(after);
+    }
     return after;
   }
 
@@ -220,6 +224,9 @@ export async function sendRefund(id: string): Promise<Refund> {
         : null,
   });
   if (after.status === RefundStatus.failed) announceToAdmins("disputes");
+  if (after.status !== RefundStatus.pending) {
+    await EventCancellationRepo.refundChanged(after);
+  }
   if (after.status === RefundStatus.succeeded) {
     await settled(after).catch((e) =>
       console.error(`Couldn't follow up refund ${id}`, e),
@@ -266,6 +273,9 @@ export async function sendDueRefunds(): Promise<number> {
       console.error(`Refund ${id} couldn't be sent`, e),
     );
   }
+  await EventCancellationRepo.finishMissed(BATCH).catch((e) =>
+    console.error("Cancelled events couldn't be finished", e),
+  );
   await clawBackMissed(BATCH);
   await PayoutSvc.settleOpenDeductions(BATCH);
   return due.length;
