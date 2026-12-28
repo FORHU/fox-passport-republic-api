@@ -15,6 +15,7 @@ import {
   ARRIVABLE_STATUSES,
   COMPLETABLE_STATUSES,
   OPEN_STATUSES,
+  statusChange,
 } from "../../utils/booking-status";
 
 /**
@@ -460,7 +461,7 @@ export default class BookingRepo {
               },
             },
         data: attended
-          ? { checkedIn: true, status: BookingStatus.completed }
+          ? { checkedIn: true, ...statusChange(BookingStatus.completed) }
           : { status: BookingStatus.cancelled },
       }),
     );
@@ -1034,7 +1035,7 @@ export default class BookingRepo {
     const { count } = await this.retiring(
       prisma.booking.updateMany({
         where: { id, status: { in: [...from] } },
-        data: { status },
+        data: statusChange(status),
       }),
     );
     return count === 1 ? this.findChanged(id) : null;
@@ -1049,7 +1050,7 @@ export default class BookingRepo {
     const { count } = await this.retiring(
       prisma.booking.updateMany({
         where: { id, status: { in: [...COMPLETABLE_STATUSES] } },
-        data: { checkedIn: true, status: BookingStatus.completed },
+        data: { checkedIn: true, ...statusChange(BookingStatus.completed) },
       }),
     );
     return count === 1;

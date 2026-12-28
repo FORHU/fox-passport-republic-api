@@ -1,4 +1,5 @@
 import { closeFailedRefund } from "../refund/close-failed-refund";
+import { statusChange } from "../../utils/booking-status";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { REAL_BOOKING } from "../../utils/seed-activity";
 import {
@@ -369,7 +370,7 @@ export default class AdminRepo {
   static async updateAssetBookingStatus(id: string, status: ItemBookingStatus) {
     return prisma.assetBooking.update({
       where: { id, status: ItemBookingStatus.disputed },
-      data: { status },
+      data: statusChange(status),
       include: { asset: { select: { ownerId: true } } },
     });
   }
@@ -380,7 +381,7 @@ export default class AdminRepo {
   ) {
     return prisma.serviceBooking.update({
       where: { id, status: ItemBookingStatus.disputed },
-      data: { status },
+      data: statusChange(status),
       include: { service: { select: { ownerId: true } } },
     });
   }

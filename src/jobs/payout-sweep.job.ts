@@ -13,5 +13,9 @@ export function schedulePayoutSweep() {
     PayoutSvc.finishSends(BATCH).catch((e) =>
       console.error("Payout sweep failed", e),
     );
+    // Bookings completed without their payouts recorded (api#954).
+    PayoutSvc.payMissing(BATCH).catch((e) =>
+      console.error("Missing payouts couldn't be recorded", e),
+    );
   });
 }

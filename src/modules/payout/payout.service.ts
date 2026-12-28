@@ -67,6 +67,11 @@ export interface EventDue {
   sharedBy?: { targetVenueId: string } | { targetEventId: string };
 }
 
+type BookingKind = "event" | "asset" | "service";
+
+/** Payouts not recorded this long after completion were left behind. */
+const PAYOUTS_LATE_MS = 5 * 60_000;
+
 const payoutKey = (
   p: Pick<PayoutOrder, "providerId" | "sourceType" | "sourceId">,
 ) => `${p.sourceType}:${p.sourceId}:${p.providerId}`;
@@ -1281,7 +1286,7 @@ export default class PayoutSvc {
         }),
       }),
     ]);
-    this.logFailures(results, "assetBooking", bookingId);
+    await this.recorded("asset", bookingId, results);
   }
 
   /** Single-recipient payout: the Service's owner gets totalAmount - platformFeeAmount (+ any voucher discount, which the platform absorbs — unless the voucher was the provider's own). */
@@ -1301,7 +1306,7 @@ export default class PayoutSvc {
         }),
       }),
     ]);
-    this.logFailures(results, "serviceBooking", bookingId);
+    await this.recorded("service", bookingId, results);
   }
 
   /**
@@ -1670,7 +1675,7 @@ export default class PayoutSvc {
     }
 
     const results = await Promise.allSettled([this.payTogether(orders)]);
-    this.logFailures(results, "booking", bookingId);
+    await this.recorded("event", bookingId, results);
   }
 
   /** Sends payouts that waited for a refund to be assigned (api#938). */
@@ -1704,6 +1709,65 @@ export default class PayoutSvc {
         r.id,
         new Prisma.Decimal(fromStripeAmount(r.amount, payout.currency)),
       );
+    }
+  }
+
+  /** A booking whose payouts are recorded, or that has none, isn't due (api#954). */
+  private static async recorded(
+    kind: BookingKind,
+    id: string,
+    results: PromiseSettledResult<void>[],
+  ): Promise<void> {
+    this.logFailures(results, kind, id);
+    if (results.some((r) => r.status === "rejected")) return;
+    await this.dueTable(kind).updateMany({
+      where: { id },
+      data: { payoutsDueAt: null },
+    });
+  }
+
+  private static dueTable(kind: BookingKind) {
+    // The three share what is used of them.
+    return (
+      kind === "event"
+        ? prisma.booking
+        : kind === "asset"
+          ? prisma.assetBooking
+          : prisma.serviceBooking
+    ) as typeof prisma.booking;
+  }
+
+  /**
+   * The sweep's: completed bookings whose payouts were never recorded, because
+   * the process stopped or the database failed right after (api#954). Paying
+   * one again changes nothing, as each payout is recorded once.
+   */
+  static async payMissing(take: number): Promise<void> {
+    const kinds: [BookingKind, (id: string) => Promise<void>][] = [
+      ["event", (id) => this.createPayoutsForEventBooking(id)],
+      ["asset", (id) => this.createPayoutsForAssetBooking(id)],
+      ["service", (id) => this.createPayoutsForServiceBooking(id)],
+    ];
+    for (const [kind, pay] of kinds) {
+      const due = await this.dueTable(kind).findMany({
+        where: {
+          payoutsDueAt: { lte: new Date(Date.now() - PAYOUTS_LATE_MS) },
+          status: "completed",
+        },
+        orderBy: { payoutsDueAt: "asc" },
+        take,
+        select: { id: true },
+      });
+      for (const { id } of due) {
+        // One that fails again goes to the back, so it doesn't hold up others.
+        await this.dueTable(kind).updateMany({
+          where: { id, payoutsDueAt: { not: null } },
+          data: { payoutsDueAt: new Date() },
+        });
+        await pay(id).catch((e) =>
+          console.error(`Payouts of ${kind} booking ${id} not recorded`, e),
+        );
+      }
     }
   }
 

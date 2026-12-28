@@ -59,7 +59,11 @@ model Booking {
   matchRequest               MatchRequest?
   /// api#710: the cancellation policy agreed at booking ({ name, rules }).
   cancellationPolicySnapshot Json?
+  /// Since when it is completed with its payouts not recorded yet (api#954).
+  /// Null once they are, and on bookings completed before this existed.
+  payoutsDueAt               DateTime?
 
+  @@index([payoutsDueAt])
   @@map("bookings")
 }
 
@@ -185,7 +189,11 @@ model ServiceBooking {
   review                     Review?
   /// api#857: the times reserved, when the booking has separate sessions.
   sessions                   ServiceBookingSession[]
+  /// Since when it is completed with its payouts not recorded yet (api#954).
+  /// Null once they are, and on bookings completed before this existed.
+  payoutsDueAt               DateTime?
 
+  @@index([payoutsDueAt])
   @@map("service_bookings")
 }
 
@@ -243,7 +251,11 @@ model AssetBooking {
   cancellationPolicySnapshot Json?
   /// api#886: the citizen's review of it, once they leave one.
   review                     Review?
+  /// Since when it is completed with its payouts not recorded yet (api#954).
+  /// Null once they are, and on bookings completed before this existed.
+  payoutsDueAt               DateTime?
 
+  @@index([payoutsDueAt])
   @@map("asset_bookings")
 }
 
