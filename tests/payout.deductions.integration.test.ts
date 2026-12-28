@@ -132,9 +132,12 @@ describe("refunds taken off payouts (api#928, api#929)", () => {
   const pay = (sourceId: string, providerId = ready) =>
     (
       PayoutSvc as unknown as {
-        createAndFire(d: object): Promise<void>;
+        payTogether(d: object[], of: object): Promise<void>;
       }
-    ).createAndFire({ providerId, sourceType, sourceId, amount: 1000 });
+    ).payTogether([{ providerId, sourceType, sourceId, amount: 1000 }], {
+      kind: "event",
+      id: sourceId,
+    });
   const refund = (
     sourceId: string,
     amount: number,
@@ -489,16 +492,21 @@ describe("refunds taken off payouts (api#928, api#929)", () => {
       ownerType: PayoutSourceType = venue,
     ) =>
       (
-        PayoutSvc as unknown as { payTogether(o: object[]): Promise<void> }
-      ).payTogether([
-        { providerId: ready, sourceType: ownerType, sourceId, amount: owner },
-        ...cuts.map(([providerId, amount]) => ({
-          providerId,
-          sourceType: share,
-          sourceId,
-          amount,
-        })),
-      ]);
+        PayoutSvc as unknown as {
+          payTogether(o: object[], of: object): Promise<void>;
+        }
+      ).payTogether(
+        [
+          { providerId: ready, sourceType: ownerType, sourceId, amount: owner },
+          ...cuts.map(([providerId, amount]) => ({
+            providerId,
+            sourceType: share,
+            sourceId,
+            amount,
+          })),
+        ],
+        { kind: "event", id: "none" },
+      );
     const refundOwner = (sourceId: string, amount: number, key: string) =>
       PayoutSvc.reversePayoutForSource(sourceId, amount, {
         providerId: ready,
