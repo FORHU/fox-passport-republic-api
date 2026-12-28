@@ -988,6 +988,29 @@ export default class PayoutSvc {
     r: Reversal,
   ): Promise<void> {
     try {
+      const outside = (
+        await stripe.transfers.listReversals(r.transferId, { limit: 100 })
+      ).data.filter(
+        (reversal) =>
+          !reversal.metadata?.deductionId &&
+          reversal.amount === toStripeAmount(r.amount.toNumber(), r.currency),
+      );
+      if (outside.length === 1) {
+        await PayoutDeductionRepo.reversedOutside(
+          payoutId,
+          outside[0].id,
+          r.amount,
+        );
+        return;
+      }
+      if (outside.length > 1) {
+        await PayoutDeductionRepo.ambiguousOutside(
+          payoutId,
+          r,
+          `More than one dashboard transfer reversal matches ${r.amount.toString()} ${r.currency}; an admin must reconcile the Stripe reversals.`,
+        );
+        return;
+      }
       // Stripe forgets a key after a day, so a repeat looks for it first.
       const made =
         r.triedBefore &&
