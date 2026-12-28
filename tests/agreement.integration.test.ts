@@ -828,6 +828,45 @@ describe("a signed agreement in raw SQL", () => {
   });
 });
 
+describe("the admin's list", () => {
+  it("shows who hasn't accepted, by role and state, with names", async () => {
+    const waiting = await person("user");
+    const done = await person("user");
+    const { id } = await sent(waiting.id);
+    const other = await accepted(done);
+    const list = async (query: string) =>
+      (await call(admin, "get", `${ADMIN}?limit=100&${query}`)).body.data;
+    const open = await list("role=eventFoxer&status=awaiting_acceptance");
+    const row = open.items.find((a: { id: string }) => a.id === id);
+    expect(row.person).toMatchObject({
+      name: waiting.name,
+      email: waiting.email,
+    });
+    expect(row.signBy).toBeTruthy();
+    expect(open.items.some((a: { id: string }) => a.id === other)).toBe(false);
+    expect((await list("role=investor")).items).toEqual([]);
+    expect((await call(admin, "get", `${ADMIN}?status=bogus`)).status).toBe(
+      400,
+    );
+  });
+
+  it("names the person and who did each step", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    const { data } = (await call(admin, "get", `${ADMIN}/${id}`)).body;
+    expect(data.person.name).toBe(foxer.name);
+    expect(data.events.map((e: { actorName: string }) => e.actorName)).toEqual([
+      admin.name,
+      admin.name,
+      foxer.name,
+      signer.name,
+    ]);
+    // The person's own view carries no one's account details.
+    const mine = (await call(foxer, "get", MINE)).body.data.items[0];
+    expect(mine).not.toHaveProperty("person");
+  });
+});
+
 describe("deleting the account", () => {
   it("goes through, and leaves the signed agreement as it was", async () => {
     const foxer = await person("user");
@@ -838,7 +877,14 @@ describe("deleting the account", () => {
       where: { id: foxer.id },
     });
     expect(user.deletedAt).not.toBeNull();
-    expect(await AgreementSvc.get(id)).toEqual(before);
+    // Only the live account names around the record change.
+    const record = ({ person: _, events, ...rest }: typeof before) => ({
+      ...rest,
+      events: events.map(({ actorName: __, ...e }) => e),
+    });
+    const after = await AgreementSvc.get(id);
+    expect(record(after)).toEqual(record(before));
+    expect(after.person?.name).toBe("Deleted User");
     expect(before.signatures[0].signerName).not.toBe(user.name);
   });
 

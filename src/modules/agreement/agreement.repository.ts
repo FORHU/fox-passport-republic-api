@@ -23,6 +23,7 @@ const LIST_SELECT = {
   status: true,
   effectiveAt: true,
   expiresAt: true,
+  signBy: true,
   createdAt: true,
   updatedAt: true,
   templateVersion: { select: { id: true, version: true, title: true } },
@@ -133,6 +134,15 @@ export default class AgreementRepo {
       where: { id },
       select: { id: true, name: true, deletedAt: true },
     });
+  }
+
+  /** Names for the ids an agreement keeps: it has no relation to users. */
+  static async findPeople(ids: string[]) {
+    const users = await prisma.user.findMany({
+      where: { id: { in: [...new Set(ids)] } },
+      select: { id: true, name: true, email: true, deletedAt: true },
+    });
+    return new Map(users.map((u) => [u.id, u]));
   }
 
   static async list(

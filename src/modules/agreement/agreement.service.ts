@@ -265,17 +265,33 @@ export default class AgreementSvc {
     limit: number,
   ) {
     const { items, total } = await AgreementRepo.list(filter, page, limit);
-    return { items, page, total, totalPages: totalPages(total, limit) };
+    const people = await AgreementRepo.findPeople(items.map((a) => a.userId));
+    return {
+      items: items.map((a) => ({ ...a, person: people.get(a.userId) ?? null })),
+      page,
+      total,
+      totalPages: totalPages(total, limit),
+    };
   }
 
   static async get(id: string) {
     const agreement = await AgreementRepo.findById(id);
     if (!agreement) throw notFound("Agreement");
     const { templateVersion, ...rest } = agreement;
+    const events = await AgreementRepo.listEvents(id);
+    const people = await AgreementRepo.findPeople([
+      agreement.userId,
+      ...events.flatMap((e) => e.actorId ?? []),
+    ]);
     return {
       ...rest,
+      // The account as it is now; the name that was signed is in the document.
+      person: people.get(agreement.userId) ?? null,
       document: agreementDocument(agreement, templateVersion),
-      events: await AgreementRepo.listEvents(id),
+      events: events.map((e) => ({
+        ...e,
+        actorName: (e.actorId && people.get(e.actorId)?.name) || null,
+      })),
     };
   }
 
