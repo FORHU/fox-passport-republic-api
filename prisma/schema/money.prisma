@@ -346,6 +346,36 @@ model Payout {
   @@map("payouts")
 }
 
+/// What a refund takes off one payout (api#928, api#929). Named by the payout's
+/// source and recipient, as the payout may not exist yet: it is then taken off
+/// when the payout is made. `key` says what it is for, so it is recorded once.
+/// `settledAt` is when it was taken: off an unsent payout, or by reversing
+/// `reverseAmount` of a sent one. `reversalTriedAt` is set before Stripe is
+/// asked, so a reversal whose answer was lost is looked for before a repeat.
+model PayoutDeduction {
+  id              String           @id @default(uuid())
+  key             String           @unique
+  providerId      String
+  sourceType      PayoutSourceType
+  sourceId        String
+  amount          Decimal          @db.Decimal(12, 2)
+  refund          Refund?          @relation(fields: [refundId], references: [id], onDelete: SetNull)
+  refundId        String?
+  reverseAmount   Decimal?         @db.Decimal(12, 2)
+  reversalTriedAt DateTime?
+  // Refusals that pass by themselves (a short balance); part of the
+  // idempotency key, as Stripe repeats a refusal for a key it has seen.
+  refusals        Int              @default(0)
+  // Stripe refused it for good: an admin settles it in Stripe.
+  refusedNote     String?
+  settledAt       DateTime?
+  createdAt       DateTime         @default(now())
+
+  @@index([sourceType, sourceId, providerId])
+  @@index([settledAt])
+  @@map("payout_deductions")
+}
+
 // An admin's pause on sending money (api#609): one payout (`payoutId`) or
 // every payout to one account (`userId`), for a fraud or compliance concern.
 // It never changes a Payout, a balance or a ledger row; PayoutSvc only skips
@@ -478,6 +508,7 @@ model Refund {
   supplierClawback   Decimal?  @db.Decimal(12, 2)
   commissionClawback Decimal?  @db.Decimal(12, 2)
   clawedBackAt       DateTime?
+  payoutDeductions   PayoutDeduction[]
 
   @@index([editRequestId])
   @@index([status, nextAttemptAt])

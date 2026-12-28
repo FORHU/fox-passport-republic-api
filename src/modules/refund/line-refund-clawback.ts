@@ -1,6 +1,9 @@
 import { PayoutSourceType, type Refund, RefundStatus } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import PayoutSvc from "../payout/payout.service";
+import PayoutDeductionRepo, {
+  type DeductionOrder,
+} from "../payout/payout-deduction.repository";
 
 /**
  * Once an admin's refund of one Event line has gone through, takes the Foxer's
@@ -8,8 +11,8 @@ import PayoutSvc from "../payout/payout.service";
  * theirs, the same rule an Event cancellation follows (#264, api#924). Not
  * before: a refund still on its way can be refused, and be made again.
  *
- * Once per refund, however often its success is reported. Best effort: a
- * reversal that fails is logged and never fails the refund.
+ * Once per refund, however often its success is reported, and whether or not
+ * the payouts exist yet (api#929). What fails here never fails the refund.
  */
 export async function clawBackLineRefund(refund: Refund): Promise<void> {
   const sourceId = refund.assetTransactionId ?? refund.serviceTransactionId;
@@ -26,34 +29,46 @@ export async function clawBackLineRefund(refund: Refund): Promise<void> {
     ? await prisma.eventAssetTransaction.findUnique(line)
     : await prisma.eventServiceTransaction.findUnique(line);
   if (!row) return;
-  const { count } = await prisma.refund.updateMany({
-    where: { id: refund.id, clawedBackAt: null },
-    data: { clawedBackAt: new Date() },
+  const owed: DeductionOrder[] = [
+    {
+      key: `refund:${refund.id}:supplier`,
+      refundId: refund.id,
+      providerId: row.providerId,
+      sourceType: refund.assetTransactionId
+        ? PayoutSourceType.event_asset_transaction
+        : PayoutSourceType.event_service_transaction,
+      sourceId,
+      amount: refund.supplierClawback,
+    },
+  ];
+  if (refund.commissionClawback && row.bookingId && row.event.organizerId) {
+    owed.push({
+      key: `refund:${refund.id}:commission`,
+      refundId: refund.id,
+      providerId: row.event.organizerId,
+      sourceType: PayoutSourceType.event_host_markup,
+      sourceId: row.bookingId,
+      amount: refund.commissionClawback,
+    });
+  }
+  // Recorded with the claim, so neither is lost if we stop here: the sweep
+  // takes off what is still open.
+  const claimed = await prisma.$transaction(async (tx) => {
+    const { count } = await tx.refund.updateMany({
+      where: { id: refund.id, clawedBackAt: null },
+      data: { clawedBackAt: new Date() },
+    });
+    if (count > 0) await PayoutDeductionRepo.record(owed, tx);
+    return count > 0;
   });
-  if (count === 0) return;
-
-  await PayoutSvc.reversePayoutForSource(sourceId, refund.supplierClawback, {
-    providerId: row.providerId,
-    sourceType: refund.assetTransactionId
-      ? PayoutSourceType.event_asset_transaction
-      : PayoutSourceType.event_service_transaction,
-  }).catch((e) =>
-    console.error(`Payout reversal failed for refund ${refund.id}`, e),
-  );
-  if (
-    refund.commissionClawback?.gt(0) &&
-    row.bookingId &&
-    row.event.organizerId
-  ) {
-    await PayoutSvc.reversePayoutForSource(
-      row.bookingId,
-      refund.commissionClawback,
-      {
-        providerId: row.event.organizerId,
-        sourceType: PayoutSourceType.event_host_markup,
-      },
-    ).catch((e) =>
-      console.error(`Commission reversal failed for refund ${refund.id}`, e),
+  if (!claimed) return;
+  for (const o of owed) {
+    await PayoutSvc.settleDeductions({
+      providerId: o.providerId,
+      sourceType: o.sourceType,
+      sourceId: o.sourceId,
+    }).catch((e) =>
+      console.error(`Payout deduction failed for refund ${refund.id}`, e),
     );
   }
 }

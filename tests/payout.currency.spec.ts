@@ -190,7 +190,7 @@ describe("Payout currency (api#785)", () => {
 
     await PayoutSvc.reversePayoutForSource(id, 3000);
 
-    expect(stripeMock.transfersCreateReversal.mock.calls[0][1]).toEqual({
+    expect(stripeMock.transfersCreateReversal.mock.calls[0][1]).toMatchObject({
       amount: 3000,
     });
   });

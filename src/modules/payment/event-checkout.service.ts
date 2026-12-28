@@ -1395,6 +1395,7 @@ export default class EventCheckoutSvc {
       await PayoutSvc.reversePayoutForSource(tx.id, foxerRefund, {
         providerId: tx.providerId,
         sourceType: PAYOUT_SOURCE_TYPE[tx.sourceType],
+        key: `event-cancel:${eventId}:${tx.id}`,
       }).catch((e) =>
         console.error(
           `Payout reversal failed for ${tx.id} (event ${eventId})`,

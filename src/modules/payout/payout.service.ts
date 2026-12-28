@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import Stripe from "stripe";
 import { prisma } from "../../utils/prisma";
 import {
@@ -11,7 +12,15 @@ import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict, notFound } from "../../utils/errors";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import PayoutHoldRepo from "./payout-hold.repository";
-import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
+import PayoutDeductionRepo, {
+  type Reversal,
+} from "./payout-deduction.repository";
+import { isPassingRefusal, isStripeRefusal } from "../../utils/stripe-errors";
+import {
+  DEFAULT_CURRENCY,
+  fromStripeAmount,
+  toStripeAmount,
+} from "../../utils/currency";
 import PayableRepo from "../payment/payable.repository";
 import {
   eventBreakdownLines,
@@ -252,6 +261,9 @@ export default class PayoutSvc {
     opts: { paymentReference?: string | null } = {},
   ): Promise<void> {
     try {
+      // Whoever sends it, what was refunded comes off first: before it existed
+      // (api#929), or in a try that stopped half way.
+      await this.applyDeductions(payoutId);
       await this.attemptTransfer(payoutId, opts.paymentReference ?? null);
     } catch (e: unknown) {
       // Only database errors reach here; Stripe errors are recorded on the
@@ -340,10 +352,20 @@ export default class PayoutSvc {
         id: payoutId,
         status: PayoutStatus.pending,
         transferAttempts: payout.transferAttempts,
+        // As read: a refund may have just lowered it (api#928).
+        payoutAmount: payout.payoutAmount,
       },
       data: { transferAttempts: attempt, currency },
     });
-    if (claimed.count === 0) return; // another attempt is running
+    if (claimed.count === 0) {
+      const now = await prisma.payout.findUnique({ where: { id: payoutId } });
+      const lowered =
+        now?.status === PayoutStatus.pending &&
+        now.transferAttempts === payout.transferAttempts;
+      // Otherwise another attempt is running.
+      if (lowered) await this.attemptTransfer(payoutId, paymentReference);
+      return;
+    }
 
     // An earlier attempt may have sent the transfer and then failed to record
     // it. Sending again would pay twice.
@@ -354,7 +376,13 @@ export default class PayoutSvc {
         stripeAccountId,
       );
       if (existing) {
-        await this.markPaid(payout.id, existing.id);
+        await this.markPaid(
+          payout.id,
+          existing.id,
+          existing.amount
+            ? new Prisma.Decimal(fromStripeAmount(existing.amount, currency))
+            : payout.payoutAmount,
+        );
         return;
       }
     }
@@ -383,7 +411,7 @@ export default class PayoutSvc {
     // The money has moved. If recording it fails, the payout must not be
     // marked failed: it stays pending, and the next attempt finds this
     // transfer by its metadata instead of sending another.
-    await this.markPaid(payout.id, transferId);
+    await this.markPaid(payout.id, transferId, payout.payoutAmount);
   }
 
   /** One Stripe transfer for this attempt; returns its id. */
@@ -454,9 +482,14 @@ export default class PayoutSvc {
    * A cancellation can land while the transfer is in flight
    * (`reversePayoutForSource` then marks the row `source_refunded`); writing
    * `paid` over that would pay a cancelled line, so the transfer is reversed
-   * instead and the row stays unpayable.
+   * instead and the row stays unpayable. A refund that only lowered it takes
+   * back the difference to what was [sent] (api#928).
    */
-  private static async markPaid(payoutId: string, transferId: string) {
+  private static async markPaid(
+    payoutId: string,
+    transferId: string,
+    sent: Prisma.Decimal,
+  ) {
     try {
       await prisma.payout.update({
         // An item refund can arrive while Stripe is sending the transfer.
@@ -464,7 +497,7 @@ export default class PayoutSvc {
         where: {
           id: payoutId,
           OR: [
-            { status: PayoutStatus.pending },
+            { status: PayoutStatus.pending, payoutAmount: { gte: sent } },
             { status: PayoutStatus.failed, itemRefundAmount: { not: null } },
           ],
         },
@@ -488,6 +521,10 @@ export default class PayoutSvc {
         select: { status: true },
       });
       if (!row || row.status === PayoutStatus.paid) return;
+      if (await PayoutDeductionRepo.paidMore(payoutId, transferId, sent)) {
+        await this.applyDeductions(payoutId);
+        return;
+      }
       await this.reverseSentTransfer(payoutId, transferId);
     }
   }
@@ -624,6 +661,8 @@ export default class PayoutSvc {
           id: payoutId,
           status: PayoutStatus.failed,
           itemRefundAmount: null,
+          // As read: a refund that voided it meanwhile wins (api#928).
+          failureReason: payout.failureReason,
         },
         data: {
           status: PayoutStatus.pending,
@@ -742,115 +781,191 @@ export default class PayoutSvc {
   }
 
   /**
-   * Claws back (part of) a payout after its source is cancelled/refunded —
-   * `EventCheckoutSvc.cancelEvent`'s counterpart to `fireTransfer`. Never
-   * throws, same as `fireTransfer`: a refund must still go through and the
-   * Event must still get marked cancelled even if this fails, so failures
-   * are logged and left for manual reconciliation rather than blocking the
-   * caller.
+   * Takes [refundedAmount] off a payout after its source is cancelled or
+   * refunded (api#928, api#929). Never throws for the caller to handle: a refund
+   * must still go through, so what goes wrong is logged, and the sweep
+   * (`settleOpenDeductions`) finishes it.
    *
-   * Two real cases, one no-op:
-   *  - `paid` (a real Stripe Transfer already fired): reverse it for the
-   *    refunded amount, capped at what the provider actually received.
-   *  - `pending`/`failed` (never transferred, or already failed): nothing
-   *    to claw back — update the row so it no longer looks payable, in case
-   *    anything ever retries pending payouts.
-   *  - No Payout row for this source at all: nothing was ever computed for
-   *    it (e.g. the invoice was never paid) — no-op.
+   * - No payout yet: remembered, and taken off when it is made.
+   * - Not sent yet: lowered by that much. Only when nothing is left is it
+   *   `source_refunded`, which is never paid. A transfer still on its way is
+   *   corrected by `markPaid`.
+   * - Sent: that much of the transfer is reversed, up to what is left of it.
    */
   static async reversePayoutForSource(
     sourceId: string,
     refundedAmount: Prisma.Decimal | number,
     /**
      * Which payout on this source: an investor's revenue-share payout shares
-     * the owner's `sourceId`, so callers that know the recipient pass it.
+     * the owner's `sourceId`, so callers that know the recipient pass it. `key`
+     * names what it is for, so the same refund never takes it off twice.
      */
-    target: { providerId?: string; sourceType?: PayoutSourceType } = {},
+    target: {
+      providerId?: string;
+      sourceType?: PayoutSourceType;
+      key?: string;
+    } = {},
   ): Promise<void> {
-    const payout = await prisma.payout.findFirst({
-      where: {
+    const { key = randomUUID() } = target;
+    let { providerId, sourceType } = target;
+    if (!providerId || !sourceType) {
+      const payout = await prisma.payout.findFirst({
+        where: { sourceId, providerId, sourceType },
+      });
+      if (!payout) return;
+      ({ providerId, sourceType } = payout);
+    }
+    await PayoutDeductionRepo.record([
+      {
+        key,
+        providerId,
+        sourceType,
         sourceId,
-        ...(target.providerId ? { providerId: target.providerId } : {}),
-        ...(target.sourceType ? { sourceType: target.sourceType } : {}),
+        amount: new Prisma.Decimal(refundedAmount),
+      },
+    ]);
+    await this.settleDeductions({ providerId, sourceType, sourceId });
+  }
+
+  /** Takes what is open off one payout, if it exists yet. */
+  static async settleDeductions(of: {
+    providerId: string;
+    sourceType: PayoutSourceType;
+    sourceId: string;
+  }): Promise<void> {
+    const payout = await prisma.payout.findUnique({
+      where: { sourceType_sourceId_providerId: of },
+      select: { id: true },
+    });
+    if (payout) await this.applyDeductions(payout.id);
+  }
+
+  /** The sweep's: deductions that were interrupted, or got no answer. */
+  static async settleOpenDeductions(take: number): Promise<void> {
+    for (const id of await PayoutDeductionRepo.payoutsWithOpen(take)) {
+      await this.applyDeductions(id).catch((e) =>
+        console.error(`Payout ${id}: couldn't take off its refunds`, e),
+      );
+    }
+  }
+
+  private static async applyDeductions(payoutId: string): Promise<void> {
+    const of = await prisma.payout.findUnique({
+      where: { id: payoutId },
+      select: { sourceType: true, sourceId: true },
+    });
+    if (of?.sourceType === PayoutSourceType.event_host_markup) {
+      await PayoutDeductionRepo.dropUncounted(of.sourceId, (lines) =>
+        this.linesWithCommission(of.sourceId, lines),
+      );
+    }
+    const done = await PayoutDeductionRepo.apply(payoutId);
+    if (done.kind === "maybeSent") {
+      // An earlier attempt may have sent a transfer and failed to record it
+      // (the row stayed pending). Find it by its payout id and pull it back.
+      const payout = await prisma.payout.findUniqueOrThrow({
+        where: { id: payoutId },
+      });
+      if (await this.reverseUnrecordedTransfer(payout)) {
+        await PayoutDeductionRepo.searched(done.deductionIds);
+      }
+    }
+    if (done.kind !== "reverse") return;
+    for (const r of done.reversals) await this.reversePart(payoutId, r);
+  }
+
+  /**
+   * Which of [lines] the Event Foxer's payout for a booking has commission of:
+   * the ones that were delivered, or whose replacement was. The same lines
+   * `eventFoxerCommission` adds up.
+   */
+  private static async linesWithCommission(
+    bookingId: string,
+    lines: string[],
+  ): Promise<Set<string>> {
+    const select = { select: { id: true, status: true, included: true } };
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        eventId: true,
+        assetTransactions: select,
+        serviceTransactions: select,
       },
     });
-    if (!payout) return;
+    if (!booking) return new Set(lines);
+    const paid = new Set(
+      [...booking.assetTransactions, ...booking.serviceTransactions]
+        .filter((tx) => tx.included && !UNPAID_LINE_STATUSES.has(tx.status))
+        .map((tx) => tx.id),
+    );
+    const swaps = [...(await appliedSwaps(booking.eventId)).values()];
+    return new Set(
+      lines.filter((line) => {
+        let current = line;
+        // Oldest swap first, so this follows the line to its last one.
+        for (const s of swaps) if (s.from === current) current = s.to;
+        return paid.has(current);
+      }),
+    );
+  }
 
-    const refundedNum =
-      refundedAmount instanceof Prisma.Decimal
-        ? refundedAmount.toNumber()
-        : refundedAmount;
-    if (refundedNum <= 0) return;
-
-    if (payout.status === PayoutStatus.paid) {
-      if (!payout.providerReference) return; // paid with no transfer id shouldn't happen, but nothing to reverse against
-      const reverseAmount = Math.min(
-        refundedNum,
-        payout.payoutAmount.sub(payout.reversedAmount).toNumber(),
-      );
-      if (reverseAmount <= 0) return;
-      try {
-        await stripe.transfers.createReversal(payout.providerReference, {
-          amount: toStripeAmount(reverseAmount, payout.currency),
-        });
-      } catch (e: unknown) {
-        const message = (e as Error).message ?? "unknown error";
-        console.error(
-          `Payout reversal failed for ${payout.id} (transfer ${payout.providerReference}): ${message}`,
+  /** Reverses part of a sent transfer at Stripe, once. */
+  private static async reversePart(
+    payoutId: string,
+    r: Reversal,
+  ): Promise<void> {
+    try {
+      // Stripe forgets a key after a day, so a repeat looks for it first.
+      const made =
+        r.triedBefore &&
+        (
+          await stripe.transfers.listReversals(r.transferId, { limit: 100 })
+        ).data.some((x) => x.metadata?.deductionId === r.deductionId);
+      if (!made) {
+        await stripe.transfers.createReversal(
+          r.transferId,
+          {
+            amount: toStripeAmount(r.amount.toNumber(), r.currency),
+            metadata: { deductionId: r.deductionId },
+          },
+          {
+            idempotencyKey: `payout-deduction:${r.deductionId}:${r.refusals}`,
+          },
         );
-        await this.recordReversal(payout.id, {
-          reversalError: `Reversing ${reverseAmount} ${payout.currency} of transfer ${payout.providerReference} failed, reconcile it in Stripe: ${message}`,
-        });
-        return;
       }
-      await this.recordReversal(payout.id, {
-        reversedAmount: { increment: reverseAmount },
-      });
+    } catch (e: unknown) {
+      const message = (e as Error).message ?? "unknown error";
+      const refused = isStripeRefusal(e);
+      const passes = refused && isPassingRefusal(e);
+      console.error(
+        `Payout reversal ${refused ? "refused" : "unanswered"} for ${payoutId} (transfer ${r.transferId}): ${message}`,
+      );
+      const what = `Reversing ${r.amount.toString()} ${r.currency} of transfer ${r.transferId}`;
+      if (refused && !passes) {
+        await PayoutDeductionRepo.refused(
+          payoutId,
+          r,
+          `${what} failed, reconcile it in Stripe: ${message}`,
+        );
+      } else {
+        await PayoutDeductionRepo.later(
+          payoutId,
+          r,
+          `${what} ${passes ? "was refused" : "got no answer"} and is tried again by itself: ${message}`,
+          passes,
+        );
+      }
       return;
     }
-
-    // `pending` or `failed`: normally nothing moved, so nothing to claw back.
-    // Mark it so no retry (onboarding or admin, api#363) ever pays a line the
-    // client got their money back for. A transfer still in flight is caught
-    // by markPaid, which then reverses it.
-    const voided = await prisma.payout.updateMany({
-      where: {
-        id: payout.id,
-        status: { in: [PayoutStatus.pending, PayoutStatus.failed] },
-      },
-      data: {
-        status: PayoutStatus.failed,
-        failureReason: PayoutFailureReason.source_refunded,
-        failureMessage: "The booking line was cancelled or refunded",
-      },
-    });
-    // An earlier attempt may have sent a transfer and failed to record it
-    // (the row stayed pending). Find it by its payout id and pull it back.
-    if (voided.count > 0 && payout.transferAttempts > 0) {
-      await this.reverseUnrecordedTransfer(payout);
-    }
+    await PayoutDeductionRepo.reversed(payoutId, r);
   }
 
-  /** Writes a reversal's outcome on its payout. Never throws. */
-  private static async recordReversal(
-    payoutId: string,
-    data: Prisma.PayoutUpdateInput,
-  ) {
-    try {
-      await prisma.payout.update({ where: { id: payoutId }, data });
-    } catch (e: unknown) {
-      console.error(
-        `Payout ${payoutId}: couldn't record a reversal (${JSON.stringify(data)}): ${(e as Error).message ?? "unknown error"}`,
-      );
-    }
-  }
-
-  /** See reversePayoutForSource. Never throws. */
+  /** Never throws. False when Stripe couldn't be asked. */
   private static async reverseUnrecordedTransfer(payout: {
     id: string;
     sourceId: string;
     providerId: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     try {
       const recipient = await prisma.user.findUnique({
         where: { id: payout.providerId },
@@ -862,17 +977,19 @@ export default class PayoutSvc {
       const destination =
         recipient?.paymentAccount?.stripeAccountId ||
         recipient?.stripeAccountId;
-      if (!destination) return;
+      if (!destination) return true;
       const sent = await this.findSentTransfer(
         payout.id,
         payout.sourceId,
         destination,
       );
       if (sent) await this.reverseSentTransfer(payout.id, sent.id);
+      return true;
     } catch (e: unknown) {
       console.error(
         `Payout ${payout.id}: couldn't check Stripe for a transfer sent before its line was cancelled: ${(e as Error).message ?? "unknown error"}`,
       );
+      return false;
     }
   }
 
