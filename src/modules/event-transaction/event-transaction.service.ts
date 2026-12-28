@@ -131,9 +131,17 @@ export default class EventTransactionSvc {
     }
 
     const dateRange = { start: event.startAt, end: event.endAt };
-    const assetItems = template.templateAssets.filter((item) => item.asset);
+    // A Supplier who left the package is neither priced nor booked.
+    const stays = (item: { supplierWithdrawnAt?: Date | null }) =>
+      !item.supplierWithdrawnAt;
+    const assetItems = template.templateAssets.filter(
+      (item) => item.asset && stays(item),
+    );
     const serviceItems = template.templateServices.filter(
-      (item) => item.service,
+      (item) => item.service && stays(item),
+    );
+    const venueItems = template.templateVenues.filter(
+      (item) => item.venue && stays(item),
     );
 
     const run = async (tx: AppTransactionClient) => {
@@ -152,13 +160,11 @@ export default class EventTransactionSvc {
         })),
         // Venues too, as bookFromTemplate does: a match used to leave its
         // venue free for the same dates (api#481).
-        ...template.templateVenues
-          .filter((item) => item.venue)
-          .map((item) => ({
-            kind: "venue" as const,
-            itemId: item.venueId!,
-            dateRange,
-          })),
+        ...venueItems.map((item) => ({
+          kind: "venue" as const,
+          itemId: item.venueId!,
+          dateRange,
+        })),
       ]);
 
       const created: unknown[] = [];
@@ -200,16 +206,15 @@ export default class EventTransactionSvc {
         );
       }
 
-      for (const item of template.templateVenues) {
-        if (!item.venue) continue;
+      for (const item of venueItems) {
         created.push(
           await EventTransactionRepo.createVenueTransaction(
             {
               eventId,
               bookingId,
               venueId: item.venueId!,
-              providerId: item.venue.mayorId,
-              agreedPrice: item.venue.price,
+              providerId: item.venue!.mayorId,
+              agreedPrice: item.venue!.price,
               ...snapshots.get(item.id),
               currency: item.currency,
               status: hasAgreed(item)

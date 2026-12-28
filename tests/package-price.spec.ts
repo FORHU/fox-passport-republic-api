@@ -58,9 +58,7 @@ describe("settlePackagePrice", () => {
   it("shares evenly when every Supplier is free, and refuses a package with none", () => {
     const b = settlePackagePrice(100, costs(0, 0, 0));
     expect(sum(b.lines.map((l) => l.commission))).toBe(10000);
-    expect(() => settlePackagePrice(100, costs())).toThrow(
-      PackagePriceTooLowError,
-    );
+    expect(() => settlePackagePrice(100, costs())).toThrow(/no Suppliers/);
   });
 
   it("doesn't tell whoever asked what the Suppliers cost", () => {

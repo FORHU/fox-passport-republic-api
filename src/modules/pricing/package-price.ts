@@ -28,6 +28,8 @@ export class PackagePriceTooLowError extends AppError {
   constructor(
     readonly sellingPrice: Prisma.Decimal,
     readonly cost: Prisma.Decimal,
+    /** What its Event Foxer can do about it, for them only. */
+    readonly remedy = "Raise its price",
     message = "This package can't be booked for these dates at its current price. Try other dates, or message its Event Foxer.",
   ) {
     super(message, 409, PACKAGE_REPRICE_REQUIRED);
@@ -47,15 +49,24 @@ const MAX_STORED_PCT = 999.99;
 export function settlePackagePrice(
   sellingPrice: Prisma.Decimal.Value,
   costs: EventBreakdown,
+  remedy?: string,
 ): EventBreakdown {
+  // The price is shared over the Suppliers' lines, so it needs one.
+  if (costs.lines.length === 0) {
+    throw new AppError(
+      "This package has no Suppliers yet, so it can't be booked.",
+      409,
+      "PACKAGE_WITHOUT_SUPPLIERS",
+    );
+  }
   const price = new Decimal(sellingPrice).toDecimalPlaces(
     2,
     Decimal.ROUND_HALF_UP,
   );
   const cost = new Decimal(costs.total);
   const margin = price.minus(cost);
-  if (margin.isNegative() || costs.lines.length === 0) {
-    throw new PackagePriceTooLowError(price, cost);
+  if (margin.isNegative()) {
+    throw new PackagePriceTooLowError(price, cost, remedy);
   }
 
   // Free Suppliers only: nothing to be in proportion to, so share evenly.

@@ -10,3 +10,6 @@ ADD COLUMN     "eventPrice" DECIMAL(12,2);
 -- AlterTable
 ALTER TABLE "events" ADD COLUMN     "packageBilling" "PackageBilling",
 ADD COLUMN     "packagePrice" DECIMAL(12,2);
+
+-- AlterTable
+ALTER TABLE "match_requests" ADD COLUMN     "agreedTotal" DECIMAL(12,2);

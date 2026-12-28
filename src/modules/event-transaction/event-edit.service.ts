@@ -617,6 +617,65 @@ export default class EventEditSvc {
     return true;
   }
 
+  /**
+   * Moves what the Event and booking store for a package's lines (Suppliers,
+   * the Event Foxer's commission, fees) from the old line to its replacement.
+   * The commission of an event paid in one payment is paid out from there, so
+   * left as it was the Event Foxer would keep a share the new Supplier is now
+   * paid (api#858). An added item is in none of these totals.
+   */
+  private static async moveStoredShares(
+    tx: Prisma.TransactionClient,
+    kind: ConflictKind,
+    row: LineRow,
+    bookingId: string,
+    snapshot: Awaited<ReturnType<typeof this.priceReplacement>>["snapshot"],
+  ) {
+    if (row.periods != null || !("commissionAmount" in snapshot)) return;
+    const args = {
+      where: { id: row.id },
+      select: {
+        agreedPrice: true,
+        commissionAmount: true,
+        platformFeeAmount: true,
+        processingFeeAmount: true,
+      },
+    } as const;
+    const old =
+      kind === "asset"
+        ? await tx.eventAssetTransaction.findUniqueOrThrow(args)
+        : kind === "service"
+          ? await tx.eventServiceTransaction.findUniqueOrThrow(args)
+          : await tx.eventVenueTransaction.findUniqueOrThrow(args);
+    // Priced before lines stored their parts: nothing to move.
+    if (old.commissionAmount == null) return;
+    const change = (now: Prisma.Decimal.Value, was: Prisma.Decimal | null) => ({
+      increment: new Prisma.Decimal(now).sub(was ?? 0),
+    });
+    const commission = change(snapshot.commissionAmount, old.commissionAmount);
+    const platformFee = change(
+      snapshot.platformFeeAmount,
+      old.platformFeeAmount,
+    );
+    const processingFee = change(
+      snapshot.processingFeeAmount,
+      old.processingFeeAmount,
+    );
+    await tx.event.update({
+      where: { id: row.eventId },
+      data: {
+        itemsTotal: change(snapshot.agreedPrice, old.agreedPrice),
+        hostMarkupAmount: commission,
+        platformFeeAmount: platformFee,
+        processingFeeAmount: processingFee,
+      },
+    });
+    await tx.booking.update({
+      where: { id: bookingId },
+      data: { hostMarkup: commission, platformFee, processingFee },
+    });
+  }
+
   /** The replacement's price and how it is charged, from the server's rates. */
   private static async priceReplacement(
     kind: ConflictKind,
@@ -656,6 +715,7 @@ export default class EventEditSvc {
         throw new PackagePriceTooLowError(
           e.sellingPrice,
           e.cost,
+          e.remedy,
           "This listing costs more than its share of the package price, and the customer's price can't go up. Pick one that costs less.",
         );
       }
@@ -991,20 +1051,24 @@ export default class EventEditSvc {
     if (!candidate) {
       throw new AppError("That listing is no longer available", 409);
     }
-    const { snapshot, charge } = await this.priceReplacement(
-      kind,
-      row,
-      candidate,
-    );
-    // The citizen agreed to the price they were shown. If the listing's price
-    // has moved since, this proposal ends and the host proposes it again.
-    if (!charge.equals(p.proposedPrice)) {
-      throw new AppError(
+    const priceMoved = () =>
+      new AppError(
         "The price changed since this was proposed. Ask your host to propose it again.",
         409,
         "PROPOSAL_PRICE_CHANGED",
       );
-    }
+    const { snapshot, charge } = await this.priceReplacement(
+      kind,
+      row,
+      candidate,
+    ).catch((e) => {
+      // It fitted the package's price when proposed (api#858). The reason is
+      // the host's business, not the citizen's.
+      throw e instanceof PackagePriceTooLowError ? priceMoved() : e;
+    });
+    // The citizen agreed to the price they were shown. If the listing's price
+    // has moved since, this proposal ends and the host proposes it again.
+    if (!charge.equals(p.proposedPrice)) throw priceMoved();
     return { kind, row, candidate, snapshot };
   }
 
@@ -1523,6 +1587,7 @@ export default class EventEditSvc {
           where: { id: p.id },
           data: { appliedTransactionId: line.id },
         });
+        await this.moveStoredShares(tx, kind, row, p.bookingId, snapshot);
         // What the booking comes to now: checkout and the app's pay button
         // read it, and a later refund is worked out against it.
         if (!delta.isZero()) {

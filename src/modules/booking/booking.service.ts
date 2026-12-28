@@ -1979,7 +1979,19 @@ export default class BookingSvc {
     endAt: Date,
     billing: PackageBilling = "per_day",
   ) {
-    const totals = breakdownTotals(breakdown);
+    const all = breakdownTotals(breakdown);
+    // A per-event price has its fees inside. What the Suppliers and fees take
+    // of it would tell the customer the Event Foxer's margin.
+    const totals =
+      billing === "per_event"
+        ? {
+            totalAmount: all.totalAmount,
+            itemsTotal: all.totalAmount,
+            hostMarkupAmount: 0,
+            platformFeeAmount: 0,
+            processingFeeAmount: 0,
+          }
+        : all;
     const subtotal = new Prisma.Decimal(totals.totalAmount).minus(
       totals.platformFeeAmount,
     );

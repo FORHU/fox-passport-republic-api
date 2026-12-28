@@ -391,6 +391,63 @@ describe("package billing (api#858)", () => {
     expect((await linesOf(pkg.id, when.startAt)).total).toBe(25000);
   });
 
+  it("says when a package has no Suppliers, instead of asking for a higher price", async () => {
+    const t = await prisma.eventTemplate.create({
+      data: {
+        ownerId: foxer,
+        name: `Empty ${run}`,
+        description: "x",
+        category: "social",
+        status: "published",
+        isPublic: true,
+        billing: "per_event",
+        eventPrice: 10000,
+      },
+    });
+    const when = dates(1);
+    await expect(
+      EventRequestSvc.pricePackageRequest(t.id, {
+        startAt: new Date(when.startAt),
+        endAt: new Date(when.endAt),
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "PACKAGE_WITHOUT_SUPPLIERS" });
+  });
+
+  it("neither prices nor books a Supplier who left the package", async () => {
+    const pkg = await makePackage("per_event", 25000);
+    await prisma.eventTemplateService.updateMany({
+      where: { templateId: pkg.id },
+      data: { supplierWithdrawnAt: new Date() },
+    });
+    const when = dates(1);
+    const event = await EventRequestSvc.spawnRequestFromTemplate({
+      clientId: guest,
+      templateId: pkg.id,
+      name: `Left ${run}`,
+      description: "x",
+      startAt: new Date(when.startAt),
+      endAt: new Date(when.endAt),
+      guestCount: 2,
+    });
+    const booking = await prisma.booking.create({
+      data: {
+        eventId: event.id,
+        userId: guest,
+        guestCount: 2,
+        totalAmount: event.totalAmount,
+        startAt: event.startAt,
+        endAt: event.endAt,
+      },
+    });
+    await EventTransactionSvc.createTransactionsFromTemplate(
+      event.id,
+      booking.id,
+    );
+    const made = await linesOf(pkg.id, when.startAt);
+    expect(made.event.serviceTransactions).toHaveLength(0);
+    expect(made.total).toBe(25000);
+  });
+
   describe("replacing a Supplier", () => {
     const booked = async (billing: "per_day" | "per_event") => {
       const pkg = await makePackage(
@@ -431,6 +488,54 @@ describe("package billing (api#858)", () => {
         Number(l.processingFeeAmount);
       expect(whole(added)).toBeCloseTo(whole(line), 2);
       expect(Number(event.totalAmount)).toBe(20000);
+
+      // What is paid out from the Event's own totals follows the swap, so
+      // Suppliers, the Event Foxer and the fees never come to more than was
+      // charged.
+      const live = [
+        ...event.venueTransactions,
+        ...event.serviceTransactions,
+        ...event.assetTransactions.filter((a) => a.assetId === dearer),
+      ];
+      const sum = (k: "agreedPrice" | "commissionAmount") =>
+        live.reduce((n, l) => n + Number(l[k]), 0);
+      expect(Number(event.itemsTotal)).toBeCloseTo(sum("agreedPrice"), 2);
+      expect(Number(event.hostMarkupAmount)).toBeCloseTo(
+        sum("commissionAmount"),
+        2,
+      );
+      expect(
+        Number(event.itemsTotal) +
+          Number(event.hostMarkupAmount) +
+          Number(event.platformFeeAmount) +
+          Number(event.processingFeeAmount),
+      ).toBeCloseTo(20000, 2);
+      const booking = await prisma.booking.findFirstOrThrow({
+        where: { eventId: event.id },
+      });
+      expect(Number(booking.hostMarkup)).toBe(Number(event.hostMarkupAmount));
+      expect(Number(booking.platformFee)).toBe(Number(event.platformFeeAmount));
+    });
+
+    it("ends a proposal that stopped fitting the price, without the host's reasons", async () => {
+      const { line } = await booked("per_event");
+      const fits = await gear("daily", 400);
+      const proposal = (await EventEditSvc.propose(foxer, {
+        kind: "asset",
+        transactionId: line.id,
+        itemId: fits,
+      })) as { id: string };
+      await prisma.asset.update({ where: { id: fits }, data: { price: 5000 } });
+      await expect(
+        EventEditSvc.accept(guest, proposal.id),
+      ).rejects.toMatchObject({ status: 409, code: "PROPOSAL_PRICE_CHANGED" });
+      expect(
+        (
+          await prisma.eventEditProposal.findUniqueOrThrow({
+            where: { id: proposal.id },
+          })
+        ).status,
+      ).toBe("expired");
     });
 
     it("refuses one its share of the price can't cover", async () => {

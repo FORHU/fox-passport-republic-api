@@ -510,7 +510,7 @@ describe("a match request", () => {
       ).rejects.toMatchObject({
         status: 409,
         code: "PACKAGE_REPRICE_REQUIRED",
-        message: expect.stringMatching(/Raise its price, then accept/),
+        message: expect.stringMatching(/Sell it per event .*, then accept/),
       });
       expect((await MatchRequestSvc.get(r.id, ids.client)).state).toBe(
         "awaiting_foxer",
@@ -544,6 +544,39 @@ describe("a match request", () => {
         }),
       ).toBe(1);
     });
+  });
+
+  it("never charges more than was asked for without saying so first (api#858)", async () => {
+    const intent = vi
+      .spyOn(PaymentSvc, "createPaymentIntent")
+      .mockResolvedValue({ clientSecret: "s", paymentIntentId: "pi_up" });
+    const setPrice = (price: number) =>
+      prisma.service.update({ where: { id: ids.service }, data: { price } });
+    try {
+      const start = new Date(startAt.getTime() + 20 * DAY);
+      const r = await submit({ templateId: ids.svcPkg, startAt: start });
+      await MatchRequestSvc.mayorRespond(r.id, ids.mayor, true);
+      await setPrice(900);
+      await MatchRequestSvc.foxerRespond(r.id, ids.foxer, true);
+      await expect(MatchRequestSvc.pay(r.id, ids.client)).rejects.toMatchObject(
+        {
+          status: 409,
+          code: "PRICE_CHANGED",
+          message: expect.stringMatching(/Nothing was charged/),
+        },
+      );
+      expect(intent).not.toHaveBeenCalled();
+      // Told the new price, they pay again: that is their yes to it.
+      const paid = await MatchRequestSvc.pay(r.id, ids.client);
+      const booking = await prisma.booking.findUniqueOrThrow({
+        where: { id: paid.bookingId },
+      });
+      expect(Number(booking.totalAmount)).toBe(paid.total);
+      expect(paid.total).toBeGreaterThan(1900);
+    } finally {
+      await setPrice(500);
+      intent.mockRestore();
+    }
   });
 
   describe("paying", () => {

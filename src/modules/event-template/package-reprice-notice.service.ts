@@ -41,7 +41,7 @@ export default class PackageRepriceNoticeSvc {
         userId: template.ownerId,
         type: TYPE,
         title: "Your package needs a new price",
-        message: `Someone tried to book ${template.name} for ${day(startAt)} to ${day(endAt)}. It would sell for PHP ${e.sellingPrice.toFixed(2)}, but its Suppliers and fees come to PHP ${e.cost.toFixed(2)}, so it can't be booked. Raise its price to take bookings like this.`,
+        message: `Someone tried to book ${template.name} for ${day(startAt)} to ${day(endAt)}. It would sell for PHP ${e.sellingPrice.toFixed(2)}, but its Suppliers and fees come to PHP ${e.cost.toFixed(2)}, so it can't be booked. ${e.remedy} to take bookings like this.`,
         metadata: {
           templateId: template.id,
           link: packageEditLink(template.id),

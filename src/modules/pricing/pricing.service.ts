@@ -387,7 +387,14 @@ export default class PricingSvc {
       lines.map((line, i) => times(line, periods[i])),
       0,
     );
-    return settlePackagePrice(selling?.total ?? input.eventPrice!, costs);
+    return settlePackagePrice(
+      selling?.total ?? input.eventPrice!,
+      costs,
+      perEvent
+        ? "Raise its price"
+        : // A per-day price is the listings' own: there is none to raise.
+          "Sell it per event at a price that covers them, or change its items",
+    );
   }
 
   /**
