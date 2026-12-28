@@ -28,6 +28,10 @@ interface AtStripe {
   created: number;
   metadata: Record<string, string>;
 }
+// CI sets none, and the webhook refuses to run without one.
+vi.hoisted(() => {
+  process.env.STRIPE_WEBHOOK_SECRET ||= "whsec_test_secret";
+});
 const bank = vi.hoisted(() => ({
   refunds: [] as AtStripe[],
   transfers: [] as {
