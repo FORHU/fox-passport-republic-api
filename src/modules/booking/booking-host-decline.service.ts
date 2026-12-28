@@ -66,6 +66,8 @@ export default class BookingHostDeclineSvc {
       }),
     ]);
     await prisma.$transaction([
+      // The booking before its lines, as every cancellation (api#930).
+      prisma.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`,
       prisma.eventAssetTransaction.updateMany({
         where: live,
         data: { status: "cancelled" },

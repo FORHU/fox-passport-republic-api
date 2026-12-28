@@ -2593,6 +2593,19 @@ export default class BookingSvc {
 
     try {
       return await prisma.$transaction(async (tx) => {
+        // The booking before its listings, as checkout and a Supplier swap, and
+        // still unpaid: nothing is added to one that just closed (api#930).
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${booking.id} FOR UPDATE`;
+        const now = await tx.booking.findUnique({
+          where: { id: booking.id },
+          select: { status: true },
+        });
+        if (now?.status !== BookingStatus.pending) {
+          throw new BookingError(
+            "Items can only be added while the booking is still pending payment",
+            400,
+          );
+        }
         await AvailabilitySvc.reserve(tx, [
           {
             kind: input.kind,
