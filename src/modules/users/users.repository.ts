@@ -84,7 +84,9 @@ export default class UsersRepo {
     return { users, total };
   }
 
-  // Compute avgRating + reviewCount for a list of foxers in one DB round-trip
+  // Compute avgRating + reviewCount for the listing ids already loaded with a
+  // profile. Foxer search cards use attachFoxerListRatings below because their
+  // visible listing preview is deliberately limited to three per kind.
   private static async attachRatings<
     T extends {
       id: string;
@@ -130,6 +132,74 @@ export default class UsersRepo {
       );
       const avgRating = reviewCount > 0 ? weightedSum / reviewCount : null;
       return { ...f, avgRating, reviewCount };
+    });
+  }
+
+  /**
+   * Ratings for search cards cover every listing owned by each Foxer, not
+   * only the three listings included in each card. The listing id reads are
+   * batched by kind, followed by one aggregate query: query count is constant
+   * for the page, rather than one query per Foxer.
+   */
+  static async attachFoxerListRatings<
+    T extends {
+      id: string;
+      services: { id: string }[];
+      assets: { id: string }[];
+      venues: { id: string }[];
+    },
+  >(
+    foxers: T[],
+  ): Promise<(T & { avgRating: number | null; reviewCount: number })[]> {
+    if (foxers.length === 0) return [];
+
+    const ownerIds = foxers.map((foxer) => foxer.id);
+    const [services, assets, venues] = await Promise.all([
+      prisma.service.findMany({
+        where: { ownerId: { in: ownerIds } },
+        select: { id: true, ownerId: true },
+      }),
+      prisma.asset.findMany({
+        where: { ownerId: { in: ownerIds } },
+        select: { id: true, ownerId: true },
+      }),
+      prisma.venue.findMany({
+        where: { mayorId: { in: ownerIds } },
+        select: { id: true, mayorId: true },
+      }),
+    ]);
+    const idsByOwner = new Map(ownerIds.map((id) => [id, [] as string[]]));
+    for (const listing of [...services, ...assets]) {
+      idsByOwner.get(listing.ownerId)?.push(listing.id);
+    }
+    for (const venue of venues) {
+      idsByOwner.get(venue.mayorId)?.push(venue.id);
+    }
+    const allEntityIds = [...idsByOwner.values()].flat();
+    const groups = allEntityIds.length
+      ? await prisma.review.groupBy({
+          by: ["entityId"],
+          where: { entityId: { in: allEntityIds } },
+          _avg: { rating: true },
+          _count: { id: true },
+        })
+      : [];
+    const byEntity = new Map(groups.map((group) => [group.entityId, group]));
+
+    return foxers.map((foxer) => {
+      const hits = (idsByOwner.get(foxer.id) ?? [])
+        .map((id) => byEntity.get(id))
+        .filter((group): group is (typeof groups)[number] => Boolean(group));
+      const reviewCount = hits.reduce((sum, group) => sum + group._count.id, 0);
+      const weightedSum = hits.reduce(
+        (sum, group) => sum + (group._avg.rating ?? 0) * group._count.id,
+        0,
+      );
+      return {
+        ...foxer,
+        avgRating: reviewCount > 0 ? weightedSum / reviewCount : null,
+        reviewCount,
+      };
     });
   }
 
@@ -683,7 +753,7 @@ export default class UsersRepo {
       totalRevenue: new Prisma.Decimal(serviceAgg._sum.totalAmount ?? 0)
         .add(assetAgg._sum.totalAmount ?? 0)
         .add(eventBookingAgg._sum.totalAmount ?? 0),
-      rating: reviewAgg._avg.rating ?? 5.0,
+      rating: reviewAgg._avg.rating,
     };
   }
 
