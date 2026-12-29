@@ -37,6 +37,7 @@ import {
 } from "../event-template/package-venue";
 import PaymentSvc from "../payment/payment.service";
 import PaymentRepo from "../payment/payment.repository";
+import PayoutEligibilityRepo from "../payout/payout-eligibility.repository";
 import PayoutSvc from "../payout/payout.service";
 import PricingSvc from "../pricing/pricing.service";
 import {
@@ -339,6 +340,9 @@ function assertLineFits(amount: number) {
     );
   }
 }
+
+/** After an event ends with nobody checked in (Owner, api#1000). */
+const UNATTENDED_COMPLETES_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
 export default class BookingSvc {
   /**
@@ -1820,6 +1824,33 @@ export default class BookingSvc {
 
     announceAdminQueueChanged();
     return BookingRepo.findById(id);
+  }
+
+  /**
+   * Completes the bookings of events nobody was checked in to, 7 days after
+   * they end, when no admin settled them (Owner, api#1000). Not one with a
+   * reported problem, a bank dispute or an unsettled refund. Their payouts
+   * still go through every check. No check-in or stamp follows from it.
+   */
+  static async completeUnattended(now: Date, from: Date, limit = 500) {
+    const before = new Date(now.getTime() - UNATTENDED_COMPLETES_AFTER_MS);
+    let completed = 0;
+    for (const { id } of await BookingRepo.findUnattended(
+      from,
+      before,
+      limit,
+    )) {
+      if (await PayoutEligibilityRepo.stopOn(id)) continue;
+      const booking = await BookingRepo.findById(id);
+      if (!booking) continue;
+      if (!(await BookingRepo.completeUnattended(id, from, before))) continue;
+      await this.afterStatusChange(booking, ItemBookingStatus.completed, {
+        byReview: true,
+      });
+      completed++;
+    }
+    if (completed > 0) announceAdminQueueChanged();
+    return completed;
   }
 
   // Host scans the booking QR at the door: mark checked-in AND immediately

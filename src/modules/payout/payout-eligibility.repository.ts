@@ -1,5 +1,6 @@
 import {
   AgreementDisputeStatus,
+  BookingProblemStatus,
   BookingStatus,
   PayoutSourceType,
   RefundFor,
@@ -78,15 +79,23 @@ export default class PayoutEligibilityRepo {
     return { eligibleAt, delay: await this.delayOf(payout, paid, now) };
   }
 
+  /**
+   * What stops an event, venue or package booking from being paid, whatever
+   * its dates and status: null when nothing does. Read before completing one
+   * nobody was checked in to.
+   */
+  static async stopOn(bookingId: string): Promise<PayoutDelay | null> {
+    const paid = await this.byEvent(bookingId, null);
+    return paid && this.stopped({}, paid);
+  }
+
   private static async delayOf(
     payout: Source,
     paid: Paid,
     now: Date,
   ): Promise<PayoutDelay | null> {
-    if (paid.status === BookingStatus.disputed) return "booking_disputed";
-    if (await this.agreementDisputed(payout, paid)) return "agreement_disputed";
-    if (await this.chargedBack(payout, paid)) return "payment_disputed";
-    if (await this.refundOpen(paid)) return "refund_pending";
+    const stop = await this.stopped(payout, paid);
+    if (stop) return stop;
     if (now < paid.endsAt) return "booking_not_over";
     if (now < payoutEligibleAt(paid.endsAt, paid.customerConfirmedAt)) {
       return "protection_period";
@@ -96,7 +105,26 @@ export default class PayoutEligibilityRepo {
       : "booking_not_completed";
   }
 
-  private static async agreementDisputed(payout: Source, paid: Paid) {
+  private static async stopped(
+    payout: Partial<Source>,
+    paid: Paid,
+  ): Promise<PayoutDelay | null> {
+    if (paid.status === BookingStatus.disputed) return "booking_disputed";
+    if (await this.problemOpen(paid)) return "booking_disputed";
+    if (await this.agreementDisputed(payout, paid)) return "agreement_disputed";
+    if (await this.chargedBack(payout, paid)) return "payment_disputed";
+    if (await this.refundOpen(paid)) return "refund_pending";
+    return null;
+  }
+
+  private static async problemOpen({ bookingId }: Paid) {
+    const open = await prisma.bookingProblem.count({
+      where: { bookingId, status: BookingProblemStatus.open },
+    });
+    return open > 0;
+  }
+
+  private static async agreementDisputed(payout: Partial<Source>, paid: Paid) {
     const open = await prisma.agreementDispute.count({
       where: {
         status: AgreementDisputeStatus.open,
@@ -107,7 +135,7 @@ export default class PayoutEligibilityRepo {
     return open > 0;
   }
 
-  private static async chargedBack(payout: Source, paid: Paid) {
+  private static async chargedBack(payout: Partial<Source>, paid: Paid) {
     const found = await prisma.paymentDispute.findFirst({
       where: {
         status: { notIn: CHARGEBACK_OVER },

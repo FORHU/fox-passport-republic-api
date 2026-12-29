@@ -7,8 +7,12 @@ import {
   it,
   vi,
 } from "vitest";
+import request from "supertest";
+import app from "../src/app";
+import { autoCompleteFrom } from "../src/utils/automatic-completion";
 import { prisma } from "../src/utils/prisma";
 import { only } from "./helpers/cleanup";
+import { signTestSession } from "./helpers/test-session";
 
 /**
  * api#984: nobody is paid before 72 hours after the booking ends or the
@@ -400,6 +404,39 @@ describe.each(["gear", "service"] as const)("%s bookings", (kind) => {
   });
 });
 
+describe("the date bookings complete by themselves from (api#1000)", () => {
+  it("leaves older gear and services for an approved settlement", async () => {
+    const old = [
+      await items.gear.make({ end: ago(200) }),
+      await items.service.make({ end: ago(200) }),
+    ];
+    const from = ago(100);
+    await AssetSvc.completeOver(new Date(), 500, from);
+    await ServiceSvc.completeOver(new Date(), 500, from);
+    expect(amounts()).toEqual([]);
+    const recent = await items.service.make({ start: ago(300), end: ago(90) });
+    await ServiceSvc.completeOver(new Date(), 500, from);
+    expect(amounts()).toEqual([100000]);
+    expect((await items.service.read(recent.id)).status).toBe("completed");
+    expect((await items.gear.read(old[0].id)).status).toBe("confirmed");
+    await prisma.assetBooking.delete({ where: { id: old[0].id } });
+    await prisma.serviceBooking.delete({ where: { id: old[1].id } });
+  });
+
+  it.each([
+    [undefined, null],
+    ["", null],
+    ["soon", null],
+    ["2027-01-15T00:00:00+08:00", "2027-01-14T16:00:00.000Z"],
+  ])("reads %j", (set, from) => {
+    vi.stubEnv("AUTO_COMPLETE_BOOKINGS_ENDING_FROM", set);
+    vi.spyOn(console, "error").mockImplementationOnce(() => {});
+    expect(autoCompleteFrom()?.toISOString() ?? null).toBe(from);
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+});
+
 describe("services with several sessions", () => {
   it.each([
     [71, false],
@@ -468,6 +505,240 @@ describe("event, venue and package bookings", () => {
     }
     return id;
   };
+
+  describe("a problem the customer reports (api#1000)", () => {
+    const as = (userId: string, systemRole: "user" | "admin" = "user") => {
+      const token = signTestSession({
+        userId,
+        email: `${userId}@example.com`,
+        systemRole,
+      });
+      return (method: "get" | "post" | "patch", path: string, body?: object) =>
+        request(app)
+          [method](`/api/v1${path}`)
+          .set("Authorization", `Bearer ${token}`)
+          .send(body);
+    };
+    const report = (id: string, who = citizen) =>
+      as(who)("post", `/bookings/${id}/problems`, { details: "No sound." });
+    let admin = "";
+    beforeAll(async () => {
+      admin = (
+        await prisma.user.create({
+          data: {
+            email: `wait-admin-${run}@example.com`,
+            password: "pw",
+            name: "Admin",
+            systemRole: "admin",
+          },
+        })
+      ).id;
+    });
+    afterAll(async () => {
+      await prisma.bookingProblem.deleteMany({
+        where: { booking: { userId: citizen } },
+      });
+      await prisma.user.deleteMany({ where: { id: admin } });
+    });
+    const decide = (id: string, outcome: string, who = admin) =>
+      as(who, "admin")("patch", `/admin/booking-problems/${id}`, {
+        outcome,
+        decision: "Checked with both.",
+      });
+
+    it("holds every payout until an admin decides, once", async () => {
+      const id = await make({ end: ago(70) });
+      await prisma.booking.update({
+        where: { id },
+        data: { status: "completed" },
+      });
+      const both = await Promise.all([report(id), report(id)]);
+      expect(both.map((r) => r.status).sort()).toEqual([201, 409]);
+      await prisma.booking.update({
+        where: { id },
+        data: { endAt: ago(80) },
+      });
+      await PayoutSvc.createPayoutsForEventBooking(id);
+      expect(amounts()).toEqual([]);
+      const mineList = await as(citizen)("get", `/bookings/${id}/problems`);
+      expect(mineList.body.data).toHaveLength(1);
+      expect(mineList.body.data[0]).not.toHaveProperty("decidedById");
+      const problem = mineList.body.data[0].id;
+      const listed = await as(admin, "admin")(
+        "get",
+        "/admin/booking-problems?status=open&limit=100",
+      );
+      expect(listed.body.data.items.map((p: { id: string }) => p.id)).toContain(
+        problem,
+      );
+
+      expect((await decide(problem, "dismissed", owner)).body.code).toBe(
+        "OWN_BOOKING",
+      );
+      expect((await decide(problem, "upheld")).body.code).toBe(
+        "PROBLEM_NEEDS_REFUND",
+      );
+      expect((await decide(problem, "dismissed")).status).toBe(200);
+      expect((await decide(problem, "dismissed")).status).toBe(409);
+      for (const p of await prisma.payout.findMany({
+        where: { providerId: owner, status: "pending" },
+      })) {
+        await PayoutSvc.fireTransfer(p.id);
+      }
+      expect(amounts().length).toBeGreaterThan(0);
+      // Paid by now, so it is too late to report it again.
+      expect((await report(id)).body.code).toBe("PROBLEM_TOO_LATE");
+    });
+
+    it("closes for the customer once a refund was made", async () => {
+      const id = await make({ end: ago(10) });
+      const { body } = await report(id);
+      await prisma.refund.create({
+        data: { bookingId: id, amount: 500, status: "succeeded" },
+      });
+      expect((await decide(body.data.id, "upheld")).status).toBe(200);
+      expect((await report(id)).status).toBe(201);
+    });
+
+    it("takes one only from who booked it, for a paid booking", async () => {
+      const id = await make({ end: ago(10) });
+      expect((await report(id, owner)).status).toBe(404);
+      expect((await as(owner)("get", `/bookings/${id}/problems`)).status).toBe(
+        404,
+      );
+      expect((await as(citizen)("get", "/admin/booking-problems")).status).toBe(
+        403,
+      );
+      expect(
+        (await as(citizen)("post", `/bookings/${id}/problems`, {})).status,
+      ).toBe(400);
+      for (const status of ["pending", "cancelled"] as const) {
+        await prisma.booking.update({ where: { id }, data: { status } });
+        expect((await report(id)).body.code).toBe("PROBLEM_NOT_PAID");
+      }
+    });
+  });
+
+  describe("events nobody was checked in to (api#1000)", () => {
+    const WEEK = 7 * 24;
+    const flagged = async (hours: number) => {
+      const id = await make({ end: ago(hours) });
+      const { eventId } = await prisma.booking.findUniqueOrThrow({
+        where: { id },
+      });
+      await prisma.event.update({
+        where: { id: eventId },
+        data: { reviewFlaggedAt: new Date() },
+      });
+      return { id, eventId };
+    };
+    const sweep = async (id: string, from = ago(WEEK * 9)) => {
+      await BookingSvc.completeUnattended(new Date(), from);
+      return prisma.booking.findUniqueOrThrow({ where: { id } });
+    };
+
+    it("complete and pay after 7 days, with no check-in", async () => {
+      const early = await flagged(WEEK - 1);
+      expect((await sweep(early.id)).status).toBe("confirmed");
+      expect(amounts()).toEqual([]);
+      const { id, eventId } = await flagged(WEEK + 1);
+      expect(await sweep(id)).toMatchObject({
+        status: "completed",
+        checkedIn: false,
+      });
+      expect(amounts().length).toBeGreaterThan(0);
+      const event = await prisma.event.findUniqueOrThrow({
+        where: { id: eventId },
+      });
+      expect(event.eventStatus).toBe("completed");
+      expect(
+        await prisma.passportStamp.count({ where: { bookingId: id } }),
+      ).toBe(0);
+      const paid = amounts().length;
+      await sweep(id);
+      expect(amounts()).toHaveLength(paid);
+    });
+
+    it("still wait 72 hours after a late confirmation", async () => {
+      const { id } = await flagged(WEEK + 1);
+      await prisma.booking.update({
+        where: { id },
+        data: { customerConfirmedAt: ago(5) },
+      });
+      expect((await sweep(id)).status).toBe("completed");
+      expect(amounts()).toEqual([]);
+    });
+
+    it.each([
+      ["ended before the start date", null],
+      [
+        "cancelled",
+        (id: string) =>
+          prisma.booking.update({
+            where: { id },
+            data: { status: "cancelled" },
+          }),
+      ],
+      [
+        "with a reported problem",
+        (bookingId: string) =>
+          prisma.bookingProblem.create({
+            data: { bookingId, reporterId: citizen, details: "x" },
+          }),
+      ],
+      [
+        "with a refund that isn't settled",
+        (bookingId: string) =>
+          prisma.refund.create({
+            data: { bookingId, amount: 100, status: "pending" },
+          }),
+      ],
+      [
+        "with a bank dispute",
+        async (id: string) => {
+          const pi = `pi_un_${run}`;
+          await prisma.booking.update({
+            where: { id },
+            data: { stripePaymentId: pi },
+          });
+          await prisma.paymentDispute.create({
+            data: {
+              stripeDisputeId: `dp_${run}_un`,
+              stripeChargeId: `ch_un_${run}`,
+              paymentIntentId: pi,
+              amount: 1000,
+              currency: "php",
+              reason: "fraudulent",
+              status: "needs_response",
+            },
+          });
+        },
+      ],
+      [
+        "where someone was checked in",
+        (id: string) =>
+          prisma.booking.update({ where: { id }, data: { checkedIn: true } }),
+      ],
+    ] as [string, ((id: string) => Promise<unknown>) | null][])(
+      "are left alone: %s",
+      async (_, change) => {
+        const { id } = await flagged(WEEK + 1);
+        await change?.(id);
+        const before = await prisma.booking.findUniqueOrThrow({
+          where: { id },
+        });
+        const after = await sweep(id, change ? undefined : ago(WEEK));
+        expect(after.status).toBe(before.status);
+        expect(amounts()).toEqual([]);
+        // So the next case's sweep doesn't find it.
+        await prisma.booking.update({
+          where: { id },
+          data: { status: "cancelled" },
+        });
+        await prisma.bookingProblem.deleteMany({ where: { bookingId: id } });
+      },
+    );
+  });
   const complete = async (id: string) => {
     expect(await BookingRepo.checkIn(id)).toBe(true);
     await PayoutSvc.createPayoutsForEventBooking(id);
