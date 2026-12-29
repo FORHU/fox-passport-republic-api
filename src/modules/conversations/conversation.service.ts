@@ -9,6 +9,7 @@ import ConversationRepository from "./conversation.repository";
 import VoiceRequestRepo from "../voice-requests/voice-request.repository";
 import AppointmentAccess from "../appointment/appointment.access";
 import EventChatSvc, { isChatAdmin } from "../event-chat/event-chat.service";
+import FoxerChatSvc, { assertOpen } from "../foxer-chat/foxer-chat.service";
 import { InviteStatus } from "@prisma/client";
 import type {
   ConversationRole,
@@ -190,9 +191,11 @@ async function typingRefusal(
 function assertMaySend(
   conversation: Parameters<typeof isEventChatAdmin>[0] & {
     adminsOnly: boolean;
+    closedAt?: Date | null;
   },
   senderId: string,
 ) {
+  assertOpen(conversation);
   if (conversation.adminsOnly && !isEventChatAdmin(conversation, senderId)) {
     throw new AppError(
       "Only the event's Foxers can send right now.",
@@ -482,6 +485,9 @@ export default class ConversationService {
       guestId?: string | null;
       bookingId?: string | null;
       booking?: { eventId: string } | null;
+      foxerEventId?: string | null;
+      foxerEvent?: { id: string; name: string } | null;
+      closedAt?: Date | null;
       inboxWith?: InboxCounterpart | null;
       inboxVenue?: { id: string; name: string } | null;
       inboxEvent?: { id: string; name: string } | null;
@@ -570,6 +576,10 @@ export default class ConversationService {
         bookingId: c.bookingId ?? null,
         // Its Event, whose inbox a citizen texts the Foxers in.
         eventId: c.booking?.eventId ?? null,
+        // A Foxers-only side chat: its Event, and whether it's over and
+        // read-only.
+        foxerEvent: c.foxerEvent ?? null,
+        closed: !!c.closedAt,
         name: c.name ?? members.map((m) => m.name).join(", "),
         imgId: c.imgId ?? null,
         participants: members,
@@ -875,6 +885,56 @@ export default class ConversationService {
     );
   }
 
+  /** A Foxers-only side chat of an Event, started by one of its Foxers. */
+  static async createFoxerChat(input: {
+    eventId: string;
+    creatorId: string;
+    name: string;
+    memberIds: string[];
+  }) {
+    const { members } = await FoxerChatSvc.newChatMembers(
+      input.eventId,
+      input.creatorId,
+      input.memberIds,
+    );
+    const made = await ConversationRepository.createFoxerChat({
+      eventId: input.eventId,
+      creatorId: input.creatorId,
+      name: input.name,
+      members,
+    });
+    const creator = await prisma.user.findUnique({
+      where: { id: input.creatorId },
+      select: { name: true },
+    });
+    const notice = await ConversationRepository.createSystemMessage(
+      made.id,
+      input.creatorId,
+      `${creator?.name ?? "Someone"} started this chat`,
+    );
+    await ConversationRepository.touchLastMessage(made.id, new Date());
+    for (const id of members.keys()) {
+      emitToUser(io, id, SOCKET_EVENTS.NEW_MESSAGE, notice);
+      emitToUser(io, id, SOCKET_EVENTS.DATA_INVALIDATE, {
+        queryKey: ["conversations"],
+      });
+    }
+    const row = await ConversationRepository.findByIdWithListShape(
+      made.id,
+      input.creatorId,
+    );
+    return ConversationService.formatConversation(row!, input.creatorId);
+  }
+
+  /** The Event's side chats that this Foxer is in, open or closed. */
+  static async listFoxerChats(eventId: string, userId: string) {
+    await FoxerChatSvc.eventFor(eventId, userId);
+    const all = await ConversationService.getConversationsForUser(userId);
+    return all.filter(
+      (c) => c.isGroup && "foxerEvent" in c && c.foxerEvent?.id === eventId,
+    );
+  }
+
   static async createGroupConversation(input: CreateGroupInput) {
     if (input.participantIds.length < 2) {
       throw new AppError("A group needs at least 2 other participants", 400);
@@ -948,7 +1008,15 @@ export default class ConversationService {
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
-    if (conversation.initiatorId !== requesterId) {
+    if (conversation.foxerEventId) {
+      FoxerChatSvc.assertMayManage(conversation, requesterId);
+      const target = conversation.participants.find(
+        (p) => p.userId === targetUserId,
+      );
+      if (target?.role === "owner") {
+        throw new AppError("Whoever started this chat stays in it", 403);
+      }
+    } else if (conversation.initiatorId !== requesterId) {
       throw new AppError("Only the group creator can remove members", 403);
     }
     if (targetUserId === requesterId) {
@@ -1015,6 +1083,10 @@ export default class ConversationService {
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
+    if (conversation.foxerEventId) {
+      assertOpen(conversation);
+      FoxerChatSvc.assertMayManage(conversation, userId);
+    }
     const updated = await ConversationRepository.renameGroup(
       conversationId,
       name,
@@ -1041,7 +1113,11 @@ export default class ConversationService {
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
-    await assertFoxerGroup(requesterId, newUserIds);
+    if (conversation.foxerEventId) {
+      await FoxerChatSvc.assertMayAdd(conversation, requesterId, newUserIds);
+    } else {
+      await assertFoxerGroup(requesterId, newUserIds);
+    }
     const [requester, newUsers] = await Promise.all([
       prisma.user.findUnique({
         where: { id: requesterId },
@@ -1537,6 +1613,10 @@ export default class ConversationService {
     assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
+    }
+    if (conversation.foxerEventId) {
+      assertOpen(conversation);
+      FoxerChatSvc.assertMayManage(conversation, userId);
     }
     const updated = await ConversationRepository.setGroupPhoto(
       conversationId,

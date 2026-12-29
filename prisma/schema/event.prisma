@@ -236,7 +236,8 @@ model Event {
   // changes its status; a person settles it. Null = never flagged.
   reviewFlaggedAt          DateTime?
   organizerXp              OrganizerEventXp[]
-  inboxConversations       Conversation[]
+  inboxConversations       Conversation[]            @relation("EventInbox")
+  foxerChats               Conversation[]            @relation("FoxerSideChats")
   eventServiceBids         EventServiceBid[]
   eventAssetBids           EventAssetBid[]
   // Seeded demo/test event (api#524), set by the seeders.

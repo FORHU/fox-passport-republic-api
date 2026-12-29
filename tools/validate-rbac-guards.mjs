@@ -71,6 +71,14 @@ const ALLOW_LIST = new Set([
   // The waitlist dashboard reads only the signed-in Citizen's own entries.
   "waitlist.routes.ts GET /me",
 
+  // An Event's Foxers-only side chats. FoxerChatSvc.eventFor lets in only the
+  // Event's own Foxers (its organizer, organizer team, venue and suppliers),
+  // worked out from the Event itself; no role-wide permission says who they
+  // are, so none applies.
+  "event.routes.ts GET /:eventId/foxers",
+  "event.routes.ts GET /:eventId/foxer-chats",
+  "event.routes.ts POST /:eventId/foxer-chats",
+
   // What cancelling a gear or service booking would refund (api#839): a read of
   // the caller's own booking; the service answers 404 to anyone else.
   "asset-booking.routes.ts GET /:id/cancel-preview",
