@@ -109,7 +109,10 @@ export default class PayoutSendRepo {
     return rows.map((r) => r.payoutId);
   }
 
-  /** Payouts a stopped process recorded but never sent, without held ones. */
+  /**
+   * Payouts recorded but not sent, without held ones: their protection period
+   * is over (api#984), or a process stopped.
+   */
   static async leftBehind(take: number): Promise<string[]> {
     const rows = await prisma.$queryRaw<{ id: string }[]>`
       SELECT p.id
@@ -117,6 +120,7 @@ export default class PayoutSendRepo {
        WHERE p.status = ${PayoutStatus.pending}::"PayoutStatus"
          AND p."autoSend" = true AND p."payoutAmount" > 0
          AND p."updatedAt" <= ${new Date(Date.now() - LEFT_BEHIND_MS)}
+         AND (p."eligibleAt" IS NULL OR p."eligibleAt" <= ${new Date()})
          AND NOT EXISTS (
            SELECT 1 FROM payout_holds h
             WHERE h."payoutId" = p.id AND h."releasedAt" IS NULL

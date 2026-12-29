@@ -79,9 +79,7 @@ export default class UsersSvc {
         );
         return {
           ...result,
-          foxers: await ProviderSpecialtySvc.attach(
-            await UsersRepo.attachFoxerListRatings(result.foxers),
-          ),
+          foxers: await ProviderSpecialtySvc.attach(result.foxers),
         };
       },
     );

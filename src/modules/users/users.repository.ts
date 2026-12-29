@@ -84,9 +84,7 @@ export default class UsersRepo {
     return { users, total };
   }
 
-  // Compute avgRating + reviewCount for the listing ids already loaded with a
-  // profile. Foxer search cards use attachFoxerListRatings below because their
-  // visible listing preview is deliberately limited to three per kind.
+  // Compute avgRating + reviewCount for a list of foxers in one DB round-trip
   private static async attachRatings<
     T extends {
       id: string;
@@ -136,71 +134,50 @@ export default class UsersRepo {
   }
 
   /**
-   * Ratings for search cards cover every listing owned by each Foxer, not
-   * only the three listings included in each card. The listing id reads are
-   * batched by kind, followed by one aggregate query: query count is constant
-   * for the page, rather than one query per Foxer.
+   * `avgRating` and `reviewCount` for a page of the Foxer list (api#983), the
+   * same numbers as each Foxer's profile: over every listing the profile
+   * counts (available services and gear not deleted, available venues), not
+   * only the three of each the list shows. Four queries for the whole page,
+   * none per Foxer.
    */
-  static async attachFoxerListRatings<
-    T extends {
-      id: string;
-      services: { id: string }[];
-      assets: { id: string }[];
-      venues: { id: string }[];
-    },
-  >(
+  private static async attachListingRatings<T extends { id: string }>(
     foxers: T[],
   ): Promise<(T & { avgRating: number | null; reviewCount: number })[]> {
-    if (foxers.length === 0) return [];
-
-    const ownerIds = foxers.map((foxer) => foxer.id);
+    const ids = foxers.map((f) => f.id);
+    if (ids.length === 0) return [];
     const [services, assets, venues] = await Promise.all([
       prisma.service.findMany({
-        where: { ownerId: { in: ownerIds } },
+        where: { ownerId: { in: ids }, status: "available", deletedAt: null },
         select: { id: true, ownerId: true },
       }),
       prisma.asset.findMany({
-        where: { ownerId: { in: ownerIds } },
+        where: { ownerId: { in: ids }, status: "available", deletedAt: null },
         select: { id: true, ownerId: true },
       }),
       prisma.venue.findMany({
-        where: { mayorId: { in: ownerIds } },
+        where: { mayorId: { in: ids }, status: "available" },
         select: { id: true, mayorId: true },
       }),
     ]);
-    const idsByOwner = new Map(ownerIds.map((id) => [id, [] as string[]]));
-    for (const listing of [...services, ...assets]) {
-      idsByOwner.get(listing.ownerId)?.push(listing.id);
-    }
-    for (const venue of venues) {
-      idsByOwner.get(venue.mayorId)?.push(venue.id);
-    }
-    const allEntityIds = [...idsByOwner.values()].flat();
-    const groups = allEntityIds.length
-      ? await prisma.review.groupBy({
-          by: ["entityId"],
-          where: { entityId: { in: allEntityIds } },
-          _avg: { rating: true },
-          _count: { id: true },
-        })
-      : [];
-    const byEntity = new Map(groups.map((group) => [group.entityId, group]));
-
-    return foxers.map((foxer) => {
-      const hits = (idsByOwner.get(foxer.id) ?? [])
-        .map((id) => byEntity.get(id))
-        .filter((group): group is (typeof groups)[number] => Boolean(group));
-      const reviewCount = hits.reduce((sum, group) => sum + group._count.id, 0);
-      const weightedSum = hits.reduce(
-        (sum, group) => sum + (group._avg.rating ?? 0) * group._count.id,
-        0,
-      );
-      return {
-        ...foxer,
-        avgRating: reviewCount > 0 ? weightedSum / reviewCount : null,
-        reviewCount,
-      };
-    });
+    const ownedBy = (rows: { id: string; owner: string }[], id: string) =>
+      rows.filter((r) => r.owner === id).map((r) => ({ id: r.id }));
+    const serviceRows = services.map((r) => ({ id: r.id, owner: r.ownerId }));
+    const assetRows = assets.map((r) => ({ id: r.id, owner: r.ownerId }));
+    const venueRows = venues.map((r) => ({ id: r.id, owner: r.mayorId }));
+    const rated = await this.attachRatings(
+      ids.map((id) => ({
+        id,
+        services: ownedBy(serviceRows, id),
+        assets: ownedBy(assetRows, id),
+        venues: ownedBy(venueRows, id),
+      })),
+    );
+    const byId = new Map(rated.map((r) => [r.id, r]));
+    return foxers.map((f) => ({
+      ...f,
+      avgRating: byId.get(f.id)?.avgRating ?? null,
+      reviewCount: byId.get(f.id)?.reviewCount ?? 0,
+    }));
   }
 
   // Shared where-clause builder for foxer listing + count
@@ -397,7 +374,11 @@ export default class UsersRepo {
       }),
       prisma.user.count({ where }),
     ]);
-    return { foxers, total, totalPages: totalPages(total, limit) };
+    return {
+      foxers: await this.attachListingRatings(foxers),
+      total,
+      totalPages: totalPages(total, limit),
+    };
   }
 
   // READ SINGLE FOXER with services + event templates (public profile)

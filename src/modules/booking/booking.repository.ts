@@ -1,6 +1,7 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import {
   Prisma,
+  BookingProblemStatus,
   BookingStatus,
   PaymentStatus,
   InviteStatus,
@@ -17,6 +18,7 @@ import {
   COMPLETABLE_STATUSES,
   OPEN_STATUSES,
   statusChange,
+  customerConfirmation,
 } from "../../utils/booking-status";
 
 /**
@@ -467,6 +469,47 @@ export default class BookingRepo {
         data: attended
           ? { checkedIn: true, ...statusChange(BookingStatus.completed) }
           : { status: BookingStatus.cancelled },
+      }),
+    );
+    return count === 1;
+  }
+
+  /**
+   * Paid bookings of events flagged for review that ended between the two and
+   * nobody settled or reported (BookingSvc.completeUnattended).
+   */
+  private static unattended(from: Date, before: Date) {
+    return {
+      status: { in: [BookingStatus.confirmed, BookingStatus.active] },
+      endAt: { gte: from, lte: before },
+      event: {
+        reviewFlaggedAt: { not: null },
+        bookings: { none: { checkedIn: true } },
+      },
+      problems: { none: { status: BookingProblemStatus.open } },
+    } satisfies Prisma.BookingWhereInput;
+  }
+
+  static async findUnattended(
+    from: Date,
+    before: Date,
+    take: number,
+    ids?: string[],
+  ) {
+    return prisma.booking.findMany({
+      where: { id: ids && { in: ids }, ...this.unattended(from, before) },
+      select: { id: true },
+      orderBy: { endAt: "asc" },
+      take,
+    });
+  }
+
+  /** Once, checked again in the write. Nobody is marked as checked in. */
+  static async completeUnattended(id: string, from: Date, before: Date) {
+    const { count } = await this.retiring(
+      prisma.booking.updateMany({
+        where: { id, ...this.unattended(from, before) },
+        data: statusChange(BookingStatus.completed),
       }),
     );
     return count === 1;
@@ -1044,18 +1087,27 @@ export default class BookingRepo {
     id: string,
     status: BookingStatus,
     from: readonly BookingStatus[] = OPEN_STATUSES,
+    byCustomer = false,
   ) {
     const { count } = await this.retiring(
       prisma.booking.updateMany({
         where: { id, status: { in: [...from] } },
-        data: statusChange(status),
+        data:
+          byCustomer && status === BookingStatus.active
+            ? customerConfirmation()
+            : statusChange(status),
       }),
     );
     return count === 1 ? this.findChanged(id) : null;
   }
 
   static async confirmArrival(id: string) {
-    return this.updateStatus(id, BookingStatus.active, ARRIVABLE_STATUSES);
+    return this.updateStatus(
+      id,
+      BookingStatus.active,
+      ARRIVABLE_STATUSES,
+      true,
+    );
   }
 
   /** Checks a paid booking in and completes it, once. False if it lost. */
