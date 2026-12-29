@@ -1,5 +1,5 @@
 import { prisma } from "../../utils/prisma";
-import { ReportStatus, ReportTargetType } from "@prisma/client";
+import { Prisma, ReportStatus, ReportTargetType } from "@prisma/client";
 import ReportsRepo from "./reports.repository";
 import { AuthenticatedUser } from "../../types/auth";
 
@@ -39,6 +39,7 @@ export default class ReportsService {
       user: 0,
       venue: 0,
       event: 0,
+      message: 0,
     };
     for (const row of counts) countByType[row.targetType] = row._count._all;
     const ids = {
@@ -54,8 +55,11 @@ export default class ReportsService {
       event: reports
         .filter((r) => r.targetType === ReportTargetType.event)
         .map((r) => r.targetId),
+      message: reports
+        .filter((r) => r.targetType === ReportTargetType.message)
+        .map((r) => r.targetId),
     };
-    const [posts, users, venues, events] = await Promise.all([
+    const [posts, users, venues, events, liveMessages] = await Promise.all([
       prisma.post.findMany({
         where: { id: { in: ids.post } },
         select: { id: true, content: true, author: { select: { name: true } } },
@@ -89,13 +93,30 @@ export default class ReportsService {
             isPublic: b.publicListing !== null,
           })),
         ),
+      // Only whether each reported message is still there: what it said is
+      // on the report itself.
+      prisma.message.findMany({
+        where: { id: { in: ids.message } },
+        select: { id: true },
+      }),
     ]);
+    const stillThere = new Set(liveMessages.map((m) => m.id));
     const byId = {
       post: new Map(posts.map((target) => [target.id, target])),
       user: new Map(users.map((target) => [target.id, target])),
       venue: new Map(venues.map((target) => [target.id, target])),
       event: new Map(events.map((target) => [target.id, target])),
     };
+    const targetOf = (report: (typeof reports)[number]) =>
+      report.targetType === ReportTargetType.message
+        ? report.snapshot && typeof report.snapshot === "object"
+          ? {
+              ...(report.snapshot as Prisma.JsonObject),
+              id: report.targetId,
+              deleted: !stillThere.has(report.targetId),
+            }
+          : null
+        : (byId[report.targetType].get(report.targetId) ?? null);
 
     return {
       rows: reports.map((report) => ({
@@ -106,7 +127,7 @@ export default class ReportsService {
         details: report.details,
         createdAt: report.createdAt,
         reporter: report.reporter,
-        target: byId[report.targetType].get(report.targetId) ?? null,
+        target: targetOf(report),
         status: report.status,
         resolvedBy: report.resolvedBy,
         resolvedAt: report.resolvedAt,
@@ -132,6 +153,7 @@ export default class ReportsService {
     },
   ) {
     const { targetType, targetId, reason, details } = input;
+    let snapshot: Prisma.InputJsonValue | undefined;
 
     if (targetType === ReportTargetType.post) {
       const post = await prisma.post.findUnique({ where: { id: targetId } });
@@ -161,6 +183,8 @@ export default class ReportsService {
       if (booking.userId === user.userId) {
         throw new Error("You cannot report your own event");
       }
+    } else if (targetType === ReportTargetType.message) {
+      snapshot = await snapshotOfMessage(targetId, user.userId);
     } else {
       const target = await prisma.user.findUnique({ where: { id: targetId } });
       if (!target) throw new Error("User not found");
@@ -175,6 +199,7 @@ export default class ReportsService {
       targetId,
       reason,
       details,
+      snapshot,
     });
   }
 
@@ -204,4 +229,68 @@ export default class ReportsService {
       resolutionNote: input.resolutionNote,
     });
   }
+}
+
+/**
+ * What a reported message said and where, for the report. The reporter must
+ * be in its chat (a group's participant, either side of a one-to-one, or an
+ * inbox thread's guest); otherwise it answers as not found, so a report can't
+ * tell anyone a message exists.
+ */
+async function snapshotOfMessage(messageId: string, reporterId: string) {
+  const message = await prisma.message.findUnique({
+    where: { id: messageId },
+    select: {
+      id: true,
+      senderId: true,
+      type: true,
+      content: true,
+      attachmentUrls: true,
+      voiceDurationMs: true,
+      createdAt: true,
+      sender: { select: { name: true } },
+      conversation: {
+        select: {
+          id: true,
+          name: true,
+          isGroup: true,
+          userAId: true,
+          userBId: true,
+          guestId: true,
+          bookingId: true,
+          participants: {
+            where: { userId: reporterId },
+            select: { userId: true },
+          },
+        },
+      },
+    },
+  });
+  const chat = message?.conversation;
+  const inChat =
+    !!chat &&
+    (chat.isGroup
+      ? chat.participants.length > 0
+      : chat.userAId === reporterId ||
+        chat.userBId === reporterId ||
+        chat.guestId === reporterId);
+  if (!message || !chat || !inChat || message.type === "system") {
+    throw new Error("Message not found");
+  }
+  if (message.senderId === reporterId) {
+    throw new Error("You cannot report your own message");
+  }
+  return {
+    content: message.content,
+    attachmentUrls: message.attachmentUrls,
+    voiceDurationMs: message.voiceDurationMs,
+    sentAt: message.createdAt.toISOString(),
+    sender: { id: message.senderId, name: message.sender.name },
+    conversation: {
+      id: chat.id,
+      name: chat.name,
+      isGroup: chat.isGroup,
+      kind: chat.bookingId ? "event" : chat.isGroup ? "group" : "direct",
+    },
+  };
 }
