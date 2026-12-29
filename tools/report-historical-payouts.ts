@@ -4,7 +4,8 @@
  * booking, what each provider and investor would get, and what needs a look.
  *
  * It can't change anything: PostgreSQL refuses writes on its connection, which
- * is checked before the first query, and it gets no Stripe key. It prints ids
+ * is checked before the first query, and it gets no Stripe key. On another
+ * computer's database it also refuses a login that could write. It prints ids
  * and amounts, never names or emails.
  *
  *   pnpm exec tsx tools/report-historical-payouts.ts \
@@ -14,6 +15,7 @@
  * of tools/settle-approved-bookings.ts. See docs/HISTORICAL-PAYOUTS.md.
  */
 import { Prisma } from "@prisma/client";
+import { reportHistory } from "./historical-payout-history";
 import { checkTarget } from "./historical-payout-target";
 
 export type HistoricalKind = "asset" | "service" | "event";
@@ -25,6 +27,14 @@ export type Flag =
   | "PROVIDER_CANT_BE_PAID_YET"
   | "PROVIDER_ON_HOLD"
   | "PAYOUT_ALREADY_RECORDED";
+
+/** Never settled by the tool, and not counted as confirmed. */
+export const NEEDS_A_PERSON: Flag[] = [
+  "NO_PAYMENT_FOUND",
+  "SEEDED",
+  "PAYS_MORE_THAN_RECEIVED",
+  "PAYOUT_ALREADY_RECORDED",
+];
 
 export interface HistoricalPayee {
   providerId: string;
@@ -258,6 +268,16 @@ export async function reportHistoricalPayouts(now = new Date()) {
   }
 
   const due = bookings.filter((b) => !b.waitsFor);
+  const doubtful = (b: HistoricalBooking) =>
+    b.flags.some((f) => NEEDS_A_PERSON.includes(f));
+  const part = (rows: HistoricalBooking[]) => ({
+    bookings: rows.length,
+    byKindAndCurrency: sum(
+      rows,
+      (b) => `${b.kind} ${b.currency}`,
+      (b) => b.total,
+    ),
+  });
   const payees = due.flatMap((b) =>
     b.payees.map((p) => ({ ...p, currency: b.currency })),
   );
@@ -266,6 +286,8 @@ export async function reportHistoricalPayouts(now = new Date()) {
     summary: {
       bookings: bookings.length,
       dueNow: due.length,
+      confirmed: part(due.filter((b) => !doubtful(b))),
+      needsInvestigation: part(due.filter(doubtful)),
       dueNowByCurrency: sum(
         due,
         (b) => b.currency,
@@ -293,10 +315,31 @@ export async function reportHistoricalPayouts(now = new Date()) {
         (p) => p.currency,
         (p) => p.amount,
       ),
+      // The most that could leave: due now, and every payout already waiting.
+      exposureByCurrency: sum(
+        [
+          ...due.map((b) => ({ currency: b.currency, amount: b.total })),
+          ...waiting,
+        ],
+        (p) => p.currency,
+        (p) => p.amount,
+      ),
     },
+    history: await reportHistory(prisma),
     bookings,
     waiting,
   };
+}
+
+const LOCAL = ["localhost", "127.0.0.1"];
+
+/** The Owner allows only a read-only login on a database that isn't local. */
+export function assertLogin(hostname: string, canWrite: boolean) {
+  if (canWrite && !LOCAL.includes(hostname)) {
+    throw new Error(
+      "Refusing to run: this login can write. Use a read-only database account.",
+    );
+  }
 }
 
 async function main() {
@@ -314,6 +357,15 @@ async function main() {
     if (on !== "on") {
       throw new Error("Refusing to run: this connection isn't read-only.");
     }
+    const [{ can }] = await prisma.$queryRaw<{ can: boolean }[]>`
+      SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+          OR EXISTS (
+            SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r', 'p')
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
+          ) AS can`;
+    assertLogin(url.hostname, can);
     const report = await reportHistoricalPayouts();
     if (args.includes("--json")) {
       console.log(JSON.stringify({ target, ...report }, null, 2));
@@ -321,6 +373,7 @@ async function main() {
     }
     console.log(`Database: ${target.host}/${target.database}`);
     console.log(JSON.stringify(report.summary, null, 2));
+    console.log(JSON.stringify(report.history, null, 2));
     for (const b of report.bookings) {
       console.log(
         `${b.kind} ${b.bookingId} ended ${b.endedAt.slice(0, 10)}: ${b.currency} ${b.total} of ${b.received} received${b.waitsFor ? `, waits: ${b.waitsFor}` : ""}${b.flags.length ? ` [${b.flags.join(", ")}]` : ""}`,
