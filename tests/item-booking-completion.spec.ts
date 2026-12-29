@@ -63,7 +63,13 @@ describe.each([
 
     expect(await svc.completeOver(now, 20, from)).toBe(0);
 
-    expect(repo.findDueToComplete).toHaveBeenCalledWith(now, 20, from);
+    // No list of ids: the job takes every booking that is due.
+    expect(repo.findDueToComplete).toHaveBeenCalledWith(
+      now,
+      20,
+      from,
+      undefined,
+    );
     expect(repo.completeDue).not.toHaveBeenCalled();
   });
 
