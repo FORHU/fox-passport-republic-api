@@ -1,0 +1,94 @@
+// Evidence of accepting platform documents. These records intentionally have
+// no User relation so they survive account deletion. Foxer company agreements
+// remain in AgreementSignature (api#944).
+
+enum ConsentDocumentType {
+  terms
+  privacy
+}
+
+enum ConsentDocumentStatus {
+  draft
+  approved
+  retired
+}
+
+enum ConsentContext {
+  registration
+  checkout
+  foxer_onboarding
+}
+
+enum ConsentRecordAction {
+  accepted
+  withdrawn
+}
+
+enum OptionalConsentPurpose {
+  marketing
+}
+
+enum OptionalConsentAction {
+  opted_in
+  withdrawn
+}
+
+model ConsentDocumentVersion {
+  id                String                @id @default(uuid())
+  type              ConsentDocumentType
+  version           String                @db.VarChar(100)
+  status            ConsentDocumentStatus @default(draft)
+  canonicalMarkdown String                @db.Text
+  sha256            String                @db.Char(64)
+  publicUrl         String                @db.VarChar(2048)
+  contexts          ConsentContext[]
+  createdById       String
+  createdAt         DateTime              @default(now())
+
+  records ConsentRecord[]
+
+  @@unique([type, version])
+  @@index([type, status, createdAt])
+  @@map("consent_document_versions")
+}
+
+model ConsentRecord {
+  id                     String                 @id @default(uuid())
+  // Plain user id: evidence survives account deletion.
+  userId                 String
+  documentVersionId      String?
+  documentType           String                 @db.VarChar(40)
+  documentVersion        String                 @db.VarChar(100)
+  documentSha256         String                 @db.Char(64)
+  documentStatusSnapshot ConsentDocumentStatus?
+  action                 ConsentRecordAction
+  context                ConsentContext
+  subjectType            String?                @db.VarChar(40)
+  subjectId              String?                @db.VarChar(100)
+  subjectSha256          String?                @db.Char(64)
+  idempotencyKey         String                 @db.VarChar(100)
+  acceptedAt             DateTime               @default(now())
+
+  documentVersionRef ConsentDocumentVersion? @relation(fields: [documentVersionId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, acceptedAt])
+  @@index([subjectType, subjectId])
+  @@map("consent_records")
+}
+
+// Optional choices are a separate event stream from required legal evidence.
+// Withdrawal appends an event and never edits the original opt-in.
+model OptionalConsentEvent {
+  id             String                 @id @default(uuid())
+  userId         String
+  purpose        OptionalConsentPurpose
+  action         OptionalConsentAction
+  context        ConsentContext
+  idempotencyKey String                 @db.VarChar(100)
+  recordedAt     DateTime               @default(now())
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, recordedAt])
+  @@map("optional_consent_events")
+}
