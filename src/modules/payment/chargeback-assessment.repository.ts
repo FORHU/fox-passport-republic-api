@@ -65,7 +65,7 @@ export default class ChargebackAssessmentRepo {
       invoice?.payerId,
       assetBooking?.userId,
       serviceBooking?.userId,
-    ].filter((id) => !!id);
+    ].filter((id): id is string => !!id);
     const payees = [
       assetBooking?.asset.ownerId,
       serviceBooking?.service.ownerId,
@@ -77,7 +77,7 @@ export default class ChargebackAssessmentRepo {
           ...e.serviceTransactions,
         ].map((l) => l.providerId),
       ]),
-    ].filter((id) => !!id);
+    ].filter((id): id is string => !!id);
     return { payers, payees: [...new Set(payees)] };
   }
 
