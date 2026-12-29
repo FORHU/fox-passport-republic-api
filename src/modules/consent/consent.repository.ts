@@ -55,17 +55,31 @@ export default class ConsentRepo {
   }
 
   static findCurrent(context: ConsentContext) {
-    return prisma.consentDocumentVersion.findMany({
-      where: {
-        status: {
-          in: [ConsentDocumentStatus.draft, ConsentDocumentStatus.approved],
+    return prisma.consentDocumentVersion
+      .findMany({
+        where: {
+          status: {
+            in: [ConsentDocumentStatus.draft, ConsentDocumentStatus.approved],
+          },
+          contexts: { has: context },
         },
-        contexts: { has: context },
-      },
-      orderBy: [{ type: "asc" }, { createdAt: "desc" }],
-      distinct: ["type"],
-      select: VERSION_SELECT,
-    });
+        orderBy: [{ type: "asc" }, { createdAt: "desc" }],
+        select: VERSION_SELECT,
+      })
+      .then((documents) => {
+        const byType = new Map<string, (typeof documents)[number]>();
+        for (const document of documents) {
+          const current = byType.get(document.type);
+          if (
+            !current ||
+            (current.status !== ConsentDocumentStatus.approved &&
+              document.status === ConsentDocumentStatus.approved)
+          ) {
+            byType.set(document.type, document);
+          }
+        }
+        return [...byType.values()];
+      });
   }
 
   static findVersion(type: "terms" | "privacy", version: string) {

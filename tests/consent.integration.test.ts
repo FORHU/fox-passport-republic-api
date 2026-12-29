@@ -34,6 +34,7 @@ describe("consent evidence contract (api#982)", () => {
   let sha256: string;
   let recordId: string;
   let assetBookingId: string;
+  let assetId: string;
 
   beforeAll(async () => {
     citizen = await makePerson("user");
@@ -59,6 +60,7 @@ describe("consent evidence contract (api#982)", () => {
       },
       select: { id: true },
     });
+    assetId = asset.id;
     assetBookingId = (
       await prisma.assetBooking.create({
         data: {
@@ -105,6 +107,100 @@ describe("consent evidence contract (api#982)", () => {
         canonicalMarkdown: "# Test draft\n\nOnly synthetic test text.",
       }),
     );
+  });
+
+  it("keeps the approved document current when a newer draft is added", async () => {
+    const approvedText = "# Approved privacy version";
+    const approved = await prisma.consentDocumentVersion.create({
+      data: {
+        type: "privacy",
+        version: `approved-${runId}`,
+        status: "approved",
+        canonicalMarkdown: approvedText,
+        sha256: digest(approvedText),
+        publicUrl: "/privacy",
+        contexts: ["registration"],
+        createdById: admin.id,
+      },
+      select: { version: true },
+    });
+    const draft = await request(app)
+      .post(`${ROOT}/admin/documents/drafts`)
+      .set(auth(admin.token))
+      .send({
+        type: "privacy",
+        version: `draft-after-approved-${runId}`,
+        canonicalMarkdown: "# New privacy draft",
+        publicUrl: "/privacy",
+        contexts: ["registration"],
+      });
+    expect(draft.status).toBe(201);
+
+    const manifest = await request(app).get(
+      `${ROOT}/documents/current?context=registration`,
+    );
+    expect(manifest.body.data.documents).toContainEqual(
+      expect.objectContaining({
+        type: "privacy",
+        version: approved.version,
+        status: "approved",
+      }),
+    );
+  });
+
+  it("rejects acceptance of an older draft after a newer version is current", async () => {
+    const oldText = "# Older privacy draft";
+    const oldVersion = `privacy-old-${runId}`;
+    const oldDraft = await request(app)
+      .post(`${ROOT}/admin/documents/drafts`)
+      .set(auth(admin.token))
+      .send({
+        type: "privacy",
+        version: oldVersion,
+        canonicalMarkdown: oldText,
+        publicUrl: "/privacy",
+        contexts: ["foxer_onboarding"],
+      });
+    expect(oldDraft.status).toBe(201);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const newDraft = await request(app)
+      .post(`${ROOT}/admin/documents/drafts`)
+      .set(auth(admin.token))
+      .send({
+        type: "privacy",
+        version: `privacy-new-${runId}`,
+        canonicalMarkdown: "# Newer privacy draft",
+        publicUrl: "/privacy",
+        contexts: ["foxer_onboarding"],
+      });
+    expect(newDraft.status).toBe(201);
+    const current = await request(app).get(
+      `${ROOT}/documents/current?context=foxer_onboarding`,
+    );
+    expect(current.body.data.documents).toContainEqual(
+      expect.objectContaining({
+        type: "privacy",
+        version: `privacy-new-${runId}`,
+      }),
+    );
+
+    const stale = await request(app)
+      .post(`${ROOT}/acceptances`)
+      .set(auth(citizen.token))
+      .send({
+        context: "foxer_onboarding",
+        acceptances: [
+          {
+            type: "privacy",
+            version: oldVersion,
+            sha256: digest(oldText),
+            accepted: true,
+            idempotencyKey: `consent-${runId}-old-version`,
+          },
+        ],
+      });
+    expect(stale.status).toBe(409);
+    expect(stale.body.code).toBe("CONSENT_OUTDATED");
   });
 
   it("records session-derived acceptance once and returns the same record on retry", async () => {
@@ -253,10 +349,20 @@ describe("consent evidence contract (api#982)", () => {
   });
 
   it("binds checkout acceptance to the server's exact cancellation snapshot", async () => {
+    const beforeRead = await prisma.assetBooking.findUniqueOrThrow({
+      where: { id: assetBookingId },
+      select: { cancellationPolicySnapshot: true },
+    });
+    expect(beforeRead.cancellationPolicySnapshot).toBeNull();
     const response = await request(app)
       .get(`${ROOT}/cancellation-policy/asset/${assetBookingId}`)
       .set(auth(citizen.token));
     expect(response.status).toBe(200);
+    const afterRead = await prisma.assetBooking.findUniqueOrThrow({
+      where: { id: assetBookingId },
+      select: { cancellationPolicySnapshot: true },
+    });
+    expect(afterRead.cancellationPolicySnapshot).toBeNull();
     expect(response.body.data.snapshot).toEqual({
       name: expect.stringContaining("Consent test policy"),
       rules: [{ hoursBeforeEvent: 24, refundPercent: 50 }],
@@ -305,11 +411,59 @@ describe("consent evidence contract (api#982)", () => {
       subjectId: assetBookingId,
       subjectSha256: response.body.data.sha256,
     });
+    const afterAcceptance = await prisma.assetBooking.findUniqueOrThrow({
+      where: { id: assetBookingId },
+      select: { cancellationPolicySnapshot: true },
+    });
+    expect(afterAcceptance.cancellationPolicySnapshot).toEqual(
+      response.body.data.snapshot,
+    );
 
     const stranger = await request(app)
       .get(`${ROOT}/cancellation-policy/asset/${assetBookingId}`)
       .set(auth(otherCitizen.token));
     expect(stranger.status).toBe(404);
+  });
+
+  it("does not stamp a booking that is no longer waiting for payment", async () => {
+    const confirmedBooking = await prisma.assetBooking.create({
+      data: {
+        assetId,
+        userId: citizen.id,
+        startDate: new Date(Date.now() + 3 * 86_400_000),
+        endDate: new Date(Date.now() + 4 * 86_400_000),
+        totalAmount: 1000,
+        status: "confirmed",
+        paymentStatus: "paid",
+      },
+      select: { id: true },
+    });
+    const policy = await request(app)
+      .get(`${ROOT}/cancellation-policy/asset/${confirmedBooking.id}`)
+      .set(auth(citizen.token));
+    expect(policy.status).toBe(200);
+    const accepted = await request(app)
+      .post(`${ROOT}/acceptances`)
+      .set(auth(citizen.token))
+      .send({
+        context: "checkout",
+        acceptances: [
+          {
+            type: "cancellation_policy",
+            version: policy.body.data.version,
+            sha256: policy.body.data.sha256,
+            accepted: true,
+            idempotencyKey: `consent-${runId}-confirmed-policy`,
+            booking: { kind: "asset", id: confirmedBooking.id },
+          },
+        ],
+      });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(201);
+    const unchanged = await prisma.assetBooking.findUniqueOrThrow({
+      where: { id: confirmedBooking.id },
+      select: { cancellationPolicySnapshot: true },
+    });
+    expect(unchanged.cancellationPolicySnapshot).toBeNull();
   });
 
   it("rejects document and evidence updates or deletes at the database boundary", async () => {

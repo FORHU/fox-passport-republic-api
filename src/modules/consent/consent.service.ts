@@ -6,7 +6,9 @@ import ConsentRepo, {
 } from "./consent.repository";
 import { AppError, badRequest, notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
+import { bookingCache } from "../../utils/cache-namespaces";
 import {
+  eventPolicySnapshot,
   itemPolicySnapshot,
   stampAgreedPolicies,
 } from "../cancellation-policy/agreed-policy";
@@ -50,7 +52,7 @@ function assertSafeText(value: string, label: string) {
   }
 }
 
-function asSnapshot(value: Prisma.JsonValue | null) {
+function asSnapshot(value: Prisma.JsonValue | Prisma.InputJsonValue | null) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new AppError(
       "The booking's cancellation policy isn't available yet.",
@@ -72,14 +74,10 @@ async function policyForBooking(
         select: { id: true, cancellationPolicySnapshot: true },
       });
       if (!own) throw notFound("Booking");
-      if (own.cancellationPolicySnapshot === null) {
-        await stampAgreedPolicies(own.id, tx);
-      }
-      const refreshed = await tx.booking.findUnique({
-        where: { id: own.id },
-        select: { cancellationPolicySnapshot: true },
-      });
-      return asSnapshot(refreshed?.cancellationPolicySnapshot ?? null);
+      const snapshot =
+        own.cancellationPolicySnapshot ??
+        (await eventPolicySnapshot(own.id, tx));
+      return asSnapshot(snapshot ?? null);
     }
 
     if (booking.kind === "asset") {
@@ -91,12 +89,6 @@ async function policyForBooking(
       const snapshot =
         own.cancellationPolicySnapshot ??
         (await itemPolicySnapshot("asset", own.assetId, tx));
-      if (own.cancellationPolicySnapshot === null) {
-        await tx.assetBooking.update({
-          where: { id: own.id },
-          data: { cancellationPolicySnapshot: snapshot },
-        });
-      }
       return asSnapshot(snapshot as Prisma.JsonValue);
     }
 
@@ -108,14 +100,98 @@ async function policyForBooking(
     const snapshot =
       own.cancellationPolicySnapshot ??
       (await itemPolicySnapshot("service", own.serviceId, tx));
-    if (own.cancellationPolicySnapshot === null) {
-      await tx.serviceBooking.update({
-        where: { id: own.id },
-        data: { cancellationPolicySnapshot: snapshot },
-      });
-    }
     return asSnapshot(snapshot as Prisma.JsonValue);
   });
+}
+
+async function acceptCancellationPolicy(
+  userId: string,
+  booking: { kind: BookingKind; id: string },
+  expectedVersion: string,
+  expectedHash: string,
+) {
+  const result = await prisma.$transaction(async (tx) => {
+    if (booking.kind === "event") {
+      const own = await tx.booking.findFirst({
+        where: { id: booking.id, userId },
+        select: { id: true, status: true, cancellationPolicySnapshot: true },
+      });
+      if (!own) throw notFound("Booking");
+      const snapshot =
+        own.cancellationPolicySnapshot ??
+        (await eventPolicySnapshot(own.id, tx));
+      const hash = jsonHash(snapshot as Prisma.JsonValue);
+      if (hash !== expectedHash || hash !== expectedVersion) {
+        throw outdatedCancellationPolicy();
+      }
+      const stamped =
+        own.status === "pending" && own.cancellationPolicySnapshot === null
+          ? await stampAgreedPolicies(own.id, tx, true)
+          : false;
+      return { snapshot, stamped };
+    }
+
+    const isAsset = booking.kind === "asset";
+    const own = isAsset
+      ? await tx.assetBooking.findFirst({
+          where: { id: booking.id, userId },
+          select: {
+            id: true,
+            assetId: true,
+            status: true,
+            cancellationPolicySnapshot: true,
+          },
+        })
+      : await tx.serviceBooking.findFirst({
+          where: { id: booking.id, userId },
+          select: {
+            id: true,
+            serviceId: true,
+            status: true,
+            cancellationPolicySnapshot: true,
+          },
+        });
+    if (!own) throw notFound("Booking");
+    const itemId = "assetId" in own ? own.assetId : own.serviceId;
+    const snapshot =
+      own.cancellationPolicySnapshot ??
+      (await itemPolicySnapshot(isAsset ? "asset" : "service", itemId, tx));
+    const hash = jsonHash(snapshot as Prisma.JsonValue);
+    if (hash !== expectedHash || hash !== expectedVersion) {
+      throw outdatedCancellationPolicy();
+    }
+
+    let stamped = false;
+    if (own.status === "pending" && own.cancellationPolicySnapshot === null) {
+      const where = {
+        id: own.id,
+        userId,
+        status: "pending" as const,
+        cancellationPolicySnapshot: { equals: Prisma.DbNull },
+      };
+      const updated = isAsset
+        ? await tx.assetBooking.updateMany({
+            where,
+            data: { cancellationPolicySnapshot: snapshot },
+          })
+        : await tx.serviceBooking.updateMany({
+            where,
+            data: { cancellationPolicySnapshot: snapshot },
+          });
+      stamped = updated.count > 0;
+    }
+    return { snapshot, stamped };
+  });
+  if (result.stamped) await bookingCache.invalidateAll();
+  return result.snapshot;
+}
+
+function outdatedCancellationPolicy() {
+  return new AppError(
+    "The cancellation policy changed. Reload it and accept the current policy.",
+    409,
+    "CONSENT_OUTDATED",
+  );
 }
 
 function sameRecord(
@@ -232,7 +308,12 @@ export default class ConsentSvc {
             "Cancellation policy acceptance must include a booking during checkout.",
           );
         }
-        const snapshot = await policyForBooking(userId, acceptance.booking);
+        const snapshot = await acceptCancellationPolicy(
+          userId,
+          acceptance.booking,
+          acceptance.version,
+          acceptance.sha256,
+        );
         const snapshotHash = jsonHash(snapshot as Prisma.JsonValue);
         if (
           acceptance.sha256 !== snapshotHash ||
@@ -262,6 +343,16 @@ export default class ConsentSvc {
           acceptance.version,
         );
         if (!document || document.status === ConsentDocumentStatus.retired) {
+          throw new AppError(
+            "This document version is no longer current. Reload the current document.",
+            409,
+            "CONSENT_OUTDATED",
+          );
+        }
+        const current = (await ConsentRepo.findCurrent(context)).find(
+          (candidate) => candidate.type === acceptance.type,
+        );
+        if (!current || current.id !== document.id) {
           throw new AppError(
             "This document version is no longer current. Reload the current document.",
             409,
