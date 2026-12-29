@@ -585,10 +585,20 @@ export default class ServiceBookingSvc {
    * The completion sweep (api#984): completes the service bookings whose
    * protection period is over, and starts their payouts. Each completes in one
    * guarded write, so one that was disputed, extended or completed meanwhile is
-   * left alone. Returns how many it completed.
+   * left alone. `ids` limits it to those. Returns how many it completed.
    */
-  static async completeOver(now = new Date(), limit = 50, from?: Date) {
-    const due = await ServiceBookingRepo.findDueToComplete(now, limit, from);
+  static async completeOver(
+    now = new Date(),
+    limit = 50,
+    from?: Date,
+    ids?: string[],
+  ) {
+    const due = await ServiceBookingRepo.findDueToComplete(
+      now,
+      limit,
+      from,
+      ids,
+    );
     let completed = 0;
     for (const { id } of due) {
       const done = await ServiceBookingRepo.completeDue(id, now);

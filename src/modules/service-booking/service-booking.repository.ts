@@ -162,9 +162,15 @@ export default class ServiceBookingRepo {
   }
 
   /** Paid bookings due to complete (api#984), the longest over first. */
-  static async findDueToComplete(now: Date, take: number, from?: Date) {
+  static async findDueToComplete(
+    now: Date,
+    take: number,
+    from?: Date,
+    ids?: string[],
+  ) {
     return prisma.serviceBooking.findMany({
       where: {
+        id: ids && { in: ids },
         AND: [
           this.dueToComplete(now),
           from
