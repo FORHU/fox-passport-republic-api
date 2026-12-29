@@ -88,6 +88,13 @@ export default class ConversationRepository {
     });
   }
 
+  /** Messages someone sent in a chat, leaving out the app's own notices. */
+  static countSentBy(conversationId: string, senderId: string) {
+    return prisma.message.count({
+      where: { conversationId, senderId, type: { not: "system" } },
+    });
+  }
+
   static async findById(id: string) {
     return prisma.conversation.findUnique({
       where: { id },

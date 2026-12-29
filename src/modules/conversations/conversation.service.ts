@@ -6,6 +6,12 @@ import { AppError, notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
 import BlockRepo from "../block/block.repository";
 import ConversationRepository from "./conversation.repository";
+import {
+  MESSAGES_WHILE_PENDING,
+  declinedLately,
+  recordDecline,
+  startsAsRequest,
+} from "./message-request";
 import VoiceRequestRepo from "../voice-requests/voice-request.repository";
 import AppointmentAccess from "../appointment/appointment.access";
 import EventChatSvc, { isChatAdmin } from "../event-chat/event-chat.service";
@@ -26,6 +32,7 @@ import { io } from "../../infrastructure/socket/socket.server";
 import { emitToUser } from "../../infrastructure/socket/socket.utils";
 import { SOCKET_EVENTS } from "../../infrastructure/socket/socket.constants";
 import {
+  notifyMessageRequest,
   notifyMessageRequestAccepted,
   notifyGroupMention,
 } from "../notifications/message-notification";
@@ -363,11 +370,22 @@ export default class ConversationService {
       );
     }
 
+    // A Foxer's first message to a Citizen they have no tie with waits in
+    // the Citizen's Requests until they answer it.
+    const request = await startsAsRequest(requesterId, otherUserId);
+    if (request && (await declinedLately(requesterId, otherUserId))) {
+      throw new AppError(
+        "You can't send them a message request right now.",
+        403,
+        "MESSAGE_REQUEST_COOLDOWN",
+      );
+    }
+
     const conversation = await ConversationRepository.create({
       userAId,
       userBId,
       initiatorId: requesterId,
-      status: "accepted",
+      status: request ? "pending" : "accepted",
       contextType: input.contextType,
       contextId: input.contextId,
       contextLabel: input.contextLabel,
@@ -405,9 +423,14 @@ export default class ConversationService {
   // Declining deletes the request outright — same "just goes away" UX as a
   // declined follow request, rather than leaving a rejected thread around.
   static async declineRequest(conversationId: string, userId: string) {
+    const request = await ConversationRepository.findById(conversationId);
     const declined = await VoiceService.declineRequest(conversationId, userId);
     if (!declined) {
       throw new AppError("No pending message request from this citizen", 404);
+    }
+    // A Foxer's request: they can't send this Citizen a new one for a while.
+    if (request && (await startsAsRequest(request.initiatorId, userId))) {
+      await recordDecline(request.initiatorId, userId);
     }
     return { status: "declined" as const };
   }
@@ -583,11 +606,17 @@ export default class ConversationService {
         ...(opened?.has(row.id) && { openedByVoiceRequest: true }),
       };
     });
+    // A Foxer's message request reaches its Citizen with its first message,
+    // not when the Foxer opens the chat. (A citizen's voice request is left
+    // as it was.)
+    const shown = formatted.filter(
+      (row) => !(row.isIncomingRequest && !row.lastMessage && !row.voiceOnly),
+    );
     // Pinned threads float to the top (most-recently-pinned first);
     // everything else keeps the query's lastMessageAt/createdAt order —
     // Array.sort is stable, so a plain "pinned before unpinned" comparator
     // doesn't reshuffle the unpinned tail.
-    return formatted.sort((a, b) => {
+    return shown.sort((a, b) => {
       if (a.isPinned === b.isPinned) {
         if (!a.isPinned) return 0;
         return (
@@ -1256,6 +1285,26 @@ export default class ConversationService {
       }
     }
 
+    // While a Foxer's request waits, they get one message in. (A pending chat
+    // between two citizens is a paid voice request, with rules of its own.)
+    const asking =
+      conversation.status === "pending" &&
+      conversation.initiatorId === senderId &&
+      (await senderIsFoxer(senderId));
+    if (asking) {
+      const sent = await ConversationRepository.countSentBy(
+        conversationId,
+        senderId,
+      );
+      if (sent >= MESSAGES_WHILE_PENDING) {
+        throw new AppError(
+          "Wait for them to accept your message request.",
+          403,
+          "REQUEST_PENDING",
+        );
+      }
+    }
+
     const message = await save({
       conversationId,
       senderId,
@@ -1285,6 +1334,25 @@ export default class ConversationService {
           requesterUserId: conversation.initiatorId,
           accepterId: senderId,
           accepterName: accepter?.name ?? "Someone",
+        });
+      }
+    }
+
+    // The request reaches the Citizen with its first message.
+    if (asking) {
+      const otherId =
+        conversation.userAId === senderId
+          ? conversation.userBId
+          : conversation.userAId;
+      const sender = await prisma.user.findUnique({
+        where: { id: senderId },
+        select: { name: true },
+      });
+      if (otherId) {
+        notifyMessageRequest({
+          targetUserId: otherId,
+          requesterId: senderId,
+          requesterName: sender?.name ?? "Someone",
         });
       }
     }
@@ -1623,4 +1691,12 @@ export default class ConversationService {
 
     return { reactions };
   }
+}
+
+async function senderIsFoxer(userId: string) {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { roleType: true, systemRole: true },
+  });
+  return !!user && isFoxer(user);
 }
