@@ -342,6 +342,9 @@ model Payout {
   // The sweep may send it when a stopped process left it unsent. False on rows
   // from before api#934, which an admin sends.
   autoSend Boolean      @default(false)
+  // Not sent before this (api#984). A copy for the sweep, renewed when it is
+  // tried too early: sending always asks PayoutEligibilityRepo.
+  eligibleAt DateTime?
 
   // Idempotency guard: a retried webhook or a defensively-repeated
   // updateStatus(completed) must not create a second Payout (and fire a

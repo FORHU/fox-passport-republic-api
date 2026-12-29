@@ -4,6 +4,9 @@ import {
   ARRIVABLE_STATUSES,
   OPEN_STATUSES,
   statusChange,
+  COMPLETABLE_STATUSES,
+  customerConfirmation,
+  PAYOUT_PROTECTION_MS,
 } from "../../utils/booking-status";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import type { PriceLineTerms } from "../pricing/booking-price-lines";
@@ -138,13 +141,88 @@ export default class ServiceBookingRepo {
     return count === 1;
   }
 
+  /** `payoutEligibleAt` as a condition: its protection period is over. */
+  private static dueToComplete(now: Date): Prisma.ServiceBookingWhereInput {
+    const before = new Date(now.getTime() - PAYOUT_PROTECTION_MS);
+    return {
+      AND: [
+        {
+          OR: [
+            { endDate: { lte: before } },
+            { endDate: null, scheduledDate: { lte: before } },
+          ],
+        },
+        { sessions: { none: { endAt: { gt: before } } } },
+      ],
+      OR: [
+        { customerConfirmedAt: null },
+        { customerConfirmedAt: { lte: before } },
+      ],
+    };
+  }
+
+  /** Paid bookings due to complete (api#984), the longest over first. */
+  static async findDueToComplete(
+    now: Date,
+    take: number,
+    from?: Date,
+    ids?: string[],
+  ) {
+    return prisma.serviceBooking.findMany({
+      where: {
+        id: ids && { in: ids },
+        AND: [
+          this.dueToComplete(now),
+          from
+            ? {
+                OR: [
+                  { scheduledDate: { gte: from } },
+                  { endDate: { gte: from } },
+                  { sessions: { some: { endAt: { gte: from } } } },
+                ],
+              }
+            : {},
+        ],
+        status: { in: [...COMPLETABLE_STATUSES] },
+      },
+      select: { id: true },
+      orderBy: { scheduledDate: "asc" },
+      take,
+    });
+  }
+
+  /**
+   * Completes one that is due, checked in the write itself: null when it was
+   * extended, confirmed, disputed or completed meanwhile.
+   */
+  static async completeDue(id: string, now: Date = new Date()) {
+    const changed = await this.changeFrom(
+      id,
+      COMPLETABLE_STATUSES,
+      statusChange(ItemBookingStatus.completed),
+      prisma,
+      this.dueToComplete(now),
+    );
+    return changed ? this.findChanged(id) : null;
+  }
+
   /** Null when the booking was no longer in one of `from`. */
   static async updateStatus(
     id: string,
     status: ItemBookingStatus,
     from: readonly ItemBookingStatus[],
+    byCustomer = false,
   ) {
-    if (!(await this.changeFrom(id, from, statusChange(status)))) return null;
+    const data =
+      byCustomer && status === ItemBookingStatus.active
+        ? customerConfirmation()
+        : statusChange(status);
+    return (await this.changeFrom(id, from, data))
+      ? this.findChanged(id)
+      : null;
+  }
+
+  private static async findChanged(id: string) {
     return prisma.serviceBooking.findUniqueOrThrow({
       where: { id },
       include: {
@@ -243,9 +321,11 @@ export default class ServiceBookingRepo {
   }
 
   static async confirmArrival(id: string) {
-    const changed = await this.changeFrom(id, ARRIVABLE_STATUSES, {
-      status: ItemBookingStatus.active,
-    });
+    const changed = await this.changeFrom(
+      id,
+      ARRIVABLE_STATUSES,
+      customerConfirmation(),
+    );
     if (!changed) return null;
     return prisma.serviceBooking.findUniqueOrThrow({
       where: { id },

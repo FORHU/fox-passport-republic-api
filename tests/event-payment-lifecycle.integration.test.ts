@@ -340,6 +340,12 @@ describe("event payment lifecycle (database)", () => {
       sweep: false,
     });
     expect(afterPayment.cancellationPolicySnapshot).not.toBeNull();
+    // Held, and over for longer than the protection period (api#984).
+    const endAt = new Date(Date.now() - 4 * 86_400_000);
+    await prisma.booking.update({
+      where: { id: ids.paidBooking },
+      data: { status: "completed", startAt: endAt, endAt },
+    });
     await PayoutSvc.createPayoutsForEventBooking(ids.paidBooking);
 
     const rows = await lines(ids.paidEvent);
