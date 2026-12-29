@@ -329,6 +329,12 @@ describe("event payment lifecycle (database)", () => {
 
   it("pays each Foxer their price and the EventFoxer the commission, and pays no one the fees", async () => {
     const invoice = await pay(ids.paidEvent);
+    // Held, and over for longer than the protection period (api#984).
+    const endAt = new Date(Date.now() - 4 * 86_400_000);
+    await prisma.booking.update({
+      where: { id: ids.paidBooking },
+      data: { status: "completed", startAt: endAt, endAt },
+    });
     await PayoutSvc.createPayoutsForEventBooking(ids.paidBooking);
 
     const rows = await lines(ids.paidEvent);

@@ -32,6 +32,10 @@ const stripeMock = vi.hoisted(() => ({
   transfersCreate: vi.fn(),
   transfersList: vi.fn(),
 }));
+vi.mock(
+  "../src/modules/payout/payout-eligibility.repository",
+  () => import("./helpers/payout-eligible"),
+);
 vi.mock("stripe", () => ({
   default: class {
     transfers = {

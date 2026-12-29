@@ -779,6 +779,12 @@ describe("a replaced Supplier on an Event paid by event checkout (api#922)", () 
         "lowers only the refunded item's share when refunded %s the payouts are made",
         async (when) => {
           const e = await paidEvent("approved");
+          // Held, and over for longer than the protection period (api#984).
+          const endAt = new Date(Date.now() - 4 * 86_400_000);
+          await prisma.booking.update({
+            where: { id: e.booking.id },
+            data: { status: "completed", startAt: endAt, endAt },
+          });
           const pay = () =>
             PayoutSvc.createPayoutsForEventBooking(e.booking.id);
           if (when === "after") await pay();

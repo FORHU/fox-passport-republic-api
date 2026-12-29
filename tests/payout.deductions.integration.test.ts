@@ -43,6 +43,10 @@ const bank = vi.hoisted(() => ({
   /** Listing transfers fails. */
   blind: false,
 }));
+vi.mock(
+  "../src/modules/payout/payout-eligibility.repository",
+  () => import("./helpers/payout-eligible"),
+);
 vi.mock("stripe", () => ({
   default: class {
     paymentIntents = { retrieve: vi.fn(), cancel: vi.fn() };
