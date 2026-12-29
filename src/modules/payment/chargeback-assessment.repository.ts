@@ -45,6 +45,8 @@ export default class ChargebackAssessmentRepo {
     if (!dispute) return null;
     const { invoice, assetBooking, serviceBooking } = dispute.payment ?? {};
     const sources = { in: invoice?.items.map((i) => i.sourceId) ?? [] };
+    // An invoice names single lines, or a booking, which pays for all of its own.
+    const paidLines = { OR: [{ id: sources }, { bookingId: sources }] };
     const events = await prisma.event.findMany({
       where: {
         OR: [
@@ -56,9 +58,9 @@ export default class ChargebackAssessmentRepo {
       },
       select: {
         organizerId: true,
-        venueTransactions: { where: { id: sources }, ...provider },
-        assetTransactions: { where: { id: sources }, ...provider },
-        serviceTransactions: { where: { id: sources }, ...provider },
+        venueTransactions: { where: paidLines, ...provider },
+        assetTransactions: { where: paidLines, ...provider },
+        serviceTransactions: { where: paidLines, ...provider },
       },
     });
     const payers = [

@@ -105,6 +105,7 @@ afterAll(async () => {
   await prisma.eventAssetTransaction.deleteMany({
     where: { eventId: only(ids.party) },
   });
+  await prisma.booking.deleteMany({ where: { eventId: only(ids.party) } });
   await prisma.event.deleteMany({ where: { id: only(ids.party) } });
   const disputeId = only(ids.matched, ids.unmatched);
   await prisma.chargebackAssessment.deleteMany({ where: { disputeId } });
@@ -318,6 +319,34 @@ describe("chargeback assessments", () => {
     const platform = { responsible: "platform" };
     expect((await assess("stranger", dispute.id, platform)).status).toBe(403);
     expect((await assess("admin", dispute.id, platform)).status).toBe(201);
+  });
+
+  it("knows every provider when the invoice is for the whole booking", async () => {
+    const booking = await prisma.booking.create({
+      data: {
+        eventId: ids.party,
+        userId: ids.client,
+        startAt: new Date("2026-12-01"),
+        endAt: new Date("2026-12-02"),
+        guestCount: 1,
+        totalAmount: 800,
+        status: "completed",
+      },
+    });
+    await prisma.eventAssetTransaction.updateMany({
+      where: { eventId: ids.party },
+      data: { bookingId: booking.id },
+    });
+    await prisma.invoiceItem.updateMany({
+      where: { invoiceId: ids.invoice },
+      data: { sourceType: "booking", sourceId: booking.id },
+    });
+    const { body } = await call(Ctrl.list, "admin", ids.event);
+    expect(body.data.providers.map((p: { id: string }) => p.id).sort()).toEqual(
+      [ids.stranger, ids.owner].sort(),
+    );
+    const own = await assess("owner", ids.event, { responsible: "client" });
+    expect(own.status).toBe(403);
   });
 
   it("needs a reason and evidence, and a chargeback that exists", async () => {
