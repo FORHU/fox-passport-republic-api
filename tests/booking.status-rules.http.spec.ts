@@ -442,8 +442,11 @@ describe("booking status rules (HTTP)", () => {
       await setItem(k, { status: "active" });
       expect((await ask(host, "completed")).status).toBe(409);
       expect((await item(k)).status).toBe("active");
-      expect(payout[k]).not.toHaveBeenCalled();
+      // Nor while the customer still has time to report a problem.
       await setItemEnd(k, new Date(Date.now() - day));
+      expect((await ask(host, "completed")).status).toBe(409);
+      expect(payout[k]).not.toHaveBeenCalled();
+      await setItemEnd(k, new Date(Date.now() - 4 * day));
       const all = await Promise.all(
         [1, 2, 3].map(() => ask(host, "completed")),
       );

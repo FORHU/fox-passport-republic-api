@@ -31,8 +31,8 @@ router.get("/:id/cancel-preview", authenticate, AssetBookingCtrl.previewCancel);
 // Protected — cancel booking
 router.delete("/:id", authenticate, AssetBookingCtrl.cancel);
 
-// Protected — client confirms the gear arrived; it then completes, and its
-// payouts start, once it is over (api#984)
+// Protected — client confirms the gear arrived; it completes, and
+// is paid out, 72 hours after that or after it ends (api#984)
 router.patch(
   "/:id/confirm-arrival",
   authenticate,

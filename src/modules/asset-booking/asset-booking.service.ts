@@ -41,7 +41,6 @@ import {
   cannotChangeTo,
   ITEM_COMPLETE_TOO_EARLY_MESSAGE,
   ITEM_OVER_CANCEL_MESSAGE,
-  ITEM_UNCONFIRMED_COMPLETE_AFTER_MS,
   itemBookingIsOver,
   statusesBefore,
 } from "../../utils/booking-status";
@@ -508,27 +507,26 @@ export default class AssetBookingSvc {
       isOwner || (isBooker && status !== ItemBookingStatus.completed);
     if (!allowed) throw new AppError("Unauthorized", 403);
 
-    // api#984: the owner completes it only once the customer has confirmed
-    // it and it is over; completing starts the payouts.
+    // api#984: a gear or service booking stays open until its providers may
+    // be paid, so the owner can't complete it before that.
     const completing = status === ItemBookingStatus.completed;
-    if (completing) {
-      if (booking.status === ItemBookingStatus.confirmed) {
-        throw new AppError(ITEM_COMPLETE_TOO_EARLY_MESSAGE, 409);
-      }
-      if (booking.status !== ItemBookingStatus.active) {
-        throw cannotChangeTo(status);
-      }
-      if (!itemBookingIsOver(booking.endDate)) {
-        throw new AppError(ITEM_COMPLETE_TOO_EARLY_MESSAGE, 409);
-      }
+    const from = statusesBefore(status);
+    if (!(from as readonly string[]).includes(booking.status)) {
+      throw cannotChangeTo(status);
     }
-
-    const updated = await AssetBookingRepo.updateStatus(
-      id,
-      status as ItemBookingStatus,
-      completing ? [ItemBookingStatus.active] : statusesBefore(status),
-    );
-    if (!updated) throw cannotChangeTo(status);
+    const updated = completing
+      ? await AssetBookingRepo.completeDue(id)
+      : await AssetBookingRepo.updateStatus(
+          id,
+          status as ItemBookingStatus,
+          from,
+          isBooker,
+        );
+    if (!updated) {
+      throw completing
+        ? new AppError(ITEM_COMPLETE_TOO_EARLY_MESSAGE, 409)
+        : cannotChangeTo(status);
+    }
 
     if (completing) await this.afterCompleted(updated);
 
@@ -537,24 +535,16 @@ export default class AssetBookingSvc {
   }
 
   /**
-   * The completion sweep (api#984): completes the gear bookings that are due,
-   * as `ITEM_UNCONFIRMED_COMPLETE_AFTER_MS` describes, and starts their
-   * payouts. Each completes in one guarded write, so a dispute or the owner
-   * completing it meanwhile leaves it alone. Returns how many it completed.
+   * The completion sweep (api#984): completes the gear bookings whose
+   * protection period is over, and starts their payouts. Each completes in one
+   * guarded write, so one that was disputed, extended or completed meanwhile is
+   * left alone. Returns how many it completed.
    */
   static async completeOver(now = new Date(), limit = 50) {
-    const due = await AssetBookingRepo.findDueToComplete(
-      now,
-      new Date(now.getTime() - ITEM_UNCONFIRMED_COMPLETE_AFTER_MS),
-      limit,
-    );
+    const due = await AssetBookingRepo.findDueToComplete(now, limit);
     let completed = 0;
-    for (const row of due) {
-      const done = await AssetBookingRepo.updateStatus(
-        row.id,
-        ItemBookingStatus.completed,
-        [row.status],
-      );
+    for (const { id } of due) {
+      const done = await AssetBookingRepo.completeDue(id, now);
       if (!done) continue;
       await this.afterCompleted(done);
       announceBookingChanged(done.userId, done.asset?.ownerId);

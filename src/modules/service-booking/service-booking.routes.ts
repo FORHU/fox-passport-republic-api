@@ -36,8 +36,8 @@ router.get(
 // Protected — cancel booking
 router.delete("/:id", authenticate, ServiceBookingCtrl.cancel);
 
-// Protected — client confirms the service was done; it then completes, and
-// its payouts start, once it is over (api#984)
+// Protected — client confirms the service was done; it completes, and
+// is paid out, 72 hours after that or after it ends (api#984)
 router.patch(
   "/:id/confirm-arrival",
   authenticate,
