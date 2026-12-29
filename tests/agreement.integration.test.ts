@@ -907,6 +907,107 @@ describe("the end of an agreement", () => {
     });
     expect((await call(admin, "post", path, { reason: "x" })).status).toBe(409);
   });
+
+  it("records a Foxer's dispute and an admin decision without changing the agreement", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    await call(admin, "post", `${ADMIN}/${id}/terminate`, {
+      reason: "Ended relationship",
+    });
+
+    const opened = await call(foxer, "post", `${MINE}/${id}/disputes`, {
+      statement: "I dispute the final accounting under this agreement.",
+    });
+    expect(opened.status).toBe(201);
+    expect(opened.body.data.status).toBe("open");
+    expect(opened.body.data.events).toHaveLength(1);
+
+    const listed = await call(foxer, "get", `${MINE}/${id}/disputes`);
+    expect(
+      listed.body.data.items.map((item: { id: string }) => item.id),
+    ).toContain(opened.body.data.id);
+    expect(
+      (await call(await person("user"), "get", `${MINE}/${id}/disputes`))
+        .status,
+    ).toBe(404);
+
+    const decided = await call(
+      admin,
+      "post",
+      `${ADMIN}/disputes/${opened.body.data.id}/resolve`,
+      {
+        decision:
+          "The accounting was corrected and both parties were notified.",
+      },
+    );
+    expect(decided.status).toBe(200);
+    expect(decided.body.data).toMatchObject({
+      status: "resolved",
+      decision: "The accounting was corrected and both parties were notified.",
+      decidedById: admin.id,
+    });
+    expect(
+      decided.body.data.events.map(
+        (event: { toStatus: string }) => event.toStatus,
+      ),
+    ).toEqual(["open", "resolved"]);
+    expect(
+      (
+        await call(
+          admin,
+          "post",
+          `${ADMIN}/disputes/${opened.body.data.id}/dismiss`,
+          {
+            decision: "A second decision must not replace the first.",
+          },
+        )
+      ).status,
+    ).toBe(409);
+    expect(await statusOf(id)).toBe("terminated");
+  });
+
+  it("lets the company open a case, but not on its own agreement", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    const opened = await call(admin, "post", `${ADMIN}/${id}/disputes`, {
+      statement: "Review requested for a reported breach.",
+    });
+    expect(opened.status).toBe(201);
+    expect(
+      (await call(admin, "get", `${ADMIN}/disputes?status=open`)).body.data
+        .items,
+    ).toHaveLength(1);
+
+    const adminFoxer = await person("admin");
+    const own = await activeFor(adminFoxer);
+    const refused = await call(adminFoxer, "post", `${ADMIN}/${own}/disputes`, {
+      statement: "This must be refused.",
+    });
+    expect(refused.status).toBe(403);
+    expect(refused.body.code).toBe("OWN_AGREEMENT");
+  });
+
+  it("keeps the opening statement and decision history permanent", async () => {
+    const foxer = await person("user");
+    const agreementId = await activeFor(foxer);
+    const opened = await call(
+      foxer,
+      "post",
+      `${MINE}/${agreementId}/disputes`,
+      {
+        statement: "A permanent statement.",
+      },
+    );
+    const disputeId = opened.body.data.id as string;
+    const eventId = opened.body.data.events[0].id as string;
+
+    await expect(
+      prisma.$executeRaw`UPDATE agreement_disputes SET statement = 'changed' WHERE id = ${disputeId}`,
+    ).rejects.toThrow(/cannot be changed/);
+    await expect(
+      prisma.$executeRaw`DELETE FROM agreement_dispute_events WHERE id = ${eventId}`,
+    ).rejects.toThrow(/permanent/);
+  });
 });
 
 describe("a signed agreement in raw SQL", () => {

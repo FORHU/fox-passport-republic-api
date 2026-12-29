@@ -1,6 +1,11 @@
 import { Request, Response } from "express";
 import Joi from "joi";
-import { AgreementKind, AgreementStatus, RoleType } from "@prisma/client";
+import {
+  AgreementDisputeStatus,
+  AgreementKind,
+  AgreementStatus,
+  RoleType,
+} from "@prisma/client";
 import {
   AppError,
   badRequest,
@@ -104,6 +109,15 @@ const ACCEPT = Joi.object({
     .required(),
 });
 const DECLINE = Joi.object({ reason });
+const DISPUTE_OPEN = Joi.object({
+  statement: Joi.string().trim().min(1).max(4000).required(),
+});
+const DISPUTE_DECISION = Joi.object({
+  decision: Joi.string().trim().min(1).max(4000).required(),
+});
+const DISPUTE_LIST = PAGE.keys({
+  status: Joi.string().valid(...Object.values(AgreementDisputeStatus)),
+});
 
 /** One place for validation errors, the response shape and server errors. */
 function handle(
@@ -253,6 +267,41 @@ export default class AgreementCtrl {
       originOf(req),
     ),
   }));
+  static listDisputes = handle(async (req) => {
+    const { page, limit, status } = check<{
+      page: number;
+      limit: number;
+      status?: AgreementDisputeStatus;
+    }>(DISPUTE_LIST, req.query);
+    return { data: await AgreementSvc.listDisputes(status, page, limit) };
+  });
+  static getDispute = handle(async (req) => ({
+    data: await AgreementSvc.getDispute(idOf(req)),
+  }));
+  static openCompanyDispute = handle(async (req) => ({
+    status: 201,
+    data: await AgreementSvc.openCompanyDispute(
+      idOf(req),
+      check<{ statement: string }>(DISPUTE_OPEN, req.body).statement,
+      actorOf(req),
+    ),
+  }));
+  static resolveDispute = handle(async (req) => ({
+    data: await AgreementSvc.decideDispute(
+      idOf(req),
+      AgreementDisputeStatus.resolved,
+      check<{ decision: string }>(DISPUTE_DECISION, req.body).decision,
+      actorOf(req),
+    ),
+  }));
+  static dismissDispute = handle(async (req) => ({
+    data: await AgreementSvc.decideDispute(
+      idOf(req),
+      AgreementDisputeStatus.dismissed,
+      check<{ decision: string }>(DISPUTE_DECISION, req.body).decision,
+      actorOf(req),
+    ),
+  }));
 
   // The signed-in person's own
   static listMine = handle(async (req) => {
@@ -281,6 +330,17 @@ export default class AgreementCtrl {
       actorOf(req),
       check<{ reason?: string }>(DECLINE, req.body).reason,
     ),
+  }));
+  static openMyDispute = handle(async (req) => ({
+    status: 201,
+    data: await AgreementSvc.openMyDispute(
+      idOf(req),
+      check<{ statement: string }>(DISPUTE_OPEN, req.body).statement,
+      actorOf(req),
+    ),
+  }));
+  static listMyDisputes = handle(async (req) => ({
+    data: await AgreementSvc.listMyDisputes(idOf(req), req.user!.userId),
   }));
 
   /** The signed-in Foxer can download only their own sent agreement. */

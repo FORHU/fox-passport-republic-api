@@ -10,6 +10,31 @@ const router = express.Router();
 
 // Each route names its guard in full so tools/validate-rbac-guards.mjs can see it.
 
+router.get(
+  "/disputes",
+  authenticate,
+  requirePermission("agreements:manage"),
+  AgreementCtrl.listDisputes,
+);
+router.get(
+  "/disputes/:id",
+  authenticate,
+  requirePermission("agreements:manage"),
+  AgreementCtrl.getDispute,
+);
+router.post(
+  "/disputes/:id/resolve",
+  authenticate,
+  requirePermission("agreements:manage"),
+  AgreementCtrl.resolveDispute,
+);
+router.post(
+  "/disputes/:id/dismiss",
+  authenticate,
+  requirePermission("agreements:manage"),
+  AgreementCtrl.dismissDispute,
+);
+
 // --- Template versions (before /:id) ---------------------------------------
 router.get(
   "/template-versions",
@@ -79,6 +104,12 @@ router.post(
   authenticate,
   requirePermission("agreements:manage"),
   AgreementCtrl.terminate,
+);
+router.post(
+  "/:id/disputes",
+  authenticate,
+  requirePermission("agreements:manage"),
+  AgreementCtrl.openCompanyDispute,
 );
 router.post(
   "/:id/countersign",

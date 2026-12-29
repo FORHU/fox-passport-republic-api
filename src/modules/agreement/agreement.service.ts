@@ -1,4 +1,5 @@
 import {
+  AgreementDisputeStatus,
   AgreementKind,
   AgreementSignerCapacity,
   AgreementStatus,
@@ -478,6 +479,122 @@ export default class AgreementSvc {
       `FoxPassport terminated this agreement. Reason: ${reason}`,
     );
     return result;
+  }
+
+  static async openMyDispute(
+    id: string,
+    statement: string,
+    person: AuditActor,
+  ) {
+    const agreement = this.assertMine(
+      await AgreementRepo.findById(id),
+      person.userId,
+    );
+    return this.openDispute(agreement, statement, person);
+  }
+
+  static async openCompanyDispute(
+    id: string,
+    statement: string,
+    actor: AuditActor,
+  ) {
+    const agreement = await this.assertNotOwn(
+      id,
+      "agreement.dispute.open",
+      actor,
+    );
+    return this.openDispute(agreement, statement, actor);
+  }
+
+  static async listMyDisputes(id: string, userId: string) {
+    this.assertMine(await AgreementRepo.findById(id), userId);
+    return AgreementRepo.listDisputes({ agreementId: id }, 1, 100);
+  }
+
+  static async listDisputes(
+    status: AgreementDisputeStatus | undefined,
+    page: number,
+    limit: number,
+  ) {
+    const { items, total } = await AgreementRepo.listDisputes(
+      status ? { status } : {},
+      page,
+      limit,
+    );
+    return { items, page, total, totalPages: totalPages(total, limit) };
+  }
+
+  static async getDispute(id: string) {
+    const dispute = await AgreementRepo.findDispute(id);
+    if (!dispute) throw notFound("Agreement dispute");
+    return dispute;
+  }
+
+  static async decideDispute(
+    id: string,
+    status: "resolved" | "dismissed",
+    decision: string,
+    actor: AuditActor,
+  ) {
+    const dispute = await AgreementRepo.findDispute(id);
+    if (!dispute) throw notFound("Agreement dispute");
+    await this.assertNotOwn(
+      dispute.agreementId,
+      "agreement.dispute.decide",
+      actor,
+    );
+    if (dispute.status !== AgreementDisputeStatus.open) {
+      throw conflict(
+        "This agreement dispute has already been decided.",
+        "AGREEMENT_DISPUTE_CLOSED",
+      );
+    }
+    const result = await AgreementRepo.decideDispute(
+      id,
+      status,
+      actor.userId,
+      decision,
+    );
+    if (!result) throw notFound("Agreement dispute");
+    if (!result.changed) {
+      throw conflict(
+        "This agreement dispute has already been decided.",
+        "AGREEMENT_DISPUTE_CLOSED",
+      );
+    }
+    await recordChange(actor, "agreement.dispute.decide", id, {
+      agreementId: dispute.agreementId,
+      status,
+      decision,
+    });
+    return result.dispute;
+  }
+
+  private static async openDispute(
+    agreement: AgreementWithVersion,
+    statement: string,
+    actor: AuditActor,
+  ) {
+    const capacities = new Set(
+      agreement.signatures.map((signature) => signature.capacity),
+    );
+    if (
+      !agreement.contentHash ||
+      !capacities.has(AgreementSignerCapacity.foxer) ||
+      !capacities.has(AgreementSignerCapacity.company_representative)
+    ) {
+      throw wrongState(agreement.status);
+    }
+    const dispute = await AgreementRepo.createDispute(
+      agreement.id,
+      actor.userId,
+      statement,
+    );
+    if (!dispute) throw notFound("Agreement");
+    await recordChange(actor, "agreement.dispute.open", dispute.id, {
+      agreementId: agreement.id,
+    });
+    return dispute;
   }
 
   /**

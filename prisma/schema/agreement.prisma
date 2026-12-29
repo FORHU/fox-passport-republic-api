@@ -45,6 +45,12 @@ enum AgreementSignerCapacity {
   company_representative
 }
 
+enum AgreementDisputeStatus {
+  open
+  resolved
+  dismissed
+}
+
 /// The standard agreement for one Foxer role.
 model AgreementTemplate {
   id        String   @id @default(uuid())
@@ -112,6 +118,7 @@ model Agreement {
   nextAgreements    Agreement[]              @relation("AgreementChain")
   signatures        AgreementSignature[]
   events            AgreementEvent[]
+  disputes          AgreementDispute[]
 
   @@index([userId, role])
   @@index([status, expiresAt])
@@ -157,4 +164,42 @@ model AgreementEvent {
 
   @@index([agreementId, createdAt])
   @@map("agreement_events")
+}
+
+/// A dispute raised by either party to a signed agreement. The opening
+/// statement is permanent; state changes and decisions are recorded as events.
+model AgreementDispute {
+  id          String                @id @default(uuid())
+  agreementId String
+  openedById  String
+  statement   String
+  status      AgreementDisputeStatus @default(open)
+  decision    String?
+  decidedById String?
+  decidedAt   DateTime?
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+
+  agreement Agreement               @relation(fields: [agreementId], references: [id], onDelete: Restrict)
+  events    AgreementDisputeEvent[]
+
+  @@index([agreementId, createdAt])
+  @@index([status, createdAt])
+  @@map("agreement_disputes")
+}
+
+/// Immutable history of dispute openings and decisions.
+model AgreementDisputeEvent {
+  id        String                 @id @default(uuid())
+  disputeId String
+  fromStatus AgreementDisputeStatus?
+  toStatus  AgreementDisputeStatus
+  actorId   String
+  note      String
+  createdAt DateTime               @default(now())
+
+  dispute AgreementDispute @relation(fields: [disputeId], references: [id], onDelete: Restrict)
+
+  @@index([disputeId, createdAt])
+  @@map("agreement_dispute_events")
 }
