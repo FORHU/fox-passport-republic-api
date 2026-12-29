@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import Joi from "joi";
 import {
+  AgreementDisputeCategory,
   AgreementDisputeStatus,
   AgreementKind,
   AgreementStatus,
@@ -15,6 +16,7 @@ import {
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
 import { AGREEMENT_ROLES, hashDocument } from "./agreement.content";
 import AgreementSvc, {
+  type DisputeInput,
   type PrepareInput,
   type RequestOrigin,
   type VersionContent,
@@ -111,7 +113,18 @@ const ACCEPT = Joi.object({
 const DECLINE = Joi.object({ reason });
 const DISPUTE_OPEN = Joi.object({
   statement: Joi.string().trim().min(1).max(4000).required(),
+  category: Joi.string()
+    .valid(...Object.values(AgreementDisputeCategory))
+    .required(),
+  bookingId: Joi.string().trim().max(64),
 });
+const DISPUTE_EVIDENCE = Joi.object({
+  note: Joi.string().trim().min(1).max(4000).required(),
+});
+const DISPUTE_ADJUSTMENT = DISPUTE_EVIDENCE.keys({
+  refundId: Joi.string().trim().max(64),
+  payoutId: Joi.string().trim().max(64),
+}).xor("refundId", "payoutId");
 const DISPUTE_DECISION = Joi.object({
   decision: Joi.string().trim().min(1).max(4000).required(),
 });
@@ -159,7 +172,8 @@ const check = <T>(schema: Joi.ObjectSchema, input: unknown): T => {
   if (error) throw error;
   return value as T;
 };
-const idOf = (req: Request) => check<{ id: string }>(ID, req.params).id;
+const idOf = (req: Request, name = "id") =>
+  check<{ id: string }>(ID, { id: req.params[name] }).id;
 const reasonOf = (req: Request) =>
   check<{ reason: string }>(REASON, req.body).reason;
 
@@ -282,7 +296,26 @@ export default class AgreementCtrl {
     status: 201,
     data: await AgreementSvc.openCompanyDispute(
       idOf(req),
-      check<{ statement: string }>(DISPUTE_OPEN, req.body).statement,
+      check<DisputeInput>(DISPUTE_OPEN, req.body),
+      actorOf(req),
+    ),
+  }));
+  static addCompanyEvidence = handle(async (req) => ({
+    status: 201,
+    data: await AgreementSvc.addCompanyEvidence(
+      idOf(req),
+      check<{ note: string }>(DISPUTE_EVIDENCE, req.body).note,
+      actorOf(req),
+    ),
+  }));
+  static addAdjustment = handle(async (req) => ({
+    status: 201,
+    data: await AgreementSvc.addAdjustment(
+      idOf(req),
+      check<{ note: string; refundId?: string; payoutId?: string }>(
+        DISPUTE_ADJUSTMENT,
+        req.body,
+      ),
       actorOf(req),
     ),
   }));
@@ -335,7 +368,16 @@ export default class AgreementCtrl {
     status: 201,
     data: await AgreementSvc.openMyDispute(
       idOf(req),
-      check<{ statement: string }>(DISPUTE_OPEN, req.body).statement,
+      check<DisputeInput>(DISPUTE_OPEN, req.body),
+      actorOf(req),
+    ),
+  }));
+  static addMyEvidence = handle(async (req) => ({
+    status: 201,
+    data: await AgreementSvc.addMyEvidence(
+      idOf(req),
+      idOf(req, "disputeId"),
+      check<{ note: string }>(DISPUTE_EVIDENCE, req.body).note,
       actorOf(req),
     ),
   }));

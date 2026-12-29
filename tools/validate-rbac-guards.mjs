@@ -216,6 +216,7 @@ const ALLOW_LIST = new Set([
   // own signed agreement; no broader capability is required for self-service.
   "agreement.routes.ts GET /:id/disputes",
   "agreement.routes.ts POST /:id/disputes",
+  "agreement.routes.ts POST /:id/disputes/:disputeId/evidence",
 
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",

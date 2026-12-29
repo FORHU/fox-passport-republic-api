@@ -1,4 +1,5 @@
 import {
+  AgreementDisputeCategory,
   AgreementDisputeStatus,
   AgreementKind,
   AgreementSignerCapacity,
@@ -140,6 +141,19 @@ function assertCanStillSign(
     );
   }
 }
+
+export interface DisputeInput {
+  statement: string;
+  category: AgreementDisputeCategory;
+  /** The booking it is about, if any. Holds the Foxer's payouts for it. */
+  bookingId?: string;
+}
+
+const disputeClosed = () =>
+  conflict(
+    "This agreement dispute has already been decided.",
+    "AGREEMENT_DISPUTE_CLOSED",
+  );
 
 /**
  * Agreements between Foxers and the company operating FoxPassport (api#942,
@@ -483,19 +497,19 @@ export default class AgreementSvc {
 
   static async openMyDispute(
     id: string,
-    statement: string,
+    input: DisputeInput,
     person: AuditActor,
   ) {
     const agreement = this.assertMine(
       await AgreementRepo.findById(id),
       person.userId,
     );
-    return this.openDispute(agreement, statement, person);
+    return this.openDispute(agreement, input, person);
   }
 
   static async openCompanyDispute(
     id: string,
-    statement: string,
+    input: DisputeInput,
     actor: AuditActor,
   ) {
     const agreement = await this.assertNotOwn(
@@ -503,7 +517,7 @@ export default class AgreementSvc {
       "agreement.dispute.open",
       actor,
     );
-    return this.openDispute(agreement, statement, actor);
+    return this.openDispute(agreement, input, actor);
   }
 
   static async listMyDisputes(id: string, userId: string) {
@@ -530,49 +544,123 @@ export default class AgreementSvc {
     return dispute;
   }
 
+  static async addMyEvidence(
+    id: string,
+    disputeId: string,
+    note: string,
+    person: AuditActor,
+  ) {
+    this.assertMine(await AgreementRepo.findById(id), person.userId);
+    const dispute = await this.getDispute(disputeId);
+    if (dispute.agreementId !== id) throw notFound("Agreement dispute");
+    return this.addEvidence(disputeId, note, person);
+  }
+
+  static async addCompanyEvidence(
+    disputeId: string,
+    note: string,
+    actor: AuditActor,
+  ) {
+    const dispute = await this.getDispute(disputeId);
+    await this.assertNotOwn(
+      dispute.agreementId,
+      "agreement.dispute.evidence",
+      actor,
+    );
+    return this.addEvidence(disputeId, note, actor);
+  }
+
+  /** Records a refund or payout made because of the dispute. Moves no money. */
+  static async addAdjustment(
+    disputeId: string,
+    input: { note: string; refundId?: string; payoutId?: string },
+    actor: AuditActor,
+  ) {
+    const { note, refundId, payoutId } = input;
+    const dispute = await this.getDispute(disputeId);
+    await this.assertNotOwn(
+      dispute.agreementId,
+      "agreement.dispute.adjustment",
+      actor,
+    );
+    const amount = refundId
+      ? (await AgreementRepo.findRefundAmount(refundId))?.amount
+      : (await AgreementRepo.findPayoutAmount(payoutId!, dispute.foxerId))
+          ?.payoutAmount;
+    if (!amount) throw notFound(refundId ? "Refund" : "Payout");
+    const updated = await AgreementRepo.addDisputeAdjustment(
+      disputeId,
+      actor.userId,
+      note,
+      { refundId, payoutId, amount },
+    );
+    if (!updated) throw notFound("Agreement dispute");
+    await recordChange(actor, "agreement.dispute.adjustment", disputeId, {
+      refundId,
+      payoutId,
+      amount: amount.toFixed(2),
+    });
+    return updated;
+  }
+
+  /** Whoever opened a dispute never decides it (owner, 2026-12-29). */
   static async decideDispute(
     id: string,
     status: "resolved" | "dismissed",
     decision: string,
     actor: AuditActor,
   ) {
-    const dispute = await AgreementRepo.findDispute(id);
-    if (!dispute) throw notFound("Agreement dispute");
-    await this.assertNotOwn(
-      dispute.agreementId,
-      "agreement.dispute.decide",
-      actor,
-    );
-    if (dispute.status !== AgreementDisputeStatus.open) {
-      throw conflict(
-        "This agreement dispute has already been decided.",
-        "AGREEMENT_DISPUTE_CLOSED",
+    const action = "agreement.dispute.decide";
+    const dispute = await this.getDispute(id);
+    await this.assertNotOwn(dispute.agreementId, action, actor);
+    if (dispute.openedById === actor.userId) {
+      await recordAudit({
+        actorId: actor.userId,
+        actorEmail: actor.email,
+        action,
+        targetId: id,
+        outcome: "refused",
+        metadata: { reason: "opened_by_actor" },
+      });
+      throw new AppError(
+        "Another admin has to decide a dispute you opened.",
+        403,
+        "DISPUTE_OPENED_BY_YOU",
       );
     }
-    const result = await AgreementRepo.decideDispute(
+    const decided = await AgreementRepo.decideDispute(
       id,
       status,
       actor.userId,
       decision,
     );
-    if (!result) throw notFound("Agreement dispute");
-    if (!result.changed) {
-      throw conflict(
-        "This agreement dispute has already been decided.",
-        "AGREEMENT_DISPUTE_CLOSED",
-      );
-    }
-    await recordChange(actor, "agreement.dispute.decide", id, {
+    if (!decided) throw disputeClosed();
+    await recordChange(actor, action, id, {
       agreementId: dispute.agreementId,
       status,
       decision,
     });
-    return result.dispute;
+    return decided;
+  }
+
+  private static async addEvidence(
+    disputeId: string,
+    note: string,
+    actor: AuditActor,
+  ) {
+    const updated = await AgreementRepo.addDisputeEvidence(
+      disputeId,
+      actor.userId,
+      note,
+    );
+    if (!updated) throw disputeClosed();
+    await recordChange(actor, "agreement.dispute.evidence", disputeId, {});
+    return updated;
   }
 
   private static async openDispute(
     agreement: AgreementWithVersion,
-    statement: string,
+    { statement, category, bookingId }: DisputeInput,
     actor: AuditActor,
   ) {
     const capacities = new Set(
@@ -585,14 +673,30 @@ export default class AgreementSvc {
     ) {
       throw wrongState(agreement.status);
     }
-    const dispute = await AgreementRepo.createDispute(
-      agreement.id,
-      actor.userId,
+    if (
+      bookingId &&
+      !(await AgreementRepo.isPaidFor(agreement.userId, bookingId))
+    ) {
+      throw notFound("Booking");
+    }
+    const dispute = await AgreementRepo.createDispute({
+      agreementId: agreement.id,
+      foxerId: agreement.userId,
+      category,
+      bookingId,
+      openedById: actor.userId,
       statement,
-    );
-    if (!dispute) throw notFound("Agreement");
+    });
+    if (!dispute) {
+      throw conflict(
+        "There is already an open dispute about this. Add to that one instead.",
+        "AGREEMENT_DISPUTE_OPEN",
+      );
+    }
     await recordChange(actor, "agreement.dispute.open", dispute.id, {
       agreementId: agreement.id,
+      category,
+      bookingId,
     });
     return dispute;
   }

@@ -26,7 +26,8 @@ the customer has 72 hours to report a problem first:
   existed has none, and counts from its end.
 - **The end** is `Booking.endAt`, `AssetBooking.endDate`, or a service's last
   session, else its `endDate`, else its `scheduledDate`.
-- **Also held back**: a booking that isn't completed or is disputed, a chargeback
+- **Also held back**: a booking that isn't completed or is disputed, one under an
+  open agreement dispute (ADR 0016), a chargeback
   that isn't won, a refund that is pending or failed (one FoxPassport bears
   itself doesn't count), an admin hold, and a dashboard refund nobody assigned.
 - **An admin can't send one early either**: a retry gets `PAYOUT_NOT_ELIGIBLE`.

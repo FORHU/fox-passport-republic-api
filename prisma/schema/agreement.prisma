@@ -51,6 +51,22 @@ enum AgreementDisputeStatus {
   dismissed
 }
 
+enum AgreementDisputeCategory {
+  payment
+  service_delivery
+  conduct
+  termination
+  other
+}
+
+enum AgreementDisputeEventType {
+  opened
+  evidence
+  decided
+  // A refund or payout made because of it. A record only: it moves no money.
+  adjustment
+}
+
 /// The standard agreement for one Foxer role.
 model AgreementTemplate {
   id        String   @id @default(uuid())
@@ -167,36 +183,49 @@ model AgreementEvent {
 }
 
 /// A dispute raised by either party to a signed agreement. The opening
-/// statement is permanent; state changes and decisions are recorded as events.
+/// statement is permanent, and somebody else decides it. The partial unique
+/// indexes allow one open dispute for each category and booking (or agreement).
 model AgreementDispute {
-  id          String                @id @default(uuid())
+  id          String                   @id @default(uuid())
   agreementId String
+  // Agreement.userId, kept here to find the payouts it holds.
+  foxerId     String
+  category    AgreementDisputeCategory
+  // A Booking, AssetBooking or ServiceBooking this Foxer is paid for. While the
+  // dispute is open, their payouts for it wait.
+  bookingId   String?
   openedById  String
   statement   String
-  status      AgreementDisputeStatus @default(open)
+  status      AgreementDisputeStatus   @default(open)
   decision    String?
   decidedById String?
   decidedAt   DateTime?
-  createdAt   DateTime              @default(now())
-  updatedAt   DateTime              @updatedAt
+  createdAt   DateTime                 @default(now())
+  updatedAt   DateTime                 @updatedAt
 
   agreement Agreement               @relation(fields: [agreementId], references: [id], onDelete: Restrict)
   events    AgreementDisputeEvent[]
 
   @@index([agreementId, createdAt])
   @@index([status, createdAt])
+  @@index([foxerId, bookingId])
   @@map("agreement_disputes")
 }
 
-/// Immutable history of dispute openings and decisions.
+/// The dispute's audit trail. Never changed or deleted.
 model AgreementDisputeEvent {
-  id        String                 @id @default(uuid())
-  disputeId String
+  id         String                    @id @default(uuid())
+  disputeId  String
+  type       AgreementDisputeEventType
   fromStatus AgreementDisputeStatus?
-  toStatus  AgreementDisputeStatus
-  actorId   String
-  note      String
-  createdAt DateTime               @default(now())
+  toStatus   AgreementDisputeStatus
+  actorId    String
+  note       String
+  // Set on an adjustment: one of the two, and its amount at that moment.
+  refundId   String?
+  payoutId   String?
+  amount     Decimal?                  @db.Decimal(12, 2)
+  createdAt  DateTime                  @default(now())
 
   dispute AgreementDispute @relation(fields: [disputeId], references: [id], onDelete: Restrict)
 

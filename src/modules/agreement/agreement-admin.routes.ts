@@ -23,6 +23,18 @@ router.get(
   AgreementCtrl.getDispute,
 );
 router.post(
+  "/disputes/:id/evidence",
+  authenticate,
+  requirePermission("agreements:manage"),
+  AgreementCtrl.addCompanyEvidence,
+);
+router.post(
+  "/disputes/:id/adjustments",
+  authenticate,
+  requirePermission("agreements:manage"),
+  AgreementCtrl.addAdjustment,
+);
+router.post(
   "/disputes/:id/resolve",
   authenticate,
   requirePermission("agreements:manage"),

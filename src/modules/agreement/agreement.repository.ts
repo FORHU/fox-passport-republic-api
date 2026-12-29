@@ -1,5 +1,6 @@
 import {
   AgreementEvent,
+  AgreementDisputeEventType,
   AgreementDisputeStatus,
   AgreementStatus,
   AgreementTemplateVersionStatus,
@@ -14,6 +15,10 @@ const WITH_VERSION = {
   templateVersion: true,
   signatures: { orderBy: { signedAt: "asc" } },
 } satisfies Prisma.AgreementInclude;
+
+const DISPUTE_EVENTS = {
+  events: { orderBy: { createdAt: "asc" } },
+} satisfies Prisma.AgreementDisputeInclude;
 
 const LIST_SELECT = {
   id: true,
@@ -178,7 +183,7 @@ export default class AgreementRepo {
   static findDispute(id: string) {
     return prisma.agreementDispute.findUnique({
       where: { id },
-      include: { events: { orderBy: { createdAt: "asc" } } },
+      include: DISPUTE_EVENTS,
     });
   }
 
@@ -190,7 +195,7 @@ export default class AgreementRepo {
     const [items, total] = await Promise.all([
       prisma.agreementDispute.findMany({
         where,
-        include: { events: { orderBy: { createdAt: "asc" } } },
+        include: DISPUTE_EVENTS,
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         skip: (page - 1) * limit,
         take: limit,
@@ -200,33 +205,113 @@ export default class AgreementRepo {
     return { items, total };
   }
 
+  /** Null: an open one for the same thing exists already. */
   static async createDispute(
-    agreementId: string,
-    openedById: string,
-    statement: string,
+    data: Pick<
+      Prisma.AgreementDisputeUncheckedCreateInput,
+      | "agreementId"
+      | "foxerId"
+      | "category"
+      | "bookingId"
+      | "openedById"
+      | "statement"
+    >,
+  ) {
+    try {
+      return await prisma.agreementDispute.create({
+        data: {
+          ...data,
+          events: {
+            create: {
+              type: AgreementDisputeEventType.opened,
+              toStatus: AgreementDisputeStatus.open,
+              actorId: data.openedById,
+              note: data.statement,
+            },
+          },
+        },
+        include: DISPUTE_EVENTS,
+      });
+    } catch (e: unknown) {
+      if (
+        e instanceof Prisma.PrismaClientKnownRequestError &&
+        e.code === "P2002"
+      ) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  /** Whether this Foxer is paid for this booking, of any kind. */
+  static async isPaidFor(foxerId: string, bookingId: string) {
+    const own = { some: { providerId: foxerId } };
+    const found = await Promise.all([
+      prisma.booking.count({
+        where: {
+          id: bookingId,
+          OR: [
+            { event: { organizerId: foxerId } },
+            { assetTransactions: own },
+            { serviceTransactions: own },
+            { venueTransactions: own },
+          ],
+        },
+      }),
+      prisma.assetBooking.count({
+        where: { id: bookingId, asset: { ownerId: foxerId } },
+      }),
+      prisma.serviceBooking.count({
+        where: { id: bookingId, service: { ownerId: foxerId } },
+      }),
+    ]);
+    return found.some((n) => n > 0);
+  }
+
+  /** Null: it has been decided. */
+  static async addDisputeEvidence(id: string, actorId: string, note: string) {
+    return prisma.$transaction(async (tx) => {
+      const current = await this.lockDispute(tx, id);
+      if (current?.status !== AgreementDisputeStatus.open) return null;
+      return this.addDisputeEvent(tx, id, {
+        type: AgreementDisputeEventType.evidence,
+        toStatus: current.status,
+        actorId,
+        note,
+      });
+    });
+  }
+
+  static async addDisputeAdjustment(
+    id: string,
+    actorId: string,
+    note: string,
+    made: { refundId?: string; payoutId?: string; amount: Prisma.Decimal },
   ) {
     return prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT id FROM agreements WHERE id = ${agreementId} FOR SHARE`;
-      const agreement = await tx.agreement.findUnique({
-        where: { id: agreementId },
-        include: { signatures: true },
+      const current = await this.lockDispute(tx, id);
+      if (!current) return null;
+      return this.addDisputeEvent(tx, id, {
+        type: AgreementDisputeEventType.adjustment,
+        toStatus: current.status,
+        actorId,
+        note,
+        ...made,
       });
-      if (!agreement) return null;
-      const dispute = await tx.agreementDispute.create({
-        data: { agreementId, openedById, statement },
-      });
-      await tx.agreementDisputeEvent.create({
-        data: {
-          disputeId: dispute.id,
-          toStatus: AgreementDisputeStatus.open,
-          actorId: openedById,
-          note: statement,
-        },
-      });
-      return tx.agreementDispute.findUniqueOrThrow({
-        where: { id: dispute.id },
-        include: { events: { orderBy: { createdAt: "asc" } } },
-      });
+    });
+  }
+
+  static findRefundAmount(id: string) {
+    return prisma.refund.findUnique({
+      where: { id },
+      select: { amount: true },
+    });
+  }
+
+  static findPayoutAmount(id: string, providerId: string) {
+    return prisma.payout.findFirst({
+      where: { id, providerId },
+      select: { payoutAmount: true },
     });
   }
 
@@ -237,37 +322,36 @@ export default class AgreementRepo {
     decision: string,
   ) {
     return prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT id FROM agreement_disputes WHERE id = ${id} FOR UPDATE`;
-      const current = await tx.agreementDispute.findUnique({ where: { id } });
-      if (!current) return null;
-      if (current.status !== AgreementDisputeStatus.open) {
-        return { changed: false as const, dispute: current };
-      }
+      const current = await this.lockDispute(tx, id);
+      if (current?.status !== AgreementDisputeStatus.open) return null;
       await tx.agreementDispute.update({
         where: { id },
-        data: {
-          status,
-          decision,
-          decidedById: actorId,
-          decidedAt: new Date(),
-        },
+        data: { status, decision, decidedById: actorId, decidedAt: new Date() },
       });
-      await tx.agreementDisputeEvent.create({
-        data: {
-          disputeId: id,
-          fromStatus: AgreementDisputeStatus.open,
-          toStatus: status,
-          actorId,
-          note: decision,
-        },
+      return this.addDisputeEvent(tx, id, {
+        type: AgreementDisputeEventType.decided,
+        fromStatus: AgreementDisputeStatus.open,
+        toStatus: status,
+        actorId,
+        note: decision,
       });
-      return {
-        changed: true as const,
-        dispute: await tx.agreementDispute.findUniqueOrThrow({
-          where: { id },
-          include: { events: { orderBy: { createdAt: "asc" } } },
-        }),
-      };
+    });
+  }
+
+  private static async lockDispute(tx: Tx, id: string) {
+    await tx.$executeRaw`SELECT id FROM agreement_disputes WHERE id = ${id} FOR UPDATE`;
+    return tx.agreementDispute.findUnique({ where: { id } });
+  }
+
+  private static async addDisputeEvent(
+    tx: Tx,
+    disputeId: string,
+    data: Omit<Prisma.AgreementDisputeEventUncheckedCreateInput, "disputeId">,
+  ) {
+    await tx.agreementDisputeEvent.create({ data: { ...data, disputeId } });
+    return tx.agreementDispute.findUniqueOrThrow({
+      where: { id: disputeId },
+      include: DISPUTE_EVENTS,
     });
   }
 
