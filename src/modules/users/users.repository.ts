@@ -734,7 +734,7 @@ export default class UsersRepo {
       totalRevenue: new Prisma.Decimal(serviceAgg._sum.totalAmount ?? 0)
         .add(assetAgg._sum.totalAmount ?? 0)
         .add(eventBookingAgg._sum.totalAmount ?? 0),
-      rating: reviewAgg._avg.rating ?? 5.0,
+      rating: reviewAgg._avg.rating,
     };
   }
 
