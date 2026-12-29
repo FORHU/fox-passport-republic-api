@@ -42,6 +42,7 @@ the customer has 72 hours to report a problem first:
   admin holds the payout (api#609) within the 72 hours.
 - **An event nobody was checked in to** is still settled by an admin (ADR 0006),
   so its providers can wait without an end date. A proposal is with the Owner.
-- **A lost chargeback** keeps the payout back. Whether the provider or
-  FoxPassport bears it is for the Owner.
+- **A lost chargeback** keeps the payout back. An admin records who was
+  responsible, with the evidence (api#1003). That record moves no money: taking
+  it from a provider needs a signed agreement that allows it, and the Owner.
 - **Sponsorships** aren't paid for a booking and still go out on payment (#264 Q8).
