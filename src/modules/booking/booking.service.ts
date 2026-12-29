@@ -1669,6 +1669,7 @@ export default class BookingSvc {
       id,
       status as ItemBookingStatus,
       statusesBefore(status),
+      isOwner,
     );
     if (!updated) throw cannotChangeTo(status);
     await this.afterStatusChange(booking, status);

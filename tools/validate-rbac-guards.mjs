@@ -71,6 +71,10 @@ const ALLOW_LIST = new Set([
   // The waitlist dashboard reads only the signed-in Citizen's own entries.
   "waitlist.routes.ts GET /me",
 
+  // When the caller's own gear and service bookings are paid (api#984):
+  // PayoutSvc.getUpcomingForProvider reads only listings the session user owns.
+  "payout.routes.ts GET /me/upcoming",
+
   // What cancelling a gear or service booking would refund (api#839): a read of
   // the caller's own booking; the service answers 404 to anyone else.
   "asset-booking.routes.ts GET /:id/cancel-preview",

@@ -662,7 +662,7 @@ describe("Event booking: per-line charge mapping (api#395)", () => {
     ids.organizer = await user("organizer", true);
     for (const key of ["a", "b", "c"]) ids[key] = await user(key, true);
 
-    const start = new Date(Date.now() + 30 * 86_400_000);
+    const start = new Date(Date.now() - 30 * 86_400_000);
     const end = new Date(start.getTime() + 4 * 3_600_000);
     ids.event = (
       await prisma.event.create({

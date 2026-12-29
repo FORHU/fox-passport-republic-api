@@ -285,7 +285,7 @@ describe("partial refunds and refunds made in Stripe (api#938)", () => {
     /** 1,050 paid: 1,000 for the Supplier and 50 for FoxPassport. */
     const booked = async (status: "completed" | "confirmed" = "completed") => {
       const intent = `pi_gear_${++n}_${run}`;
-      const at = new Date(Date.now() + 86_400_000 * (40 + n));
+      const at = new Date(Date.now() - 86_400_000 * (40 + n));
       const b = await prisma.assetBooking.create({
         data: {
           userId: ids.citizen,
@@ -533,7 +533,7 @@ describe("partial refunds and refunds made in Stripe (api#938)", () => {
     });
     /** Gear of 1,000 (and a venue of 2,000), each charged 20% more. */
     const booked = async (withVenue = true) => {
-      const at = new Date(Date.now() + 86_400_000 * (200 + ++n * 3));
+      const at = new Date(Date.now() - 86_400_000 * (200 + ++n * 3));
       const time = { startAt: at, endAt: new Date(at.getTime() + 3_600_000) };
       const total = withVenue ? 3600 : 1200;
       const event = await prisma.event.create({
@@ -1077,6 +1077,11 @@ describe("partial refunds and refunds made in Stripe (api#938)", () => {
         const { eventId } = await prisma.booking.findUniqueOrThrow({
           where: { id: e.booking },
         });
+        const startAt = new Date(Date.now() + 200 * 86_400_000);
+        await prisma.event.update({
+          where: { id: eventId },
+          data: { startAt, endAt: new Date(startAt.getTime() + 3_600_000) },
+        }); // not over yet, so it can be
         await EventCheckoutSvc.cancelEvent(eventId, ids.citizen);
         expect(sent(e)).toBeLessThanOrEqual(e.total);
         expect(sent(e)).toBeGreaterThan(1200);

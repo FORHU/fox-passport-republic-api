@@ -17,6 +17,7 @@ import {
   COMPLETABLE_STATUSES,
   OPEN_STATUSES,
   statusChange,
+  customerConfirmation,
 } from "../../utils/booking-status";
 
 /**
@@ -1044,18 +1045,27 @@ export default class BookingRepo {
     id: string,
     status: BookingStatus,
     from: readonly BookingStatus[] = OPEN_STATUSES,
+    byCustomer = false,
   ) {
     const { count } = await this.retiring(
       prisma.booking.updateMany({
         where: { id, status: { in: [...from] } },
-        data: statusChange(status),
+        data:
+          byCustomer && status === BookingStatus.active
+            ? customerConfirmation()
+            : statusChange(status),
       }),
     );
     return count === 1 ? this.findChanged(id) : null;
   }
 
   static async confirmArrival(id: string) {
-    return this.updateStatus(id, BookingStatus.active, ARRIVABLE_STATUSES);
+    return this.updateStatus(
+      id,
+      BookingStatus.active,
+      ARRIVABLE_STATUSES,
+      true,
+    );
   }
 
   /** Checks a paid booking in and completes it, once. False if it lost. */

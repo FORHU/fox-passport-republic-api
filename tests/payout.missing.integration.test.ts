@@ -41,7 +41,7 @@ describe("payouts a stop kept from being recorded (api#954)", () => {
   let asset = "";
   let service = "";
   let event = "";
-  const at = new Date(Date.now() - 86_400_000);
+  const at = new Date(Date.now() - 5 * 86_400_000); // api#984
   const end = new Date(at.getTime() + 3_600_000);
 
   beforeAll(async () => {
