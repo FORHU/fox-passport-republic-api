@@ -133,6 +133,53 @@ export default class UsersRepo {
     });
   }
 
+  /**
+   * `avgRating` and `reviewCount` for a page of the Foxer list (api#983), the
+   * same numbers as each Foxer's profile: over every listing the profile
+   * counts (available services and gear not deleted, available venues), not
+   * only the three of each the list shows. Four queries for the whole page,
+   * none per Foxer.
+   */
+  private static async attachListingRatings<T extends { id: string }>(
+    foxers: T[],
+  ): Promise<(T & { avgRating: number | null; reviewCount: number })[]> {
+    const ids = foxers.map((f) => f.id);
+    if (ids.length === 0) return [];
+    const [services, assets, venues] = await Promise.all([
+      prisma.service.findMany({
+        where: { ownerId: { in: ids }, status: "available", deletedAt: null },
+        select: { id: true, ownerId: true },
+      }),
+      prisma.asset.findMany({
+        where: { ownerId: { in: ids }, status: "available", deletedAt: null },
+        select: { id: true, ownerId: true },
+      }),
+      prisma.venue.findMany({
+        where: { mayorId: { in: ids }, status: "available" },
+        select: { id: true, mayorId: true },
+      }),
+    ]);
+    const ownedBy = (rows: { id: string; owner: string }[], id: string) =>
+      rows.filter((r) => r.owner === id).map((r) => ({ id: r.id }));
+    const serviceRows = services.map((r) => ({ id: r.id, owner: r.ownerId }));
+    const assetRows = assets.map((r) => ({ id: r.id, owner: r.ownerId }));
+    const venueRows = venues.map((r) => ({ id: r.id, owner: r.mayorId }));
+    const rated = await this.attachRatings(
+      ids.map((id) => ({
+        id,
+        services: ownedBy(serviceRows, id),
+        assets: ownedBy(assetRows, id),
+        venues: ownedBy(venueRows, id),
+      })),
+    );
+    const byId = new Map(rated.map((r) => [r.id, r]));
+    return foxers.map((f) => ({
+      ...f,
+      avgRating: byId.get(f.id)?.avgRating ?? null,
+      reviewCount: byId.get(f.id)?.reviewCount ?? 0,
+    }));
+  }
+
   // Shared where-clause builder for foxer listing + count
   static buildFoxerWhere(
     roleTypes?: RoleType[],
@@ -327,7 +374,11 @@ export default class UsersRepo {
       }),
       prisma.user.count({ where }),
     ]);
-    return { foxers, total, totalPages: totalPages(total, limit) };
+    return {
+      foxers: await this.attachListingRatings(foxers),
+      total,
+      totalPages: totalPages(total, limit),
+    };
   }
 
   // READ SINGLE FOXER with services + event templates (public profile)
