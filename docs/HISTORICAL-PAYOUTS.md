@@ -26,8 +26,18 @@ money.
      --expect-host=<host:port> --expect-db=<name> --json > report.json
    ```
 
-   PostgreSQL refuses writes on its connection. Keep the file private and out
-   of Git: it holds ids and amounts for real people.
+   PostgreSQL refuses writes on its connection. On a database that isn't local
+   the tool also refuses a login that could write: use a read-only account. The
+   database needs the same migrations as this code, so run it on a private copy
+   when production is behind. Keep the file private and out of Git: it holds
+   ids and amounts for real people.
+
+   `summary.confirmed` is what is due with nothing in doubt;
+   `needsInvestigation` is due but flagged. `exposureByCurrency` is the most
+   that could leave, waiting payouts included. `history` covers every booking
+   ever paid for: refunded, cancelled, settled and disputed ones, possible
+   duplicate payouts, and records that don't add up. Demo accounts are left out
+   of `history`.
 
 2. **Reconcile.** Compare `received` and `refunded` with Stripe for every
    booking to be approved. The report reads only our own database, so it can't

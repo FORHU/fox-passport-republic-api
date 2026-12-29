@@ -16,18 +16,10 @@
 import { readFileSync } from "node:fs";
 import { checkTarget } from "./historical-payout-target";
 import {
+  NEEDS_A_PERSON,
   reportHistoricalPayouts,
-  type Flag,
   type HistoricalBooking,
 } from "./report-historical-payouts";
-
-/** Never settled by this tool: a person has to look at these. */
-const NEVER: Flag[] = [
-  "NO_PAYMENT_FOUND",
-  "SEEDED",
-  "PAYS_MORE_THAN_RECEIVED",
-  "PAYOUT_ALREADY_RECORDED",
-];
 
 export function assertTestKey(key = process.env.STRIPE_SECRET_KEY) {
   if (!key?.startsWith("sk_test_")) {
@@ -81,7 +73,7 @@ export async function settleApproved(
       skip(b.waitsFor);
       continue;
     }
-    const never = b.flags.filter((f) => NEVER.includes(f));
+    const never = b.flags.filter((f) => NEEDS_A_PERSON.includes(f));
     if (never.length) {
       skip(never.join(", "));
       continue;

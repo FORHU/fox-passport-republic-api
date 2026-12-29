@@ -24,6 +24,7 @@ vi.mock("stripe", () => ({
 
 import { checkTarget } from "../tools/historical-payout-target";
 import {
+  assertLogin,
   reportHistoricalPayouts,
   type HistoricalBooking,
 } from "../tools/report-historical-payouts";
@@ -283,6 +284,132 @@ describe("the report", () => {
   });
 });
 
+describe("the history", () => {
+  const cancelled = { status: "cancelled" as const };
+  const completed = { status: "completed" as const };
+  const refund = (assetBookingId: string, amount: number) =>
+    prisma.refund.create({
+      data: { assetBookingId, amount, status: "succeeded" },
+    });
+
+  it("counts what was paid, refunded, cancelled and settled", async () => {
+    const before = (await report()).history;
+    await gear(1);
+    await refund(await gear(1, true, cancelled), 1000);
+    await refund(await gear(1, true, cancelled), 400);
+    const settled = await gear(100, true, completed);
+    await prisma.payout.create({
+      data: {
+        providerId: owner,
+        sourceType: "event_asset_transaction",
+        sourceId: settled,
+        allocationAmount: 900,
+        payoutAmount: 900,
+        status: "paid",
+      },
+    });
+    const { history } = await report();
+    const more = (
+      key:
+        | "paidBookings"
+        | "settled"
+        | "fullyRefunded"
+        | "partlyRefunded"
+        | "cancelledAfterPaying",
+    ) => history[key].asset - before[key].asset;
+    expect(more("paidBookings")).toBe(4);
+    expect(more("settled")).toBe(1);
+    expect(more("fullyRefunded")).toBe(1);
+    expect(more("partlyRefunded")).toBe(1);
+    expect(more("cancelledAfterPaying")).toBe(2);
+    expect(
+      Number(history.receivedByCurrency.PHP) -
+        Number(before.receivedByCurrency.PHP),
+    ).toBe(4000);
+    // The event is paid for through a line of its invoice.
+    expect(history.paidBookings.event).toBeGreaterThan(0);
+    expect(history.discrepancies.bookingWithoutPayment).not.toContain(
+      eventBooking,
+    );
+  });
+
+  it("lists disputes, possible duplicates and records that don't add up", async () => {
+    const unpaid = await gear(100, false);
+    const keptMoney = await gear(1, true, cancelled);
+    const forgotten = await gear(100, true, completed);
+    const over = await gear(100, true, cancelled);
+    await refund(over, 1200);
+    const disputed = await gear(100, true, { status: "disputed" });
+    const chargedBack = await gear(100);
+    const { id: paymentId } = await prisma.payment.findFirstOrThrow({
+      where: { assetBookingId: chargedBack },
+    });
+    const { id: chargeback } = await prisma.paymentDispute.create({
+      data: {
+        stripeDisputeId: `dp_${run}`,
+        stripeChargeId: `ch_${run}`,
+        paymentId,
+        amount: 1000,
+        currency: "php",
+        reason: "fraudulent",
+        status: "needs_response",
+      },
+    });
+    const { id: stray } = await prisma.payment.create({
+      data: { amount: 5, method: "stripe", status: "paid" },
+    });
+    const twice = await gear(100, true, completed);
+    const payout = (sourceId: string, payoutAmount: number) =>
+      prisma.payout.create({
+        data: {
+          providerId: owner,
+          sourceType: "event_asset_transaction",
+          sourceId,
+          allocationAmount: payoutAmount,
+          payoutAmount,
+          status: "paid",
+          providerReference: `tr_same_${run}`,
+        },
+      });
+    const a = await payout(twice, 1500);
+    const c = await payout(chargedBack, 1);
+
+    const { history, find } = await report();
+    const { discrepancies: d, possibleDuplicatePayouts: dup } = history;
+    expect(d.bookingWithoutPayment).toContain(unpaid);
+    expect(d.cancelledButMoneyKept).toContain(keptMoney);
+    expect(d.completedWithoutPayout).toContain(forgotten);
+    expect(d.completedWithoutPayout).not.toContain(twice);
+    expect(d.refundedMoreThanReceived).toContain(over);
+    expect(d.paymentWithoutBooking).toContain(stray);
+    expect(history.openDisputes).toEqual(
+      expect.arrayContaining([disputed, chargedBack]),
+    );
+    expect(find(chargedBack).waitsFor).toBe("payment_disputed");
+    expect(dup.bookingPaidOutMoreThanKept).toContain(twice);
+    expect(dup.sameTransferOnTwoPayouts).toEqual(
+      expect.arrayContaining([a.id, c.id]),
+    );
+    await prisma.paymentDispute.delete({ where: { id: chargeback } });
+    await prisma.payment.delete({ where: { id: stray } });
+  });
+
+  it("keeps what is confirmed apart from what needs a person", async () => {
+    const before = (await report()).summary;
+    await gear(100);
+    await gear(100, false);
+    const { summary } = await report();
+    expect(summary.confirmed.bookings - before.confirmed.bookings).toBe(1);
+    expect(
+      summary.needsInvestigation.bookings - before.needsInvestigation.bookings,
+    ).toBe(1);
+    expect(
+      Number(summary.exposureByCurrency.PHP) -
+        Number(before.exposureByCurrency.PHP),
+    ).toBe(2000);
+  });
+});
+
 describe("event bookings", () => {
   it("wait for the admin review flag, and older ones are matched by their own Stripe id", async () => {
     await prisma.event.update({
@@ -400,6 +527,12 @@ describe("what the tools refuse", () => {
       expect(() => assertTestKey()).toThrow(/test key/);
     }
     vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_mock");
+  });
+
+  it("a login that can write, on a database that isn't local", () => {
+    expect(() => assertLogin("db.example.com", true)).toThrow(/can write/);
+    expect(() => assertLogin("db.example.com", false)).not.toThrow();
+    expect(() => assertLogin("localhost", true)).not.toThrow();
   });
 
   it("the report runs on a connection that can't write", () => {
