@@ -59,6 +59,8 @@ const EventTransactionSvc = (
 const EventCheckoutSvc = (
   await import("../src/modules/payment/event-checkout.service")
 ).default;
+const BookingSvc = (await import("../src/modules/booking/booking.service"))
+  .default;
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))
   .default;
 
@@ -328,7 +330,16 @@ describe("event payment lifecycle (database)", () => {
   });
 
   it("pays each Foxer their price and the EventFoxer the commission, and pays no one the fees", async () => {
+    const beforePayment = await BookingSvc.getBookingById(ids.paidBooking, {
+      sweep: false,
+    });
+    expect(beforePayment.cancellationPolicySnapshot).toBeNull();
+
     const invoice = await pay(ids.paidEvent);
+    const afterPayment = await BookingSvc.getBookingById(ids.paidBooking, {
+      sweep: false,
+    });
+    expect(afterPayment.cancellationPolicySnapshot).not.toBeNull();
     await PayoutSvc.createPayoutsForEventBooking(ids.paidBooking);
 
     const rows = await lines(ids.paidEvent);
