@@ -1,4 +1,5 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { manilaDays } from "../../utils/manila-day";
 import { Prisma, ItemBookingStatus, PaymentStatus } from "@prisma/client";
 import {
   ARRIVABLE_STATUSES,
@@ -297,14 +298,7 @@ export default class ServiceBookingRepo {
 
     const days = new Set<string>();
     const addRange = (start: Date, end: Date) => {
-      const cursor = new Date(start);
-      cursor.setUTCHours(0, 0, 0, 0);
-      const last = new Date(end);
-      last.setUTCHours(0, 0, 0, 0);
-      while (cursor <= last) {
-        days.add(cursor.toISOString().slice(0, 10));
-        cursor.setUTCDate(cursor.getUTCDate() + 1);
-      }
+      for (const day of manilaDays(start, end)) days.add(day);
     };
 
     for (const b of directBookings) {

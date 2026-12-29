@@ -7,7 +7,7 @@ import { dayKeys, findProviderEngagements } from "./provider-schedule";
  * (`FoxerUnavailability`). A Provider Foxer can't be booked for any of their
  * services on those days, and an Event Foxer's packages and Match requests
  * can't take them. Calendar days, keyed the way the rest of the booking code
- * keys them (the UTC date), so a booking at 18:00 on a blocked day is held up
+ * keys them (the Philippine date), so a booking at 18:00 on a blocked day is held up
  * by it just like one at 09:00.
  */
 
@@ -24,7 +24,7 @@ export interface BlockedRange {
 export const dateOfKey = (key: string): Date =>
   new Date(`${key}T00:00:00.000Z`);
 
-/** The UTC days a booking from `start` to `end` touches; never empty. */
+/** The Philippine days a booking from `start` to `end` touches; never empty. */
 function bookingDays(start: Date, end: Date): string[] {
   const days = dayKeys(start, end);
   return days.length > 0 ? days : dayKeys(start, start);

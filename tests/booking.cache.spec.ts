@@ -174,9 +174,9 @@ describe("the booking page", () => {
 describe("template availability", () => {
   it("collapses the booked start times to one date each, and caches it", async () => {
     repo.findBookedStartsByTemplate.mockResolvedValue([
-      { startAt: new Date("2026-09-09T10:00:00.000Z") },
-      { startAt: new Date("2026-09-09T18:00:00.000Z") },
-      { startAt: new Date("2026-09-11T10:00:00.000Z") },
+      { startAt: new Date("2026-09-09T10:00:00.000+08:00") },
+      { startAt: new Date("2026-09-09T18:00:00.000+08:00") },
+      { startAt: new Date("2026-09-11T10:00:00.000+08:00") },
     ]);
 
     const first = await BookingSvc.getAvailability("t1");

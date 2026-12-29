@@ -5,6 +5,7 @@ import {
 } from "../cancellation-policy/agreed-policy";
 import ServiceBookingRepo from "./service-booking.repository";
 import { prisma } from "../../utils/prisma";
+import { manilaDay } from "../../utils/manila-day";
 import {
   Prisma,
   ServiceBooking,
@@ -182,7 +183,7 @@ export default class ServiceBookingSvc {
       engagements,
       location ? { text: location } : null,
     );
-    const today = now.toISOString().slice(0, 10);
+    const today = manilaDay(now);
     return {
       bookedDates: booked.filter((d) => d >= today),
       travelBlockedDates: travel.filter((d) => d >= today),

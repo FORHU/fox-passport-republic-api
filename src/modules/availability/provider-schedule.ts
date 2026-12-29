@@ -1,4 +1,5 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { manilaDays } from "../../utils/manila-day";
 import { serviceBookingOverlaps } from "../service-booking/service-sessions";
 import {
   AvailabilityCheckItem,
@@ -74,23 +75,9 @@ export function sameCity(a: Place, b: Place): boolean {
   return false;
 }
 
-/** UTC calendar days a range touches, inclusive; an end at exactly midnight
- * belongs to the day before. */
-export function dayKeys(start: Date, end: Date): string[] {
-  const last = new Date(end);
-  if (last > start && last.getTime() % DAY_MS === 0) {
-    last.setTime(last.getTime() - 1);
-  }
-  last.setUTCHours(0, 0, 0, 0);
-  const cursor = new Date(start);
-  cursor.setUTCHours(0, 0, 0, 0);
-  const keys: string[] = [];
-  while (cursor <= last) {
-    keys.push(cursor.toISOString().slice(0, 10));
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-  return keys;
-}
+/** Philippine calendar days a range touches, inclusive; an end at exactly
+ * midnight belongs to the day before. */
+export const dayKeys = manilaDays;
 
 export function shiftDay(key: string, days: number): string {
   const d = new Date(`${key}T00:00:00.000Z`);

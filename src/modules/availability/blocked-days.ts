@@ -1,3 +1,5 @@
+import { manilaDay, manilaDays } from "../../utils/manila-day";
+
 /**
  * Blocked days are a calendar of days, not moments: a Mayor blocks "Dec 5",
  * stored as midnight. So a booking is held up by one when any day it touches
@@ -6,10 +8,10 @@
  * Comparing the timestamps instead (`blocked >= start && blocked < end`) let a
  * booking that starts at 18:00 on a day blocked at 00:00 through, because the
  * blocked moment is before the start. Days are keyed the way the rest of the
- * booking code keys them (`dayKey`, the UTC date).
+ * booking code keys them (`dayKey`, the Philippine date).
  */
 
-export const dayKey = (d: Date): string => d.toISOString().split("T")[0];
+export const dayKey = manilaDay;
 
 /**
  * Whether any blocked day falls on a day of `start` up to `end`. `end` is the
@@ -22,12 +24,9 @@ export function blockedDayHitsRange(
   start: Date,
   end: Date,
 ): boolean {
-  const first = dayKey(start);
-  const last = dayKey(new Date(Math.max(end.getTime() - 1, start.getTime())));
-  return blocked.some((d) => {
-    const key = dayKey(d);
-    return key >= first && key <= last;
-  });
+  const days = manilaDays(start, end);
+  const touched = new Set(days.length > 0 ? days : [dayKey(start)]);
+  return blocked.some((d) => touched.has(dayKey(d)));
 }
 
 /**
@@ -35,7 +34,7 @@ export function blockedDayHitsRange(
  * `{ mon: { open: "09:00", close: "22:00" }, sun: null, ... }`. A day with
  * hours is open, a day set to `null` is closed, a day left out is open, and
  * a venue with no `weekly` at all is open every day, as every venue was
- * before. Days are the UTC weekday, the way `dayKey` keys days.
+ * before. Days are the weekday in the Philippines, the way `dayKey` keys days.
  */
 export const WEEKDAY_KEYS = [
   "sun",
@@ -93,14 +92,14 @@ export function closedDayHitsRange(
   end: Date,
 ): boolean {
   if (closed.size === 0) return false;
-  const cursor = new Date(`${dayKey(start)}T00:00:00.000Z`);
-  const last = dayKey(new Date(Math.max(end.getTime() - 1, start.getTime())));
-  while (dayKey(cursor) <= last) {
-    if (closed.has(cursor.getUTCDay())) return true;
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-  return false;
+  const days = manilaDays(start, end);
+  return (days.length > 0 ? days : [dayKey(start)]).some((day) =>
+    closed.has(weekdayOf(day)),
+  );
 }
+
+const weekdayOf = (day: string): number =>
+  new Date(`${day}T00:00:00.000Z`).getUTCDay();
 
 /** The days in [from, to) that fall on a closed weekday, as `YYYY-MM-DD`. */
 export function closedDayKeys(
@@ -108,14 +107,6 @@ export function closedDayKeys(
   from: Date,
   to: Date,
 ): string[] {
-  const days: string[] = [];
-  if (closed.size === 0) return days;
-  const cursor = new Date(`${dayKey(from)}T00:00:00.000Z`);
-  while (cursor < to) {
-    if (cursor >= from || dayKey(cursor) === dayKey(from)) {
-      if (closed.has(cursor.getUTCDay())) days.push(dayKey(cursor));
-    }
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-  return days;
+  if (closed.size === 0) return [];
+  return manilaDays(from, to).filter((day) => closed.has(weekdayOf(day)));
 }

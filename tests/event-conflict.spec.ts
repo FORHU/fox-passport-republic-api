@@ -91,8 +91,8 @@ beforeEach(() => {
 
 describe("blockedDayHitsEvent", () => {
   const e = {
-    startAt: at("2026-12-05T10:00:00.000Z"),
-    endAt: at("2026-12-05T15:00:00.000Z"),
+    startAt: at("2026-12-05T10:00:00.000+08:00"),
+    endAt: at("2026-12-05T15:00:00.000+08:00"),
   };
 
   it("counts a day blocked at midnight even though the event starts later that day", () => {
@@ -110,8 +110,8 @@ describe("blockedDayHitsEvent", () => {
 
   it("counts any day inside a multi-day event, and its last day", () => {
     const multi = {
-      startAt: at("2026-12-05T18:00:00.000Z"),
-      endAt: at("2026-12-07T02:00:00.000Z"),
+      startAt: at("2026-12-05T18:00:00.000+08:00"),
+      endAt: at("2026-12-07T02:00:00.000+08:00"),
     };
     expect(blockedDayHitsEvent([at("2026-12-06T00:00:00.000Z")], multi)).toBe(
       true,
@@ -128,8 +128,8 @@ describe("blockedDayHitsEvent", () => {
     expect(blockedDayHitsEvent([], e)).toBe(false);
   });
 
-  it("keys a day by its UTC date", () => {
-    expect(dayKey(at("2026-12-05T23:59:59.000Z"))).toBe("2026-12-05");
+  it("keys a day by its Philippine date", () => {
+    expect(dayKey(at("2026-12-05T23:59:59.000+08:00"))).toBe("2026-12-05");
   });
 });
 

@@ -46,30 +46,30 @@ describe("weekly opening hours (api#549)", () => {
     expect(
       closedDayHitsRange(
         closed,
-        at("2026-12-06T10:00:00Z"),
-        at("2026-12-06T12:00:00Z"),
+        at("2026-12-06T10:00:00+08:00"),
+        at("2026-12-06T12:00:00+08:00"),
       ),
     ).toBe(true);
     expect(
       closedDayHitsRange(
         closed,
-        at("2026-12-05T20:00:00Z"),
-        at("2026-12-06T02:00:00Z"),
+        at("2026-12-05T20:00:00+08:00"),
+        at("2026-12-06T02:00:00+08:00"),
       ),
     ).toBe(true);
     expect(
       closedDayHitsRange(
         closed,
-        at("2026-12-07T10:00:00Z"),
-        at("2026-12-07T12:00:00Z"),
+        at("2026-12-07T10:00:00+08:00"),
+        at("2026-12-07T12:00:00+08:00"),
       ),
     ).toBe(false);
     // Ends exactly as Sunday begins: Sunday is not touched.
     expect(
       closedDayHitsRange(
         closed,
-        at("2026-12-05T20:00:00Z"),
-        at("2026-12-06T00:00:00Z"),
+        at("2026-12-05T20:00:00+08:00"),
+        at("2026-12-06T00:00:00+08:00"),
       ),
     ).toBe(false);
   });
@@ -113,8 +113,8 @@ describe("weekly opening hours (api#549)", () => {
       await expect(
         reserve(
           txWith(CLOSED_SUNDAY),
-          "2026-12-05T20:00:00Z",
-          "2026-12-06T04:00:00Z",
+          "2026-12-05T20:00:00+08:00",
+          "2026-12-06T04:00:00+08:00",
         ),
       ).rejects.toBeInstanceOf(AvailabilityConflictError);
     });
@@ -123,12 +123,16 @@ describe("weekly opening hours (api#549)", () => {
       await expect(
         reserve(
           txWith(CLOSED_SUNDAY),
-          "2026-12-07T10:00:00Z",
-          "2026-12-07T14:00:00Z",
+          "2026-12-07T10:00:00+08:00",
+          "2026-12-07T14:00:00+08:00",
         ),
       ).resolves.toBeUndefined();
       await expect(
-        reserve(txWith(null), "2026-12-06T10:00:00Z", "2026-12-06T14:00:00Z"),
+        reserve(
+          txWith(null),
+          "2026-12-06T10:00:00+08:00",
+          "2026-12-06T14:00:00+08:00",
+        ),
       ).resolves.toBeUndefined();
     });
   });

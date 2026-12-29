@@ -1,5 +1,6 @@
 import { prisma } from "../../utils/prisma";
 import { AppError, badRequest, notFound } from "../../utils/errors";
+import { manilaDay } from "../../utils/manila-day";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { announceToUser } from "../../infrastructure/socket/invalidate";
 import {
@@ -17,7 +18,7 @@ export const MAX_BLOCK_DAYS = 366;
 export const MAX_WINDOW_DAYS = 400;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const todayKey = () => new Date().toISOString().slice(0, 10);
+const todayKey = () => manilaDay(new Date());
 const keyOf = (d: Date) => d.toISOString().slice(0, 10);
 const spanDays = (from: string, to: string) =>
   Math.round((dateOfKey(to).getTime() - dateOfKey(from).getTime()) / DAY_MS) +

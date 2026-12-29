@@ -1,9 +1,9 @@
+import { manilaDay } from "../src/utils/manila-day";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import DailyLoginSvc, {
   cycleAmounts,
   cycleDayOf,
   dayBefore,
-  manilaDay,
   manilaMonthStart,
   nextManilaMidnight,
   streakOf,

@@ -1,3 +1,4 @@
+import { manilaDay } from "../src/utils/manila-day";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import app from "../src/app";
@@ -15,8 +16,8 @@ describe("service booking sessions", () => {
   const run = Math.random().toString(36).slice(2, 8);
   const HOUR = 3_600_000;
   const DAY = 24 * HOUR;
-  // Whole UTC days, well ahead and clear of the other booking tests.
-  const base = Math.floor(Date.now() / DAY) * DAY + 400 * DAY;
+  // Whole Philippine days, well ahead and clear of the other booking tests.
+  const base = Math.floor(Date.now() / DAY) * DAY + 400 * DAY - 8 * HOUR;
   const at = (days: number, hours = 0) =>
     new Date(base + days * DAY + hours * HOUR).toISOString();
   const session = (day: number, from: number, to: number) => ({
@@ -211,7 +212,10 @@ describe("service booking sessions", () => {
       .set("Authorization", `Bearer ${token}`);
     const days = availability.body.data.bookedDates as string[];
     expect(days).toEqual(
-      expect.arrayContaining([at(20).slice(0, 10), at(22).slice(0, 10)]),
+      expect.arrayContaining([
+        manilaDay(new Date(at(20))),
+        manilaDay(new Date(at(22))),
+      ]),
     );
 
     const calendar = await CalendarSvc.forViewer(
