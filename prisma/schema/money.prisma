@@ -484,11 +484,42 @@ model PaymentDispute {
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
-  payment Payment? @relation(fields: [paymentId], references: [id])
+  payment     Payment?               @relation(fields: [paymentId], references: [id])
+  assessments ChargebackAssessment[]
 
   @@index([paymentId])
   @@index([status])
   @@map("payment_disputes")
+}
+
+enum ChargebackResponsibility {
+  provider
+  platform
+  client
+  undetermined
+}
+
+/// Who an admin found responsible for a chargeback, and why (api#1003). Never
+/// changed or deleted: a new one is added, and the newest one stands. It moves
+/// no money.
+model ChargebackAssessment {
+  id           String                   @id @default(uuid())
+  disputeId    String
+  responsible  ChargebackResponsibility
+  // Set only when a provider is. No foreign key: it outlives the account.
+  providerId   String?
+  // The provider's signed agreement it relies on. Null: none was named.
+  agreementId  String?
+  reason       String
+  evidence     String
+  assessedById String
+  createdAt    DateTime                 @default(now())
+
+  dispute   PaymentDispute @relation(fields: [disputeId], references: [id], onDelete: Restrict)
+  agreement Agreement?     @relation(fields: [agreementId], references: [id], onDelete: Restrict)
+
+  @@index([disputeId, createdAt])
+  @@map("chargeback_assessments")
 }
 
 enum RefundFor {

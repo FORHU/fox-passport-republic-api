@@ -135,6 +135,7 @@ model Agreement {
   signatures        AgreementSignature[]
   events            AgreementEvent[]
   disputes          AgreementDispute[]
+  chargebacks       ChargebackAssessment[]
 
   @@index([userId, role])
   @@index([status, expiresAt])
