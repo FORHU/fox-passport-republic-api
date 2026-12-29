@@ -579,10 +579,7 @@ export default class AssetBookingSvc {
     import("../users/specialization.service")
       .then(({ default: SpecializationSvc }) => {
         if (ownerId)
-          return SpecializationSvc.checkProviderAsset(
-            booking.assetId,
-            ownerId,
-          );
+          return SpecializationSvc.checkProviderAsset(booking.assetId, ownerId);
       })
       .catch(() => {});
   }
