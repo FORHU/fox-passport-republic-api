@@ -1,3 +1,4 @@
+import { manilaDay } from "../../utils/manila-day";
 import { prisma } from "../../utils/prisma";
 import { RESERVING_TRANSACTION_STATUSES } from "./availability.types";
 import { blockedDayKeys, findBlockedRanges } from "./foxer-unavailability";
@@ -46,8 +47,8 @@ export async function packageSupplierClosedDays(
   ]);
 
   const closed = new Set<string>();
-  const today = window.from.toISOString().slice(0, 10);
-  const last = window.to.toISOString().slice(0, 10);
+  const today = manilaDay(window.from);
+  const last = manilaDay(window.to);
 
   // A Supplier is one person across their services: any engagement of theirs
   // closes the day, and so does a day they marked off.

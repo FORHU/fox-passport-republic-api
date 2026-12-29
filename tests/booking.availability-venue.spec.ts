@@ -30,7 +30,7 @@ const d = (iso: string) => new Date(iso);
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.setSystemTime(d("2027-06-01T08:00:00Z"));
+  vi.setSystemTime(d("2027-06-01T08:00:00+08:00"));
   repo.findBookedStartsByTemplate.mockResolvedValue([]);
   repo.findVenueTakenByTemplate.mockResolvedValue({
     ranges: [],
@@ -46,13 +46,13 @@ describe("BookingSvc.getAvailability", () => {
       ranges: [
         // A two-day festival elsewhere at the same venue.
         {
-          startAt: d("2027-06-10T09:00:00Z"),
-          endAt: d("2027-06-11T23:00:00Z"),
+          startAt: d("2027-06-10T09:00:00+08:00"),
+          endAt: d("2027-06-11T23:00:00+08:00"),
         },
         // Ends at midnight: the next day stays open.
         {
-          startAt: d("2027-06-20T18:00:00Z"),
-          endAt: d("2027-06-21T00:00:00Z"),
+          startAt: d("2027-06-20T18:00:00+08:00"),
+          endAt: d("2027-06-21T00:00:00+08:00"),
         },
       ],
       blockedDates: [],
@@ -63,13 +63,13 @@ describe("BookingSvc.getAvailability", () => {
 
   it("adds the venue's blocked days and the package's own bookings, once each", async () => {
     repo.findBookedStartsByTemplate.mockResolvedValue([
-      { startAt: d("2027-06-05T10:00:00Z") },
+      { startAt: d("2027-06-05T10:00:00+08:00") },
     ]);
     repo.findVenueTakenByTemplate.mockResolvedValue({
       ranges: [
         {
-          startAt: d("2027-06-05T10:00:00Z"),
-          endAt: d("2027-06-05T22:00:00Z"),
+          startAt: d("2027-06-05T10:00:00+08:00"),
+          endAt: d("2027-06-05T22:00:00+08:00"),
         },
       ],
       blockedDates: [d("2027-06-07T00:00:00Z")],
@@ -82,8 +82,8 @@ describe("BookingSvc.getAvailability", () => {
     repo.findVenueTakenByTemplate.mockResolvedValue({
       ranges: [
         {
-          startAt: d("2027-05-31T10:00:00Z"),
-          endAt: d("2027-06-02T10:00:00Z"),
+          startAt: d("2027-05-31T10:00:00+08:00"),
+          endAt: d("2027-06-02T10:00:00+08:00"),
         },
       ],
       blockedDates: [d("2027-05-20T00:00:00Z")],

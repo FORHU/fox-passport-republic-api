@@ -1,4 +1,5 @@
 import { AppError, notFound } from "../../utils/errors";
+import { manilaDay, manilaDays } from "../../utils/manila-day";
 import FileSvc from "../file/file.service";
 import VenueRepo from "./venue.repository";
 import { closedDayKeys, closedWeekdays } from "../availability/blocked-days";
@@ -822,32 +823,28 @@ export default class VenueSvc {
     const { blockedDates, bookedRanges, operatingHours } =
       await VenueRepo.getUnavailability(venueId, start, end);
 
+    // Only the days asked about, counted on the Philippine calendar like the
+    // booking check itself (api#1006).
+    const asked = new Set(manilaDays(start, end));
     const days = new Set<string>();
     const blockedDays = new Set<string>();
-    const addDay = (d: Date, set: Set<string>) => {
-      if (d >= start && d < end) set.add(d.toISOString().slice(0, 10));
-    };
-
     for (const d of blockedDates) {
-      addDay(d, days);
-      addDay(d, blockedDays);
+      const day = manilaDay(d);
+      if (asked.has(day)) blockedDays.add(day);
     }
+    blockedDays.forEach((day) => days.add(day));
     // Days of the week the venue is closed (api#549): unavailable, but not
     // something the Mayor blocked by hand, so not in `blockedDates`.
-    for (const key of closedDayKeys(
+    for (const day of closedDayKeys(
       closedWeekdays(operatingHours),
       start,
       end,
     )) {
-      days.add(key);
+      days.add(day);
     }
     for (const range of bookedRanges) {
-      const cursor = new Date(Math.max(range.start.getTime(), start.getTime()));
-      cursor.setUTCHours(0, 0, 0, 0);
-      const rangeEnd = new Date(Math.min(range.end.getTime(), end.getTime()));
-      while (cursor < rangeEnd) {
-        addDay(cursor, days);
-        cursor.setUTCDate(cursor.getUTCDate() + 1);
+      for (const day of manilaDays(range.start, range.end)) {
+        if (asked.has(day)) days.add(day);
       }
     }
 

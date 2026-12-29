@@ -140,7 +140,7 @@ export default class AvailabilitySvc {
 
     if (alreadyReserved + requestedQuantity > asset.quantity) {
       throw new AvailabilityConflictError(
-        `Asset ${item.itemId} does not have enough available quantity for the requested date range`,
+        "There aren't enough of this item left for those dates",
         "asset",
         item.itemId,
       );
@@ -187,7 +187,7 @@ export default class AvailabilitySvc {
 
     if (templateConflict || directConflict) {
       throw new AvailabilityConflictError(
-        `Service ${item.itemId} is not available for the requested date range`,
+        "This service isn't available on those dates",
         "service",
         item.itemId,
       );
@@ -261,7 +261,7 @@ export default class AvailabilitySvc {
     const blockedConflict = blockedDayHitsRange(venue.blockedDates, start, end);
     if (blockedConflict) {
       throw new AvailabilityConflictError(
-        `Venue ${item.itemId} has a manually blocked date within the requested range`,
+        "This venue isn't available on one of those days",
         "venue",
         item.itemId,
       );
@@ -270,7 +270,7 @@ export default class AvailabilitySvc {
     // The venue's weekly opening days (api#549).
     if (closedDayHitsRange(closedWeekdays(venue.operatingHours), start, end)) {
       throw new AvailabilityConflictError(
-        `Venue ${item.itemId} is closed on a day within the requested range`,
+        "This venue is closed on one of those days",
         "venue",
         item.itemId,
       );
@@ -292,7 +292,7 @@ export default class AvailabilitySvc {
 
     if (transactionConflict) {
       throw new AvailabilityConflictError(
-        `Venue ${item.itemId} is not available for the requested date range`,
+        "This venue is already booked for those dates",
         "venue",
         item.itemId,
       );

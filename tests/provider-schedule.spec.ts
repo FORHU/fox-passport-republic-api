@@ -10,8 +10,8 @@ import {
 // 10 Nov in Makati.
 const d = (iso: string) => new Date(iso);
 const makatiGig: ProviderEngagement = {
-  start: d("2026-11-10T18:00:00Z"),
-  end: d("2026-11-10T23:00:00Z"),
+  start: d("2026-11-10T18:00:00+08:00"),
+  end: d("2026-11-10T23:00:00+08:00"),
   eventId: null,
   place: { text: "12 Ayala Ave, Makati, Metro Manila" },
 };

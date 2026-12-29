@@ -57,13 +57,13 @@ describe("blockedDayKeys", () => {
 });
 
 describe("findBlockedRanges", () => {
-  it("asks for ranges touching every UTC day the booking touches", async () => {
+  it("asks for ranges touching every Philippine day the booking touches", async () => {
     const { db, findMany } = fakeDb();
     await findBlockedRanges(
       db,
       "u1",
-      d("2027-06-10T18:00:00Z"),
-      d("2027-06-12T02:00:00Z"),
+      d("2027-06-10T18:00:00+08:00"),
+      d("2027-06-12T02:00:00+08:00"),
     );
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -81,8 +81,8 @@ describe("findBlockedRanges", () => {
     await findBlockedRanges(
       db,
       "u1",
-      d("2027-06-10T18:00:00Z"),
-      d("2027-06-11T00:00:00Z"),
+      d("2027-06-10T18:00:00+08:00"),
+      d("2027-06-11T00:00:00+08:00"),
     );
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -113,31 +113,34 @@ describe("assertFoxerNotBlocked", () => {
 describe("findFoxerBookedDays", () => {
   it("joins a Provider's bookings and the events an Event Foxer runs", async () => {
     const eventFindMany = vi.fn(async () => [
-      { startAt: d("2027-06-20T10:00:00Z"), endAt: d("2027-06-21T02:00:00Z") },
+      {
+        startAt: d("2027-06-20T10:00:00+08:00"),
+        endAt: d("2027-06-21T02:00:00+08:00"),
+      },
     ]);
     const db = {
       eventServiceTransaction: { findMany: vi.fn(async () => []) },
       serviceBooking: {
         findMany: vi.fn(async () => [
           {
-            scheduledDate: d("2027-06-05T09:00:00Z"),
+            scheduledDate: d("2027-06-05T09:00:00+08:00"),
             endDate: null,
             location: "Makati",
             sessions: [],
           },
           // api#857: two sessions close their own days, not the day between.
           {
-            scheduledDate: d("2027-06-08T18:00:00Z"),
-            endDate: d("2027-06-10T22:00:00Z"),
+            scheduledDate: d("2027-06-08T18:00:00+08:00"),
+            endDate: d("2027-06-10T22:00:00+08:00"),
             location: "Makati",
             sessions: [
               {
-                startAt: d("2027-06-08T18:00:00Z"),
-                endAt: d("2027-06-08T22:00:00Z"),
+                startAt: d("2027-06-08T18:00:00+08:00"),
+                endAt: d("2027-06-08T22:00:00+08:00"),
               },
               {
-                startAt: d("2027-06-10T18:00:00Z"),
-                endAt: d("2027-06-10T22:00:00Z"),
+                startAt: d("2027-06-10T18:00:00+08:00"),
+                endAt: d("2027-06-10T22:00:00+08:00"),
               },
             ],
           },
@@ -198,8 +201,8 @@ describe("AvailabilitySvc.reserve on a service", () => {
     kind: "service" as const,
     itemId: "s1",
     dateRange: {
-      start: d("2027-06-12T10:00:00Z"),
-      end: d("2027-06-12T18:00:00Z"),
+      start: d("2027-06-12T10:00:00+08:00"),
+      end: d("2027-06-12T18:00:00+08:00"),
     },
     location: "Makati",
   };

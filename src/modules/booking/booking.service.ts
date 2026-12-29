@@ -8,6 +8,7 @@ import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import LatePaymentSvc, { paidTooLate } from "../refund/late-payment.service";
 import { AppError, notFound } from "../../utils/errors";
+import { manilaDay, manilaDays } from "../../utils/manila-day";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
 import {
@@ -233,20 +234,15 @@ export function assertDoorOpen(booking: {
   }
 }
 
-/** A date as the booking page's calendar keys it: its UTC day, "2027-06-01". */
-const dayKey = (d: Date) => d.toISOString().split("T")[0];
+/** A date as the booking page's calendar keys it: its Philippine day, "2027-06-01". */
+const dayKey = manilaDay;
 
 /**
  * Every calendar day a booking from `start` to `end` touches. `end` itself is
  * exclusive, so an event ending at midnight does not close the next day.
  */
 function daysCovered(start: Date, end: Date): string[] {
-  const days: string[] = [];
-  const day = new Date(dayKey(start));
-  while (day < end) {
-    days.push(dayKey(day));
-    day.setUTCDate(day.getUTCDate() + 1);
-  }
+  const days = manilaDays(start, end);
   return days.length > 0 ? days : [dayKey(start)];
 }
 

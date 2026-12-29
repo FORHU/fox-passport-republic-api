@@ -15,15 +15,15 @@ describe("blockedDayHitsRange", () => {
     expect(
       blockedDayHitsRange(
         [at("2026-12-05T00:00:00.000Z")],
-        at("2026-12-05T18:00:00.000Z"),
-        at("2026-12-05T23:00:00.000Z"),
+        at("2026-12-05T18:00:00.000+08:00"),
+        at("2026-12-05T23:00:00.000+08:00"),
       ),
     ).toBe(true);
   });
 
   it("does not touch the day before or after", () => {
-    const start = at("2026-12-05T10:00:00.000Z");
-    const end = at("2026-12-05T15:00:00.000Z");
+    const start = at("2026-12-05T10:00:00.000+08:00");
+    const end = at("2026-12-05T15:00:00.000+08:00");
     expect(
       blockedDayHitsRange([at("2026-12-04T00:00:00.000Z")], start, end),
     ).toBe(false);
@@ -33,8 +33,8 @@ describe("blockedDayHitsRange", () => {
   });
 
   it("does not spill into the next day when a booking ends exactly at midnight", () => {
-    const start = at("2026-12-05T20:00:00.000Z");
-    const end = at("2026-12-06T00:00:00.000Z");
+    const start = at("2026-12-05T20:00:00.000+08:00");
+    const end = at("2026-12-06T00:00:00.000+08:00");
     expect(
       blockedDayHitsRange([at("2026-12-06T00:00:00.000Z")], start, end),
     ).toBe(false);
@@ -44,8 +44,8 @@ describe("blockedDayHitsRange", () => {
   });
 
   it("catches a day in the middle of a multi-day booking and its last day", () => {
-    const start = at("2026-12-05T18:00:00.000Z");
-    const end = at("2026-12-07T02:00:00.000Z");
+    const start = at("2026-12-05T18:00:00.000+08:00");
+    const end = at("2026-12-07T02:00:00.000+08:00");
     expect(
       blockedDayHitsRange([at("2026-12-06T00:00:00.000Z")], start, end),
     ).toBe(true);
@@ -58,7 +58,7 @@ describe("blockedDayHitsRange", () => {
   });
 
   it("counts the start day of an empty or backwards range", () => {
-    const d = at("2026-12-05T10:00:00.000Z");
+    const d = at("2026-12-05T10:00:00.000+08:00");
     expect(blockedDayHitsRange([at("2026-12-05T00:00:00.000Z")], d, d)).toBe(
       true,
     );
@@ -66,7 +66,7 @@ describe("blockedDayHitsRange", () => {
       blockedDayHitsRange(
         [at("2026-12-05T00:00:00.000Z")],
         d,
-        at("2026-12-04T10:00:00.000Z"),
+        at("2026-12-04T10:00:00.000+08:00"),
       ),
     ).toBe(true);
   });
@@ -75,14 +75,14 @@ describe("blockedDayHitsRange", () => {
     expect(
       blockedDayHitsRange(
         [],
-        at("2026-12-05T10:00:00.000Z"),
-        at("2026-12-05T15:00:00.000Z"),
+        at("2026-12-05T10:00:00.000+08:00"),
+        at("2026-12-05T15:00:00.000+08:00"),
       ),
     ).toBe(false);
   });
 
-  it("keys a day by its UTC date", () => {
-    expect(dayKey(at("2026-12-05T23:59:59.000Z"))).toBe("2026-12-05");
+  it("keys a day by its Philippine date", () => {
+    expect(dayKey(at("2026-12-05T23:59:59.000+08:00"))).toBe("2026-12-05");
   });
 });
 
@@ -106,7 +106,11 @@ describe("AvailabilitySvc.reserve for a venue with a blocked day", () => {
     const tx = txWith([at("2026-12-05T00:00:00.000Z")]);
 
     await expect(
-      reserve(tx, "2026-12-05T18:00:00.000Z", "2026-12-05T23:00:00.000Z"),
+      reserve(
+        tx,
+        "2026-12-05T18:00:00.000+08:00",
+        "2026-12-05T23:00:00.000+08:00",
+      ),
     ).rejects.toBeInstanceOf(AvailabilityConflictError);
   });
 
@@ -114,7 +118,11 @@ describe("AvailabilitySvc.reserve for a venue with a blocked day", () => {
     const tx = txWith([at("2026-12-05T00:00:00.000Z")]);
 
     await expect(
-      reserve(tx, "2026-12-06T18:00:00.000Z", "2026-12-06T23:00:00.000Z"),
+      reserve(
+        tx,
+        "2026-12-06T18:00:00.000+08:00",
+        "2026-12-06T23:00:00.000+08:00",
+      ),
     ).resolves.toBeUndefined();
   });
 
@@ -122,7 +130,11 @@ describe("AvailabilitySvc.reserve for a venue with a blocked day", () => {
     const tx = txWith([at("2026-12-06T00:00:00.000Z")]);
 
     await expect(
-      reserve(tx, "2026-12-05T20:00:00.000Z", "2026-12-06T00:00:00.000Z"),
+      reserve(
+        tx,
+        "2026-12-05T20:00:00.000+08:00",
+        "2026-12-06T00:00:00.000+08:00",
+      ),
     ).resolves.toBeUndefined();
   });
 });
