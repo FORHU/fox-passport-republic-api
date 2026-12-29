@@ -36,6 +36,9 @@ the customer has 72 hours to report a problem first:
 
 ## Not decided
 
+- **An event, venue or package customer can't report a problem in the apps**, only
+  gear and service ones can. Until they can, someone has to tell support, and an
+  admin holds the payout (api#609) within the 72 hours.
 - **An event nobody was checked in to** is still settled by an admin (ADR 0006),
   so its providers can wait without an end date. A proposal is with the Owner.
 - **A lost chargeback** keeps the payout back. Whether the provider or
