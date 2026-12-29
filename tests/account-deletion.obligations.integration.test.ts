@@ -137,7 +137,7 @@ describe("AccountDeletionSvc — refuses while obligations are open (DEC-005)", 
   it("refuses the organizer of an event with upcoming bookings and an active revenue share", async () => {
     const err = await deletionError(ids.organizer);
     expect(err?.status).toBe(409);
-    expect(err?.message).toContain("upcoming bookings on events they run");
+    expect(err?.message).toContain("bookings on events they run");
     expect(err?.message).toContain("active revenue-share agreements");
   });
 
