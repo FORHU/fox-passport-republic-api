@@ -59,6 +59,7 @@ model Booking {
   matchRequest               MatchRequest?
   /// api#710: the cancellation policy agreed at booking ({ name, rules }).
   cancellationPolicySnapshot Json?
+  problems                   BookingProblem[]
   /// When the customer confirmed it, by the server's clock (api#984). Never the
   /// owner starting it: it delays the payout (`payoutEligibleAt`).
   customerConfirmedAt        DateTime?
@@ -68,6 +69,34 @@ model Booking {
 
   @@index([payoutsDueAt])
   @@map("bookings")
+}
+
+enum BookingProblemStatus {
+  open
+  // Decided for the customer, or not.
+  upheld
+  dismissed
+}
+
+/// A problem the customer reported on an event, venue or package booking
+/// (api#1000). Gear and service bookings keep theirs on the booking. While one
+/// is open the booking's payouts wait; a partial unique index allows one.
+model BookingProblem {
+  id          String               @id @default(uuid())
+  bookingId   String
+  reporterId  String
+  details     String
+  status      BookingProblemStatus @default(open)
+  decision    String?
+  decidedById String?
+  decidedAt   DateTime?
+  createdAt   DateTime             @default(now())
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+
+  @@index([bookingId, createdAt])
+  @@index([status, createdAt])
+  @@map("booking_problems")
 }
 
 /// The citizen wants this booked event public (api#547); no row is private.

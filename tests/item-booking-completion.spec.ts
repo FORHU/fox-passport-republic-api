@@ -34,6 +34,7 @@ import ServiceBookingSvc from "../src/modules/service-booking/service-booking.se
 import AssetBookingSvc from "../src/modules/asset-booking/asset-booking.service";
 
 const now = new Date("2030-03-10T12:00:00Z");
+const from = new Date("2030-01-01T00:00:00Z");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -60,9 +61,9 @@ describe.each([
   it("asks for the ones due by now", async () => {
     repo.findDueToComplete.mockResolvedValue([]);
 
-    expect(await svc.completeOver(now, 20)).toBe(0);
+    expect(await svc.completeOver(now, 20, from)).toBe(0);
 
-    expect(repo.findDueToComplete).toHaveBeenCalledWith(now, 20);
+    expect(repo.findDueToComplete).toHaveBeenCalledWith(now, 20, from);
     expect(repo.completeDue).not.toHaveBeenCalled();
   });
 
@@ -74,7 +75,7 @@ describe.each([
       ...row,
     }));
 
-    expect(await svc.completeOver(now, 20)).toBe(2);
+    expect(await svc.completeOver(now, 20, from)).toBe(2);
 
     expect(repo.completeDue).toHaveBeenCalledWith("b1", now);
     expect(repo.completeDue).toHaveBeenCalledWith("b2", now);
@@ -86,7 +87,7 @@ describe.each([
     repo.findDueToComplete.mockResolvedValue([{ id: "b1" }]);
     repo.completeDue.mockResolvedValue(null);
 
-    expect(await svc.completeOver(now, 20)).toBe(0);
+    expect(await svc.completeOver(now, 20, from)).toBe(0);
 
     expect(payout).not.toHaveBeenCalled();
   });
@@ -97,6 +98,6 @@ describe.each([
     payout.mockRejectedValue(new Error("Stripe down"));
     vi.spyOn(console, "error").mockImplementation(() => {});
 
-    expect(await svc.completeOver(now, 20)).toBe(1);
+    expect(await svc.completeOver(now, 20, from)).toBe(1);
   });
 });

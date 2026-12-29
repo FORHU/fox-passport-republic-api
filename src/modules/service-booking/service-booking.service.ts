@@ -587,8 +587,8 @@ export default class ServiceBookingSvc {
    * guarded write, so one that was disputed, extended or completed meanwhile is
    * left alone. Returns how many it completed.
    */
-  static async completeOver(now = new Date(), limit = 50) {
-    const due = await ServiceBookingRepo.findDueToComplete(now, limit);
+  static async completeOver(now = new Date(), limit = 50, from?: Date) {
+    const due = await ServiceBookingRepo.findDueToComplete(now, limit, from);
     let completed = 0;
     for (const { id } of due) {
       const done = await ServiceBookingRepo.completeDue(id, now);

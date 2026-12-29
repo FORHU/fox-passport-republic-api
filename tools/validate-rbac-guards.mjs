@@ -137,6 +137,9 @@ const ALLOW_LIST = new Set([
   // Guest list (api#550). Only the citizen who booked reopens their own list
   // (BookingSvc). Ownership, not a capability, so no permission applies.
   "booking.routes.ts POST /:id/reopen-guests",
+  // BookingProblemSvc: the person who booked only, 404 for anyone else (api#1000).
+  "booking.routes.ts GET /:id/problems",
+  "booking.routes.ts POST /:id/problems",
   // Supplier withdrawal price review (D5, api#828). Both routes act only on
   // the Citizen's own booking; the service checks ownership and hides others.
   "booking.routes.ts GET /:id/supplier-withdrawal-price-review",

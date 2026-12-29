@@ -1,5 +1,8 @@
 # An Event nobody checked in to is flagged for review, never settled automatically
 
+> Changed by [ADR 0018](0018-booking-problems-and-automatic-completion.md): one
+> nobody settles completes by itself after 7 days.
+
 An Event's status follows its bookings (`EventRequestSvc.syncStatusFromBookings`),
 and a booking settles at check-in. An Event that ended with bookings but no
 check-in therefore had nothing to move it: it stayed `pending` forever, with

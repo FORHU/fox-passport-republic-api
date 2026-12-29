@@ -1,4 +1,5 @@
 import express from "express";
+import BookingProblemCtrl from "../booking-problem/booking-problem.controller";
 import AdminCtrl from "./admin.controller";
 import BookingCtrl from "../booking/booking.controller";
 import PayoutCtrl from "../payout/payout.controller";
@@ -190,6 +191,20 @@ router.patch(
   authenticate,
   requirePermission("disputes:resolve"),
   AdminCtrl.resolveServiceBookingDispute,
+);
+
+// Problems reported on event, venue and package bookings (api#1000).
+router.get(
+  "/booking-problems",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  BookingProblemCtrl.list,
+);
+router.patch(
+  "/booking-problems/:id",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  BookingProblemCtrl.decide,
 );
 
 // Disputes & Refunds
