@@ -23,6 +23,7 @@ import { scheduleBookingChangeSweep } from "./jobs/booking-change-sweep.job";
 import { scheduleUnpaidBookingSweep } from "./jobs/unpaid-booking-sweep.job";
 import { scheduleWaitlistHoldSweep } from "./jobs/waitlist-hold.job";
 import { scheduleAgreementExpiry } from "./jobs/agreement-expiry.job";
+import { scheduleItemBookingCompletion } from "./jobs/item-booking-completion.job";
 
 const httpServer = createServer(app);
 
@@ -51,6 +52,7 @@ scheduleBookingChangeSweep();
 scheduleUnpaidBookingSweep();
 scheduleWaitlistHoldSweep();
 scheduleAgreementExpiry();
+scheduleItemBookingCompletion();
 
 httpServer.listen(PORT, () => {
   console.log(`🚀 Server is running on http://localhost:${PORT}`);
