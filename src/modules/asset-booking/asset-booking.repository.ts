@@ -141,9 +141,15 @@ export default class AssetBookingRepo {
   }
 
   /** Paid bookings due to complete (api#984), the longest over first. */
-  static async findDueToComplete(now: Date, take: number, from?: Date) {
+  static async findDueToComplete(
+    now: Date,
+    take: number,
+    from?: Date,
+    ids?: string[],
+  ) {
     return prisma.assetBooking.findMany({
       where: {
+        id: ids && { in: ids },
         AND: [this.dueToComplete(now), from ? { endDate: { gte: from } } : {}],
         status: { in: [...COMPLETABLE_STATUSES] },
       },

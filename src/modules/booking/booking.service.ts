@@ -1832,13 +1832,19 @@ export default class BookingSvc {
    * reported problem, a bank dispute or an unsettled refund. Their payouts
    * still go through every check. No check-in or stamp follows from it.
    */
-  static async completeUnattended(now: Date, from: Date, limit = 500) {
+  static async completeUnattended(
+    now: Date,
+    from: Date,
+    limit = 500,
+    ids?: string[],
+  ) {
     const before = new Date(now.getTime() - UNATTENDED_COMPLETES_AFTER_MS);
     let completed = 0;
     for (const { id } of await BookingRepo.findUnattended(
       from,
       before,
       limit,
+      ids,
     )) {
       if (await PayoutEligibilityRepo.stopOn(id)) continue;
       const booking = await BookingRepo.findById(id);

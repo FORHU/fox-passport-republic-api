@@ -490,9 +490,14 @@ export default class BookingRepo {
     } satisfies Prisma.BookingWhereInput;
   }
 
-  static async findUnattended(from: Date, before: Date, take: number) {
+  static async findUnattended(
+    from: Date,
+    before: Date,
+    take: number,
+    ids?: string[],
+  ) {
     return prisma.booking.findMany({
-      where: this.unattended(from, before),
+      where: { id: ids && { in: ids }, ...this.unattended(from, before) },
       select: { id: true },
       orderBy: { endAt: "asc" },
       take,

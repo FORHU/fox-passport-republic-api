@@ -1814,6 +1814,28 @@ export default class PayoutSvc {
     return { dues, charged };
   }
 
+  /** Who an event booking would pay, investors included. Changes nothing. */
+  static async previewEventBooking(bookingId: string) {
+    const booking = await this.bookingWithLines(bookingId);
+    if (!booking) return [];
+    const paidAt = await this.eventBookingPaidAt(booking);
+    const orders: PayoutOrder[] = [];
+    for (const { sharedBy, amount, ...of } of await this.duesOf(booking)) {
+      const kept = sharedBy
+        ? await this.splitForInvestors(
+            amount.toNumber(),
+            sharedBy,
+            of.sourceId,
+            orders,
+            null,
+            paidAt,
+          )
+        : amount.toNumber();
+      orders.push({ ...of, amount: kept });
+    }
+    return orders.filter((o) => this.isPayable(o.amount));
+  }
+
   static async createPayoutsForEventBooking(bookingId: string) {
     const booking = await this.bookingWithLines(bookingId);
     if (!booking) return;
