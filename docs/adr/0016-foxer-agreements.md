@@ -64,6 +64,19 @@ agreement yet.
     deadline limits how old the text can be, and an admin can withdraw it.
     Sending on a retired version is refused.
 
+## Disputes (api#946, owner 2026-12-29)
+
+- Either side of a signed agreement can open one, about a category and, if it
+  is about one, a booking the Foxer is paid for.
+- One open dispute for each booking and category, also after a renewal, or for
+  each agreement and category when no booking is named. No limit otherwise.
+- Whoever opened it can't decide it. A CHECK refuses that as well as the API.
+- While one about a booking is open, that Foxer's payouts for it wait
+  (`agreement_disputed`, ADR 0017). Nobody else's do.
+- Its history is permanent: opening, evidence, decision, and the refund or
+  payout made because of it. Recording an adjustment moves no money. Evidence
+  is text for now, without files.
+
 ## How later phases attach
 
 - **Ledger (api#945):** a transaction stores the `agreements.id` it was made

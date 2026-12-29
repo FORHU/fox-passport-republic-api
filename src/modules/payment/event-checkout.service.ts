@@ -766,6 +766,11 @@ export default class EventCheckoutSvc {
       { timeout: 15000 }, // generous — may wait behind another caller's full flow, not just its own work
     );
 
+    // The transaction stamps the booking and line cancellation policies using
+    // its transaction client, bypassing BookingRepo's cache-aware writes.
+    // Invalidate after commit and before returning checkout to the caller.
+    await bookingCache.invalidateAll();
+
     // Only after the transaction above has committed: the real Stripe call.
     const session = await CheckoutSvc.initiateProviderSession(
       checkout.id,

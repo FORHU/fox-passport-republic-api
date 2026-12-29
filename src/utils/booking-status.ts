@@ -28,6 +28,47 @@ export const ITEM_OVER_CANCEL_MESSAGE =
 /** Paid, so it may be completed, which releases its payouts. */
 export const COMPLETABLE_STATUSES = ["confirmed", "active"] as const;
 
+/**
+ * How long the customer has to report a problem before a provider is paid.
+ * The Owner's decision (api#984): 72 hours, for every kind of booking.
+ */
+export const PAYOUT_PROTECTION_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * When a booking's providers may be paid (api#984): the protection period
+ * after it ends or the customer confirms it, whichever is later. Confirming
+ * early never brings it forward.
+ */
+export function payoutEligibleAt(
+  endsAt: Date,
+  customerConfirmedAt: Date | null | undefined,
+): Date {
+  const from = Math.max(endsAt.getTime(), customerConfirmedAt?.getTime() ?? 0);
+  return new Date(from + PAYOUT_PROTECTION_MS);
+}
+
+/** When a service booking ends: with its last session, if it has any. */
+export function serviceEndsAt(b: {
+  scheduledDate: Date;
+  endDate: Date | null;
+  sessions?: { endAt: Date }[];
+}): Date {
+  return new Date(
+    Math.max(
+      (b.endDate ?? b.scheduledDate).getTime(),
+      ...(b.sessions ?? []).map((s) => s.endAt.getTime()),
+    ),
+  );
+}
+
+/**
+ * A gear or service booking stays open through the protection period, so the
+ * customer can still report a problem, and completes when it is over. The
+ * completion sweep does it; its owner can't do it any sooner.
+ */
+export const ITEM_COMPLETE_TOO_EARLY_MESSAGE =
+  "This booking completes 72 hours after it ends or the customer confirms it, whichever is later.";
+
 /** Paid and waiting for the day, so the client may confirm arrival. */
 export const ARRIVABLE_STATUSES = ["confirmed"] as const;
 
@@ -39,6 +80,12 @@ export const ARRIVABLE_STATUSES = ["confirmed"] as const;
 export const statusChange = <S extends string>(status: S) => ({
   status,
   ...(status === "completed" && { payoutsDueAt: new Date() }),
+});
+
+/** The customer says it arrived or was done (api#984). */
+export const customerConfirmation = () => ({
+  status: "active" as const,
+  customerConfirmedAt: new Date(),
 });
 
 const REQUESTABLE = {

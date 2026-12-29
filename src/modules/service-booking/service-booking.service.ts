@@ -44,6 +44,7 @@ import {
 import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import {
   cannotChangeTo,
+  ITEM_COMPLETE_TOO_EARLY_MESSAGE,
   ITEM_OVER_CANCEL_MESSAGE,
   itemBookingIsOver,
   statusesBefore,
@@ -553,32 +554,84 @@ export default class ServiceBookingSvc {
       isOwner || (isBooker && status !== ItemBookingStatus.completed);
     if (!allowed) throw new AppError("Unauthorized", 403);
 
-    const updated = await ServiceBookingRepo.updateStatus(
-      id,
-      status as ItemBookingStatus,
-      statusesBefore(status),
-    );
-    if (!updated) throw cannotChangeTo(status);
-
-    if (status === ItemBookingStatus.completed) {
-      try {
-        await PayoutSvc.createPayoutsForServiceBooking(id);
-      } catch (err) {
-        console.error(`Payout failed for service booking ${id}`, err);
-      }
-      import("../users/specialization.service")
-        .then(({ default: SpecializationSvc }) => {
-          const serviceId = booking.service?.id ?? booking.serviceId;
-          const ownerId =
-            booking.service?.ownerId ?? booking.service?.owner?.id;
-          if (serviceId && ownerId)
-            return SpecializationSvc.checkProviderService(serviceId, ownerId);
-        })
-        .catch(() => {});
+    // api#984: a gear or service booking stays open until its providers may
+    // be paid, so the owner can't complete it before that.
+    const completing = status === ItemBookingStatus.completed;
+    const from = statusesBefore(status);
+    if (!(from as readonly string[]).includes(booking.status)) {
+      throw cannotChangeTo(status);
     }
+    const updated = completing
+      ? await ServiceBookingRepo.completeDue(id)
+      : await ServiceBookingRepo.updateStatus(
+          id,
+          status as ItemBookingStatus,
+          from,
+          isBooker,
+        );
+    if (!updated) {
+      throw completing
+        ? new AppError(ITEM_COMPLETE_TOO_EARLY_MESSAGE, 409)
+        : cannotChangeTo(status);
+    }
+
+    if (completing) await this.afterCompleted(updated);
 
     announceBookingChanged(booking.userId, booking.service?.ownerId);
     return updated;
+  }
+
+  /**
+   * The completion sweep (api#984): completes the service bookings whose
+   * protection period is over, and starts their payouts. Each completes in one
+   * guarded write, so one that was disputed, extended or completed meanwhile is
+   * left alone. `ids` limits it to those. Returns how many it completed.
+   */
+  static async completeOver(
+    now = new Date(),
+    limit = 50,
+    from?: Date,
+    ids?: string[],
+  ) {
+    const due = await ServiceBookingRepo.findDueToComplete(
+      now,
+      limit,
+      from,
+      ids,
+    );
+    let completed = 0;
+    for (const { id } of due) {
+      const done = await ServiceBookingRepo.completeDue(id, now);
+      if (!done) continue;
+      await this.afterCompleted(done);
+      announceBookingChanged(done.userId, done.service?.ownerId);
+      completed++;
+    }
+    return completed;
+  }
+
+  /** What follows a completed service booking: its payouts, then badges. */
+  private static async afterCompleted(booking: {
+    id: string;
+    serviceId: string;
+    service: { ownerId: string } | null;
+  }) {
+    try {
+      await PayoutSvc.createPayoutsForServiceBooking(booking.id);
+    } catch (err) {
+      // The payout sweep finds it by `payoutsDueAt` (api#954).
+      console.error(`Payout failed for service booking ${booking.id}`, err);
+    }
+    const ownerId = booking.service?.ownerId;
+    import("../users/specialization.service")
+      .then(({ default: SpecializationSvc }) => {
+        if (ownerId)
+          return SpecializationSvc.checkProviderService(
+            booking.serviceId,
+            ownerId,
+          );
+      })
+      .catch(() => {});
   }
 
   /** What cancelling would refund, for the person who booked it (api#839). */

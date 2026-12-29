@@ -1,4 +1,6 @@
 import express from "express";
+import BookingProblemCtrl from "../booking-problem/booking-problem.controller";
+import ChargebackAssessmentCtrl from "../payment/chargeback-assessment.controller";
 import AdminCtrl from "./admin.controller";
 import BookingCtrl from "../booking/booking.controller";
 import PayoutCtrl from "../payout/payout.controller";
@@ -192,6 +194,20 @@ router.patch(
   AdminCtrl.resolveServiceBookingDispute,
 );
 
+// Problems reported on event, venue and package bookings (api#1000).
+router.get(
+  "/booking-problems",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  BookingProblemCtrl.list,
+);
+router.patch(
+  "/booking-problems/:id",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  BookingProblemCtrl.decide,
+);
+
 // Disputes & Refunds
 router.get(
   "/disputes",
@@ -261,6 +277,18 @@ router.get(
   authenticate,
   requirePermission("disputes:resolve"),
   PayoutCtrl.listPaymentDisputes,
+);
+router.get(
+  "/payment-disputes/:id/assessments",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  ChargebackAssessmentCtrl.list,
+);
+router.post(
+  "/payment-disputes/:id/assessments",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  ChargebackAssessmentCtrl.assess,
 );
 // Retired, answers 410 (api#939): refunds are sent by Stripe.
 router.post(

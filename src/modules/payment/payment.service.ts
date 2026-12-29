@@ -245,7 +245,7 @@ export default class PaymentSvc {
     // lock for every start of a payment on this booking, the balance read
     // from the shared ledger under it, and any other attempt still under way
     // resolved at Stripe before this one starts.
-    return prisma.$transaction(
+    const result = await prisma.$transaction(
       async (tx) => {
         await PayableRepo.lockForPayment(data.bookingId, tx);
         const review = await tx.booking.findUnique({
@@ -289,6 +289,11 @@ export default class PaymentSvc {
       // Waits behind another start on this booking, and asks Stripe.
       { timeout: 20000 },
     );
+    // `stampAgreedPolicies` changes the booking through the transaction client,
+    // outside BookingRepo's cache-aware write methods. Retire cached reads only
+    // after the transaction commits so an immediate checkout refetch sees it.
+    await bookingCache.invalidateAll();
+    return result;
   }
 
   /**

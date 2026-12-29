@@ -1,6 +1,7 @@
 import EventChatSvc from "../event-chat/event-chat.service";
 import { sendServerError } from "../../utils/errors";
 import express from "express";
+import BookingProblemCtrl from "../booking-problem/booking-problem.controller";
 import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
 import { bookingVisible } from "./booking-visible.middleware";
@@ -199,5 +200,10 @@ router.patch(
   bookingVisible,
   BookingCtrl.confirmArrival,
 );
+
+// A problem with a paid booking (api#1000): the person who booked only, 404 for
+// anyone else (BookingProblemSvc). Holds the booking's payouts.
+router.get("/:id/problems", authenticate, BookingProblemCtrl.listMine);
+router.post("/:id/problems", authenticate, BookingProblemCtrl.report);
 
 export default router;

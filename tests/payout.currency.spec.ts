@@ -93,8 +93,8 @@ describe("Payout currency (api#785)", () => {
       data: {
         assetId: await makeAsset(country, currency),
         userId: client,
-        startDate: new Date(),
-        endDate: new Date(Date.now() + 3600000),
+        startDate: new Date(Date.now() - 5 * 86_400_000),
+        endDate: new Date(Date.now() - 4 * 86_400_000),
         status: "completed",
         paymentStatus: "paid",
         totalAmount: items * 1.05,

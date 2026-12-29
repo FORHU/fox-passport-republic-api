@@ -81,6 +81,10 @@ const ALLOW_LIST = new Set([
   // The waitlist dashboard reads only the signed-in Citizen's own entries.
   "waitlist.routes.ts GET /me",
 
+  // When the caller's own gear and service bookings are paid (api#984):
+  // PayoutSvc.getUpcomingForProvider reads only listings the session user owns.
+  "payout.routes.ts GET /me/upcoming",
+
   // What cancelling a gear or service booking would refund (api#839): a read of
   // the caller's own booking; the service answers 404 to anyone else.
   "asset-booking.routes.ts GET /:id/cancel-preview",
@@ -143,6 +147,9 @@ const ALLOW_LIST = new Set([
   // Guest list (api#550). Only the citizen who booked reopens their own list
   // (BookingSvc). Ownership, not a capability, so no permission applies.
   "booking.routes.ts POST /:id/reopen-guests",
+  // BookingProblemSvc: the person who booked only, 404 for anyone else (api#1000).
+  "booking.routes.ts GET /:id/problems",
+  "booking.routes.ts POST /:id/problems",
   // Supplier withdrawal price review (D5, api#828). Both routes act only on
   // the Citizen's own booking; the service checks ownership and hides others.
   "booking.routes.ts GET /:id/supplier-withdrawal-price-review",
@@ -218,6 +225,11 @@ const ALLOW_LIST = new Set([
   "agreement.routes.ts GET /:id",
   "agreement.routes.ts POST /:id/accept",
   "agreement.routes.ts POST /:id/decline",
+  // Dispute submission and history are scoped by AgreementSvc to the Foxer's
+  // own signed agreement; no broader capability is required for self-service.
+  "agreement.routes.ts GET /:id/disputes",
+  "agreement.routes.ts POST /:id/disputes",
+  "agreement.routes.ts POST /:id/disputes/:disputeId/evidence",
 
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",

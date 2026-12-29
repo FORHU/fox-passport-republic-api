@@ -6,6 +6,7 @@ import AccountDeletionSvc from "../src/modules/account-deletion/account-deletion
 import AgreementRepo from "../src/modules/agreement/agreement.repository";
 import AgreementSvc from "../src/modules/agreement/agreement.service";
 import { EVENT_FOXER_DRAFT } from "../src/modules/agreement/event-foxer.draft";
+import PayoutEligibilityRepo from "../src/modules/payout/payout-eligibility.repository";
 import { prisma } from "../src/utils/prisma";
 import { deleteAgreements } from "./helpers/agreement-cleanup";
 import { signTestSession } from "./helpers/test-session";
@@ -906,6 +907,312 @@ describe("the end of an agreement", () => {
       link: `/user/agreements/${id}`,
     });
     expect((await call(admin, "post", path, { reason: "x" })).status).toBe(409);
+  });
+
+  it("records a Foxer's dispute and an admin decision without changing the agreement", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    await call(admin, "post", `${ADMIN}/${id}/terminate`, {
+      reason: "Ended relationship",
+    });
+
+    const opened = await call(foxer, "post", `${MINE}/${id}/disputes`, {
+      category: "payment",
+      statement: "I dispute the final accounting under this agreement.",
+    });
+    expect(opened.status).toBe(201);
+    expect(opened.body.data.status).toBe("open");
+    expect(opened.body.data.events).toHaveLength(1);
+
+    const listed = await call(foxer, "get", `${MINE}/${id}/disputes`);
+    expect(
+      listed.body.data.items.map((item: { id: string }) => item.id),
+    ).toContain(opened.body.data.id);
+    expect(
+      (await call(await person("user"), "get", `${MINE}/${id}/disputes`))
+        .status,
+    ).toBe(404);
+
+    const decided = await call(
+      admin,
+      "post",
+      `${ADMIN}/disputes/${opened.body.data.id}/resolve`,
+      {
+        decision:
+          "The accounting was corrected and both parties were notified.",
+      },
+    );
+    expect(decided.status).toBe(200);
+    expect(decided.body.data).toMatchObject({
+      status: "resolved",
+      decision: "The accounting was corrected and both parties were notified.",
+      decidedById: admin.id,
+    });
+    expect(
+      decided.body.data.events.map(
+        (event: { toStatus: string }) => event.toStatus,
+      ),
+    ).toEqual(["open", "resolved"]);
+    expect(
+      decided.body.data.events.map((event: { type: string }) => event.type),
+    ).toEqual(["opened", "decided"]);
+    expect(
+      (
+        await call(
+          admin,
+          "post",
+          `${ADMIN}/disputes/${opened.body.data.id}/dismiss`,
+          {
+            decision: "A second decision must not replace the first.",
+          },
+        )
+      ).status,
+    ).toBe(409);
+    expect(await statusOf(id)).toBe("terminated");
+  });
+
+  it("lets the company open a case, but not on its own agreement", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    const opened = await call(admin, "post", `${ADMIN}/${id}/disputes`, {
+      category: "payment",
+      statement: "Review requested for a reported breach.",
+    });
+    expect(opened.status).toBe(201);
+    expect(
+      (await call(admin, "get", `${ADMIN}/disputes?status=open`)).body.data
+        .items,
+    ).toHaveLength(1);
+
+    const adminFoxer = await person("admin");
+    const own = await activeFor(adminFoxer);
+    const refused = await call(adminFoxer, "post", `${ADMIN}/${own}/disputes`, {
+      category: "payment",
+      statement: "This must be refused.",
+    });
+    expect(refused.status).toBe(403);
+    expect(refused.body.code).toBe("OWN_AGREEMENT");
+  });
+
+  it("keeps the opening statement and decision history permanent", async () => {
+    const foxer = await person("user");
+    const agreementId = await activeFor(foxer);
+    const opened = await call(
+      foxer,
+      "post",
+      `${MINE}/${agreementId}/disputes`,
+      {
+        category: "payment",
+        statement: "A permanent statement.",
+      },
+    );
+    const disputeId = opened.body.data.id as string;
+    const eventId = opened.body.data.events[0].id as string;
+
+    await expect(
+      prisma.$executeRaw`UPDATE agreement_disputes SET statement = 'changed' WHERE id = ${disputeId}`,
+    ).rejects.toThrow(/cannot be changed/);
+    await expect(
+      prisma.$executeRaw`DELETE FROM agreement_dispute_events WHERE id = ${eventId}`,
+    ).rejects.toThrow(/permanent/);
+  });
+
+  it("needs another admin to decide a dispute an admin opened", async () => {
+    const id = await activeFor(await person("user"));
+    const opened = await call(admin, "post", `${ADMIN}/${id}/disputes`, {
+      category: "conduct",
+      statement: "Reported breach.",
+    });
+    const at = `${ADMIN}/disputes/${opened.body.data.id}`;
+    for (const how of ["resolve", "dismiss"]) {
+      const own = await call(admin, "post", `${at}/${how}`, { decision: "Me" });
+      expect(own.status).toBe(403);
+      expect(own.body.code).toBe("DISPUTE_OPENED_BY_YOU");
+    }
+    const refused = await prisma.auditLog.count({
+      where: { targetId: opened.body.data.id, outcome: "refused" },
+    });
+    expect(refused).toBe(2);
+    await expect(
+      prisma.$executeRaw`UPDATE agreement_disputes SET status = 'resolved', decision = 'x', "decidedById" = "openedById", "decidedAt" = now() WHERE id = ${opened.body.data.id}`,
+    ).rejects.toThrow(/decided_by_another/);
+    const other = await person("admin");
+    const done = await call(other, "post", `${at}/resolve`, {
+      decision: "Checked by someone else.",
+    });
+    expect(done.status).toBe(200);
+    expect(done.body.data.decidedById).toBe(other.id);
+  });
+
+  it("allows one open dispute for each category, and any number of others", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    const open = (category: string, by = foxer, base = MINE) =>
+      call(by, "post", `${base}/${id}/disputes`, { category, statement: "x" });
+    const both = await Promise.all([open("payment"), open("payment")]);
+    expect(both.map((r) => r.status).sort()).toEqual([201, 409]);
+    expect((await open("payment", admin, ADMIN)).body.code).toBe(
+      "AGREEMENT_DISPUTE_OPEN",
+    );
+    for (const c of ["service_delivery", "conduct", "termination", "other"]) {
+      expect((await open(c)).status).toBe(201);
+    }
+    expect((await open("made_up")).status).toBe(400);
+    const first = both.find((r) => r.status === 201)!.body.data.id;
+    await call(admin, "post", `${ADMIN}/disputes/${first}/dismiss`, {
+      decision: "No breach.",
+    });
+    expect((await open("payment")).status).toBe(201);
+  });
+
+  it("holds only this Foxer's payout for the booking until it is decided", async () => {
+    const foxer = await person("user");
+    const stranger = await person("user");
+    const id = await activeFor(foxer);
+    const asset = await prisma.asset.create({
+      data: {
+        ownerId: foxer.id,
+        name: `Dispute ${runId}`,
+        description: "x",
+        price: 1000,
+        billingRate: "daily",
+        category: "led_screens",
+        quantity: 9,
+      },
+    });
+    const gear = () =>
+      prisma.assetBooking.create({
+        data: {
+          assetId: asset.id,
+          userId: stranger.id,
+          startDate: new Date(Date.now() - 10 * DAY),
+          endDate: new Date(Date.now() - 9 * DAY),
+          totalAmount: 1000,
+          paymentStatus: "paid",
+          status: "completed",
+        },
+      });
+    const [booking, untouched] = [await gear(), await gear()];
+    const payout = await prisma.payout.create({
+      data: {
+        providerId: foxer.id,
+        sourceType: "event_asset_transaction",
+        sourceId: booking.id,
+        allocationAmount: 1000,
+        payoutAmount: 1000,
+      },
+    });
+    const refund = await prisma.refund.create({
+      data: { assetBookingId: booking.id, amount: 200, status: "succeeded" },
+    });
+    try {
+      const open = (path: string, by: Person, bookingId: string) =>
+        call(by, "post", path, {
+          category: "payment",
+          statement: "Paid too little.",
+          bookingId,
+        });
+      const mine = `${MINE}/${id}/disputes`;
+      expect((await open(mine, foxer, randomUUID())).status).toBe(404);
+      const other = await activeFor(stranger);
+      expect(
+        (await open(`${MINE}/${other}/disputes`, stranger, booking.id)).status,
+      ).toBe(404);
+
+      const delay = async (providerId: string, sourceId: string) =>
+        (
+          await PayoutEligibilityRepo.of({
+            providerId,
+            sourceType: "event_asset_transaction",
+            sourceId,
+          })
+        ).delay;
+      expect(await delay(foxer.id, booking.id)).toBeNull();
+      const opened = await open(mine, foxer, booking.id);
+      expect(opened.status).toBe(201);
+      expect((await open(mine, foxer, booking.id)).status).toBe(409);
+      expect((await open(mine, foxer, untouched.id)).status).toBe(201);
+      expect(await delay(foxer.id, booking.id)).toBe("agreement_disputed");
+      expect(await delay(stranger.id, booking.id)).toBeNull();
+
+      const at = `${ADMIN}/disputes/${opened.body.data.id}`;
+      const adjust = (body: object) =>
+        call(admin, "post", `${at}/adjustments`, { note: "Settled", ...body });
+      expect((await adjust({})).status).toBe(400);
+      expect(
+        (await adjust({ refundId: refund.id, payoutId: payout.id })).status,
+      ).toBe(400);
+      expect((await adjust({ refundId: randomUUID() })).status).toBe(404);
+      expect((await adjust({ refundId: refund.id })).status).toBe(201);
+      const adjusted = await adjust({ payoutId: payout.id });
+      expect(
+        adjusted.body.data.events.map((e: { type: string; amount: string }) => [
+          e.type,
+          e.amount && Number(e.amount),
+        ]),
+      ).toEqual([
+        ["opened", null],
+        ["adjustment", 200],
+        ["adjustment", 1000],
+      ]);
+      expect(
+        await prisma.payout.findUniqueOrThrow({ where: { id: payout.id } }),
+      ).toEqual(payout);
+
+      await call(admin, "post", `${at}/resolve`, { decision: "Settled." });
+      expect(await delay(foxer.id, booking.id)).toBeNull();
+      expect(await delay(foxer.id, untouched.id)).toBe("agreement_disputed");
+    } finally {
+      await prisma.payout.deleteMany({ where: { id: payout.id } });
+      await prisma.refund.deleteMany({ where: { id: refund.id } });
+      await prisma.assetBooking.deleteMany({ where: { assetId: asset.id } });
+      await prisma.asset.deleteMany({ where: { id: asset.id } });
+    }
+  });
+
+  it("takes evidence from both sides while it is open, and from nobody else", async () => {
+    const foxer = await person("user");
+    const id = await activeFor(foxer);
+    const opened = await call(foxer, "post", `${MINE}/${id}/disputes`, {
+      category: "termination",
+      statement: "Notice was too short.",
+    });
+    const disputeId = opened.body.data.id;
+    const mine = `${MINE}/${id}/disputes/${disputeId}/evidence`;
+    const theirs = `${ADMIN}/disputes/${disputeId}`;
+    const note = { note: "The email of 3 December." };
+    expect((await call(foxer, "post", mine, note)).status).toBe(201);
+    const added = await call(admin, "post", `${theirs}/evidence`, note);
+    expect(
+      added.body.data.events.map((e: { type: string; actorId: string }) => [
+        e.type,
+        e.actorId,
+      ]),
+    ).toEqual([
+      ["opened", foxer.id],
+      ["evidence", foxer.id],
+      ["evidence", admin.id],
+    ]);
+    const stranger = await person("user");
+    expect((await call(stranger, "post", mine, note)).status).toBe(404);
+    expect((await call(foxer, "post", `${theirs}/evidence`, note)).status).toBe(
+      403,
+    );
+    const own = await activeFor(stranger);
+    expect(
+      (
+        await call(
+          stranger,
+          "post",
+          `${MINE}/${own}/disputes/${disputeId}/evidence`,
+          note,
+        )
+      ).status,
+    ).toBe(404);
+    await call(admin, "post", `${theirs}/resolve`, { decision: "Agreed." });
+    const late = await call(foxer, "post", mine, note);
+    expect(late.status).toBe(409);
+    expect(late.body.code).toBe("AGREEMENT_DISPUTE_CLOSED");
   });
 });
 

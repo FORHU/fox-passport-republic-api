@@ -2,17 +2,23 @@ import { randomUUID } from "node:crypto";
 import Stripe from "stripe";
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import {
+  ItemBookingStatus,
   PayoutFailureReason,
   PayoutSourceType,
   PayoutStatus,
   Prisma,
   TransactionStatus,
+  type Payout,
   type PayoutSend,
 } from "@prisma/client";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { conflict, notFound } from "../../utils/errors";
+import { serviceEndsAt } from "../../utils/booking-status";
 import { recordAudit, type AuditActor } from "../audit/audit.service";
 import PayoutHoldRepo from "./payout-hold.repository";
+import PayoutEligibilityRepo, {
+  type PayoutDelay,
+} from "./payout-eligibility.repository";
 import PayoutDeductionRepo, {
   SHARED_WITH_INVESTORS,
   type Reversal,
@@ -146,13 +152,26 @@ export default class PayoutSvc {
     const accountHeld = holds.some((h) => h.userId === providerId);
     const heldPayouts = new Set(holds.map((h) => h.payoutId));
 
+    const rows = await Promise.all(
+      payouts.map(async ({ reversalError: _adminOnly, ...p }) => {
+        const waits =
+          p.status === PayoutStatus.pending ||
+          p.failureReason === PayoutFailureReason.not_onboarded;
+        const now = waits ? await PayoutEligibilityRepo.of(p) : null;
+        return {
+          ...p,
+          // As the booking is now: it may have moved since the row was made.
+          eligibleAt: now ? now.eligibleAt : p.eligibleAt,
+          delayReason: now?.delay ?? null,
+          onHold:
+            p.status !== PayoutStatus.paid &&
+            (accountHeld || heldPayouts.has(p.id)),
+        };
+      }),
+    );
+
     return {
-      payouts: payouts.map(({ reversalError: _adminOnly, ...p }) => ({
-        ...p,
-        onHold:
-          p.status !== PayoutStatus.paid &&
-          (accountHeld || heldPayouts.has(p.id)),
-      })),
+      payouts: rows,
       pagination: {
         page,
         limit,
@@ -167,6 +186,70 @@ export default class PayoutSvc {
         pending: pendingTotal._sum.payoutAmount?.toNumber() ?? 0,
       },
     };
+  }
+
+  /**
+   * The gear and service bookings a Foxer is still to be paid for: they have no
+   * payout yet, because they complete when it is due (api#984). Each says when
+   * that is, and why it waits.
+   */
+  static async getUpcomingForProvider(providerId: string, take = 100) {
+    const status = {
+      in: [
+        ItemBookingStatus.confirmed,
+        ItemBookingStatus.active,
+        ItemBookingStatus.disputed,
+      ],
+    };
+    const [gear, services] = await Promise.all([
+      prisma.assetBooking.findMany({
+        where: { status, asset: { ownerId: providerId } },
+        include: { asset: { select: { name: true } } },
+        orderBy: { endDate: "asc" },
+        take,
+      }),
+      prisma.serviceBooking.findMany({
+        where: { status, service: { ownerId: providerId } },
+        include: { service: { select: { name: true } }, sessions: true },
+        orderBy: { scheduledDate: "asc" },
+        take,
+      }),
+    ]);
+    const all = [
+      ...gear.map((b) => ({
+        kind: "asset" as const,
+        b,
+        name: b.asset.name,
+        endsAt: b.endDate,
+      })),
+      ...services.map((b) => ({
+        kind: "service" as const,
+        b,
+        name: b.service.name,
+        endsAt: serviceEndsAt(b),
+      })),
+    ];
+    const rows = await Promise.all(
+      all.map(async ({ kind, b, name, endsAt }) => {
+        const due = await this.itemDue(kind, b.id);
+        if (!due || !this.isPayable(due.amount)) return null;
+        const { eligibleAt, delay } = await PayoutEligibilityRepo.of(due);
+        return {
+          kind,
+          bookingId: b.id,
+          name,
+          amount: due.amount,
+          currency: await PayableRepo.chargedCurrency(b.id),
+          endsAt,
+          customerConfirmedAt: b.customerConfirmedAt,
+          eligibleAt,
+          delayReason: delay,
+        };
+      }),
+    );
+    return rows
+      .filter((r) => r !== null)
+      .sort((x, y) => x.endsAt.getTime() - y.endsAt.getTime());
   }
 
   /**
@@ -239,6 +322,9 @@ export default class PayoutSvc {
       console.warn(`Payout ${payoutId}: waits for a refund to be assigned`);
       return;
     }
+    // Every way of sending comes through here, so this is what keeps anyone
+    // from being paid early (api#984). The sweep tries it again.
+    if (await this.delayed(payout)) return;
 
     if (!payout.sourceChargeId && paymentReference) {
       const sourceChargeId = await this.resolveChargeId(paymentReference);
@@ -335,7 +421,24 @@ export default class PayoutSvc {
       await PayoutSendRepo.unanswered(send, "On hold");
       return;
     }
+    const { delay } = await PayoutEligibilityRepo.of(payout);
+    if (delay) {
+      await PayoutSendRepo.unanswered(send, `Not sent yet: ${delay}`);
+      return;
+    }
     await this.send(send, payout.sourceId);
+  }
+
+  /** Not to be sent yet; written on the row, for the sweep and its payee. */
+  private static async delayed(payout: Payout): Promise<PayoutDelay | null> {
+    const { eligibleAt, delay } = await PayoutEligibilityRepo.of(payout);
+    if (!delay) return null;
+    // Also moves it to the back of the sweep's queue.
+    await prisma.payout.updateMany({
+      where: { id: payout.id, status: PayoutStatus.pending },
+      data: { eligibleAt },
+    });
+    return delay;
   }
 
   /** Asks Stripe for the transfer, exactly as it was stored. */
@@ -691,6 +794,14 @@ export default class PayoutSvc {
       throw conflict(
         "A refund made in Stripe's dashboard may be for this payout. Say what it was for first",
         "PAYOUT_REFUND_UNASSIGNED",
+      );
+    }
+    const { eligibleAt, delay } = await PayoutEligibilityRepo.of(payout);
+    if (delay) {
+      await audit("refused", delay);
+      throw conflict(
+        `This payout can't be sent yet (${delay.replace(/_/g, " ")})${eligibleAt ? `. Its waiting period ends ${eligibleAt.toISOString()}` : ""}`,
+        "PAYOUT_NOT_ELIGIBLE",
       );
     }
     const open = await PayoutSendRepo.open(payoutId);
@@ -1119,6 +1230,7 @@ export default class PayoutSvc {
         currency: await PayableRepo.chargedCurrency(to.sourceId),
         sourceChargeId: charges.get(paymentReference ?? "") ?? null,
         autoSend: true,
+        eligibleAt: (await PayoutEligibilityRepo.of(to)).eligibleAt,
       })),
     );
     // Asked again when it is sent, if Stripe didn't answer now.
@@ -1700,6 +1812,28 @@ export default class PayoutSvc {
       }
     }
     return { dues, charged };
+  }
+
+  /** Who an event booking would pay, investors included. Changes nothing. */
+  static async previewEventBooking(bookingId: string) {
+    const booking = await this.bookingWithLines(bookingId);
+    if (!booking) return [];
+    const paidAt = await this.eventBookingPaidAt(booking);
+    const orders: PayoutOrder[] = [];
+    for (const { sharedBy, amount, ...of } of await this.duesOf(booking)) {
+      const kept = sharedBy
+        ? await this.splitForInvestors(
+            amount.toNumber(),
+            sharedBy,
+            of.sourceId,
+            orders,
+            null,
+            paidAt,
+          )
+        : amount.toNumber();
+      orders.push({ ...of, amount: kept });
+    }
+    return orders.filter((o) => this.isPayable(o.amount));
   }
 
   static async createPayoutsForEventBooking(bookingId: string) {

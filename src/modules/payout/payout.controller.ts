@@ -68,6 +68,16 @@ export default class PayoutCtrl {
     }
   }
 
+  // GET /v1/payouts/me/upcoming
+  static async getMyUpcoming(req: Request, res: Response) {
+    try {
+      const data = await PayoutSvc.getUpcomingForProvider(req.user!.userId);
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   // GET /v1/admin/payouts?status=failed&failureReason=&page=&limit=
   static async listForAdmin(req: Request, res: Response) {
     try {
