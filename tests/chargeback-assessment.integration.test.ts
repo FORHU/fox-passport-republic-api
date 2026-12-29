@@ -137,7 +137,9 @@ describe("chargeback assessments", () => {
     });
 
     const { body } = await call(Ctrl.list, "admin", ids.matched);
-    expect(body.data.providerIds).toEqual([ids.owner]);
+    expect(body.data.providers).toEqual([
+      { id: ids.owner, name: "owner", agreements: [] },
+    ]);
     expect(body.data.assessments.map((a: { id: string }) => a.id)).toEqual([
       second.body.data.id,
       first.body.data.id,
@@ -235,12 +237,21 @@ describe("chargeback assessments", () => {
       await tx.$executeRaw`SET LOCAL session_replication_role = replica`;
       await tx.agreement.update({
         where: { id: agreementId },
-        data: { status: "active", contentHash: "x", partyName: "owner" },
+        data: {
+          status: "active",
+          contentHash: "x",
+          partyName: "owner",
+          signBy: new Date(),
+        },
       });
     });
     const { status, body } = await named();
     expect(status).toBe(201);
     expect(body.data.agreementId).toBe(agreementId);
+    const listed = await call(Ctrl.list, "admin", ids.matched);
+    expect(listed.body.data.providers[0].agreements).toMatchObject([
+      { id: agreementId, role: "providerFoxer" },
+    ]);
   });
 
   it("knows everyone paid from an event's payment", async () => {
@@ -301,7 +312,7 @@ describe("chargeback assessments", () => {
     });
     ids.event = dispute.id;
     const { body } = await call(Ctrl.list, "admin", dispute.id);
-    expect(body.data.providerIds.sort()).toEqual(
+    expect(body.data.providers.map((p: { id: string }) => p.id).sort()).toEqual(
       [ids.stranger, ids.owner].sort(),
     );
     const platform = { responsible: "platform" };

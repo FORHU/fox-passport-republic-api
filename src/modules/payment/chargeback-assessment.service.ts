@@ -21,11 +21,11 @@ export default class ChargebackAssessmentSvc {
   static async list(disputeId: string) {
     const parties = await ChargebackAssessmentRepo.parties(disputeId);
     if (!parties) throw notFound("Chargeback");
-    return {
-      assessments: await ChargebackAssessmentRepo.list(disputeId),
-      /** Who can be named as the provider. */
-      providerIds: parties.payees,
-    };
+    const [assessments, providers] = await Promise.all([
+      ChargebackAssessmentRepo.list(disputeId),
+      ChargebackAssessmentRepo.providers(parties.payees),
+    ]);
+    return { assessments, providers };
   }
 
   static async assess(disputeId: string, input: Assessment, actor: AuditActor) {

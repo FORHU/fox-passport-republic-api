@@ -81,6 +81,28 @@ export default class ChargebackAssessmentRepo {
     return { payers, payees: [...new Set(payees)] };
   }
 
+  /** People who can be named, with the agreements each of them signed. */
+  static async providers(ids: string[]) {
+    const [users, agreements] = await Promise.all([
+      prisma.user.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, name: true },
+      }),
+      prisma.agreement.findMany({
+        where: { userId: { in: ids }, status: { in: SIGNED } },
+        select: { id: true, userId: true, role: true, effectiveAt: true },
+        orderBy: { effectiveAt: "desc" },
+      }),
+    ]);
+    return ids.map((id) => ({
+      id,
+      name: users.find((u) => u.id === id)?.name ?? null,
+      agreements: agreements
+        .filter((a) => a.userId === id)
+        .map(({ userId: _, ...agreement }) => agreement),
+    }));
+  }
+
   static async signedBy(agreementId: string, userId: string) {
     const found = await prisma.agreement.count({
       where: { id: agreementId, userId, status: { in: SIGNED } },
