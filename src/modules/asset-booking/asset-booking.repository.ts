@@ -125,6 +125,31 @@ export default class AssetBookingRepo {
   }
 
   /** Null when the booking was no longer in one of `from`. */
+  /**
+   * Paid gear bookings due to complete (api#984): confirmed by the customer
+   * and over by [now], or never confirmed and over by [unconfirmedOverBy].
+   */
+  static async findDueToComplete(
+    now: Date,
+    unconfirmedOverBy: Date,
+    take: number,
+  ) {
+    return prisma.assetBooking.findMany({
+      where: {
+        OR: [
+          { status: ItemBookingStatus.active, endDate: { lte: now } },
+          {
+            status: ItemBookingStatus.confirmed,
+            endDate: { lte: unconfirmedOverBy },
+          },
+        ],
+      },
+      select: { id: true, status: true },
+      orderBy: { endDate: "asc" },
+      take,
+    });
+  }
+
   static async updateStatus(
     id: string,
     status: ItemBookingStatus,

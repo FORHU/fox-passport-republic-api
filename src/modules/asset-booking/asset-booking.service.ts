@@ -39,7 +39,9 @@ import {
 import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import {
   cannotChangeTo,
+  ITEM_COMPLETE_TOO_EARLY_MESSAGE,
   ITEM_OVER_CANCEL_MESSAGE,
+  ITEM_UNCONFIRMED_COMPLETE_AFTER_MS,
   itemBookingIsOver,
   statusesBefore,
 } from "../../utils/booking-status";
@@ -506,31 +508,83 @@ export default class AssetBookingSvc {
       isOwner || (isBooker && status !== ItemBookingStatus.completed);
     if (!allowed) throw new AppError("Unauthorized", 403);
 
+    // api#984: the owner completes it only once the customer has confirmed
+    // it and it is over; completing starts the payouts.
+    const completing = status === ItemBookingStatus.completed;
+    if (completing) {
+      if (booking.status === ItemBookingStatus.confirmed) {
+        throw new AppError(ITEM_COMPLETE_TOO_EARLY_MESSAGE, 409);
+      }
+      if (booking.status !== ItemBookingStatus.active) {
+        throw cannotChangeTo(status);
+      }
+      if (!itemBookingIsOver(booking.endDate)) {
+        throw new AppError(ITEM_COMPLETE_TOO_EARLY_MESSAGE, 409);
+      }
+    }
+
     const updated = await AssetBookingRepo.updateStatus(
       id,
       status as ItemBookingStatus,
-      statusesBefore(status),
+      completing ? [ItemBookingStatus.active] : statusesBefore(status),
     );
     if (!updated) throw cannotChangeTo(status);
 
-    if (status === ItemBookingStatus.completed) {
-      try {
-        await PayoutSvc.createPayoutsForAssetBooking(id);
-      } catch (err) {
-        console.error(`Payout failed for asset booking ${id}`, err);
-      }
-      import("../users/specialization.service")
-        .then(({ default: SpecializationSvc }) => {
-          const assetId = booking.asset?.id ?? booking.assetId;
-          const ownerId = booking.asset?.ownerId ?? booking.asset?.owner?.id;
-          if (assetId && ownerId)
-            return SpecializationSvc.checkProviderAsset(assetId, ownerId);
-        })
-        .catch(() => {});
-    }
+    if (completing) await this.afterCompleted(updated);
 
     announceBookingChanged(booking.userId, booking.asset?.ownerId);
     return updated;
+  }
+
+  /**
+   * The completion sweep (api#984): completes the gear bookings that are due,
+   * as `ITEM_UNCONFIRMED_COMPLETE_AFTER_MS` describes, and starts their
+   * payouts. Each completes in one guarded write, so a dispute or the owner
+   * completing it meanwhile leaves it alone. Returns how many it completed.
+   */
+  static async completeOver(now = new Date(), limit = 50) {
+    const due = await AssetBookingRepo.findDueToComplete(
+      now,
+      new Date(now.getTime() - ITEM_UNCONFIRMED_COMPLETE_AFTER_MS),
+      limit,
+    );
+    let completed = 0;
+    for (const row of due) {
+      const done = await AssetBookingRepo.updateStatus(
+        row.id,
+        ItemBookingStatus.completed,
+        [row.status],
+      );
+      if (!done) continue;
+      await this.afterCompleted(done);
+      announceBookingChanged(done.userId, done.asset?.ownerId);
+      completed++;
+    }
+    return completed;
+  }
+
+  /** What follows a completed gear booking: its payouts, then badges. */
+  private static async afterCompleted(booking: {
+    id: string;
+    assetId: string;
+    asset: { ownerId: string } | null;
+  }) {
+    try {
+      await PayoutSvc.createPayoutsForAssetBooking(booking.id);
+    } catch (err) {
+      // The payout sweep finds it by `payoutsDueAt` (api#954).
+      console.error(`Payout failed for asset booking ${booking.id}`, err);
+    }
+    const ownerId = booking.asset?.ownerId;
+    import("../users/specialization.service")
+      .then(({ default: SpecializationSvc }) => {
+        if (ownerId)
+          return SpecializationSvc.checkProviderAsset(
+            booking.assetId,
+            ownerId,
+          );
+      })
+      .catch(() => {});
   }
 
   /** What cancelling would refund, for the person who booked it (api#839). */

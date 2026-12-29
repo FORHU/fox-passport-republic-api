@@ -138,6 +138,35 @@ export default class ServiceBookingRepo {
     return count === 1;
   }
 
+  /**
+   * Paid service bookings due to complete (api#984): confirmed by the
+   * customer and over by [now], or never confirmed and over by
+   * [unconfirmedOverBy]. A service with no end date ends when it starts.
+   */
+  static async findDueToComplete(
+    now: Date,
+    unconfirmedOverBy: Date,
+    take: number,
+  ) {
+    const overBy = (at: Date): Prisma.ServiceBookingWhereInput => ({
+      OR: [
+        { endDate: { lte: at } },
+        { endDate: null, scheduledDate: { lte: at } },
+      ],
+    });
+    return prisma.serviceBooking.findMany({
+      where: {
+        OR: [
+          { status: ItemBookingStatus.active, ...overBy(now) },
+          { status: ItemBookingStatus.confirmed, ...overBy(unconfirmedOverBy) },
+        ],
+      },
+      select: { id: true, status: true },
+      orderBy: { scheduledDate: "asc" },
+      take,
+    });
+  }
+
   /** Null when the booking was no longer in one of `from`. */
   static async updateStatus(
     id: string,

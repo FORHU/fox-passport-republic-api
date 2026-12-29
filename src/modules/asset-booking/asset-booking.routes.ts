@@ -31,7 +31,8 @@ router.get("/:id/cancel-preview", authenticate, AssetBookingCtrl.previewCancel);
 // Protected — cancel booking
 router.delete("/:id", authenticate, AssetBookingCtrl.cancel);
 
-// Protected — client confirms equipment received (releases escrow)
+// Protected — client confirms the gear arrived; it then completes, and its
+// payouts start, once it is over (api#984)
 router.patch(
   "/:id/confirm-arrival",
   authenticate,

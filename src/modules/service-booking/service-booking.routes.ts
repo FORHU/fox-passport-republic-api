@@ -36,7 +36,8 @@ router.get(
 // Protected — cancel booking
 router.delete("/:id", authenticate, ServiceBookingCtrl.cancel);
 
-// Protected — client confirms provider arrived (releases escrow)
+// Protected — client confirms the service was done; it then completes, and
+// its payouts start, once it is over (api#984)
 router.patch(
   "/:id/confirm-arrival",
   authenticate,
