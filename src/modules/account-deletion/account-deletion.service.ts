@@ -18,6 +18,7 @@ import {
   passportCache,
   userCache,
 } from "../../utils/cache-namespaces";
+import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
 import ReferralRepo from "../referral/referral.repository";
 import FacebookService from "../facebook/facebook.service";
 
@@ -87,12 +88,37 @@ export default class AccountDeletionSvc {
   static async openObligations(userId: string, now = new Date()) {
     const LIVE = ["pending", "confirmed", "active"] as const;
     const live = { in: [...LIVE] };
+    // For whoever is paid by it, a confirmed booking stays open after its end,
+    // until it is completed and their payout exists (api#1008).
+    const unsettled: Prisma.BookingWhereInput = {
+      OR: [
+        { status: live, endAt: { gt: now } },
+        { status: { in: ["confirmed", "active"] } },
+      ],
+    };
+    const supplies: Prisma.EventAssetTransactionWhereInput &
+      Prisma.EventServiceTransactionWhereInput &
+      Prisma.EventVenueTransactionWhereInput = {
+      providerId: userId,
+      status: { in: [...RESERVING_TRANSACTION_STATUSES] },
+    };
+    const suppliedBy: Prisma.BookingWhereInput = {
+      OR: [
+        { assetTransactions: { some: supplies } },
+        { serviceTransactions: { some: supplies } },
+        { venueTransactions: { some: supplies } },
+      ],
+    };
     const [
       bookingsAsGuest,
       bookingsAsOrganizer,
+      bookingsAsSupplier,
       itemBookingsAsCustomer,
       itemBookingsAsProvider,
       disputedBookings,
+      problemReports,
+      agreementDisputes,
+      chargebacks,
       appointments,
       pendingRefunds,
       pendingPayouts,
@@ -102,10 +128,13 @@ export default class AccountDeletionSvc {
         where: { userId, status: { in: [...LIVE] }, endAt: { gt: now } },
       }),
       prisma.booking.count({
+        where: { event: { organizerId: userId }, ...unsettled },
+      }),
+      // Their own events are counted above.
+      prisma.booking.count({
         where: {
-          event: { organizerId: userId },
-          status: { in: [...LIVE] },
-          endAt: { gt: now },
+          AND: [unsettled, suppliedBy],
+          event: { organizerId: { not: userId } },
         },
       }),
       Promise.all([
@@ -124,7 +153,7 @@ export default class AccountDeletionSvc {
         prisma.booking.count({
           where: {
             status: "disputed",
-            OR: [{ userId }, { event: { organizerId: userId } }],
+            OR: [{ userId }, { event: { organizerId: userId } }, suppliedBy],
           },
         }),
         prisma.assetBooking.count({
@@ -140,13 +169,27 @@ export default class AccountDeletionSvc {
           },
         }),
       ]).then(([a, b, c]) => a + b + c),
+      prisma.bookingProblem.count({
+        where: {
+          status: "open",
+          booking: {
+            OR: [{ userId }, { event: { organizerId: userId } }, suppliedBy],
+          },
+        },
+      }),
+      prisma.agreementDispute.count({
+        where: { foxerId: userId, status: "open" },
+      }),
+      this.openChargebacks(userId),
       prisma.appointment.count({ where: { userId, status: "active" } }),
       // Owed to the person through any booking or payment of theirs (api#902):
       // gear and service refunds carry only their own booking, and checkout
       // refunds only the payment.
       prisma.refund.count({
         where: {
-          status: "pending",
+          // A refund that failed is still owed.
+          status: { in: ["pending", "failed"] },
+          amount: { gt: 0 },
           OR: [
             { booking: { userId } },
             { assetBooking: { userId } },
@@ -155,7 +198,22 @@ export default class AccountDeletionSvc {
           ],
         },
       }),
-      prisma.payout.count({ where: { providerId: userId, status: "pending" } }),
+      // So is a payout that failed, unless its booking was refunded.
+      prisma.payout.count({
+        where: {
+          providerId: userId,
+          OR: [
+            { status: "pending" },
+            {
+              status: "failed",
+              OR: [
+                { failureReason: null },
+                { failureReason: { not: "source_refunded" } },
+              ],
+            },
+          ],
+        },
+      }),
       prisma.partnerInvestment.count({
         where: {
           status: "active",
@@ -177,9 +235,13 @@ export default class AccountDeletionSvc {
     const open = {
       bookingsAsGuest,
       bookingsAsOrganizer,
+      bookingsAsSupplier,
       itemBookingsAsCustomer,
       itemBookingsAsProvider,
       disputedBookings,
+      problemReports,
+      agreementDisputes,
+      chargebacks,
       appointments,
       pendingRefunds,
       pendingPayouts,
@@ -190,6 +252,47 @@ export default class AccountDeletionSvc {
     ) as Partial<typeof open>;
   }
 
+  /** Bank disputes not decided yet, over what they paid or were paid from. */
+  private static async openChargebacks(userId: string): Promise<number> {
+    const open = await prisma.paymentDispute.findMany({
+      where: { status: { notIn: ["won", "lost", "warning_closed"] } },
+      select: {
+        stripeChargeId: true,
+        payment: {
+          select: {
+            invoice: { select: { payerId: true } },
+            assetBooking: {
+              select: { userId: true, asset: { select: { ownerId: true } } },
+            },
+            serviceBooking: {
+              select: { userId: true, service: { select: { ownerId: true } } },
+            },
+          },
+        },
+      },
+    });
+    if (open.length === 0) return 0;
+    const paidFrom = await prisma.payout.findMany({
+      where: {
+        providerId: userId,
+        sourceChargeId: { in: open.map((d) => d.stripeChargeId) },
+      },
+      select: { sourceChargeId: true },
+    });
+    const charges = new Set(paidFrom.map((p) => p.sourceChargeId));
+    return open.filter(
+      ({ stripeChargeId, payment: p }) =>
+        charges.has(stripeChargeId) ||
+        [
+          p?.invoice?.payerId,
+          p?.assetBooking?.userId,
+          p?.assetBooking?.asset.ownerId,
+          p?.serviceBooking?.userId,
+          p?.serviceBooking?.service.ownerId,
+        ].includes(userId),
+    ).length;
+  }
+
   /** Refuses (409) while `openObligations` finds anything (DEC-005). */
   static async assertDeletable(userId: string) {
     // Listings other people's records still point at (api#482).
@@ -198,10 +301,14 @@ export default class AccountDeletionSvc {
     const open = await this.openObligations(userId);
     const labels: Record<string, string> = {
       bookingsAsGuest: "upcoming bookings",
-      bookingsAsOrganizer: "upcoming bookings on events they run",
+      bookingsAsOrganizer: "bookings on events they run",
+      bookingsAsSupplier: "bookings on events they supply",
       itemBookingsAsCustomer: "open gear or service bookings",
       itemBookingsAsProvider: "open bookings of their gear or services",
       disputedBookings: "disputed bookings",
+      problemReports: "open problem reports",
+      agreementDisputes: "open agreement disputes",
+      chargebacks: "open bank disputes",
       appointments: "active organizer or helper appointments",
       pendingRefunds: "pending refunds",
       pendingPayouts: "pending payouts",
