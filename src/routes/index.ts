@@ -25,6 +25,7 @@ import publicEventRoutes from "../modules/public-event/public-event.routes";
 import publicAgreementRoutes from "../modules/public-agreement/public-agreement.routes";
 import agreementRoutes from "../modules/agreement/agreement.routes";
 import agreementAdminRoutes from "../modules/agreement/agreement-admin.routes";
+import consentRoutes from "../modules/consent/consent.routes";
 import invitationRoutes from "../modules/invitation/invitation.routes";
 import personalCodeRoutes from "../modules/personal-code/personal-code.routes";
 import notificationRoutes from "../modules/notifications/user-notification.routes";
@@ -135,6 +136,7 @@ router.use("/v1/public-agreements", publicAgreementRoutes);
 // Foxer agreements with FoxPassport (api#942).
 router.use("/v1/agreements", agreementRoutes);
 router.use("/v1/admin/agreements", agreementAdminRoutes);
+router.use("/v1/consent", consentRoutes);
 // Guest invitations by link (api#569); public, the token is the invitation.
 router.use("/v1/invitations", invitationRoutes);
 // A citizen's personal QR (api#605): own code and replace need sign-in; the lookup is public.
