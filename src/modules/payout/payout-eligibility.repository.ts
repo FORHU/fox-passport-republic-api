@@ -1,4 +1,5 @@
 import {
+  AgreementDisputeStatus,
   BookingStatus,
   PayoutSourceType,
   RefundFor,
@@ -17,6 +18,8 @@ import { payoutEligibleAt, serviceEndsAt } from "../../utils/booking-status";
  * - `booking_not_completed`: that time is over, and it waits to be completed
  *   (an event nobody was checked in to waits for an admin).
  * - `booking_disputed`: the customer reported a problem.
+ * - `agreement_disputed`: the payee or FoxPassport disputes it under the payee's
+ *   agreement (api#946).
  * - `payment_disputed`: their bank is taking the payment back, or has.
  * - `refund_pending`: a refund of it isn't settled.
  */
@@ -25,6 +28,7 @@ export type PayoutDelay =
   | "protection_period"
   | "booking_not_completed"
   | "booking_disputed"
+  | "agreement_disputed"
   | "payment_disputed"
   | "refund_pending";
 
@@ -35,11 +39,12 @@ export interface PayoutEligibility {
   delay: PayoutDelay | null;
 }
 
-type Source = Pick<Payout, "sourceType" | "sourceId"> & {
+type Source = Pick<Payout, "providerId" | "sourceType" | "sourceId"> & {
   sourceChargeId?: string | null;
 };
 
 type Paid = {
+  bookingId: string;
   status: BookingStatus;
   endsAt: Date;
   customerConfirmedAt: Date | null;
@@ -79,6 +84,7 @@ export default class PayoutEligibilityRepo {
     now: Date,
   ): Promise<PayoutDelay | null> {
     if (paid.status === BookingStatus.disputed) return "booking_disputed";
+    if (await this.agreementDisputed(payout, paid)) return "agreement_disputed";
     if (await this.chargedBack(payout, paid)) return "payment_disputed";
     if (await this.refundOpen(paid)) return "refund_pending";
     if (now < paid.endsAt) return "booking_not_over";
@@ -88,6 +94,17 @@ export default class PayoutEligibilityRepo {
     return paid.status === BookingStatus.completed
       ? null
       : "booking_not_completed";
+  }
+
+  private static async agreementDisputed(payout: Source, paid: Paid) {
+    const open = await prisma.agreementDispute.count({
+      where: {
+        status: AgreementDisputeStatus.open,
+        foxerId: payout.providerId,
+        bookingId: paid.bookingId,
+      },
+    });
+    return open > 0;
   }
 
   private static async chargedBack(payout: Source, paid: Paid) {
@@ -157,6 +174,7 @@ export default class PayoutEligibilityRepo {
     const b = await prisma.assetBooking.findUnique({ where: { id } });
     return (
       b && {
+        bookingId: id,
         status: b.status,
         endsAt: b.endDate,
         customerConfirmedAt: b.customerConfirmedAt,
@@ -174,6 +192,7 @@ export default class PayoutEligibilityRepo {
     });
     return (
       b && {
+        bookingId: id,
         status: b.status,
         endsAt: serviceEndsAt(b),
         customerConfirmedAt: b.customerConfirmedAt,
@@ -213,6 +232,7 @@ export default class PayoutEligibilityRepo {
     const lineIds = lineId ? [lineId] : all;
     const sources = lineId ? lineIds : [...all, id];
     return {
+      bookingId: id,
       status: b.status,
       endsAt: b.endAt,
       customerConfirmedAt: b.customerConfirmedAt,

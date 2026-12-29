@@ -212,6 +212,11 @@ const ALLOW_LIST = new Set([
   "agreement.routes.ts GET /:id",
   "agreement.routes.ts POST /:id/accept",
   "agreement.routes.ts POST /:id/decline",
+  // Dispute submission and history are scoped by AgreementSvc to the Foxer's
+  // own signed agreement; no broader capability is required for self-service.
+  "agreement.routes.ts GET /:id/disputes",
+  "agreement.routes.ts POST /:id/disputes",
+  "agreement.routes.ts POST /:id/disputes/:disputeId/evidence",
 
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",
