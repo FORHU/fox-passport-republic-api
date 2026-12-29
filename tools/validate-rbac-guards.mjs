@@ -68,6 +68,16 @@ const MAX_UNGUARDED_ROUTES = 173;
 const ALLOW_LIST = new Set([
   // "users.routes.ts GET /:id/profile — self-service, no separate permission needed",
 
+  // Consent evidence (api#982). The policy endpoint answers only for the
+  // caller's own event/gear/service booking; acceptance and optional preference
+  // routes derive userId from the session; the records route reads only that
+  // session user's own evidence. Admin reads and draft creation carry
+  // `admin:access` and are audited in ConsentSvc.
+  "consent.routes.ts GET /cancellation-policy/:kind/:id",
+  "consent.routes.ts POST /acceptances",
+  "consent.routes.ts POST /optional-preferences",
+  "consent.routes.ts GET /acceptances/mine",
+
   // The waitlist dashboard reads only the signed-in Citizen's own entries.
   "waitlist.routes.ts GET /me",
 
