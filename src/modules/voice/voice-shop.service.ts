@@ -11,6 +11,7 @@ import RewardSettingsService from "../reward-settings/reward-settings.service";
 import VoiceRepo from "./voice.repository";
 import VoiceShopRepo from "./voice-shop.repository";
 import VoiceService from "./voice.service";
+import WalletReversalSvc from "./wallet-reversal.service";
 import SavedCardsSvc from "../payment/saved-cards.service";
 
 const stripeAdapter = new StripeAdapter();
@@ -353,6 +354,9 @@ export default class VoiceShopService {
       );
       if (first) await VoiceShopService.credit(tx, purchase);
     });
+    // Refunded or disputed before it could be credited. If Stripe can't be
+    // asked now, the event is sent again and only this part runs.
+    if (paymentIntentId) await WalletReversalSvc.sync(paymentIntentId);
   }
 
   /** The payer never finished; nothing was charged. */

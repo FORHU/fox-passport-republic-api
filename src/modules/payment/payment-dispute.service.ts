@@ -2,6 +2,7 @@ import type Stripe from "stripe";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { fromStripeAmount } from "../../utils/currency";
+import WalletReversalSvc from "../voice/wallet-reversal.service";
 
 const idOf = (v: string | { id: string } | null | undefined) =>
   typeof v === "string" ? v : (v?.id ?? null);
@@ -12,7 +13,7 @@ const idOf = (v: string | { id: string } | null | undefined) =>
  * the platform balance straight away, whoever was already paid out.
  *
  * This records each dispute so admins can see it and respond before the
- * evidence deadline. Nothing is reversed automatically: whether to claw a
+ * evidence deadline. No payout is reversed automatically: whether to claw a
  * payout back is an admin's decision, made with the existing refund and
  * reversal tools (api#363).
  */
@@ -52,6 +53,11 @@ export default class PaymentDisputeSvc {
       `⚠️ Chargeback ${dispute.id} (${dispute.status}) on charge ${data.stripeChargeId}: ` +
         `${data.amount.toFixed(2)} ${dispute.currency.toUpperCase()}, reason ${dispute.reason}`,
     );
+    // Tokens and voice packages have no payout to hold: what they bought goes
+    // back while the bank has the money, and returns if the dispute is won.
+    if (!payment && paymentIntentId) {
+      await WalletReversalSvc.sync(paymentIntentId);
+    }
     return record;
   }
 

@@ -460,6 +460,8 @@ export default class RewardRepo {
           messages: true,
           tokens: true,
           boughtTokensSpent: true,
+          takenBackUnits: true,
+          reversedAt: true,
           createdAt: true,
           completedAt: true,
         },

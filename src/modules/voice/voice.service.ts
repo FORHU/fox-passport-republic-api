@@ -2,6 +2,8 @@ import { AppError, notFound } from "../../utils/errors";
 import type { AppTransactionClient } from "../../utils/prisma";
 import RewardSettingsService from "../reward-settings/reward-settings.service";
 import VoiceRepo from "./voice.repository";
+import VoiceShopRepo from "./voice-shop.repository";
+import WalletReversalSvc from "./wallet-reversal.service";
 
 /** What the payment rules read from a private chat between two citizens. */
 export interface PaidChat {
@@ -204,6 +206,7 @@ export default class VoiceService {
       conversationId,
     )) {
       const before = await VoiceRepo.returnsSoFar(tx, conversationId, userId);
+      await VoiceShopRepo.lockOwing(tx, userId);
       await VoiceRepo.give(tx, userId, spent);
       // Two returns at once make the same key, so only one is kept.
       await VoiceRepo.record(tx, {
@@ -213,6 +216,7 @@ export default class VoiceService {
         conversationId,
         key: `return:${conversationId}:${userId}:${before}`,
       });
+      await WalletReversalSvc.afterReturn(tx, userId, "voice_package", spent);
     }
   }
 

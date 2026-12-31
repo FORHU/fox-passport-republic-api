@@ -240,6 +240,14 @@ Validated and priced by `PricingSvc.validateAndCalculateVoucher` — active wind
 
 ---
 
+## Tokens and voice packages
+
+Not refundable once bought (owner, 31 Dec 2026), but the payment can still be undone: a refund the law asks for, a card used without permission, a chargeback. `WalletReversalSvc` then takes back what is unspent. It reads the payment's whole state from Stripe on `charge.refunded`, a failed refund and every `charge.dispute.*`, so events may repeat or come out of order.
+
+- A part refund takes back that part, rounded up.
+- An open or lost chargeback takes it back; a won one returns it; an inquiry (`warning_*`) does nothing.
+- Earned Tokens and later top-ups are never used to cover it. What was already spent stays on the purchase (`reversedUnits - takenBackUnits`) and is logged as `[PAYMENT-ATTENTION]`. Whether to recover it is an owner decision.
+
 ## Summary of gaps worth someone's attention
 
 1. **`EventTemplate.platformFeePct` is write-only** — _(Superseded Nov 2026)_ Event fees now come from `event_item` fee rules per category (§1a); the template column is deprecated.
