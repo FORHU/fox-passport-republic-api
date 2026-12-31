@@ -16,6 +16,19 @@ router.get(
   requirePermission("fees:manage"),
   PlatformFeeConfigCtrl.getAll,
 );
+// Before /:id.
+router.get(
+  "/settings",
+  authenticate,
+  requirePermission("fees:manage"),
+  PlatformFeeConfigCtrl.settings,
+);
+router.put(
+  "/settings/:key",
+  authenticate,
+  requirePermission("fees:manage"),
+  PlatformFeeConfigCtrl.setSetting,
+);
 router.get(
   "/preview",
   authenticate,

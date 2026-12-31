@@ -20,6 +20,7 @@ import { calculateBillingPeriods } from "../../utils/pricing";
 import { PACKAGE_REPRICE_REQUIRED, settlePackagePrice } from "./package-price";
 import {
   EVENT_ITEM_TRANSACTION_TYPE,
+  EVENT_PROCESSING_TRANSACTION_TYPE,
   type EventItemFeeInput,
   type EventItemFeeRate,
 } from "./event-item-fee";
@@ -135,7 +136,8 @@ export default class PricingSvc {
 
   /**
    * The rules that can price an Event line: `event_item` rules in force that
-   * have a percentage. Catch-all rules (no transaction type) are left out on
+   * have a percentage, and the `event_processing` ones for its processing fee
+   * (`pickPricingRule` never mixes the two). Catch-all rules (no transaction type) are left out on
    * purpose: they were written for `event`/`sponsorship` pricing, and letting
    * their `priority` or `subcategory` compete would let them override the
    * `event_item` default, or block checkout with a fixed-amount-only rule.
@@ -146,7 +148,12 @@ export default class PricingSvc {
         AND: [
           activeRuleWhere(new Date()),
           {
-            transactionType: EVENT_ITEM_TRANSACTION_TYPE,
+            transactionType: {
+              in: [
+                EVENT_ITEM_TRANSACTION_TYPE,
+                EVENT_PROCESSING_TRANSACTION_TYPE,
+              ],
+            },
             percentage: { not: null },
           },
         ],
@@ -164,6 +171,20 @@ export default class PricingSvc {
       category: item.itemType ?? undefined,
       subcategory: item.listingCategory ?? undefined,
     });
+  }
+
+  private static pickProcessingRule(rules: PlatformFeeConfig[]) {
+    return pickPricingRule(
+      rules.filter(
+        (r) => r.transactionType === EVENT_PROCESSING_TRANSACTION_TYPE,
+      ),
+      { transactionType: EVENT_PROCESSING_TRANSACTION_TYPE },
+    );
+  }
+
+  /** The rule that sets the processing fee now, or null for the default. */
+  static async resolveProcessingFeeRule() {
+    return this.pickProcessingRule(await this.fetchEventItemRules());
   }
 
   /**
@@ -237,8 +258,8 @@ export default class PricingSvc {
    * - The FoxPassport fee per line comes only from `event_item` fee rules
    *   (`resolveEventItemFeeRates`), never from `PLATFORM_FEE_PERCENT` or the
    *   template's `platformFeePct`.
-   * - The processing fee is `PROCESSING_FEE_PERCENT` unless `processingFeePct`
-   *   is given.
+   * - The processing fee is the `event_processing` rule's, or
+   *   `PROCESSING_FEE_PERCENT` without one, unless `processingFeePct` is given.
    * - `days` (default 1) prices an event booked over several days: every
    *   Foxer's price is per day, and the fees follow from it.
    */
@@ -470,7 +491,10 @@ export default class PricingSvc {
     return buildEventBreakdown(lines, {
       commissionPct,
       platformFees,
-      processingFeePct: options?.processingFeePct ?? PROCESSING_FEE_PERCENT,
+      processingFeePct:
+        options?.processingFeePct ??
+        this.pickProcessingRule(rules)?.percentage?.toNumber() ??
+        PROCESSING_FEE_PERCENT,
     });
   }
 

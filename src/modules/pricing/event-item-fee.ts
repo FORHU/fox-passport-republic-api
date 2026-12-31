@@ -21,6 +21,12 @@ import {
  */
 export const EVENT_ITEM_TRANSACTION_TYPE = "event_item";
 
+/**
+ * The processing fee on each Foxer line of an Event: one percentage, whatever
+ * the item. Without a rule of this type, `PROCESSING_FEE_PERCENT` applies.
+ */
+export const EVENT_PROCESSING_TRANSACTION_TYPE = "event_processing";
+
 export type EventItemType = ComponentType;
 
 export const EVENT_ITEM_TYPES = Object.values(ComponentType) as EventItemType[];
