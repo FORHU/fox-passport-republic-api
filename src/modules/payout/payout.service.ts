@@ -32,6 +32,7 @@ import {
 } from "../../utils/stripe-errors";
 import {
   DEFAULT_CURRENCY,
+  decimalsOf,
   fromStripeAmount,
   toStripeAmount,
 } from "../../utils/currency";
@@ -1291,6 +1292,9 @@ export default class PayoutSvc {
    * it. `paidAt` is when the booking was paid; callers without one get "now",
    * which is never earlier than the payment.
    *
+   * Shares are rounded down to what [currency] can pay and the owner keeps the
+   * rest, so together they are never more than `ownerAmount`.
+   *
    * Read-only: does not create or fire any Payout. Callers own that, since
    * one fires a Stripe transfer immediately (`payTogether`) and the other
    * defers it until after its own DB transaction commits.
@@ -1302,6 +1306,7 @@ export default class PayoutSvc {
     ownerAmount: number,
     target: { targetVenueId: string } | { targetEventId: string },
     paidAt: Date = new Date(),
+    currency: string = DEFAULT_CURRENCY,
   ): Promise<{
     ownerAmount: number;
     investorCuts: { partnerId: string; amount: number }[];
@@ -1319,21 +1324,29 @@ export default class PayoutSvc {
     if (investments.length === 0) return { ownerAmount, investorCuts: [] };
 
     let remainingPercent = 100;
-    let remainingOwnerAmount = ownerAmount;
-    const investorCuts: { partnerId: string; amount: number }[] = [];
+    const whole = new Prisma.Decimal(ownerAmount);
+    let remainingOwnerAmount = whole;
+    const cuts = new Map<string, Prisma.Decimal>();
     for (const inv of investments) {
       const percent = Math.min(inv.revenueSharePercent!, remainingPercent);
       if (percent <= 0) continue;
       remainingPercent -= percent;
-      const cut = ownerAmount * (percent / 100);
-      remainingOwnerAmount -= cut;
+      const cut = whole
+        .mul(percent)
+        .div(100)
+        .toDecimalPlaces(decimalsOf(currency), Prisma.Decimal.ROUND_DOWN);
+      remainingOwnerAmount = remainingOwnerAmount.sub(cut);
       // One payout each per source, however many investments they made in it
       // (api#955): the second would be taken for a repeat of the first.
-      const theirs = investorCuts.find((c) => c.partnerId === inv.partnerId);
-      if (theirs) theirs.amount += cut;
-      else investorCuts.push({ partnerId: inv.partnerId, amount: cut });
+      cuts.set(inv.partnerId, cut.add(cuts.get(inv.partnerId) ?? 0));
     }
-    return { ownerAmount: remainingOwnerAmount, investorCuts };
+    return {
+      ownerAmount: remainingOwnerAmount.toNumber(),
+      investorCuts: [...cuts].map(([partnerId, amount]) => ({
+        partnerId,
+        amount: amount.toNumber(),
+      })),
+    };
   }
 
   /**
@@ -1353,6 +1366,7 @@ export default class PayoutSvc {
       amount,
       target,
       paidAt,
+      await PayableRepo.chargedCurrency(sourceId),
     );
     for (const cut of investorCuts) {
       orders.push({

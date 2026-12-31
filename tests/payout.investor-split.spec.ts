@@ -73,6 +73,33 @@ describe("PayoutSvc.resolveInvestorSplit", () => {
     });
   });
 
+  it.each([
+    // Half of 100.05 is 50.025: rounded by themselves, both became 50.03.
+    [100.05, "PHP", [50], 50.03, [50.02]],
+    [100, "PHP", [33.33, 33.33, 33.34], 0, [33.33, 33.33, 33.34]],
+    [0.05, "PHP", [30, 30, 30], 0.02, [0.01, 0.01, 0.01]],
+    [101, "JPY", [50], 51, [50]],
+  ])(
+    "shares %s %s without paying more than it",
+    async (whole, currency, percents, owner, cuts) => {
+      const { db } = dbReturning(
+        percents.map((p, i) => ({
+          partnerId: `p${i}`,
+          revenueSharePercent: p,
+        })),
+      );
+      const result = await PayoutSvc.resolveInvestorSplit(
+        db,
+        whole,
+        { targetVenueId: "v1" },
+        new Date(),
+        currency,
+      );
+      expect(result.ownerAmount).toBe(owner);
+      expect(result.investorCuts.map((c) => c.amount)).toEqual(cuts);
+    },
+  );
+
   it("cuts accepted shares from the owner's amount, capped at 100%", async () => {
     const { db } = dbReturning([
       { partnerId: "a", revenueSharePercent: 70 },

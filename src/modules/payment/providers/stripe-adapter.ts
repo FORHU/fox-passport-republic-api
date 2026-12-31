@@ -1,6 +1,7 @@
 import Stripe from "stripe";
 import { STRIPE_SECRET_KEY } from "../../../config";
 import { toStripeCents } from "../../../utils/pricing";
+import { toStripeAmount } from "../../../utils/currency";
 import { constructStripeEvent } from "../../../utils/stripe-webhook";
 import {
   CheckoutSessionData,
@@ -46,10 +47,10 @@ export class StripeAdapter implements PaymentProvider {
             product_data: {
               name: `Invoice ${invoiceId}`,
             },
-            // Stripe expects amount in smallest currency unit (e.g., cents for PHP/USD).
+            // In the smallest unit of the currency: cents, or whole yen.
             // For an Event this is the invoice's grossAmount: the breakdown
             // total the client was shown (#264 T12.3).
-            unit_amount: toStripeCents(amount),
+            unit_amount: toStripeAmount(amount, currency),
           },
           quantity: 1,
         },
