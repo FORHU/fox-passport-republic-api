@@ -37,6 +37,12 @@ const BookingSvc = (await import("../src/modules/booking/booking.service"))
 const AssetBookingSvc = (
   await import("../src/modules/asset-booking/asset-booking.service")
 ).default;
+const TransactionStatusSvc = (
+  await import("../src/modules/transaction-status/transaction-status.service")
+).default;
+const PayoutSvc = (await import("../src/modules/payout/payout.service"))
+  .default;
+const { lineSnapshot } = await import("../src/modules/pricing/event-breakdown");
 const EditSvc = (
   await import("../src/modules/booking-edit-request/booking-edit-request.service")
 ).default;
@@ -48,6 +54,8 @@ describe("the FoxPassport service fee", () => {
   let adminId = "";
   let citizen = "";
   let supplier = "";
+  let caterer = "";
+  let host = "";
   let keptRules: string[] = [];
   let day = 400;
 
@@ -144,12 +152,15 @@ describe("the FoxPassport service fee", () => {
     });
     citizen = (await person("citizen", "user")).id;
     supplier = (await person("supplier", "user")).id;
+    caterer = (await person("caterer", "user")).id;
+    host = (await person("host", "user")).id;
   });
 
   const clear = async () => {
     flag.allowed = true;
     const events = { event: { clientId: citizen } };
     await prisma.eventAssetTransaction.deleteMany({ where: events });
+    await prisma.eventServiceTransaction.deleteMany({ where: events });
     await prisma.payment.deleteMany({
       where: { invoice: { payerId: citizen } },
     });
@@ -168,8 +179,9 @@ describe("the FoxPassport service fee", () => {
   afterEach(clear);
   afterAll(async () => {
     await clear();
-    const ids = { in: [adminId, citizen, supplier] };
+    const ids = { in: [adminId, citizen, supplier, caterer, host] };
     await prisma.asset.deleteMany({ where: { ownerId: supplier } });
+    await prisma.service.deleteMany({ where: { ownerId: ids } });
     await prisma.auditLog.deleteMany({ where: { actorId: ids } });
     await prisma.user.deleteMany({ where: { id: ids } });
   });
@@ -479,4 +491,193 @@ describe("the FoxPassport service fee", () => {
       total: 3000,
     });
   });
+
+  it.each([
+    ["the separate fees", null],
+    ["the one service fee", 11],
+  ] as const)(
+    "accounts for every peso of a mixed package under %s",
+    async (_, percentage) => {
+      const service = (
+        ownerId: string,
+        price: number,
+        billingRate: "hourly" | "one_time",
+      ) =>
+        prisma.service.create({
+          data: {
+            ownerId,
+            category: "catering",
+            name: `Service ${run} ${++day}`,
+            description: "x",
+            price,
+            billingRate,
+            status: "available",
+          },
+        });
+      const feePolicyId =
+        percentage === null ? null : await inForce({ percentage });
+
+      // Sold: two pieces of daily gear and an hourly service, 6 hours.
+      const startAt = new Date(Date.now() + DAY * (day += 5));
+      const endAt = new Date(startAt.getTime() + 6 * 3_600_000);
+      const light = await gear(333.33);
+      const cook = await service(caterer, 217.77, "hourly");
+      const sold = await PricingSvc.calculateEventBreakdownForLines(
+        [
+          {
+            kind: "asset",
+            category: light.category,
+            unitPrice: 333.33,
+            quantity: 2,
+          },
+          { kind: "service", category: cook.category, unitPrice: 1306.62 },
+        ],
+        12.5,
+      );
+      const event = await prisma.event.create({
+        data: {
+          clientId: citizen,
+          organizerId: host,
+          name: `Mixed ${run} ${day}`,
+          description: "x",
+          eventCategory: "corporate",
+          startAt,
+          endAt,
+          guestCount: 10,
+          commissionPct: 12.5,
+          itemsTotal: sold.itemsTotal,
+          hostMarkupAmount: sold.commissionTotal,
+          platformFeeAmount: sold.platformFee,
+          processingFeeAmount: sold.processingFee,
+          totalAmount: sold.total,
+          feePolicyId,
+        },
+      });
+      const booking = await prisma.booking.create({
+        data: {
+          eventId: event.id,
+          userId: citizen,
+          guestCount: 10,
+          totalAmount: sold.total,
+          hostMarkup: sold.commissionTotal,
+          platformFee: sold.platformFee,
+          processingFee: sold.processingFee,
+          status: "pending",
+          startAt,
+          endAt,
+        },
+      });
+      const { category: _a, ...lightLine } = lineSnapshot(sold.lines[0]);
+      const { category: _b, ...cookLine } = lineSnapshot(sold.lines[1]);
+      const of = {
+        eventId: event.id,
+        bookingId: booking.id,
+        status: "approved" as const,
+      };
+      await prisma.eventAssetTransaction.create({
+        data: {
+          ...of,
+          ...lightLine,
+          assetId: light.id,
+          providerId: supplier,
+          quantity: 2,
+        },
+      });
+      await prisma.eventServiceTransaction.create({
+        data: { ...of, ...cookLine, serviceId: cook.id, providerId: caterer },
+      });
+
+      const cents = (v: { toString(): string } | number | null) =>
+        Math.round(Number(v ?? 0) * 100);
+      /** The total, after checking it against its parts and who is paid. */
+      const total = async () => {
+        const b = await prisma.booking.findUniqueOrThrow({
+          where: { id: booking.id },
+          include: { event: true },
+        });
+        const fees = cents(b.platformFee) + cents(b.processingFee);
+        expect(cents(b.event.totalAmount)).toBe(cents(b.totalAmount));
+        expect(cents(b.event.itemsTotal) + cents(b.hostMarkup) + fees).toBe(
+          cents(b.totalAmount),
+        );
+        if (percentage !== null) expect(cents(b.processingFee)).toBe(0);
+        return { total: cents(b.totalAmount), fees };
+      };
+      const owed = async () => {
+        const { dues } = await PayoutSvc.duesForBookings([booking.id]);
+        return dues.reduce((sum, d) => sum + cents(d.amount), 0);
+      };
+      const add = async (
+        kind: "asset" | "service",
+        itemId: string,
+        quantity = 1,
+      ) => {
+        const { items } = await BookingSvc.previewAddedItems({
+          bookingId: booking.id,
+          userId: citizen,
+          kind,
+          itemIds: [itemId],
+          quantity,
+        });
+        const line = (await BookingSvc.addAdHocItem({
+          bookingId: booking.id,
+          userId: citizen,
+          kind,
+          itemId,
+          quantity,
+          idempotencyKey: `k-${Math.random()}`,
+        })) as { id: string };
+        // What it was shown to cost is what it costs.
+        expect((await total()).total).toBe(cents(items[0].newTotalAmount));
+        return line.id;
+      };
+      const answer = (
+        id: string,
+        kind: "asset" | "service",
+        action: "confirm" | "reject" | "cancel",
+        by = supplier,
+      ) =>
+        prisma.$transaction((tx) =>
+          TransactionStatusSvc.transition(tx, {
+            id,
+            kind,
+            action,
+            actorId: action === "cancel" ? citizen : by,
+          }),
+        );
+
+      const start = await total();
+      expect((await owed()) + start.fees).toBe(start.total);
+
+      // The policy changes while the customer is still choosing.
+      await inForce({ percentage: 20 });
+      const speakers = await add("asset", (await gear(149.99)).id, 3);
+      const withSpeakers = await total();
+      const dj = await add(
+        "service",
+        (await service(caterer, 83.33, "hourly")).id,
+      );
+      const cake = await add(
+        "service",
+        (await service(supplier, 1250.05, "one_time")).id,
+      );
+      await answer(speakers, "asset", "confirm");
+      await answer(dj, "service", "confirm", caterer);
+      await answer(cake, "service", "confirm");
+      const full = await total();
+      expect((await owed()) + full.fees).toBe(full.total);
+
+      // One is removed, one is turned down: neither is paid for or paid out.
+      await answer(dj, "service", "cancel");
+      await answer(cake, "service", "cancel");
+      expect(await total()).toEqual(withSpeakers);
+      const refused = await add("asset", (await gear(77.77)).id);
+      await answer(refused, "asset", "reject");
+      expect(await total()).toEqual(withSpeakers);
+      expect((await owed()) + withSpeakers.fees).toBe(withSpeakers.total);
+
+      await answer(speakers, "asset", "cancel");
+      expect(await total()).toEqual(start);
+    },
+  );
 });
