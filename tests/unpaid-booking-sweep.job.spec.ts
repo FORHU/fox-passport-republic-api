@@ -1,12 +1,20 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { schedule, sweep } = vi.hoisted(() => ({
+const { schedule, sweep, gear, services } = vi.hoisted(() => ({
   schedule: vi.fn(),
   sweep: vi.fn(),
+  gear: vi.fn(),
+  services: vi.fn(),
 }));
 vi.mock("node-cron", () => ({ default: { schedule } }));
 vi.mock("../src/modules/payment/payment.service", () => ({
   default: { sweepExpiredPayments: sweep },
+}));
+vi.mock("../src/modules/asset-booking/asset-booking.service", () => ({
+  default: { lapseUnpaid: gear },
+}));
+vi.mock("../src/modules/service-booking/service-booking.service", () => ({
+  default: { lapseUnpaid: services },
 }));
 
 import { scheduleUnpaidBookingSweep } from "../src/jobs/unpaid-booking-sweep.job";
@@ -19,6 +27,8 @@ describe("the unpaid booking sweep job", () => {
   beforeEach(() => {
     schedule.mockReset();
     sweep.mockReset();
+    gear.mockReset().mockResolvedValue(0);
+    services.mockReset().mockResolvedValue(0);
   });
 
   const tick = () => {
@@ -34,6 +44,16 @@ describe("the unpaid booking sweep job", () => {
     expect(when).toBe("*/5 * * * *");
     run();
     expect(sweep).toHaveBeenCalledTimes(1);
+    expect(gear).toHaveBeenCalledTimes(1);
+    expect(services).toHaveBeenCalledTimes(1);
+  });
+
+  it("still frees gear and services when the event sweep fails", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    sweep.mockRejectedValue(new Error("db down"));
+    tick().run();
+    expect(gear).toHaveBeenCalledTimes(1);
+    expect(services).toHaveBeenCalledTimes(1);
   });
 
   it("logs a failed sweep instead of throwing", async () => {

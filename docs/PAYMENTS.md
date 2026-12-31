@@ -51,14 +51,9 @@ totalAmount         = itemsTotal + platformFeeAmount
 
 `AssetBookingSvc.create` (`src/modules/asset-booking/asset-booking.service.ts:42-95`), `ServiceBookingSvc` mirrors it. `src/utils/pricing.ts` (`calculateItemsTotal`, `calculateBillingPeriods`, `toStripeCents`) is the shared arithmetic — no pricing policy of its own.
 
-**Gap — this one is a real risk, not just documentation drift:** the direct **venue** booking path in `BookingSvc.createBooking` does:
+The server works out the total for all three; a `totalAmount` sent by an app is never used (`BookingSvc.priceVenueBooking` and its gear and service counterparts).
 
-```ts
-const totalAmount = data.totalAmount || itemsTotal.add(platformFeeAmount);
-// src/modules/booking/booking.service.ts:204-206
-```
-
-If the client sends a truthy `totalAmount`, **it's used instead of the server-computed value** — for the `Booking`/`Event.totalAmount` and for what's actually charged via `PaymentSvc.createPayment`. Every other path in the system enforces "never trust the client's price"; this one code path doesn't. Worth fixing before it's exploited.
+**Not paid in time.** A booking nobody paid for is cancelled 30 minutes after it was made (`PENDING_PAYMENT_TTL_MS`), so its dates are free again, and the customer is told. Venue and event bookings go through `PaymentRepo.cancelExpiredPayments`; gear and service bookings, which have no `Payment` until they are paid, through `lapseUnpaid`. A payment that still arrives is given back in full.
 
 ### 1c. Central Payment's pricing engine (`PricingSvc`) — a third, separate formula
 

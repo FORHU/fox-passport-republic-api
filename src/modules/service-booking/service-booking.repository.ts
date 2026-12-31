@@ -207,6 +207,53 @@ export default class ServiceBookingRepo {
     return changed ? this.findChanged(id) : null;
   }
 
+  /**
+   * Never paid, started before `startedBefore`, and still to come: a booking
+   * that is over blocks nothing, so it stays as it is.
+   */
+  private static unpaidSince(
+    startedBefore: Date,
+    now: Date,
+  ): Prisma.ServiceBookingWhereInput {
+    return {
+      createdAt: { lt: startedBefore },
+      paymentStatus: { in: [PaymentStatus.pending, PaymentStatus.failed] },
+      payments: { none: { status: PaymentStatus.paid } },
+      totalAmount: { gt: 0 },
+      OR: [
+        { endDate: { gt: now } },
+        { endDate: null, scheduledDate: { gt: now } },
+      ],
+    };
+  }
+
+  static async findUnpaid(startedBefore: Date, now: Date, take: number) {
+    return prisma.serviceBooking.findMany({
+      where: {
+        ...this.unpaidSince(startedBefore, now),
+        status: ItemBookingStatus.pending,
+      },
+      select: {
+        id: true,
+        userId: true,
+        service: { select: { name: true, ownerId: true } },
+      },
+      orderBy: { createdAt: "asc" },
+      take,
+    });
+  }
+
+  /** Checked again in the write: false when it was paid or closed meanwhile. */
+  static async cancelUnpaid(id: string, startedBefore: Date, now: Date) {
+    return this.changeFrom(
+      id,
+      [ItemBookingStatus.pending],
+      { status: ItemBookingStatus.cancelled },
+      prisma,
+      this.unpaidSince(startedBefore, now),
+    );
+  }
+
   /** Null when the booking was no longer in one of `from`. */
   static async updateStatus(
     id: string,
