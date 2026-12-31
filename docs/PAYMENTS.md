@@ -216,6 +216,8 @@ Sponsorship checkout is the identical pattern via `ProposalActions.tsx` → `POS
 
 **No refunds by hand (api#939).** Every refund is sent through Stripe. `POST /admin/refunds/manual` and `POST /admin/refunds/:id/resolve-manual` only recorded money as given back; they answer 410 (`MANUAL_REFUND_RETIRED`), change nothing, and the attempt is audited. Refunds recorded that way before stay as they are and still count toward what can be refunded. A change that gives money back on a booking with no Stripe payment is kept as a `failed` refund, which can't be sent.
 
+**What a paid Supplier still holds (D21).** When Stripe refuses for good to take a refund's part back from a payout that was sent, `GET /admin/supplier-balances` (`payments:read:all`) shows it per person and currency, with each payout behind it. `owed` was refused; `pending` is still tried by the sweep, or waits for an admin to match it. Both are worked out from `PayoutDeduction`, so no second balance can disagree with it. A reversal made in Stripe afterwards pays it off. Nothing is taken from a later payout: that needs an agreement the Supplier signed that allows it (api#945).
+
 Failure handling: `getFailedRefunds`, `getFailureReason` (polls Stripe for the real reason), `retryRefund`. `refund.updated` webhooks (`failed`/`succeeded`) route through the **old** flow's dispatcher — both systems share one Stripe account, so a Central-Payment-originated refund still needs to arrive as this same event type.
 
 ---

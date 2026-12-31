@@ -13,7 +13,9 @@ import {
   PayoutStatus,
   Prisma,
 } from "@prisma/client";
+import request from "supertest";
 import { prisma } from "../src/utils/prisma";
+import { signTestSession } from "./helpers/test-session";
 import { only } from "./helpers/cleanup";
 
 /**
@@ -92,6 +94,10 @@ vi.mock("stripe", () => ({
 
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))
   .default;
+const SupplierBalanceSvc = (
+  await import("../src/modules/payout/supplier-balance.service")
+).default;
+const app = (await import("../src/app")).default;
 const Deductions = (
   await import("../src/modules/payout/payout-deduction.repository")
 ).default;
@@ -435,6 +441,95 @@ describe("refunds taken off payouts (api#928, api#929)", () => {
     const p = await read(id);
     expect(p.reversedAmount.toNumber()).toBe(200);
     expect(p.reversalError).toContain("Reversing 300");
+  });
+
+  describe("what a Supplier still holds (D21)", () => {
+    const balance = async () => {
+      const { balances } = await SupplierBalanceSvc.list(1, 100);
+      return balances.find((b) => b.supplier.id === ready);
+    };
+    const of = async (id: string) =>
+      (await balance())?.payouts.find((p) => p.sourceId === id);
+
+    it("counts what Stripe refused, and nothing that came back", async () => {
+      const id = source();
+      await pay(id);
+      await refund(id, 200, "fine");
+      expect(await of(id)).toBeUndefined();
+
+      const before = Number((await balance())?.owed ?? 0);
+      bank.refuses = true;
+      await refund(id, 300, "refused");
+      bank.refuses = false;
+      expect(await of(id)).toMatchObject({
+        paid: "1000.00",
+        returned: "200.00",
+        owed: "300.00",
+        pending: "0.00",
+        notes: [expect.stringContaining("Reversing 300")],
+      });
+      const now = (await balance())!;
+      expect(Number(now.owed)).toBe(before + 300);
+
+      // Reported again, and swept: still owed once.
+      await refund(id, 300, "refused");
+      await PayoutSvc.settleOpenDeductions(1000);
+      expect((await of(id))!.owed).toBe("300.00");
+    });
+
+    it("is paid off by a reversal made in Stripe afterwards, not by one before", async () => {
+      const id = source();
+      await pay(id);
+      const payout = await read(id);
+      await Deductions.reversedOutside(
+        payout.id,
+        `trr_before_${id}`,
+        new Prisma.Decimal(50),
+      );
+      bank.refuses = true;
+      await refund(id, 300, "refused");
+      bank.refuses = false;
+      expect((await of(id))!.owed).toBe("300.00");
+
+      await Deductions.reversedOutside(
+        payout.id,
+        `trr_part_${id}`,
+        new Prisma.Decimal(100),
+      );
+      expect((await of(id))!.owed).toBe("200.00");
+      await Deductions.reversedOutside(
+        payout.id,
+        `trr_rest_${id}`,
+        new Prisma.Decimal(200),
+      );
+      expect(await of(id)).toBeUndefined();
+    });
+
+    it("keeps apart what is still being tried", async () => {
+      const id = source();
+      await pay(id);
+      bank.refuses = true;
+      bank.why = "balance_insufficient";
+      await refund(id, 300, "short");
+      expect(await of(id)).toMatchObject({ owed: "0.00", pending: "300.00" });
+      bank.refuses = false;
+      await PayoutSvc.settleOpenDeductions(1000);
+      expect(await of(id)).toBeUndefined();
+    });
+
+    it("is for admins only", async () => {
+      const get = (systemRole: "user" | "admin") =>
+        request(app)
+          .get("/api/v1/admin/supplier-balances")
+          .set(
+            "Authorization",
+            `Bearer ${signTestSession({ userId: ready, email: "a@example.com", systemRole, roleType: [] })}`,
+          );
+      expect((await get("user")).status).toBe(403);
+      const seen = await get("admin");
+      expect(seen.status).toBe(200);
+      expect(seen.body.pagination.total).toBeGreaterThan(0);
+    });
   });
 
   it("tries again a reversal refused for a short balance, under a new key", async () => {

@@ -5,6 +5,7 @@ import { PayoutFailureReason, PayoutStatus } from "@prisma/client";
 import PayoutSvc from "./payout.service";
 import PayoutHoldSvc from "./payout-hold.service";
 import PaymentDisputeSvc from "../payment/payment-dispute.service";
+import SupplierBalanceSvc from "./supplier-balance.service";
 import WalletReversalSvc from "../voice/wallet-reversal.service";
 
 const myPayoutsSchema = Joi.object({
@@ -203,6 +204,30 @@ export default class PayoutCtrl {
           limit,
           total: count,
           totalPages: Math.max(1, Math.ceil(count / limit)),
+        },
+      });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  // GET /v1/admin/supplier-balances?page=&limit=
+  static async listSupplierBalances(req: Request, res: Response) {
+    try {
+      const { error, value } = myPayoutsSchema.validate(req.query);
+      if (error) {
+        return sendClientError(res, error, 400, { success: true });
+      }
+      const { page, limit } = value;
+      const { balances, total } = await SupplierBalanceSvc.list(page, limit);
+      return res.status(200).json({
+        success: true,
+        data: balances,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
         },
       });
     } catch (e: unknown) {
