@@ -71,6 +71,10 @@ export const venueEditLink = (venueId: string): string =>
 /** The ID check and its Verified badge. */
 export const verificationLink = (): string => "/kyc";
 
+/** A Foxer's own agreement, which can also be opened before role activation. */
+export const agreementLink = (agreementId: string): string =>
+  `/user/agreements/${encodeURIComponent(agreementId)}`;
+
 /** Where an applicant fixes the documents an admin flagged. */
 export const roleResubmitLink = (requestId: string): string =>
   `/foxer/resubmit/${requestId}`;
@@ -115,6 +119,16 @@ export function linkForNotification(
   const m = metadata ?? {};
   const templateId = id(m, "templateId");
   switch (type) {
+    case "FOXER_AGREEMENT_SENT":
+    case "FOXER_AGREEMENT_COUNTERSIGNED":
+    case "FOXER_AGREEMENT_WITHDRAWN":
+    case "FOXER_AGREEMENT_TERMINATED":
+    case "FOXER_AGREEMENT_EXPIRED":
+    case "FOXER_AGREEMENT_SIGNING_DEADLINE_MISSED":
+    case "FOXER_AGREEMENT_REPLACED": {
+      const agreementId = id(m, "agreementId");
+      return agreementId ? agreementLink(agreementId) : null;
+    }
     // Sent to the Suppliers; the guest's copy stores the booking link.
     case "BOOKING_HOST_DECLINED":
     case "EVENT_ITEM_REQUEST":
@@ -141,6 +155,7 @@ export function linkForNotification(
       return templateId ? packageEditLink(templateId) : null;
     case "PACKAGE_APPLICATION_ANSWERED":
     case "waitlist_spot_available":
+    case "waitlist_hold_ended":
       return templateId ? eventPageLink(templateId) : null;
     case "venue_affiliation_applied": {
       const venueId = id(m, "venueId");

@@ -60,7 +60,7 @@ const line = (itemId: string, price: number) => ({
   processingFee: (price * 3) / 100,
   lineTotal: price * 1.18,
 });
-const pricing = vi.hoisted(() => ({ calculateEventBreakdown: vi.fn() }));
+const pricing = vi.hoisted(() => ({ calculatePackageBreakdown: vi.fn() }));
 vi.mock("../src/modules/pricing/pricing.service", () => ({
   default: pricing,
 }));
@@ -147,7 +147,7 @@ beforeEach(() => {
   templates.getPublicTemplateWithItemOwners.mockResolvedValue(
     structuredClone(TEMPLATE),
   );
-  pricing.calculateEventBreakdown.mockResolvedValue({
+  pricing.calculatePackageBreakdown.mockResolvedValue({
     lines: [line("ta1", 3000), line("ts1", 5000), line("tv1", 10000)],
     itemsTotal: 18000,
     commissionTotal: 1800,
@@ -219,6 +219,11 @@ describe("booking only matched Suppliers automatically", () => {
   });
 
   it("does not ask a Supplier whose item the citizen left out", async () => {
+    // Only an optional item can be left out (api#856).
+    templates.getPublicTemplateWithItemOwners.mockResolvedValue({
+      ...TEMPLATE,
+      templateAssets: [{ ...TEMPLATE.templateAssets[0], isOptional: true }],
+    });
     await BookingSvc.bookFromTemplate({
       userId: "guest",
       templateId: "t1",

@@ -195,6 +195,7 @@ describe("a Gear or Service booking keeps its agreed cancellation policy (api#71
     expect(refundsCreate).toHaveBeenCalledTimes(1);
     expect(refundsCreate).toHaveBeenCalledWith(
       expect.objectContaining({ amount: 50000 }),
+      expect.anything(),
     );
   });
 
@@ -241,6 +242,7 @@ describe("a Gear or Service booking keeps its agreed cancellation policy (api#71
     expect(refundsCreate).toHaveBeenCalledTimes(1);
     expect(refundsCreate).toHaveBeenCalledWith(
       expect.objectContaining({ amount: 50000 }),
+      expect.anything(),
     );
   });
 
@@ -262,6 +264,7 @@ describe("a Gear or Service booking keeps its agreed cancellation policy (api#71
     // What was agreed was never recorded: today's policy (100%) applies.
     expect(refundsCreate).toHaveBeenCalledWith(
       expect.objectContaining({ amount: 100000 }),
+      expect.anything(),
     );
   });
 });

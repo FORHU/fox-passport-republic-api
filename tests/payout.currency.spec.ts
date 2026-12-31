@@ -22,6 +22,7 @@ import { only } from "./helpers/cleanup";
 const stripeMock = vi.hoisted(() => ({
   transfersCreate: vi.fn(),
   transfersList: vi.fn(),
+  transfersListReversals: vi.fn(),
   transfersCreateReversal: vi.fn(),
 }));
 vi.mock("stripe", () => ({
@@ -29,6 +30,7 @@ vi.mock("stripe", () => ({
     transfers = {
       create: stripeMock.transfersCreate,
       list: stripeMock.transfersList,
+      listReversals: stripeMock.transfersListReversals,
       createReversal: stripeMock.transfersCreateReversal,
     };
     paymentIntents = { retrieve: vi.fn(), cancel: vi.fn() };
@@ -91,8 +93,8 @@ describe("Payout currency (api#785)", () => {
       data: {
         assetId: await makeAsset(country, currency),
         userId: client,
-        startDate: new Date(),
-        endDate: new Date(Date.now() + 3600000),
+        startDate: new Date(Date.now() - 5 * 86_400_000),
+        endDate: new Date(Date.now() - 4 * 86_400_000),
         status: "completed",
         paymentStatus: "paid",
         totalAmount: items * 1.05,
@@ -138,6 +140,7 @@ describe("Payout currency (api#785)", () => {
       id: `tr_${Math.random().toString(36).slice(2)}`,
     }));
     stripeMock.transfersList.mockResolvedValue({ data: [] });
+    stripeMock.transfersListReversals.mockResolvedValue({ data: [] });
     stripeMock.transfersCreateReversal.mockResolvedValue({ id: "trr_1" });
   });
 
@@ -190,7 +193,11 @@ describe("Payout currency (api#785)", () => {
 
     await PayoutSvc.reversePayoutForSource(id, 3000);
 
-    expect(stripeMock.transfersCreateReversal.mock.calls[0][1]).toEqual({
+    expect(stripeMock.transfersListReversals).toHaveBeenCalledWith(
+      expect.any(String),
+      { limit: 100 },
+    );
+    expect(stripeMock.transfersCreateReversal.mock.calls[0][1]).toMatchObject({
       amount: 3000,
     });
   });

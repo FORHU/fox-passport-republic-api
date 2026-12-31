@@ -19,7 +19,15 @@ vi.mock("stripe", () => ({
 
 const db = vi.hoisted(() => ({ findUnique: vi.fn() }));
 vi.mock("../src/utils/prisma", () => ({
-  prisma: { booking: { findUnique: db.findUnique } },
+  prisma: {
+    booking: {
+      findUnique: db.findUnique,
+      // Clears the "payouts due" mark (api#954).
+      updateMany: async () => ({ count: 1 }),
+    },
+    // No change was paid for on its own (api#851).
+    bookingEditRequest: { findFirst: async () => null },
+  },
 }));
 
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))
@@ -60,9 +68,11 @@ beforeEach(() => {
   vi.restoreAllMocks();
   paid = [];
   investorSplits = [];
-  vi.spyOn(svc, "createAndFire").mockImplementation(async (p: unknown) => {
-    const { providerId, sourceType, sourceId } = p as (typeof paid)[number];
-    paid.push({ providerId, sourceType, sourceId });
+  vi.spyOn(svc, "payTogether").mockImplementation(async (orders: unknown) => {
+    for (const o of orders as typeof paid) {
+      const { providerId, sourceType, sourceId } = o;
+      paid.push({ providerId, sourceType, sourceId });
+    }
   });
   vi.spyOn(svc, "eventPaymentReferences").mockResolvedValue({
     byLine: new Map(),

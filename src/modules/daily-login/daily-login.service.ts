@@ -2,16 +2,12 @@ import { AppError } from "../../utils/errors";
 import RewardRepo from "../reward/reward.repository";
 import RewardService from "../reward/reward.service";
 import RewardSettingsService from "../reward-settings/reward-settings.service";
+import { manilaDay } from "../../utils/manila-day";
 import DailyLoginRepo, { DAILY_LOGIN_ACTION } from "./daily-login.repository";
 import { DailyLoginClaim, DailyLoginStatus } from "./daily-login.types";
 
 const MANILA_OFFSET_MS = 8 * 60 * 60 * 1000; // UTC+8, no daylight saving
 const DAY_MS = 24 * 60 * 60 * 1000;
-
-/** The Manila calendar day of an instant, as YYYY-MM-DD. */
-export function manilaDay(at: Date): string {
-  return new Date(at.getTime() + MANILA_OFFSET_MS).toISOString().slice(0, 10);
-}
 
 /** The day before a YYYY-MM-DD day. */
 export function dayBefore(day: string): string {

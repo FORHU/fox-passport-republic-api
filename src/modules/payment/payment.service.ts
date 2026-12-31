@@ -8,7 +8,12 @@ import { bookingLink } from "../../utils/notification-links";
 import { formatCurrency } from "../../utils/pricing";
 import NotificationService from "../notifications/user-notification.service";
 import EventRequestSvc from "../event-request/event-request.service";
-import { recordChangeBy } from "../audit/audit.service";
+import EventChatSvc from "../event-chat/event-chat.service";
+import {
+  recordAudit,
+  recordChangeBy,
+  type AuditActor,
+} from "../audit/audit.service";
 import AppointmentAccess from "../appointment/appointment.access";
 import { can } from "../../types/permissions";
 import crypto from "crypto";
@@ -61,8 +66,11 @@ import PayableRepo from "./payable.repository";
 import AssetBookingSvc from "../asset-booking/asset-booking.service";
 import ServiceBookingSvc from "../service-booking/service-booking.service";
 import PaymentAttemptSvc from "./payment-attempt.service";
+import OutsideRefundSvc from "../refund/outside-refund.service";
 import RefundSvc from "../refund/refund.service";
+import LatePaymentSvc from "../refund/late-payment.service";
 import StripeConnectSvc from "../stripe-connect/stripe-connect.service";
+import SavedCardsSvc from "./saved-cards.service";
 import PayoutSvc from "../payout/payout.service";
 import PaymentDisputeSvc from "./payment-dispute.service";
 import {
@@ -97,8 +105,20 @@ export default class PaymentSvc {
     for (const eventId of eventIds) {
       await EventRequestSvc.syncStatusFromBookings(eventId);
     }
-    // Their guests' tickets no longer work (api#596).
     for (const b of bookings) {
+      const eventName = b.event?.name ?? "your event";
+      // The citizen who booked it (api#863): only the bookings this sweep
+      // closed, so a second sweep never tells them twice.
+      await NotificationService.create({
+        userId: b.userId,
+        type: "BOOKING_AUTO_CANCELLED",
+        title: "Booking cancelled",
+        message: `Your booking for ${eventName} was cancelled because it wasn't paid in time.`,
+        metadata: { link: bookingLink(b.id), bookingId: b.id },
+      }).catch((e) =>
+        console.error(`Failed to tell the booker of ${b.id} it lapsed`, e),
+      );
+      // Their guests' tickets no longer work (api#596).
       await tellGuestsCancelled(b.id, b.event?.name ?? "an event", b.startAt);
     }
     return cancelled;
@@ -126,9 +146,10 @@ export default class PaymentSvc {
     viewer: { userId: string },
   ) {
     const payable = await PayableRepo.find(data.bookingId);
-    if (!payable) throw notFound("Booking");
-    if (payable.userId !== viewer.userId) {
-      throw new AppError("You can only pay for your own booking.", 403);
+    // Someone else's booking answers like a missing one, so paying can't
+    // confirm that an id exists (api#899).
+    if (!payable || payable.userId !== viewer.userId) {
+      throw notFound("Booking");
     }
     if (!payable.open) {
       throw new AppError("This booking can't be paid now.", 409, "NOT_PAYABLE");
@@ -215,7 +236,8 @@ export default class PaymentSvc {
         currency,
         data,
       );
-      const intent = await this.makeIntent(data, due, currency);
+      const customer = await SavedCardsSvc.customerFor(viewer.userId);
+      const intent = await this.makeIntent(data, due, currency, customer);
       return this.intentResult(intent, due, currency);
     }
 
@@ -223,18 +245,26 @@ export default class PaymentSvc {
     // lock for every start of a payment on this booking, the balance read
     // from the shared ledger under it, and any other attempt still under way
     // resolved at Stripe before this one starts.
-    return prisma.$transaction(
+    const result = await prisma.$transaction(
       async (tx) => {
         await PayableRepo.lockForPayment(data.bookingId, tx);
         const review = await tx.booking.findUnique({
           where: { id: data.bookingId },
-          select: { supplierWithdrawalPriceReview: true },
+          select: { supplierWithdrawalPriceReview: true, totalAmount: true },
         });
         if (review?.supplierWithdrawalPriceReview != null) {
           throw new AppError(
             "Review the updated package price before paying for this booking.",
             409,
             "PRICE_REVIEW_REQUIRED",
+          );
+        }
+        // An item was added or removed since it was read, without the lock.
+        if (review && review.totalAmount.toNumber() !== payable.total) {
+          throw new AppError(
+            "This booking's price just changed. Check the new total and try again.",
+            409,
+            "AMOUNT_MISMATCH",
           );
         }
         // api#710: the policy shown now is what the customer pays under.
@@ -253,7 +283,12 @@ export default class PaymentSvc {
             intent.currency === currency.toLowerCase() &&
             intent.metadata?.bookingId === data.bookingId,
         );
-        const intent = kept ?? (await this.makeIntent(data, due, currency));
+        // The payer's Stripe customer, so the card can be saved, or a saved
+        // one used (api#879).
+        const customer = await SavedCardsSvc.customerFor(viewer.userId);
+        const intent = kept
+          ? await SavedCardsSvc.withCustomer(kept, customer)
+          : await this.makeIntent(data, due, currency, customer);
         if (!kept) {
           await PayableRepo.setOpenPaymentIntent(data.bookingId, intent.id, tx);
         }
@@ -262,6 +297,11 @@ export default class PaymentSvc {
       // Waits behind another start on this booking, and asks Stripe.
       { timeout: 20000 },
     );
+    // `stampAgreedPolicies` changes the booking through the transaction client,
+    // outside BookingRepo's cache-aware write methods. Retire cached reads only
+    // after the transaction commits so an immediate checkout refetch sees it.
+    await bookingCache.invalidateAll();
+    return result;
   }
 
   /**
@@ -319,11 +359,15 @@ export default class PaymentSvc {
    * status in it is the one the intent had when it was made, not now: a
    * replay is read again before its status is trusted. Found in the app
    * test of api#587: Pay after Pay Now handed back the cancelled intent.
+   *
+   * With the payer's Stripe [customer], the app can save the card or pay
+   * with a saved one (api#879); without one it pays as before.
    */
   private static async makeIntent(
     data: { bookingId: string; description?: string },
     due: number,
     currency: string,
+    customer: string | null = null,
   ): Promise<Stripe.PaymentIntent> {
     const params = {
       amount: due,
@@ -335,6 +379,7 @@ export default class PaymentSvc {
       automatic_payment_methods: {
         enabled: true,
       },
+      ...(customer ? { customer } : {}),
     };
     // The same booking, amount and wording: the intent already made.
     let idempotencyKey = `booking-pay:${crypto
@@ -402,11 +447,6 @@ export default class PaymentSvc {
       paymentStatus: PaymentStatus.paid,
       transactionId: intent.id,
     });
-  }
-
-  // REFUND a captured Stripe payment intent
-  static async refundPayment(paymentIntentId: string): Promise<void> {
-    await stripe.refunds.create({ payment_intent: paymentIntentId });
   }
 
   // GET ALL PAYMENTS
@@ -519,6 +559,28 @@ export default class PaymentSvc {
     }
 
     throw notFound("Payment");
+  }
+
+  /** Only Stripe says what was paid or given back; the attempt is audited (api#939). */
+  static async refuseManualRecord(
+    action: "payment.create_manual" | "payment.update_manual",
+    targetId: string,
+    actor: AuditActor,
+    metadata: Record<string, unknown>,
+  ): Promise<never> {
+    await recordAudit({
+      actorId: actor.userId,
+      actorEmail: actor.email,
+      action,
+      targetId,
+      outcome: "refused",
+      metadata: { ...metadata, refusedBecause: "MANUAL_PAYMENT_RETIRED" },
+    });
+    throw new AppError(
+      "Payments can't be recorded or changed by hand any more. Stripe records what is paid and refunded.",
+      410,
+      "MANUAL_PAYMENT_RETIRED",
+    );
   }
 
   // CREATE PAYMENT
@@ -670,6 +732,82 @@ export default class PaymentSvc {
   }
 
   /**
+   * Records a succeeded PaymentIntent as its booking's payment, once, for both
+   * the page's confirmation and the webhook. Returns the payment's id. One
+   * already paid or refunded stays as it is.
+   */
+  static async recordIntentPayment(
+    bookingId: string,
+    intent: { id: string; amount: number; currency: string },
+  ): Promise<string> {
+    let target = await PaymentRepo.claimForIntent(bookingId, intent.id);
+    if (!target) {
+      try {
+        const created = await this.createPayment({
+          bookingId,
+          amount: fromStripeAmount(intent.amount, intent.currency),
+          currency: intent.currency.toUpperCase(),
+          method: "stripe",
+          paymentType: "full",
+          paymentStatus: PaymentStatus.paid,
+          transactionId: intent.id,
+        });
+        return created.id;
+      } catch (err) {
+        // The other report of this charge created it first.
+        if (!isUniqueViolation(err)) throw err;
+        target = await PaymentRepo.claimForIntent(bookingId, intent.id);
+        if (!target) throw err;
+      }
+    }
+    // Swept as expired (`cancelExpiredPayments`) before this success arrived,
+    // while the booking is still on: a person decides.
+    if (target.status === PaymentStatus.cancelled) {
+      throw new AppError(
+        "Payment was cancelled before Stripe confirmed it",
+        409,
+      );
+    }
+    if (
+      target.status === PaymentStatus.pending ||
+      target.status === PaymentStatus.failed
+    ) {
+      await this.updatePayment(target.id, {
+        paymentStatus: PaymentStatus.paid,
+      });
+    }
+    return target.id;
+  }
+
+  /**
+   * A direct venue booking's voucher counts as used once it is paid, whether
+   * the page or only the webhook reported it. `Event.voucherId` is set for no
+   * other booking. Never throws: the payment is already recorded.
+   */
+  private static async redeemVenueVoucher(eventId: string, userId: string) {
+    try {
+      const event = await prisma.event.findUnique({
+        where: { id: eventId },
+        select: { voucherId: true, discountAmount: true },
+      });
+      if (!event?.voucherId || event.discountAmount.toNumber() <= 0) return;
+      await prisma.voucherRedemption.createMany({
+        data: [
+          {
+            voucherId: event.voucherId,
+            userId,
+            eventId,
+            discountAmount: event.discountAmount,
+          },
+        ],
+        skipDuplicates: true,
+      });
+    } catch (e) {
+      console.error(`Failed to record voucher redemption for ${eventId}`, e);
+    }
+  }
+
+  /**
    * A booking's PaymentIntent was paid: it is no longer an attempt under way
    * that another way of paying has to ask Stripe about (api#562). Clears only
    * that intent, so a newer one stays.
@@ -737,12 +875,19 @@ export default class PaymentSvc {
         );
         await this.awardFirstBookingBadge(bookingId);
         await this.sendGuestInvitations(bookingId);
+        // The event's group chat, with the host, from the moment it is booked
+        // (api#877). Never throws: the minute sweep makes it otherwise.
+        await EventChatSvc.sync(bookingId);
         announceToUser(booking.userId, "bookings");
         announceToUser(booking.event?.organizerId, "bookings");
         announceToAdmins("bookings");
       }
     }
     await this.approveBookingTransactions(bookingId);
+    // Again on a repeat, so one that failed the first time is still counted.
+    if (payable.total > 0) {
+      await this.redeemVenueVoucher(booking.eventId, booking.userId);
+    }
     if (toStripeAmount(payable.total - payable.paid, currency) <= 0) {
       await prisma.booking.updateMany({
         where: {
@@ -904,6 +1049,8 @@ export default class PaymentSvc {
   private static async approveBookingTransactions(bookingId: string) {
     try {
       await prisma.$transaction([
+        // The booking before its lines, as every cancellation (api#930).
+        prisma.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`,
         prisma.eventAssetTransaction.updateMany({
           where: {
             bookingId,
@@ -966,6 +1113,12 @@ export default class PaymentSvc {
 
       case "charge.refunded":
         await this.markChargeRefunded(event.data.object as Stripe.Charge);
+        break;
+
+      case "transfer.reversed":
+        await PayoutSvc.recordOutsideReversals(
+          (event.data.object as Stripe.Transfer).id,
+        );
         break;
 
       case "refund.updated": {
@@ -1036,9 +1189,9 @@ export default class PaymentSvc {
    *
    * An intent with no `metadata.bookingId` is not a booking payment: Stripe
    * Checkout (Event, partnership and sponsorship checkout) creates its own
-   * intents, settled by `checkout.session.completed`, and the booking-change
-   * and event-change price differences (`bookingEditRequestId`,
-   * `eventEditProposalId`) are recorded by their own confirm calls. It is
+   * intents, settled by `checkout.session.completed`; a booking change's price
+   * difference (`bookingEditRequestId`) and an event change's
+   * (`eventEditProposalId`, api#873) are settled by their own services. It is
    * acknowledged without a lookup; looking up an undefined id throws, which
    * answered 400 and made Stripe retry the delivery for days (api#413).
    */
@@ -1046,6 +1199,52 @@ export default class PaymentSvc {
     paymentIntent: Stripe.PaymentIntent,
   ): Promise<void> {
     const bookingId = paymentIntent.metadata?.bookingId;
+
+    // The price difference of a booking change (api#851): applied here too, so
+    // a page that closed before confirming doesn't leave it paid and not made.
+    const changeId = paymentIntent.metadata?.bookingEditRequestId;
+    if (changeId) {
+      const { default: BookingEditRequestSvc } =
+        await import("../booking-edit-request/booking-edit-request.service");
+      try {
+        await BookingEditRequestSvc.settlePayment(changeId);
+      } catch (error) {
+        if (!(error instanceof AppError)) throw error;
+        console.error(
+          "[PAYMENT-ATTENTION] A booking change's payment was not applied:",
+          JSON.stringify({
+            paymentIntentId: paymentIntent.id,
+            bookingEditRequestId: changeId,
+            reason: error.message,
+            code: error.code,
+          }),
+        );
+      }
+      return;
+    }
+
+    // An event change's price difference (api#873): applied here too, so an
+    // app that closed after paying doesn't leave it paid and not made.
+    const proposalId = paymentIntent.metadata?.eventEditProposalId;
+    if (proposalId) {
+      const { default: EventEditSvc } =
+        await import("../event-transaction/event-edit.service");
+      try {
+        await EventEditSvc.settlePayment(proposalId);
+      } catch (error) {
+        if (!(error instanceof AppError)) throw error;
+        console.error(
+          "[PAYMENT-ATTENTION] An event change's payment was not applied:",
+          JSON.stringify({
+            paymentIntentId: paymentIntent.id,
+            eventEditProposalId: proposalId,
+            reason: error.message,
+            code: error.code,
+          }),
+        );
+      }
+      return;
+    }
 
     if (!bookingId) {
       console.log(
@@ -1083,6 +1282,11 @@ export default class PaymentSvc {
         return;
       }
 
+      // Cancelled before it landed: all of it goes back (api#964).
+      if (await LatePaymentSvc.giveBack("event", bookingId, paymentIntent)) {
+        return;
+      }
+
       // Short or in another currency: kept, the booking left as it is, and a
       // person told below (api#559).
       const shortfall = await this.intentShortfall(bookingId, paymentIntent);
@@ -1099,54 +1303,7 @@ export default class PaymentSvc {
       // against the state Stripe's delivery arrived at.
       const booking = await BookingRepo.findPaymentContext(bookingId);
 
-      const recorded = await PaymentRepo.getPaymentByTransactionId(
-        paymentIntent.id,
-      );
-      // A declined attempt left the payment `failed` (`markIntentFailed`);
-      // the retry that succeeds may come on a new PaymentIntent, so it
-      // settles that payment too rather than recording a second one.
-      const payments = recorded ? [] : await this.getBookingPayments(bookingId);
-      const openPayment =
-        payments.find((p) => p.status === PaymentStatus.pending) ??
-        payments.find((p) => p.status === PaymentStatus.failed);
-      const target = recorded ?? openPayment;
-
-      if (target) {
-        // Swept as expired (`cancelExpiredPayments`) before this success
-        // arrived: the client was charged for a cancelled booking. A person
-        // decides (refund or reinstate); logged below as an AppError.
-        if (target.status === PaymentStatus.cancelled) {
-          throw new AppError(
-            "Payment was cancelled before Stripe confirmed it",
-            409,
-          );
-        }
-        if (target.providerReference !== paymentIntent.id) {
-          await PaymentRepo.setTransactionId(target.id, paymentIntent.id);
-        }
-        if (
-          target.status === PaymentStatus.pending ||
-          target.status === PaymentStatus.failed
-        ) {
-          await this.updatePayment(target.id, {
-            paymentStatus: PaymentStatus.paid,
-          });
-        }
-      } else {
-        // If no pending payment found, create a completed one
-        await this.createPayment({
-          bookingId,
-          amount: fromStripeAmount(
-            paymentIntent.amount,
-            paymentIntent.currency,
-          ),
-          currency: paymentIntent.currency.toUpperCase(),
-          method: "stripe",
-          paymentType: "full",
-          paymentStatus: PaymentStatus.paid,
-          transactionId: paymentIntent.id,
-        });
-      }
+      await this.recordIntentPayment(bookingId, paymentIntent);
 
       // Link the Stripe PaymentIntent id to the Booking (idempotent).
       if (booking && booking.stripePaymentId !== paymentIntent.id) {
@@ -1171,6 +1328,8 @@ export default class PaymentSvc {
       // match flow) used to confirm without approving them (api#563). A
       // redelivery changes nothing and announces nothing.
       if (booking) await this.settleBooking(bookingId);
+      // Cancelled since it was looked at above.
+      await LatePaymentSvc.giveBack("event", bookingId, paymentIntent);
     } catch (error) {
       if (error instanceof AppError) {
         console.error(
@@ -1242,21 +1401,14 @@ export default class PaymentSvc {
         ? charge.payment_intent
         : charge.payment_intent.id;
 
+    // One made in Stripe's dashboard has no refund of ours yet (api#938).
+    await OutsideRefundSvc.importFor(piId);
     const payment = await PaymentRepo.getPaymentByTransactionId(piId);
     if (!payment) return;
 
     const full = charge.refunded;
     const { count } = await PaymentRepo.markRefundStatus(payment.id, full);
-    // A cumulative partial refund can grow without changing Payment.status.
-    if (payment.assetBookingId || payment.serviceBookingId) {
-      await PayoutSvc.reconcileItemRefund(
-        payment,
-        new Prisma.Decimal(
-          fromStripeAmount(charge.amount_refunded, charge.currency),
-        ),
-      );
-      return;
-    }
+    if (payment.assetBookingId || payment.serviceBookingId) return;
     if (!full || count === 0) return;
 
     const bookingId = payment.invoice?.items[0]?.sourceId;

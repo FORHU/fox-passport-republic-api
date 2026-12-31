@@ -54,13 +54,55 @@ export function guestTicketForBooking<T extends AttendeeTicket>(
     : { ...attendee, ticketCode: null };
 }
 
+const SUPPLIER_LINES = [
+  "assetTransactions",
+  "serviceTransactions",
+  "venueTransactions",
+] as const;
+
+type SupplierLines = {
+  [key in (typeof SUPPLIER_LINES)[number]]?: object[] | null;
+};
+
+/**
+ * An event's or booking's Supplier lines without why a Supplier declined and
+ * their note. Those are between the Event Foxer and that Supplier (api#476),
+ * so only the event's host and admins get them (api#821).
+ */
+export function withoutDeclineReasons<T extends SupplierLines>(
+  record: T,
+  hostId: string | null | undefined,
+  viewer: Viewer | undefined,
+): T {
+  const isHost = !!viewer?.userId && viewer.userId === hostId;
+  if (isHost || can(viewer?.systemRole, "bookings:read:all")) return record;
+  const copy = { ...record };
+  for (const key of SUPPLIER_LINES) {
+    const lines = record[key];
+    if (!lines) continue;
+    copy[key] = lines.map((line) => {
+      const rest: Record<string, unknown> = { ...line };
+      delete rest.declineReason;
+      delete rest.declineNote;
+      return rest;
+    }) as T[typeof key];
+  }
+  return copy;
+}
+
 /**
  * A booking as `viewer` may have it (api#552): its ticket and payment id are
- * for the citizen who booked and admins; for anyone else they are null.
+ * for the citizen who booked and admins; for anyone else they are null. A
+ * Supplier's reason for declining is for the event's host and admins.
  */
 export function bookingForViewer<
-  T extends Ticketed & { attendees?: AttendeeTicket[] },
->(booking: T, viewer: Viewer | undefined): T {
+  T extends Ticketed &
+    SupplierLines & {
+      attendees?: AttendeeTicket[];
+      event?: { organizerId?: string | null } | null;
+    },
+>(row: T, viewer: Viewer | undefined): T {
+  const booking = withoutDeclineReasons(row, row.event?.organizerId, viewer);
   const ticketActive = hasActiveTickets(booking);
   const activated = ticketActive
     ? booking

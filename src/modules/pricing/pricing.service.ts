@@ -1,8 +1,14 @@
-import { prisma } from "../../utils/prisma";
-import { PlatformFeeConfig, Prisma } from "@prisma/client";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
+import {
+  Prisma,
+  type BillingRate,
+  type PackageBilling,
+  type PlatformFeeConfig,
+} from "@prisma/client";
 import { PLATFORM_FEE_PERCENT, PROCESSING_FEE_PERCENT } from "../../config";
 import {
   buildEventBreakdown,
+  percentOf,
   eventTemplateLines,
   type EventBreakdown,
   type EventBreakdownExclusions,
@@ -10,8 +16,20 @@ import {
   type EventTemplateForBreakdown,
 } from "./event-breakdown";
 import { AppError } from "../../utils/errors";
+import PromotionRepo from "../promotion/promotion.repository";
+import {
+  loadFeePolicy,
+  policyIdOf,
+  SERVICE_FEE_NAME,
+  serviceFeePercent,
+  type FeePolicy,
+} from "../fee-policy/fee-policy";
+import { bookingDays } from "../../utils/booking-days";
+import { calculateBillingPeriods } from "../../utils/pricing";
+import { PACKAGE_REPRICE_REQUIRED, settlePackagePrice } from "./package-price";
 import {
   EVENT_ITEM_TRANSACTION_TYPE,
+  EVENT_PROCESSING_TRANSACTION_TYPE,
   type EventItemFeeInput,
   type EventItemFeeRate,
 } from "./event-item-fee";
@@ -32,6 +50,17 @@ export interface PricingContext {
   serviceId?: string;
   venueId?: string;
   hasLowerFees?: boolean;
+  /** The policy of the Event being paid for (`Event.feePolicyId`). */
+  feePolicyId?: string | null;
+}
+
+/**
+ * How one price's fees are found, read once so every line of it is charged
+ * under the same policy. `rules` are only there under the older fees.
+ */
+interface EventFees {
+  policy: FeePolicy;
+  rules: PlatformFeeConfig[];
 }
 
 export interface PricingBreakdown {
@@ -114,7 +143,12 @@ export default class PricingSvc {
   /**
    * Resolves the most specific pricing rule based on context.
    */
-  static async resolvePricingRule(context: PricingContext) {
+  static async resolvePricingRule(
+    context: Pick<
+      PricingContext,
+      "transactionType" | "category" | "subcategory"
+    >,
+  ) {
     const rules = await prisma.platformFeeConfig.findMany({
       where: activeRuleWhere(new Date()),
       orderBy: {
@@ -126,8 +160,86 @@ export default class PricingSvc {
   }
 
   /**
+   * FoxPassport's fee on a venue, gear or a service booked on its own. Every
+   * such price comes through here: a new booking, its preview, and what a
+   * change adds to a booking. Under the one service fee no rule is read, so
+   * neither its percentage nor its fixed amount can be added on top.
+   *
+   * `bookedUnder` is an existing booking's `feePolicyId` (see `loadFeePolicy`);
+   * leave it out for a new booking. `feePolicyId` in the answer is what the
+   * booking stores.
+   */
+  static async directBookingFee(input: {
+    scope: "venue" | "asset" | "service";
+    category?: string;
+    /** The Supplier's Passport perk: no fee. */
+    hasLowerFees?: boolean;
+    bookedUnder?: string | null;
+  }): Promise<{ percent: number; fixed: number; feePolicyId: string | null }> {
+    const policy = await loadFeePolicy(input.bookedUnder);
+    const feePolicyId = policyIdOf(policy);
+    if (input.hasLowerFees) return { percent: 0, fixed: 0, feePolicyId };
+    if (policy.mode === "unified") {
+      return {
+        percent: serviceFeePercent(policy, input.scope),
+        fixed: 0,
+        feePolicyId,
+      };
+    }
+    const rule = await this.resolvePricingRule({
+      transactionType: input.scope,
+      category: input.category,
+    });
+    return {
+      percent: rule?.percentage
+        ? rule.percentage.toNumber()
+        : PLATFORM_FEE_PERCENT,
+      fixed: rule?.fixedAmount?.toNumber() ?? 0,
+      feePolicyId,
+    };
+  }
+
+  /**
+   * The fee on gear or a service added to a venue booked on its own (or to an
+   * Event older than per-line prices). Such a booking has no commission and no
+   * processing fee, so the item pays the fee it would pay booked alone.
+   */
+  static async itemOnDirectBooking(
+    kind: "asset" | "service",
+    category: string,
+    price: Decimal,
+    bookedUnder: string | null,
+  ) {
+    const { percent } = await this.directBookingFee({
+      scope: kind,
+      category,
+      bookedUnder,
+    });
+    return {
+      platformFeePct: percent,
+      platformFeeAmount: percentOf(price, percent),
+    };
+  }
+
+  /** The policy an Event is priced under, with its rules when it needs them. */
+  private static async loadEventFees(
+    bookedUnder: string | null | undefined,
+    hasLines: boolean,
+  ): Promise<EventFees> {
+    const policy = await loadFeePolicy(bookedUnder);
+    return {
+      policy,
+      rules:
+        policy.mode === "legacy" && hasLines
+          ? await this.fetchEventItemRules()
+          : [],
+    };
+  }
+
+  /**
    * The rules that can price an Event line: `event_item` rules in force that
-   * have a percentage. Catch-all rules (no transaction type) are left out on
+   * have a percentage, and the `event_processing` ones for its processing fee
+   * (`pickPricingRule` never mixes the two). Catch-all rules (no transaction type) are left out on
    * purpose: they were written for `event`/`sponsorship` pricing, and letting
    * their `priority` or `subcategory` compete would let them override the
    * `event_item` default, or block checkout with a fixed-amount-only rule.
@@ -138,7 +250,12 @@ export default class PricingSvc {
         AND: [
           activeRuleWhere(new Date()),
           {
-            transactionType: EVENT_ITEM_TRANSACTION_TYPE,
+            transactionType: {
+              in: [
+                EVENT_ITEM_TRANSACTION_TYPE,
+                EVENT_PROCESSING_TRANSACTION_TYPE,
+              ],
+            },
             percentage: { not: null },
           },
         ],
@@ -156,6 +273,20 @@ export default class PricingSvc {
       category: item.itemType ?? undefined,
       subcategory: item.listingCategory ?? undefined,
     });
+  }
+
+  private static pickProcessingRule(rules: PlatformFeeConfig[]) {
+    return pickPricingRule(
+      rules.filter(
+        (r) => r.transactionType === EVENT_PROCESSING_TRANSACTION_TYPE,
+      ),
+      { transactionType: EVENT_PROCESSING_TRANSACTION_TYPE },
+    );
+  }
+
+  /** The rule that sets the processing fee now, or null for the default. */
+  static async resolveProcessingFeeRule() {
+    return this.pickProcessingRule(await this.fetchEventItemRules());
   }
 
   /**
@@ -229,8 +360,8 @@ export default class PricingSvc {
    * - The FoxPassport fee per line comes only from `event_item` fee rules
    *   (`resolveEventItemFeeRates`), never from `PLATFORM_FEE_PERCENT` or the
    *   template's `platformFeePct`.
-   * - The processing fee is `PROCESSING_FEE_PERCENT` unless `processingFeePct`
-   *   is given.
+   * - The processing fee is the `event_processing` rule's, or
+   *   `PROCESSING_FEE_PERCENT` without one, unless `processingFeePct` is given.
    * - `days` (default 1) prices an event booked over several days: every
    *   Foxer's price is per day, and the fees follow from it.
    */
@@ -242,6 +373,7 @@ export default class PricingSvc {
       processingFeePct?: number;
       eventFoxerId?: string;
       days?: number;
+      bookedUnder?: string | null;
     },
   ): Promise<EventBreakdown> {
     const [breakdown] = await this.calculateEventBreakdowns(
@@ -273,7 +405,7 @@ export default class PricingSvc {
       /** How many days the event runs; each line's price is per day. */
       days?: number;
     }[],
-    options?: { processingFeePct?: number },
+    options?: { processingFeePct?: number; bookedUnder?: string | null },
   ): Promise<EventBreakdown[]> {
     const affiliationPrices = await this.fetchAffiliationVenuePrices(entries);
     const linesPerEntry = entries.map((e) => {
@@ -295,16 +427,100 @@ export default class PricingSvc {
             ),
           }));
     });
-    const rules = linesPerEntry.some((lines) => lines.length > 0)
-      ? await this.fetchEventItemRules()
-      : [];
+    const fees = await this.loadEventFees(
+      options?.bookedUnder,
+      linesPerEntry.some((lines) => lines.length > 0),
+    );
     return entries.map((entry, i) =>
-      this.breakdownFromRules(
-        rules,
+      this.breakdownFromFees(
+        fees,
         linesPerEntry[i],
         entry.commissionPct,
         options,
       ),
+    );
+  }
+
+  /**
+   * What booking a package for these dates costs and pays (api#858). The
+   * customer's price is the package's: per day for each day booked, or
+   * `eventPrice` once. Each Supplier's price is their own rate over the time
+   * they are reserved, and the Event Foxer keeps the rest. Throws
+   * `PackagePriceTooLowError` when the price doesn't cover the Suppliers and
+   * fees. Every booking of a package is priced here.
+   */
+  static async calculatePackageBreakdown(input: {
+    template: EventTemplateForBreakdown;
+    commissionPct: number;
+    exclusions?: EventBreakdownExclusions;
+    eventFoxerId?: string;
+    startAt: Date;
+    endAt: Date;
+    billing?: PackageBilling | null;
+    eventPrice?: Prisma.Decimal.Value | null;
+    /** An existing Event's `feePolicyId`; leave out for a new booking. */
+    bookedUnder?: string | null;
+  }): Promise<EventBreakdown> {
+    const { template, exclusions, eventFoxerId, startAt, endAt } = input;
+    // Also refuses dates the wrong way round and stays over the maximum.
+    const days = bookingDays(startAt, endAt);
+    const perEvent = input.billing === "per_event";
+    if (perEvent && input.eventPrice == null) {
+      throw new AppError(
+        "This package has no event price yet, so it can't be booked.",
+        409,
+        PACKAGE_REPRICE_REQUIRED,
+      );
+    }
+    const agreed = await this.fetchAffiliationVenuePrices([
+      { template, eventFoxerId },
+    ]);
+    const lines = eventTemplateLines(
+      template,
+      exclusions,
+      eventFoxerId ? agreed.get(eventFoxerId) : undefined,
+    );
+    const fees = await this.loadEventFees(input.bookedUnder, lines.length > 0);
+    const times = (line: EventBreakdownInputLine, n: number) => ({
+      ...line,
+      unitPrice: new Prisma.Decimal(line.unitPrice?.toString() ?? 0).mul(n),
+    });
+    const periods = lines.map((line) => {
+      if (!line.billingRate) {
+        throw new AppError(
+          `The ${line.kind} was loaded without its billing rate, so it can't be priced.`,
+          500,
+        );
+      }
+      return calculateBillingPeriods(
+        startAt,
+        endAt,
+        line.billingRate as BillingRate,
+      );
+    });
+
+    const selling = perEvent
+      ? null
+      : this.breakdownFromFees(
+          fees,
+          lines.map((line) => times(line, days)),
+          input.commissionPct,
+        );
+    // Every Supplier is paid by the day: the price is made of what they earn.
+    if (selling && periods.every((n) => n === days)) return selling;
+
+    const costs = this.breakdownFromFees(
+      fees,
+      lines.map((line, i) => times(line, periods[i])),
+      0,
+    );
+    return settlePackagePrice(
+      selling?.total ?? input.eventPrice!,
+      costs,
+      perEvent
+        ? "Raise its price"
+        : // A per-day price is the listings' own: there is none to raise.
+          "Sell it per event at a price that covers them, or change its items",
     );
   }
 
@@ -354,23 +570,43 @@ export default class PricingSvc {
   /**
    * The breakdown for lines that don't come from a template: a booked Event's
    * transactions, priced at checkout when they have no stored snapshot (an
-   * item added to the booking afterwards, #264 T12.1).
+   * item added to the booking afterwards, #264 T12.1). `bookedUnder` is that
+   * Event's `feePolicyId`, so what is added to it pays the fees it was booked
+   * with; leave it out only for something new.
    */
   static async calculateEventBreakdownForLines(
     lines: readonly EventBreakdownInputLine[],
     commissionPct: number,
-    options?: { processingFeePct?: number },
+    options?: { processingFeePct?: number; bookedUnder?: string | null },
   ): Promise<EventBreakdown> {
-    const rules = lines.length > 0 ? await this.fetchEventItemRules() : [];
-    return this.breakdownFromRules(rules, lines, commissionPct, options);
+    const fees = await this.loadEventFees(
+      options?.bookedUnder,
+      lines.length > 0,
+    );
+    return this.breakdownFromFees(fees, lines, commissionPct, options);
   }
 
-  private static breakdownFromRules(
-    rules: PlatformFeeConfig[],
+  private static breakdownFromFees(
+    { policy, rules }: EventFees,
     lines: readonly EventBreakdownInputLine[],
     commissionPct: number,
     options?: { processingFeePct?: number },
   ): EventBreakdown {
+    if (policy.mode === "unified") {
+      // The one service fee: no rule and no processing fee, whatever is set.
+      const fee = {
+        percentage: serviceFeePercent(policy, "event"),
+        ruleName: SERVICE_FEE_NAME,
+      };
+      return {
+        ...buildEventBreakdown(lines, {
+          commissionPct,
+          platformFees: lines.map(() => fee),
+          processingFeePct: 0,
+        }),
+        feePolicyId: policy.id,
+      };
+    }
     const platformFees = this.feeRatesFromRules(
       rules,
       lines.map((line) => ({
@@ -381,7 +617,10 @@ export default class PricingSvc {
     return buildEventBreakdown(lines, {
       commissionPct,
       platformFees,
-      processingFeePct: options?.processingFeePct ?? PROCESSING_FEE_PERCENT,
+      processingFeePct:
+        options?.processingFeePct ??
+        this.pickProcessingRule(rules)?.percentage?.toNumber() ??
+        PROCESSING_FEE_PERCENT,
     });
   }
 
@@ -465,17 +704,16 @@ export default class PricingSvc {
     usageLimit: number | null,
     perUserLimit: number | null,
     userId: string | undefined,
+    db: AppTransactionClient = prisma,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
-    if (usageLimit !== null) {
-      const globalUsage = await prisma.voucherRedemption.count({
-        where: { voucher: { promotionId } },
-      });
-      if (globalUsage >= usageLimit) {
-        return { ok: false, reason: "Voucher usage limit reached." };
-      }
-    }
+    if (usageLimit === null && perUserLimit === null) return { ok: true };
+    const held = await PromotionRepo.unpaidHolds(
+      promotionId,
+      userId ?? null,
+      db,
+    );
     if (perUserLimit !== null && userId) {
-      const userUsage = await prisma.voucherRedemption.count({
+      const userUsage = await db.voucherRedemption.count({
         where: { voucher: { promotionId }, userId },
       });
       if (userUsage >= perUserLimit) {
@@ -484,8 +722,52 @@ export default class PricingSvc {
           reason: "You have reached the usage limit for this voucher.",
         };
       }
+      if (userUsage + held.mine >= perUserLimit) {
+        return {
+          ok: false,
+          reason:
+            "This voucher is on a booking you haven't paid for yet. Pay for that booking, or cancel it to use the voucher here.",
+        };
+      }
+    }
+    if (usageLimit !== null) {
+      const globalUsage = await db.voucherRedemption.count({
+        where: { voucher: { promotionId } },
+      });
+      if (globalUsage + held.all >= usageLimit) {
+        return { ok: false, reason: "Voucher usage limit reached." };
+      }
     }
     return { ok: true };
+  }
+
+  /**
+   * Checks a voucher's limits again as its booking is made, one booking at a
+   * time per promotion: two made at the same moment can't both take the last
+   * use. Call it first in the transaction that creates the booking.
+   */
+  static async holdVoucher(
+    tx: AppTransactionClient,
+    voucherId: string | null,
+    userId: string,
+  ): Promise<void> {
+    if (!voucherId) return;
+    const voucher = await tx.voucher.findUnique({
+      where: { id: voucherId },
+      include: { promotion: true },
+    });
+    const promo = voucher?.promotion;
+    if (!promo || (promo.usageLimit === null && promo.perUserLimit === null))
+      return;
+    await tx.$executeRaw`SELECT id FROM promotions WHERE id = ${promo.id} FOR UPDATE`;
+    const limits = await this.checkVoucherLimits(
+      promo.id,
+      promo.usageLimit,
+      promo.perUserLimit,
+      userId,
+      tx,
+    );
+    if (!limits.ok) throw new Error(limits.reason);
   }
 
   private static calculateDiscountAmount(
@@ -825,8 +1107,23 @@ export default class PricingSvc {
         amount: 0,
       };
     } else {
-      const resolvedRule = await this.resolvePricingRule(context);
-      if (resolvedRule) {
+      // Sponsorships, and Events with no per-line prices. Only such an Event
+      // booked under the one service fee has a policy; the rest keep the rules.
+      const policy = await loadFeePolicy(context.feePolicyId ?? null);
+      const resolvedRule =
+        policy.mode === "legacy"
+          ? await this.resolvePricingRule(context)
+          : null;
+      if (policy.mode === "unified") {
+        const percentageNum = serviceFeePercent(policy, "event");
+        platformFeeAmount = (discountedSubtotal * percentageNum) / 100;
+        appliedRule = {
+          name: SERVICE_FEE_NAME,
+          percentage: percentageNum,
+          fixedAmount: 0,
+          amount: platformFeeAmount,
+        };
+      } else if (resolvedRule) {
         const percentageNum = resolvedRule.percentage
           ? resolvedRule.percentage.toNumber()
           : 0;

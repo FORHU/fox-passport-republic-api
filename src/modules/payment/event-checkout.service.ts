@@ -3,13 +3,20 @@ import {
   agreedPolicy,
   stampAgreedPolicies,
 } from "../cancellation-policy/agreed-policy";
-import Stripe from "stripe";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import InvoiceSvc from "./invoice.service";
 import {
   eventBreakdownLines,
   type EventCharges,
 } from "./event-breakdown-snapshot";
+import {
+  appliedSwaps,
+  invoicedLine,
+  paidBesideInvoice,
+  replacedLines,
+  spreadRefund,
+  withReplacements,
+} from "./replaced-lines";
 import {
   commissionPctOf,
   lineSnapshot,
@@ -20,15 +27,21 @@ import CheckoutSvc from "./checkout.service";
 import PricingSvc from "../pricing/pricing.service";
 import RefundSvc from "../refund/refund.service";
 import PromotionSvc from "../promotion/promotion.service";
+import PaymentRepo from "./payment.repository";
+import EventCancellationRepo from "./event-cancellation.repository";
 import PayoutSvc from "../payout/payout.service";
+import PayoutDeductionRepo, {
+  type DeductionOrder,
+} from "../payout/payout-deduction.repository";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
 import NotificationService from "../notifications/user-notification.service";
 import AvailabilitySvc from "../availability/availability.service";
-import { STRIPE_SECRET_KEY } from "../../config";
 import { toStripeCents, formatCurrency } from "../../utils/pricing";
 import { currencyForCountry, DEFAULT_CURRENCY } from "../../utils/currency";
 import {
   BookingStatus,
   InvoiceSourceType,
+  PaymentStatus,
   PayoutSourceType,
   Prisma,
   RefundStatus,
@@ -140,10 +153,6 @@ function vouchersNotOffered() {
     "VOUCHERS_NOT_OFFERED_ON_EVENTS",
   );
 }
-
-const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-08-27.basil",
-});
 
 export default class EventCheckoutSvc {
   /**
@@ -338,6 +347,7 @@ export default class EventCheckoutSvc {
    */
   private static async eventCharges(event: {
     commissionPct: Prisma.Decimal | null;
+    feePolicyId: string | null;
     venueTransactions: SnapshotRow[];
     assetTransactions: SnapshotRow[];
     serviceTransactions: SnapshotRow[];
@@ -382,6 +392,7 @@ export default class EventCheckoutSvc {
             unitPrice: row.agreedPrice,
           })),
           commissionPct,
+          { bookedUnder: event.feePolicyId },
         )
       : null;
     const pricedById = new Map(
@@ -728,6 +739,7 @@ export default class EventCheckoutSvc {
           // carries this (corporate/birthday/wedding/social/other), and it's
           // required, so there's nothing to fall back from.
           category: event.eventCategory,
+          feePolicyId: event.feePolicyId,
           voucherCode: blanketCode,
         };
 
@@ -756,6 +768,11 @@ export default class EventCheckoutSvc {
       },
       { timeout: 15000 }, // generous — may wait behind another caller's full flow, not just its own work
     );
+
+    // The transaction stamps the booking and line cancellation policies using
+    // its transaction client, bypassing BookingRepo's cache-aware writes.
+    // Invalidate after commit and before returning checkout to the caller.
+    await bookingCache.invalidateAll();
 
     // Only after the transaction above has committed: the real Stripe call.
     const session = await CheckoutSvc.initiateProviderSession(
@@ -877,6 +894,7 @@ export default class EventCheckoutSvc {
     const pricingContext = {
       transactionType: "event",
       category: event.eventCategory,
+      feePolicyId: event.feePolicyId,
       voucherCode: blanketCode,
       userId: callerId,
     };
@@ -963,7 +981,7 @@ export default class EventCheckoutSvc {
         rules: { hoursBeforeEvent: number; refundPercent: number }[];
       } | null;
     };
-    const allTx: CancellableTx[] = [
+    const everyTx: CancellableTx[] = [
       ...event.venueTransactions.map((tx) => ({
         id: tx.id,
         status: tx.status,
@@ -994,7 +1012,18 @@ export default class EventCheckoutSvc {
           tx.service.cancellationPolicy,
         ),
       })),
-    ].filter((tx) => tx.status !== "cancelled");
+    ];
+    // A replaced line is settled through the one that took its place (api#922),
+    // also when its Supplier had declined it, which leaves it `rejected`.
+    let swaps = await appliedSwaps(eventId);
+    const statusOf = new Map(everyTx.map((tx) => [tx.id, tx.status] as const));
+    const replacedIds = replacedLines(
+      swaps,
+      (id) => statusOf.has(id) && statusOf.get(id) !== "cancelled",
+    );
+    const allTx = everyTx.filter(
+      (tx) => tx.status !== "cancelled" && !replacedIds.has(tx.id),
+    );
 
     if (allTx.length === 0) {
       throw new AppError("Nothing to cancel for this event.", 400);
@@ -1012,10 +1041,6 @@ export default class EventCheckoutSvc {
       where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
       select: { id: true, userId: true },
     });
-    const cancelLiveBookings = prisma.booking.updateMany({
-      where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
-      data: { status: BookingStatus.cancelled },
-    });
     const afterBookingsCancelled = async () => {
       if (liveBookings.length === 0) return;
       await bookingCache.invalidateAll();
@@ -1024,10 +1049,21 @@ export default class EventCheckoutSvc {
       announceToAdmins("bookings");
     };
 
-    const invoice = await InvoiceSvc.findInvoiceForSource(
+    let invoice = await InvoiceSvc.findInvoiceForSource(
       allTx[0].sourceType,
       allTx[0].id,
     );
+    // A replacement is on no invoice itself: the line it replaced is.
+    for (
+      let swap = swaps.get(allTx[0].id);
+      !invoice && swap;
+      swap = swaps.get(swap.from)
+    ) {
+      invoice = await InvoiceSvc.findInvoiceForSource(
+        allTx[0].sourceType,
+        swap.from,
+      );
+    }
 
     // No invoice, or one that was never paid: nothing was charged, so
     // there's nothing to refund and nothing was ever redeemed (redemptions
@@ -1041,7 +1077,9 @@ export default class EventCheckoutSvc {
       // client's money (api#704).
       const paidDirectly: { id: string; userId: string }[] = [];
       for (const b of liveBookings) {
-        if ((await PayableRepo.paidForBooking(b.id)) > 0) paidDirectly.push(b);
+        // Partly refunded by an earlier change still holds the rest (api#922).
+        const held = await PayableRepo.refundablePayments([b.id]);
+        if (held.length > 0) paidDirectly.push(b);
       }
       if (paidDirectly.some((b) => b.userId !== requesterId)) {
         throw new AppError(
@@ -1064,34 +1102,55 @@ export default class EventCheckoutSvc {
         .filter((r) => COUNTED_REFUND_STATUSES.includes(r.status))
         .reduce((sum, r) => sum.add(r.amount), new Prisma.Decimal(0));
 
-      if (invoice && invoice.status === "pending") {
-        await InvoiceSvc.cancelInvoice(invoice.id);
-      }
-      await prisma.$transaction([
-        ...event.venueTransactions.map((tx) =>
-          prisma.eventVenueTransaction.update({
-            where: { id: tx.id },
+      await prisma.$transaction(
+        async (db) => {
+          // The bookings before their lines, and those as gear, services,
+          // venues, as every cancellation (api#930).
+          await db.$executeRaw`SELECT id FROM bookings WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`;
+          const cancelled = {
+            where: { eventId },
             data: { status: TransactionStatus.cancelled },
-          }),
-        ),
-        ...event.assetTransactions.map((tx) =>
-          prisma.eventAssetTransaction.update({
-            where: { id: tx.id },
-            data: { status: TransactionStatus.cancelled },
-          }),
-        ),
-        ...event.serviceTransactions.map((tx) =>
-          prisma.eventServiceTransaction.update({
-            where: { id: tx.id },
-            data: { status: TransactionStatus.cancelled },
-          }),
-        ),
-        cancelLiveBookings,
-        prisma.event.update({
-          where: { id: eventId },
-          data: { eventStatus: "cancelled" },
-        }),
-      ]);
+          };
+          await db.eventAssetTransaction.updateMany(cancelled);
+          await db.eventServiceTransaction.updateMany(cancelled);
+          await db.eventVenueTransaction.updateMany(cancelled);
+          // A payment that landed since they were read is not kept: this
+          // stops, and cancelling again refunds it (api#953).
+          const live = await db.booking.findMany({
+            where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
+            select: { id: true },
+          });
+          const held = await PayableRepo.settledPayments(
+            live.map((b) => b.id),
+            db,
+            invoice ? [invoice.id] : [],
+          );
+          const billed = invoice
+            ? await db.invoice.findUnique({
+                where: { id: invoice.id },
+                select: { status: true },
+              })
+            : null;
+          if (held.length > 0 || billed?.status === "paid") {
+            throw new AppError(
+              "This event was just paid. Refresh, then cancel again to get the refund.",
+              409,
+            );
+          }
+          if (invoice && billed?.status === "pending") {
+            await InvoiceSvc.cancelInvoice(invoice.id, db);
+          }
+          await db.booking.updateMany({
+            where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
+            data: { status: BookingStatus.cancelled },
+          });
+          await db.event.update({
+            where: { id: eventId },
+            data: { eventStatus: "cancelled" },
+          });
+        },
+        { timeout: 30_000 },
+      );
       await afterBookingsCancelled();
       return {
         refunds: directRefunds,
@@ -1101,9 +1160,28 @@ export default class EventCheckoutSvc {
 
     const fullInvoice = await prisma.invoice.findUnique({
       where: { id: invoice.id },
-      include: { items: true, payments: { where: { status: "paid" } } },
+      include: {
+        items: true,
+        // Partly refunded still holds money: a cheaper replacement gives the
+        // difference back from it (api#922).
+        payments: {
+          where: {
+            status: {
+              in: [
+                PaymentStatus.paid,
+                PaymentStatus.partially_refunded,
+                // Given back in full by an admin: the difference paid for a
+                // replacement may still hold money (api#924).
+                PaymentStatus.refunded,
+              ],
+            },
+          },
+        },
+      },
     });
-    const payment = fullInvoice?.payments[0];
+    const payment =
+      fullInvoice?.payments.find((p) => RefundSvc.isRefundable(p)) ??
+      fullInvoice?.payments[0];
     if (!fullInvoice || !payment) {
       throw new AppError(
         "No successful payment found for this event's invoice.",
@@ -1114,190 +1192,320 @@ export default class EventCheckoutSvc {
     // The cancellation wins before any money moves: a second request at the
     // same moment loses here and refunds nothing (api#786, as api#670 does for
     // a booking). Everything that can refuse the cancellation is above.
-    const claimed = await prisma.event.updateMany({
-      where: { id: eventId, eventStatus: { not: "cancelled" } },
-      data: { eventStatus: "cancelled" },
-    });
-    if (claimed.count === 0) {
-      throw new AppError("Event is already cancelled", 409);
+    // Its bookings go in the same step: a Supplier swap is applied under the
+    // booking's row lock and only while it is live, so none lands after this,
+    // and one that landed since the lines were read stops it (api#922).
+    //
+    // What each line gives back is worked out and recorded in that step too,
+    // with the lines and payments locked: an admin's refund of the same line
+    // or payment is either counted here or finds this one (api#930), and a
+    // crash after it loses nothing. Stripe is only called afterwards.
+    const { queued, takenOff, differenceInvoiceIds } =
+      await prisma.$transaction(
+        async (db) => {
+          for (const b of [...liveBookings].sort((x, y) =>
+            x.id < y.id ? -1 : 1,
+          )) {
+            await db.$executeRaw`SELECT id FROM bookings WHERE id = ${b.id} FOR UPDATE`;
+          }
+          const locked = await db.$queryRaw<{ id: string; status: string }[]>`
+        SELECT id, status::text FROM event_asset_transactions WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`;
+          locked.push(
+            ...(await db.$queryRaw<{ id: string; status: string }[]>`
+        SELECT id, status::text FROM event_service_transactions WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`),
+          );
+          locked.push(
+            ...(await db.$queryRaw<{ id: string; status: string }[]>`
+        SELECT id, status::text FROM event_venue_transactions WHERE "eventId" = ${eventId} ORDER BY id FOR UPDATE`),
+          );
+          // A booking cancelled on its own meanwhile has refunded its share
+          // already, and a moved date has another refund percentage.
+          const stillLive = await db.booking.count({
+            where: {
+              id: { in: liveBookings.map((b) => b.id) },
+              status: { in: LIVE_BOOKING_STATUSES },
+            },
+          });
+          const now = await db.event.findUniqueOrThrow({
+            where: { id: eventId },
+            select: { startAt: true, eventStatus: true },
+          });
+          if (now.eventStatus === "cancelled") {
+            throw new AppError("Event is already cancelled", 409);
+          }
+          const changed =
+            stillLive !== liveBookings.length ||
+            now.startAt.getTime() !== event.startAt.getTime() ||
+            locked.some((l) => statusOf.get(l.id) !== l.status);
+          const applied = await db.eventEditProposal.count({
+            where: {
+              eventId,
+              type: "swap",
+              status: "accepted",
+              replacesTransactionId: { not: null },
+              appliedTransactionId: { not: null },
+            },
+          });
+          if (changed || applied !== swaps.size) {
+            throw new AppError(
+              "This event just changed. Refresh and try again.",
+              409,
+            );
+          }
+          const claimed = await db.event.updateMany({
+            where: { id: eventId, eventStatus: { not: "cancelled" } },
+            data: { eventStatus: "cancelled" },
+          });
+          if (claimed.count === 0) {
+            throw new AppError("Event is already cancelled", 409);
+          }
+          await db.booking.updateMany({
+            where: { eventId, status: { in: LIVE_BOOKING_STATUSES } },
+            data: { status: BookingStatus.cancelled },
+          });
+
+          const queued: Refund[] = [];
+          const takenOff: DeductionOrder[] = [];
+          const beside = await paidBesideInvoice(
+            eventId,
+            liveBookings.map((b) => b.id),
+            payment.id,
+            db,
+          );
+          const differencePayments = beside.payments;
+          swaps = beside.swaps;
+
+          // An invoice charged with the per-line breakdown records each line's
+          // whole total (#264 T12.1); older invoices don't.
+          const chargedLines = withReplacements(
+            eventBreakdownLines(fullInvoice.platformFeeSnapshot),
+            swaps,
+            [
+              ...event.venueTransactions,
+              ...event.assetTransactions,
+              ...event.serviceTransactions,
+            ],
+          );
+
+          // Refunds already issued on these payments (an admin's itemized refund,
+          // say), by line, so a line is never refunded past what was charged, and by
+          // payment, so neither is a payment. A line's are found by the line: the
+          // payment they came from may be empty by now, and so not listed here.
+          await PaymentRepo.lockPayments(
+            [payment, ...differencePayments].map((p) => p.id),
+            db,
+          );
+          const earlier = await db.refund.findMany({
+            where: {
+              // One that failed is still owed and waits to be sent again (api#927).
+              OR: [
+                {
+                  paymentId: {
+                    in: [payment, ...differencePayments].map((p) => p.id),
+                  },
+                },
+                { invoiceItemId: { in: fullInvoice.items.map((i) => i.id) } },
+                {
+                  assetTransactionId: {
+                    in: event.assetTransactions.map((t) => t.id),
+                  },
+                },
+                {
+                  serviceTransactionId: {
+                    in: event.serviceTransactions.map((t) => t.id),
+                  },
+                },
+                {
+                  venueTransactionId: {
+                    in: event.venueTransactions.map((t) => t.id),
+                  },
+                },
+              ],
+            },
+            select: {
+              paymentId: true,
+              amount: true,
+              invoiceItemId: true,
+              assetTransactionId: true,
+              serviceTransactionId: true,
+              venueTransactionId: true,
+            },
+          });
+          const txIdOfItem = new Map(
+            fullInvoice.items.map((i) => [i.id, i.sourceId] as const),
+          );
+          const refundedByTx = new Map<string, Prisma.Decimal>();
+          const refundedByPayment = new Map<string, Prisma.Decimal>();
+          const add = (
+            map: Map<string, Prisma.Decimal>,
+            key: string,
+            amount: Prisma.Decimal,
+          ) =>
+            map.set(key, (map.get(key) ?? new Prisma.Decimal(0)).add(amount));
+          for (const r of earlier) {
+            if (r.paymentId) {
+              add(refundedByPayment, r.paymentId, r.amount);
+            }
+            const txId =
+              (r.invoiceItemId && txIdOfItem.get(r.invoiceItemId)) ??
+              r.assetTransactionId ??
+              r.serviceTransactionId ??
+              r.venueTransactionId;
+            if (txId) add(refundedByTx, txId, r.amount);
+          }
+          if (!RefundSvc.isRefundable(payment)) {
+            refundedByPayment.set(payment.id, payment.amount);
+          }
+
+          for (const tx of allTx) {
+            const origin = invoicedLine(tx.id, swaps, (id) =>
+              fullInvoice.items.some((i) => i.sourceId === id),
+            );
+            const invoiceItem = fullInvoice.items.find(
+              (i) => i.sourceId === origin?.id,
+            );
+            // Every line was invoiced, or took the place of one that was.
+            if (!origin || !invoiceItem) continue;
+
+            const { refundPercent, reason: policyReason } =
+              RefundSvc.computeRefund(event.startAt, tx.policy);
+            // The Foxer's policy % applies to the WHOLE line (#264 T14.1, owner
+            // decision 2026-11-10): Foxer price + commission + FoxPassport fee +
+            // processing fee, so a 100% policy returns everything the client paid
+            // for the line. An older invoice refunds the item amount, as before.
+            // Stripe keeps its own fee on a refund; FoxPassport absorbs it (Q3).
+            const line = chargedLines.get(tx.id);
+            const charged = line
+              ? new Prisma.Decimal(line.lineTotal)
+              : origin.delta.add(invoiceItem.amount);
+            const left = Prisma.Decimal.max(
+              0,
+              [tx.id, ...origin.replaced].reduce(
+                (sum, id) => sum.sub(refundedByTx.get(id) ?? 0),
+                charged,
+              ),
+            );
+            const refundAmount = Prisma.Decimal.min(
+              percentOf(charged, refundPercent),
+              left,
+            );
+
+            // A replacement comes off the payments of differences first, any other
+            // line off the Event's own payment, never past what each still holds:
+            // Stripe refuses the whole of a refund that is too large.
+            const { parts, short: owed } = spreadRefund(
+              refundAmount,
+              origin.replaced.length > 0
+                ? [...differencePayments, payment]
+                : [payment, ...differencePayments],
+              refundedByPayment,
+            );
+            if (owed.gt(0)) {
+              console.error(
+                `[PAYMENT-ATTENTION] Event ${eventId}: ${owed.toString()} of line ${tx.id}'s refund had no payment left to come from`,
+              );
+            }
+            // Recorded even when nothing goes back (a 0% policy).
+            if (parts.length === 0) {
+              parts.push({ from: payment, amount: new Prisma.Decimal(0) });
+            }
+
+            // Sent by the refund queue: one with no answer stays pending and is sent
+            // again with the same key (api#927).
+            for (const { from, amount } of parts) {
+              if (amount.lte(0)) {
+                queued.push(
+                  await db.refund.create({
+                    data: {
+                      paymentId: from.id,
+                      invoiceItemId: invoiceItem.id,
+                      amount,
+                      status: RefundStatus.succeeded,
+                      reason: policyReason,
+                    },
+                  }),
+                );
+                continue;
+              }
+              add(refundedByPayment, from.id, amount);
+              queued.push(
+                await queueRefund(db, {
+                  target: {},
+                  paymentId: from.id,
+                  intent: from.providerReference!,
+                  amount,
+                  reason: policyReason,
+                  line: { invoiceItemId: invoiceItem.id },
+                  // One cancellation refunds a line once, even if it is retried
+                  // (api#786).
+                  sendKey:
+                    from.id === payment.id
+                      ? `event-cancel-${eventId}-${invoiceItem.id}`
+                      : `event-cancel-${eventId}-${invoiceItem.id}-${from.id}`,
+                }),
+              );
+            }
+
+            // Only the Foxer's share of the refund is clawed back from their payout.
+            const foxerRefund = line
+              ? shareOf(refundAmount.sub(owed), line.price, line.lineTotal)
+              : refundAmount.sub(owed);
+            takenOff.push({
+              key: `event-cancel:${eventId}:${tx.id}`,
+              providerId: tx.providerId,
+              sourceType: PAYOUT_SOURCE_TYPE[tx.sourceType],
+              sourceId: tx.id,
+              amount: foxerRefund,
+            });
+          }
+          await PayoutDeductionRepo.record(takenOff, db);
+          const cancelled = {
+            where: { eventId },
+            data: { status: TransactionStatus.cancelled },
+          };
+          await db.eventAssetTransaction.updateMany(cancelled);
+          await db.eventServiceTransaction.updateMany(cancelled);
+          await db.eventVenueTransaction.updateMany(cancelled);
+          // With the cancellation itself: a stop after it can't leave the
+          // voucher used, and one that fails doesn't free it (api#936).
+          await PromotionSvc.releaseInvoiceRedemptions(fullInvoice.id, db);
+          const differenceInvoiceIds = differencePayments.flatMap(
+            (p) => p.invoiceId ?? [],
+          );
+          return { queued, takenOff, differenceInvoiceIds };
+        },
+        { timeout: 30_000 },
+      );
+
+    // From the refunds just recorded; one that fails later moves it again, and
+    // the refund sweep does what a stop here leaves (api#936).
+    for (const id of new Set([invoice.id, ...differenceInvoiceIds])) {
+      await EventCancellationRepo.syncInvoice(id).catch((e) =>
+        console.error(`Invoice ${id} not updated (event ${eventId})`, e),
+      );
     }
 
-    const refunds = [];
+    const refunds = await sendRefunds(queued);
     // Issued or pending: a wallet refund (GCash, Maya) often comes back
     // `pending`, and it's still money on its way back to the client.
     let totalRefunded = new Prisma.Decimal(0);
-    // An invoice charged with the per-line breakdown records each line's
-    // whole total (#264 T12.1); older invoices don't.
-    const chargedLines = eventBreakdownLines(fullInvoice.platformFeeSnapshot);
-
-    // Refunds already issued on this payment (an admin's itemized refund,
-    // say), by line, so a line is never refunded past what was charged.
-    const earlier = await prisma.refund.findMany({
-      where: {
-        paymentId: payment.id,
-        status: { in: COUNTED_REFUND_STATUSES },
-      },
-      select: {
-        amount: true,
-        invoiceItemId: true,
-        assetTransactionId: true,
-        serviceTransactionId: true,
-      },
-    });
-    const txIdOfItem = new Map(
-      fullInvoice.items.map((i) => [i.id, i.sourceId] as const),
-    );
-    const refundedByTx = new Map<string, Prisma.Decimal>();
-    let refundedBefore = new Prisma.Decimal(0);
-    for (const r of earlier) {
-      refundedBefore = refundedBefore.add(r.amount);
-      const txId =
-        (r.invoiceItemId && txIdOfItem.get(r.invoiceItemId)) ??
-        r.assetTransactionId ??
-        r.serviceTransactionId;
-      if (txId) {
-        refundedByTx.set(
-          txId,
-          (refundedByTx.get(txId) ?? new Prisma.Decimal(0)).add(r.amount),
-        );
-      }
+    for (const row of refunds) {
+      if (row.status === RefundStatus.failed) continue;
+      totalRefunded = totalRefunded.add(row.amount);
     }
-
-    for (const tx of allTx) {
-      const invoiceItem = fullInvoice.items.find((i) => i.sourceId === tx.id);
-      if (!invoiceItem) continue; // every transaction here was invoiced together — should always be found
-
-      const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
-        event.startAt,
-        tx.policy,
-      );
-      // The Foxer's policy % applies to the WHOLE line (#264 T14.1, owner
-      // decision 2026-11-10): Foxer price + commission + FoxPassport fee +
-      // processing fee, so a 100% policy returns everything the client paid
-      // for the line. An older invoice refunds the item amount, as before.
-      // Stripe keeps its own fee on a refund; FoxPassport absorbs it (Q3).
-      const line = chargedLines.get(tx.id);
-      const charged = new Prisma.Decimal(
-        line ? line.lineTotal : invoiceItem.amount,
-      );
-      const left = Prisma.Decimal.max(
-        0,
-        charged.sub(refundedByTx.get(tx.id) ?? 0),
-      );
-      const refundAmount = Prisma.Decimal.min(
-        percentOf(charged, refundPercent),
-        left,
-      );
-      // Only the Foxer's share of the refund is clawed back from their payout.
-      const foxerRefund = line
-        ? shareOf(refundAmount, line.price, line.lineTotal)
-        : refundAmount;
-
-      let stripeRefundId: string | null = null;
-      let status: RefundStatus = RefundStatus.succeeded;
-
-      if (refundAmount.toNumber() > 0) {
-        try {
-          // One cancellation refunds a line once, even if it is retried
-          // (api#786).
-          const stripeRefund = await stripe.refunds.create(
-            {
-              payment_intent: payment.providerReference!,
-              amount: toStripeCents(refundAmount.toNumber()),
-            },
-            { idempotencyKey: `event-cancel-${eventId}-${invoiceItem.id}` },
-          );
-          status =
-            stripeRefund.status === "succeeded"
-              ? RefundStatus.succeeded
-              : stripeRefund.status === "failed"
-                ? RefundStatus.failed
-                : RefundStatus.pending;
-          stripeRefundId = stripeRefund.id;
-        } catch (e: unknown) {
-          const err = e as Error;
-          status = RefundStatus.failed;
-          console.error(
-            `Event cancellation refund failed for invoice item ${invoiceItem.id} (event ${eventId}): ${err.message}`,
-          );
-        }
-      }
-
-      const refundRow = await prisma.refund.create({
-        data: {
-          paymentId: payment.id,
-          invoiceItemId: invoiceItem.id,
-          amount: refundAmount,
-          providerReference: stripeRefundId,
-          status,
-          reason: policyReason,
-        },
-      });
-      refunds.push(refundRow);
-      if (COUNTED_REFUND_STATUSES.includes(status)) {
-        totalRefunded = totalRefunded.add(refundAmount);
-      }
-
-      await PayoutSvc.reversePayoutForSource(tx.id, foxerRefund, {
-        providerId: tx.providerId,
-        sourceType: PAYOUT_SOURCE_TYPE[tx.sourceType],
+    for (const { providerId, sourceType, sourceId } of takenOff) {
+      await PayoutSvc.settleDeductions({
+        providerId,
+        sourceType,
+        sourceId,
       }).catch((e) =>
         console.error(
-          `Payout reversal failed for ${tx.id} (event ${eventId})`,
+          `Payout reversal failed for ${sourceId} (event ${eventId})`,
           e,
         ),
       );
     }
-
-    await prisma.$transaction([
-      ...event.venueTransactions.map((tx) =>
-        prisma.eventVenueTransaction.update({
-          where: { id: tx.id },
-          data: { status: TransactionStatus.cancelled },
-        }),
-      ),
-      ...event.assetTransactions.map((tx) =>
-        prisma.eventAssetTransaction.update({
-          where: { id: tx.id },
-          data: { status: TransactionStatus.cancelled },
-        }),
-      ),
-      ...event.serviceTransactions.map((tx) =>
-        prisma.eventServiceTransaction.update({
-          where: { id: tx.id },
-          data: { status: TransactionStatus.cancelled },
-        }),
-      ),
-      prisma.invoice.update({
-        where: { id: invoice.id },
-        data: {
-          // Nothing went back (a 0% policy): still `paid`, not
-          // `partially_refunded` (api#704).
-          status: refundedBefore.add(totalRefunded).gte(fullInvoice.grossAmount)
-            ? "refunded"
-            : refundedBefore.add(totalRefunded).gt(0)
-              ? "partially_refunded"
-              : "paid",
-        },
-      }),
-      cancelLiveBookings,
-      prisma.event.update({
-        where: { id: eventId },
-        data: { eventStatus: "cancelled" },
-      }),
-    ]);
     await afterBookingsCancelled();
-
-    // Voucher slots only free up once the cancellation itself has committed
-    // — releasing first and having the transaction above fail would let a
-    // citizen re-redeem a limited code against a booking that, from their
-    // perspective, never actually got cancelled.
-    await PromotionSvc.releaseInvoiceRedemptions(invoice.id).catch((e) =>
-      console.error(
-        `Failed to release voucher redemptions for invoice ${invoice.id} (event ${eventId})`,
-        e,
-      ),
-    );
 
     // Immediate ack — the per-refund succeeded/failed follow-up (email +
     // this same in-app channel) fires later from RefundSvc's webhook

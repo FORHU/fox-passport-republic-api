@@ -2,6 +2,7 @@ import { AppError, notFound } from "../../utils/errors";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { PaymentProvider } from "./providers/payment-provider.interface";
 import { StripeAdapter } from "./providers/stripe-adapter";
+import SavedCardsSvc from "./saved-cards.service";
 import { FRONTEND_URL } from "../../config";
 
 export default class CheckoutSvc {
@@ -73,11 +74,17 @@ export default class CheckoutSvc {
     invoiceId: string,
     amount: number,
     currency: string,
+    payerId?: string,
   ) {
     const successUrl = `${FRONTEND_URL}/checkout/success?invoiceId=${invoiceId}`;
     const cancelUrl = `${FRONTEND_URL}/checkout/cancel?invoiceId=${invoiceId}`;
 
     try {
+      // The payer's saved cards on Stripe's page, and a box to save a new
+      // one (api#879).
+      const customer = payerId
+        ? await SavedCardsSvc.customerFor(payerId)
+        : null;
       const sessionData = await this.provider.createCheckout(
         invoiceId,
         amount,
@@ -85,6 +92,8 @@ export default class CheckoutSvc {
         successUrl,
         cancelUrl,
         checkoutId, // Stripe idempotency key
+        undefined,
+        customer,
       );
 
       const checkout = await prisma.checkout.update({
@@ -148,6 +157,7 @@ export default class CheckoutSvc {
           checkout.invoiceId,
           checkout.invoice.grossAmount.toNumber(),
           checkout.invoice.currency,
+          checkout.invoice.payerId,
         );
         results.push({ checkoutId: checkout.id, outcome: "recovered" });
       } catch {
@@ -181,6 +191,7 @@ export default class CheckoutSvc {
       invoiceId,
       invoice.grossAmount.toNumber(),
       invoice.currency,
+      invoice.payerId,
     );
   }
 

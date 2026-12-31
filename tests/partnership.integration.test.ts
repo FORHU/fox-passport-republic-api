@@ -113,11 +113,36 @@ describe("Partnership Integration Tests", () => {
   });
 
   afterAll(async () => {
-    await prisma.partnershipProposal.deleteMany();
-    await prisma.partnerInvestment.deleteMany();
-    await prisma.event.deleteMany();
-    await prisma.venue.deleteMany();
-    await prisma.user.deleteMany();
+    const userIds = [
+      partnerUser?.id,
+      regularUser?.id,
+      eventOwner?.id,
+      venueOwner?.id,
+    ].filter((id): id is string => Boolean(id));
+    const eventIds = targetEvent?.id ? [targetEvent.id] : [];
+    const venueIds = targetVenue?.id ? [targetVenue.id] : [];
+
+    await prisma.partnershipProposal.deleteMany({
+      where: {
+        OR: [
+          { partnerId: { in: userIds } },
+          { targetEventId: { in: eventIds } },
+          { targetVenueId: { in: venueIds } },
+        ],
+      },
+    });
+    await prisma.partnerInvestment.deleteMany({
+      where: {
+        OR: [
+          { partnerId: { in: userIds } },
+          { targetEventId: { in: eventIds } },
+          { targetVenueId: { in: venueIds } },
+        ],
+      },
+    });
+    await prisma.event.deleteMany({ where: { id: { in: eventIds } } });
+    await prisma.venue.deleteMany({ where: { id: { in: venueIds } } });
+    await prisma.user.deleteMany({ where: { id: { in: userIds } } });
   });
 
   describe("Authorization & Target Validation", () => {

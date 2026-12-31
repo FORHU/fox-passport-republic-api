@@ -32,8 +32,11 @@ const sum = (rows: { amount: { toNumber(): number } }[]) =>
   rows.reduce((total, r) => total + r.amount.toNumber(), 0);
 
 export default class PayableRepo {
-  static async find(id: string): Promise<Payable | null> {
-    const booking = await prisma.booking.findUnique({
+  static async find(
+    id: string,
+    db: AppTransactionClient = prisma,
+  ): Promise<Payable | null> {
+    const booking = await db.booking.findUnique({
       where: { id },
       select: {
         id: true,
@@ -63,7 +66,7 @@ export default class PayableRepo {
         userId: booking.userId,
         open: booking.status === BookingStatus.pending,
         total: booking.totalAmount.toNumber(),
-        paid: await PayableRepo.paidForBooking(booking.id),
+        paid: await PayableRepo.paidForBooking(booking.id, undefined, db),
         country:
           booking.event?.place?.country ??
           booking.venueTransactions[0]?.venue.country ??
@@ -77,7 +80,7 @@ export default class PayableRepo {
     }
 
     const paid = { where: { status: PaymentStatus.paid } };
-    const gear = await prisma.assetBooking.findUnique({
+    const gear = await db.assetBooking.findUnique({
       where: { id },
       select: {
         userId: true,
@@ -102,7 +105,7 @@ export default class PayableRepo {
       };
     }
 
-    const service = await prisma.serviceBooking.findUnique({
+    const service = await db.serviceBooking.findUnique({
       where: { id },
       select: {
         userId: true,
@@ -161,6 +164,70 @@ export default class PayableRepo {
         select: { amount: true },
       }),
     );
+  }
+
+  /**
+   * The payments of an event booking that still hold money, from every way of
+   * paying it, newest first: a part refund leaves the rest to give back.
+   * `also` adds the ones with another status, such as those fully refunded.
+   */
+  static async refundablePayments(
+    bookingIds: readonly string[],
+    tx: AppTransactionClient = prisma,
+    also: readonly PaymentStatus[] = [],
+  ) {
+    const invoiceIds = (
+      await Promise.all(
+        bookingIds.map((id) => PayableRepo.invoiceIdsForBooking(id, tx)),
+      )
+    ).flat();
+    if (invoiceIds.length === 0) return [];
+    return tx.payment.findMany({
+      where: {
+        invoiceId: { in: invoiceIds },
+        status: {
+          in: [PaymentStatus.paid, PaymentStatus.partially_refunded, ...also],
+        },
+      },
+      orderBy: { paidAt: "desc" },
+    });
+  }
+
+  /**
+   * `refundablePayments`, once every payment being saved for these bookings is
+   * in (api#953). The caller holds the bookings and their lines. Taken in the
+   * order each payment is saved in, so the two can't deadlock: the event
+   * checkout holds its invoice before the payment, a booking's own payment is
+   * held before its invoice. `also` holds more invoices of the first kind.
+   */
+  static async settledPayments(
+    bookingIds: readonly string[],
+    tx: AppTransactionClient,
+    also: readonly string[] = [],
+  ) {
+    const ids = [...also];
+    for (const id of bookingIds) {
+      ids.push(...(await PayableRepo.invoiceIdsForBooking(id, tx)));
+    }
+    if (ids.length === 0) return [];
+    const own = (
+      await tx.invoiceItem.findMany({
+        where: {
+          invoiceId: { in: ids },
+          sourceType: InvoiceSourceType.booking,
+        },
+        select: { invoiceId: true },
+      })
+    ).map((i) => i.invoiceId);
+    const ofLines = ids.filter((id) => !own.includes(id));
+    if (ofLines.length > 0) {
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id IN (${Prisma.join(ofLines)}) ORDER BY id FOR UPDATE`;
+    }
+    if (own.length > 0) {
+      await tx.$executeRaw`SELECT id FROM payments WHERE "invoiceId" IN (${Prisma.join(own)}) ORDER BY id FOR UPDATE`;
+      await tx.$executeRaw`SELECT id FROM invoices WHERE id IN (${Prisma.join(own)}) ORDER BY id FOR UPDATE`;
+    }
+    return PayableRepo.refundablePayments(bookingIds, tx);
   }
 
   /**
@@ -236,7 +303,10 @@ export default class PayableRepo {
    * happens, the one a booking payment must be made in (api#559). A booking's
    * own invoice is not asked: it carries what the app sent when booking.
    */
-  static async chargedCurrency(sourceId: string): Promise<string> {
+  static async chargedCurrency(
+    sourceId: string,
+    db: AppTransactionClient = prisma,
+  ): Promise<string> {
     const paidInvoice = {
       status: {
         in: [
@@ -247,7 +317,7 @@ export default class PayableRepo {
       },
     };
     const select = { invoice: { select: { currency: true } } };
-    const billed = await prisma.invoiceItem.findFirst({
+    const billed = await db.invoiceItem.findFirst({
       where: {
         sourceId,
         sourceType: { not: InvoiceSourceType.booking },
@@ -259,15 +329,15 @@ export default class PayableRepo {
 
     const where = { where: { id: sourceId }, select: { bookingId: true } };
     const lines = await Promise.all([
-      prisma.eventVenueTransaction.findUnique(where),
-      prisma.eventAssetTransaction.findUnique(where),
-      prisma.eventServiceTransaction.findUnique(where),
+      db.eventVenueTransaction.findUnique(where),
+      db.eventAssetTransaction.findUnique(where),
+      db.eventServiceTransaction.findUnique(where),
     ]);
     const bookingId = lines.find((l) => l?.bookingId)?.bookingId ?? sourceId;
 
-    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId);
+    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId, db);
     if (invoiceIds.length) {
-      const lineInvoice = await prisma.invoiceItem.findFirst({
+      const lineInvoice = await db.invoiceItem.findFirst({
         where: {
           invoiceId: { in: invoiceIds },
           sourceType: { not: InvoiceSourceType.booking },
@@ -278,7 +348,7 @@ export default class PayableRepo {
       if (lineInvoice) return lineInvoice.invoice.currency.toUpperCase();
     }
 
-    const payable = await PayableRepo.find(bookingId);
+    const payable = await PayableRepo.find(bookingId, db);
     return payable ? currencyForCountry(payable.country) : DEFAULT_CURRENCY;
   }
 
@@ -297,20 +367,27 @@ export default class PayableRepo {
       select: { openPaymentIntentId: true },
     });
     const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId, tx);
-    const checkouts = invoiceIds.length
-      ? await tx.checkout.findMany({
-          where: {
-            invoiceId: { in: invoiceIds },
-            status: "active",
-            providerSessionId: { not: null },
-          },
-          select: { providerSessionId: true },
-        })
-      : [];
     return {
       intentId: booking?.openPaymentIntentId ?? null,
-      sessionIds: checkouts.map((c) => c.providerSessionId!),
+      sessionIds: await PayableRepo.openSessions(invoiceIds, tx),
     };
+  }
+
+  /** The Stripe Checkout sessions of these invoices that may still be paid. */
+  static async openSessions(
+    invoiceIds: string[],
+    tx: AppTransactionClient = prisma,
+  ): Promise<string[]> {
+    if (invoiceIds.length === 0) return [];
+    const checkouts = await tx.checkout.findMany({
+      where: {
+        invoiceId: { in: invoiceIds },
+        status: "active",
+        providerSessionId: { not: null },
+      },
+      select: { providerSessionId: true },
+    });
+    return checkouts.map((c) => c.providerSessionId!);
   }
 
   /** Remembers the PaymentIntent just made to pay an event booking. */

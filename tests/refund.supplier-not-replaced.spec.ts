@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Prisma } from "@prisma/client";
+import { refundRows } from "./helpers/refund-rows";
 
 /**
  * ADR 0010 decision 2: a Supplier that declined or clashed and was not
@@ -13,7 +14,6 @@ const m = vi.hoisted(() => ({
   fullRefundDue: vi.fn(),
   stripeRefund: vi.fn(),
   findForCancellation: vi.fn(),
-  createRefund: vi.fn(),
   cancel: vi.fn(),
   refunded: vi.fn(),
 }));
@@ -28,15 +28,25 @@ vi.mock("../src/config", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   STRIPE_SECRET_KEY: "sk_test",
 }));
-vi.mock("../src/utils/prisma", () => ({
-  prisma: {
-    booking: { findUnique: m.bookingFind },
-    refund: { findMany: m.refunded },
-  },
+vi.mock("../src/modules/payment/payable.repository", () => ({
+  default: { chargedCurrency: async () => "PHP" },
 }));
+vi.mock("../src/utils/prisma", async () => {
+  const { refundRows } = await import("./helpers/refund-rows");
+  return {
+    prisma: {
+      booking: { findUnique: m.bookingFind },
+      refund: { ...refundRows.table, findMany: m.refunded },
+      // Never made smaller, and no change is open (api#851).
+      bookingPriceLine: { findMany: async () => [] },
+      bookingEditRequest: { findMany: async () => [] },
+    },
+  };
+});
 vi.mock("../src/modules/payment/payment.repository", () => ({
   default: {
     getBookingPayments: m.payments,
+    lockPayments: vi.fn(),
     markRefundStatusFromRefunds: vi.fn(),
   },
 }));
@@ -46,7 +56,6 @@ vi.mock("../src/modules/event-transaction/event-conflict.service", () => ({
 vi.mock("../src/modules/booking/booking.repository", () => ({
   default: {
     findForCancellation: m.findForCancellation,
-    createRefund: m.createRefund,
     markPaymentCancelled: vi.fn(),
     cancel: m.cancel,
     cancelAndFreeDates: m.cancel,
@@ -68,6 +77,7 @@ vi.mock("../src/infrastructure/socket/invalidate", () => ({
 }));
 
 import RefundSvc from "../src/modules/refund/refund.service";
+import { prisma } from "../src/utils/prisma";
 import BookingSvc from "../src/modules/booking/booking.service";
 
 const HOUR = 3_600_000;
@@ -107,8 +117,12 @@ beforeEach(() => {
   m.findForCancellation.mockResolvedValue(booking());
   m.payments.mockResolvedValue(paid);
   m.stripeRefund.mockResolvedValue({ id: "re_1", status: "succeeded" });
-  m.createRefund.mockImplementation(async (r) => r);
-  m.cancel.mockResolvedValue({ id: "b1", status: "cancelled" });
+  refundRows.clear();
+  m.cancel.mockImplementation(async (_id, inTx, heldInTx) => {
+    await heldInTx?.(prisma);
+    await inTx?.(prisma);
+    return { id: "b1", status: "cancelled" };
+  });
   m.refunded.mockResolvedValue([]);
   vi.spyOn(
     BookingSvc as unknown as { recordForPackage: () => Promise<void> },
@@ -170,10 +184,12 @@ describe("cancelling", () => {
       {
         payment_intent: "pi_1",
         amount: 100000,
+        metadata: { refundId: "refund-1" },
       },
       expect.objectContaining({ idempotencyKey: expect.any(String) }),
     );
-    const row = m.createRefund.mock.calls[0][0];
+    const [row] = refundRows.rows;
+    expect(row.status).toBe("succeeded");
     expect(row.amount.toNumber()).toBe(1000);
     expect(row.reason).toBe(
       "Full refund: a Supplier was not replaced within its deadline",
@@ -189,10 +205,11 @@ describe("cancelling", () => {
       {
         payment_intent: "pi_1",
         amount: 50000,
+        metadata: { refundId: "refund-1" },
       },
       expect.objectContaining({ idempotencyKey: expect.any(String) }),
     );
-    expect(m.createRefund.mock.calls[0][0].reason).toContain("Moderate");
+    expect(refundRows.rows[0].reason).toContain("Moderate");
   });
 });
 
@@ -210,9 +227,10 @@ describe("what already went back is not refunded twice", () => {
     const out = await RefundSvc.checkEligibility("b1", "citizen1");
 
     expect(out.estimatedRefund.toNumber()).toBe(700);
+    expect(out.stillBooked).toBe(700);
+    // Whatever its status: one that failed is still owed (api#927).
     expect(m.refunded.mock.calls[0][0].where).toEqual({
       paymentId: { in: ["pay1"] },
-      status: { in: ["succeeded", "pending"] },
     });
   });
 
@@ -225,6 +243,7 @@ describe("what already went back is not refunded twice", () => {
       {
         payment_intent: "pi_1",
         amount: 70000,
+        metadata: { refundId: "refund-1" },
       },
       expect.objectContaining({ idempotencyKey: expect.any(String) }),
     );

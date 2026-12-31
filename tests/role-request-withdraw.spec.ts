@@ -173,7 +173,7 @@ describe("Applying again for the same role", () => {
     await expect(
       RoleRequestService.submitApplication("user-1", "eventFoxer" as any, {}),
     ).rejects.toThrow(
-      "Your application for the eventFoxer role was sent back for document fixes",
+      "Your application for the Event Foxer role was sent back for document fixes",
     );
     expect(repo.createRequest).not.toHaveBeenCalled();
   });
@@ -184,7 +184,7 @@ describe("Applying again for the same role", () => {
     await expect(
       RoleRequestService.submitApplication("user-1", "eventFoxer" as any, {}),
     ).rejects.toThrow(
-      "An application for the eventFoxer role is already pending",
+      "An application for the Event Foxer role is already pending",
     );
   });
 });

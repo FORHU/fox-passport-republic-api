@@ -1,20 +1,14 @@
 import { sendServerError, sendClientError } from "../../utils/errors";
 import { Request, Response } from "express";
 import Joi from "joi";
-import { PaymentStatus, Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import PaymentSvc from "./payment.service";
+import SavedCardsSvc from "./saved-cards.service";
 import WebhookSvc from "./webhook.service";
 import VoiceShopService from "../voice/voice-shop.service";
 import Stripe from "stripe";
+import { fromStripeAmount } from "../../utils/currency";
 import { constructStripeEvent } from "../../utils/stripe-webhook";
-
-/**
- * The statuses a hand-written payment record may carry, read from the enum.
- * The list used to be typed out and included `"completed"`, which isn't a
- * `PaymentStatus`, and left out `paid`, so marking a payment paid by hand
- * failed with a 500.
- */
-const PAYMENT_STATUSES = Object.values(PaymentStatus);
 
 /** The Checkout Session of a Token or voice package purchase, if it is one. */
 function walletCheckout(event: Stripe.Event) {
@@ -113,73 +107,46 @@ export default class PaymentController {
     }
   }
 
-  // CREATE PAYMENT (manual record)
+  // Retired (api#939): they changed what a booking had paid or got back
+  // without any money moving.
   static async createPayment(req: Request, res: Response) {
-    try {
-      const schema = Joi.object({
-        bookingId: Joi.string().uuid().required(),
-        amount: Joi.number().min(0).required(),
-        currency: Joi.string().length(3).uppercase().optional(),
-        paymentMethod: Joi.string().required(),
-        paymentType: Joi.string().valid("deposit", "full").required(),
-        paymentStatus: Joi.string()
-          .valid(...PAYMENT_STATUSES)
-          .optional(),
-        gatewayResponse: Joi.string().optional(),
-      });
-
-      const { error, value } = schema.validate(req.body);
-      if (error) {
-        return sendClientError(res, error, 400);
-      }
-
-      const { paymentMethod, ...rest } = value;
-      const payment = await PaymentSvc.createPayment({
-        ...rest,
-        method: paymentMethod,
-      });
-      return res.status(201).json({
-        success: true,
-        message: "Payment created successfully",
-        data: payment,
-      });
-    } catch (e: unknown) {
-      return sendServerError(res, e, { success: true });
-    }
+    const { bookingId, amount } = req.body ?? {};
+    return PaymentController.refuseManualRecord(
+      req,
+      res,
+      "payment.create_manual",
+      typeof bookingId === "string" ? bookingId.slice(0, 100) : "unknown",
+      typeof amount === "number" ? { amount: String(amount) } : {},
+    );
   }
 
-  // UPDATE PAYMENT
   static async updatePayment(req: Request, res: Response) {
+    const { paymentStatus } = req.body ?? {};
+    return PaymentController.refuseManualRecord(
+      req,
+      res,
+      "payment.update_manual",
+      req.params.id,
+      typeof paymentStatus === "string"
+        ? { paymentStatus: paymentStatus.slice(0, 40) }
+        : {},
+    );
+  }
+
+  private static async refuseManualRecord(
+    req: Request,
+    res: Response,
+    action: "payment.create_manual" | "payment.update_manual",
+    targetId: string,
+    metadata: Record<string, unknown>,
+  ) {
     try {
-      const paramsSchema = Joi.object({
-        id: Joi.string().uuid().required(),
-      });
-
-      const { error: paramsError, value: params } = paramsSchema.validate(
-        req.params,
+      return await PaymentSvc.refuseManualRecord(
+        action,
+        targetId,
+        { userId: req.user!.userId, email: req.user!.email },
+        metadata,
       );
-      if (paramsError) {
-        return res.status(400).json({ message: paramsError.message });
-      }
-
-      const bodySchema = Joi.object({
-        paymentStatus: Joi.string()
-          .valid(...PAYMENT_STATUSES)
-          .optional(),
-        gatewayResponse: Joi.string().optional(),
-      });
-
-      const { error: bodyError, value: body } = bodySchema.validate(req.body);
-      if (bodyError) {
-        return res.status(400).json({ message: bodyError.message });
-      }
-
-      const payment = await PaymentSvc.updatePayment(params.id, body);
-      return res.status(200).json({
-        success: true,
-        message: "Payment updated successfully",
-        data: payment,
-      });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
     }
@@ -210,6 +177,33 @@ export default class PaymentController {
   }
 
   // GET REMAINING BALANCE
+  /** The caller's saved cards: brand, last 4 digits and expiry (api#879). */
+  static async listCards(req: Request, res: Response) {
+    try {
+      const cards = await SavedCardsSvc.list(req.user!.userId);
+      return res.status(200).json({ success: true, data: cards });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /** Removes one of the caller's saved cards; anyone else's is not found. */
+  static async removeCard(req: Request, res: Response) {
+    try {
+      const { error, value } = Joi.object({
+        id: Joi.string()
+          .pattern(/^pm_[A-Za-z0-9_]+$/)
+          .max(255)
+          .required(),
+      }).validate(req.params);
+      if (error) return sendClientError(res, error, 400);
+      await SavedCardsSvc.remove(req.user!.userId, value.id);
+      return res.status(200).json({ success: true });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   static async getRemainingBalance(req: Request, res: Response) {
     try {
       const schema = Joi.object({
@@ -332,7 +326,10 @@ export default class PaymentController {
             ? VoiceShopService.expire(wallet)
             : VoiceShopService.complete(wallet),
       );
-    } else if (event.type === "checkout.session.completed") {
+    } else if (
+      event.type === "checkout.session.completed" ||
+      event.type === "checkout.session.async_payment_succeeded"
+    ) {
       const session = event.data.object as Stripe.Checkout.Session;
       await WebhookSvc.processEventWithIdempotency(
         "stripe",
@@ -340,6 +337,9 @@ export default class PaymentController {
         event.type,
         event.data.object as unknown as Prisma.InputJsonValue,
         async () => {
+          // A delayed method finishes the page before the money moves. The
+          // checkout stays open until Stripe says how it ended.
+          if (session.payment_status === "unpaid") return;
           const providerReference =
             typeof session.payment_intent === "string"
               ? session.payment_intent
@@ -348,14 +348,24 @@ export default class PaymentController {
           await WebhookSvc.handlePaymentSuccess(
             session.id,
             providerReference,
-            // Stripe reports amount_total in the smallest currency unit;
-            // the invoice/checkout amounts here are whole-currency, matching
-            // how `StripeAdapter.createCheckout` sent it (`amount * 100`).
-            (session.amount_total ?? 0) / 100,
+            // As `StripeAdapter.createCheckout` sent it.
+            fromStripeAmount(
+              session.amount_total ?? 0,
+              session.currency ?? "php",
+            ),
             session.currency ?? "php",
             paymentMethod,
           );
         },
+      );
+    } else if (event.type === "checkout.session.async_payment_failed") {
+      const session = event.data.object as Stripe.Checkout.Session;
+      await WebhookSvc.processEventWithIdempotency(
+        "stripe",
+        event.id,
+        event.type,
+        event.data.object as unknown as Prisma.InputJsonValue,
+        () => WebhookSvc.handleDelayedPaymentFailure(session.id),
       );
     } else if (event.type === "checkout.session.expired") {
       const session = event.data.object as Stripe.Checkout.Session;
@@ -375,6 +385,8 @@ export default class PaymentController {
       event.type === "payment_intent.payment_failed" ||
       event.type === "charge.refunded" ||
       event.type === "refund.updated" ||
+      // A transfer taken back in Stripe's dashboard (api#938).
+      event.type === "transfer.reversed" ||
       // A Foxer's Connect account changed (onboarding finished): it can
       // retry their payouts, so it must run once per event.
       event.type === "account.updated" ||

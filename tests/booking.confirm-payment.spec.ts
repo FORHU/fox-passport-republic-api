@@ -12,6 +12,15 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
  */
 
 const stripeRetrieve = vi.hoisted(() => vi.fn());
+// Covered in tests/late-payment.integration.test.ts (api#964).
+vi.mock("../src/modules/refund/late-payment.service", async (original) => ({
+  ...(await original<object>()),
+  default: {
+    giveBack: vi.fn(async () => false),
+    giveBackItem: vi.fn(async () => false),
+  },
+}));
+
 vi.mock("stripe", () => ({
   default: class {
     paymentIntents = { retrieve: stripeRetrieve };
@@ -20,7 +29,6 @@ vi.mock("stripe", () => ({
 
 const bookingRepo = vi.hoisted(() => ({
   findById: vi.fn(),
-  setPaymentTransaction: vi.fn(),
   setStripePaymentId: vi.fn(),
 }));
 vi.mock("../src/modules/booking/booking.repository", () => ({
@@ -28,9 +36,8 @@ vi.mock("../src/modules/booking/booking.repository", () => ({
 }));
 
 const paymentSvc = vi.hoisted(() => ({
-  getBookingPayments: vi.fn(async () => []),
-  updatePayment: vi.fn(),
-  createPayment: vi.fn(async () => ({ id: "pay1" })),
+  // One record per charge: tests/payment-settlement.integration.test.ts.
+  recordIntentPayment: vi.fn(async () => "pay1"),
   getPaymentById: vi.fn(async () => ({ id: "pay1", status: "paid" })),
   sweepExpiredPayments: vi.fn(),
   // Covered in tests/booking.payment-total.http.spec.ts (api#559).
@@ -64,8 +71,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   bookingRepo.findById.mockResolvedValue({ id: "b1", userId: "guest" });
   stripeRetrieve.mockResolvedValue(SUCCEEDED_INTENT);
-  paymentSvc.getBookingPayments.mockResolvedValue([]);
-  paymentSvc.createPayment.mockResolvedValue({ id: "pay1" });
+  paymentSvc.recordIntentPayment.mockResolvedValue("pay1");
   paymentSvc.getPaymentById.mockResolvedValue({ id: "pay1", status: "paid" });
   vi.spyOn(BookingSvc, "getBookingById").mockResolvedValue({
     id: "b1",
@@ -136,27 +142,9 @@ describe("BookingSvc.confirmPayment — verifying with Stripe", () => {
 
   it("trusts Stripe's amount and currency, not the client's", async () => {
     await confirm("guest");
-    expect(paymentSvc.createPayment).toHaveBeenCalledWith(
-      expect.objectContaining({
-        amount: 1500, // 150000 minor units -> 1500, from Stripe, not INPUT.amount
-        currency: "PHP",
-        method: "stripe",
-      }),
-    );
-  });
-
-  it("marks a pending payment paid using Stripe's transaction id", async () => {
-    paymentSvc.getBookingPayments.mockResolvedValue([
-      { id: "pending1", status: "pending", providerReference: null },
-    ]);
-    await confirm("guest");
-    expect(paymentSvc.updatePayment).toHaveBeenCalledWith(
-      "pending1",
-      expect.objectContaining({ paymentStatus: "paid" }),
-    );
-    expect(bookingRepo.setPaymentTransaction).toHaveBeenCalledWith(
-      "pending1",
-      expect.objectContaining({ transactionId: "pi_123", method: "stripe" }),
+    expect(paymentSvc.recordIntentPayment).toHaveBeenCalledWith(
+      "b1",
+      SUCCEEDED_INTENT,
     );
   });
 });

@@ -1,7 +1,22 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { manilaDays } from "../../utils/manila-day";
 import { Prisma, ItemBookingStatus, PaymentStatus } from "@prisma/client";
-import { ARRIVABLE_STATUSES, OPEN_STATUSES } from "../../utils/booking-status";
+import {
+  ARRIVABLE_STATUSES,
+  OPEN_STATUSES,
+  statusChange,
+  COMPLETABLE_STATUSES,
+  customerConfirmation,
+  PAYOUT_PROTECTION_MS,
+} from "../../utils/booking-status";
 import { RESERVING_TRANSACTION_STATUSES } from "../availability/availability.types";
+import type { PriceLineTerms } from "../pricing/booking-price-lines";
+
+/** api#857: a booking's sessions, in order. */
+const SESSIONS = {
+  select: { startAt: true, endAt: true },
+  orderBy: { position: "asc" as const },
+};
 
 export default class ServiceBookingRepo {
   static async create(
@@ -15,9 +30,15 @@ export default class ServiceBookingRepo {
       notes?: string;
       totalAmount: number;
       platformFeeAmount: number;
+      /** The fee policy it was priced under; null is the older fees. */
+      feePolicyId: string | null;
       discountAmount?: number;
       voucherId?: string | null;
       cancellationPolicySnapshot?: Prisma.InputJsonValue;
+      /** What was agreed, for any later change (api#851). */
+      priceLines?: PriceLineTerms[];
+      /** api#857: the times reserved, in order. */
+      sessions?: { startAt: Date; endAt: Date }[];
     },
     tx: AppTransactionClient = prisma,
   ) {
@@ -32,11 +53,19 @@ export default class ServiceBookingRepo {
         notes: data.notes,
         totalAmount: data.totalAmount,
         platformFeeAmount: data.platformFeeAmount,
+        feePolicyId: data.feePolicyId,
         discountAmount: data.discountAmount ?? 0,
         voucherId: data.voucherId ?? null,
         cancellationPolicySnapshot: data.cancellationPolicySnapshot,
+        ...(data.priceLines && { priceLines: { create: data.priceLines } }),
+        ...(data.sessions && {
+          sessions: {
+            create: data.sessions.map((s, position) => ({ ...s, position })),
+          },
+        }),
       },
       include: {
+        sessions: SESSIONS,
         service: { include: { images: true } },
         user: { select: { id: true, name: true, email: true } },
       },
@@ -63,8 +92,11 @@ export default class ServiceBookingRepo {
         ...(filters?.status && { status: filters.status }),
       },
       include: {
+        sessions: SESSIONS,
         service: { include: { images: true } },
         user: { select: { id: true, name: true, email: true } },
+        // api#886: whether the citizen has reviewed it (hides "Rate it").
+        review: { select: { id: true, rating: true } },
       },
       orderBy: { createdAt: "desc" },
     });
@@ -74,6 +106,7 @@ export default class ServiceBookingRepo {
     return prisma.serviceBooking.findUnique({
       where: { id },
       include: {
+        sessions: SESSIONS,
         service: {
           include: {
             images: true,
@@ -82,6 +115,8 @@ export default class ServiceBookingRepo {
           },
         },
         user: { select: { id: true, name: true, email: true } },
+        // api#886: whether the citizen has reviewed it (hides "Rate it").
+        review: { select: { id: true, rating: true } },
         payments: {
           orderBy: { createdAt: "desc" },
         },
@@ -100,12 +135,126 @@ export default class ServiceBookingRepo {
     id: string,
     from: readonly ItemBookingStatus[],
     data: Prisma.ServiceBookingUncheckedUpdateManyInput,
+    tx: AppTransactionClient = prisma,
+    also: Prisma.ServiceBookingWhereInput = {},
   ) {
-    const { count } = await prisma.serviceBooking.updateMany({
-      where: { id, status: { in: [...from] } },
+    const { count } = await tx.serviceBooking.updateMany({
+      where: { ...also, id, status: { in: [...from] } },
       data,
     });
     return count === 1;
+  }
+
+  /** `payoutEligibleAt` as a condition: its protection period is over. */
+  private static dueToComplete(now: Date): Prisma.ServiceBookingWhereInput {
+    const before = new Date(now.getTime() - PAYOUT_PROTECTION_MS);
+    return {
+      AND: [
+        {
+          OR: [
+            { endDate: { lte: before } },
+            { endDate: null, scheduledDate: { lte: before } },
+          ],
+        },
+        { sessions: { none: { endAt: { gt: before } } } },
+      ],
+      OR: [
+        { customerConfirmedAt: null },
+        { customerConfirmedAt: { lte: before } },
+      ],
+    };
+  }
+
+  /** Paid bookings due to complete (api#984), the longest over first. */
+  static async findDueToComplete(
+    now: Date,
+    take: number,
+    from?: Date,
+    ids?: string[],
+  ) {
+    return prisma.serviceBooking.findMany({
+      where: {
+        id: ids && { in: ids },
+        AND: [
+          this.dueToComplete(now),
+          from
+            ? {
+                OR: [
+                  { scheduledDate: { gte: from } },
+                  { endDate: { gte: from } },
+                  { sessions: { some: { endAt: { gte: from } } } },
+                ],
+              }
+            : {},
+        ],
+        status: { in: [...COMPLETABLE_STATUSES] },
+      },
+      select: { id: true },
+      orderBy: { scheduledDate: "asc" },
+      take,
+    });
+  }
+
+  /**
+   * Completes one that is due, checked in the write itself: null when it was
+   * extended, confirmed, disputed or completed meanwhile.
+   */
+  static async completeDue(id: string, now: Date = new Date()) {
+    const changed = await this.changeFrom(
+      id,
+      COMPLETABLE_STATUSES,
+      statusChange(ItemBookingStatus.completed),
+      prisma,
+      this.dueToComplete(now),
+    );
+    return changed ? this.findChanged(id) : null;
+  }
+
+  /**
+   * Never paid, started before `startedBefore`, and still to come: a booking
+   * that is over blocks nothing, so it stays as it is.
+   */
+  private static unpaidSince(
+    startedBefore: Date,
+    now: Date,
+  ): Prisma.ServiceBookingWhereInput {
+    return {
+      createdAt: { lt: startedBefore },
+      paymentStatus: { in: [PaymentStatus.pending, PaymentStatus.failed] },
+      payments: { none: { status: PaymentStatus.paid } },
+      totalAmount: { gt: 0 },
+      OR: [
+        { endDate: { gt: now } },
+        { endDate: null, scheduledDate: { gt: now } },
+      ],
+    };
+  }
+
+  static async findUnpaid(startedBefore: Date, now: Date, take: number) {
+    return prisma.serviceBooking.findMany({
+      where: {
+        ...this.unpaidSince(startedBefore, now),
+        status: ItemBookingStatus.pending,
+      },
+      select: {
+        id: true,
+        userId: true,
+        service: { select: { name: true, ownerId: true } },
+      },
+      orderBy: { createdAt: "asc" },
+      take,
+    });
+  }
+
+  /** Checked again in the write: false when it was paid or closed meanwhile. */
+  static async cancelUnpaid(id: string, startedBefore: Date, now: Date) {
+    return this.changeFrom(
+      id,
+      [ItemBookingStatus.pending],
+      { status: ItemBookingStatus.cancelled },
+      prisma,
+      this.unpaidSince(startedBefore, now),
+    );
   }
 
   /** Null when the booking was no longer in one of `from`. */
@@ -113,8 +262,18 @@ export default class ServiceBookingRepo {
     id: string,
     status: ItemBookingStatus,
     from: readonly ItemBookingStatus[],
+    byCustomer = false,
   ) {
-    if (!(await this.changeFrom(id, from, { status }))) return null;
+    const data =
+      byCustomer && status === ItemBookingStatus.active
+        ? customerConfirmation()
+        : statusChange(status);
+    return (await this.changeFrom(id, from, data))
+      ? this.findChanged(id)
+      : null;
+  }
+
+  private static async findChanged(id: string) {
     return prisma.serviceBooking.findUniqueOrThrow({
       where: { id },
       include: {
@@ -171,7 +330,11 @@ export default class ServiceBookingRepo {
             { endDate: null, scheduledDate: { gte: now } },
           ],
         },
-        select: { scheduledDate: true, endDate: true },
+        select: {
+          scheduledDate: true,
+          endDate: true,
+          sessions: { select: { startAt: true, endAt: true } },
+        },
       }),
       prisma.eventServiceTransaction.findMany({
         where: {
@@ -185,18 +348,14 @@ export default class ServiceBookingRepo {
 
     const days = new Set<string>();
     const addRange = (start: Date, end: Date) => {
-      const cursor = new Date(start);
-      cursor.setUTCHours(0, 0, 0, 0);
-      const last = new Date(end);
-      last.setUTCHours(0, 0, 0, 0);
-      while (cursor <= last) {
-        days.add(cursor.toISOString().slice(0, 10));
-        cursor.setUTCDate(cursor.getUTCDate() + 1);
-      }
+      for (const day of manilaDays(start, end)) days.add(day);
     };
 
     for (const b of directBookings) {
-      addRange(b.scheduledDate, b.endDate ?? b.scheduledDate);
+      if (b.sessions.length === 0)
+        addRange(b.scheduledDate, b.endDate ?? b.scheduledDate);
+      for (const session of b.sessions)
+        addRange(session.startAt, session.endAt);
     }
     for (const r of templateReservations) {
       addRange(r.event.startAt, r.event.endAt);
@@ -206,9 +365,11 @@ export default class ServiceBookingRepo {
   }
 
   static async confirmArrival(id: string) {
-    const changed = await this.changeFrom(id, ARRIVABLE_STATUSES, {
-      status: ItemBookingStatus.active,
-    });
+    const changed = await this.changeFrom(
+      id,
+      ARRIVABLE_STATUSES,
+      customerConfirmation(),
+    );
     if (!changed) return null;
     return prisma.serviceBooking.findUniqueOrThrow({
       where: { id },
@@ -245,14 +406,23 @@ export default class ServiceBookingRepo {
     });
   }
 
-  static async providerCancel(id: string, reason: string) {
-    const changed = await this.changeFrom(id, OPEN_STATUSES, {
-      status: ItemBookingStatus.cancelled,
-      providerCancelledAt: new Date(),
-      providerCancelReason: reason,
-    });
+  static async providerCancel(
+    id: string,
+    reason: string,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const changed = await this.changeFrom(
+      id,
+      OPEN_STATUSES,
+      {
+        status: ItemBookingStatus.cancelled,
+        providerCancelledAt: new Date(),
+        providerCancelReason: reason,
+      },
+      tx,
+    );
     if (!changed) return null;
-    return prisma.serviceBooking.findUniqueOrThrow({
+    return tx.serviceBooking.findUniqueOrThrow({
       where: { id },
       include: {
         service: {
@@ -267,12 +437,32 @@ export default class ServiceBookingRepo {
   }
 
   /** The citizen's own cancellation — see ServiceBookingSvc.cancelWithRefund. */
-  static async cancel(id: string) {
-    const changed = await this.changeFrom(id, OPEN_STATUSES, {
-      status: ItemBookingStatus.cancelled,
-    });
+  /**
+   * The citizen's cancel. Only while the booking isn't over: the end date is in
+   * the same write as the status, so a booking can't end between the check and
+   * the change (api#894).
+   */
+  static async cancel(
+    id: string,
+    tx: AppTransactionClient = prisma,
+    now: Date = new Date(),
+  ) {
+    const changed = await this.changeFrom(
+      id,
+      OPEN_STATUSES,
+      {
+        status: ItemBookingStatus.cancelled,
+      },
+      tx,
+      {
+        OR: [
+          { endDate: { gt: now } },
+          { endDate: null, scheduledDate: { gt: now } },
+        ],
+      },
+    );
     if (!changed) return null;
-    return prisma.serviceBooking.findUniqueOrThrow({
+    return tx.serviceBooking.findUniqueOrThrow({
       where: { id },
       include: {
         service: {

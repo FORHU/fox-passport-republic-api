@@ -92,6 +92,30 @@ describe("booking status rules (HTTP)", () => {
     k === "asset"
       ? prisma.assetBooking.update({ where: { id: ids.asset }, data })
       : prisma.serviceBooking.update({ where: { id: ids.service }, data });
+  /** Moves an item booking so it ends at `end`, an hour long (api#984). */
+  const setItemEnd = (k: Kind, end: Date) => {
+    const start = new Date(end.getTime() - 3_600_000);
+    return k === "asset"
+      ? prisma.assetBooking.update({
+          where: { id: ids.asset },
+          data: { startDate: start, endDate: end },
+        })
+      : prisma.serviceBooking.update({
+          where: { id: ids.service },
+          data: { scheduledDate: start, endDate: end },
+        });
+  };
+  /** Puts an item booking back on the dates it was made with. */
+  const resetItemDates = (k: Kind) =>
+    k === "asset"
+      ? prisma.assetBooking.update({
+          where: { id: ids.asset },
+          data: { startDate: startAt, endDate: endAt },
+        })
+      : prisma.serviceBooking.update({
+          where: { id: ids.service },
+          data: { scheduledDate: startAt, endDate: null },
+        });
   const path = (k: Kind) => `/${k}/bookings/${ids[k]}`;
   const intent = (k: Kind, over: object = {}) => ({
     id: `pi_${k}_${run}`,
@@ -220,6 +244,7 @@ describe("booking status rules (HTTP)", () => {
         paymentStatus: "pending",
         paymentTransactionId: null,
       });
+      await resetItemDates(k);
     }
   });
 
@@ -274,9 +299,14 @@ describe("booking status rules (HTTP)", () => {
     });
 
     it("are completed by the host or a helper, not by who booked", async () => {
-      for (const u of [client, stranger]) {
+      // api#899: a stranger is told the booking doesn't exist; anyone who
+      // can see it is still told no.
+      for (const [u, status] of [
+        [client, 403],
+        [stranger, 404],
+      ] as const) {
         await setEvent("confirmed");
-        expect((await askEvent(u, "completed")).status).toBe(403);
+        expect((await askEvent(u, "completed")).status, u.email).toBe(status);
         expect(await eventStatus()).toBe("confirmed");
       }
       expect(payout.event).not.toHaveBeenCalled();
@@ -295,9 +325,12 @@ describe("booking status rules (HTTP)", () => {
         expect((await askEvent(u, "active")).status).toBe(200);
         expect(await eventStatus()).toBe("active");
       }
-      for (const u of [door, stranger]) {
+      for (const [u, status] of [
+        [door, 403],
+        [stranger, 404],
+      ] as const) {
         await setEvent("confirmed");
-        expect((await askEvent(u, "active")).status).toBe(403);
+        expect((await askEvent(u, "active")).status, u.email).toBe(status);
       }
       const arrival = await call(
         "patch",
@@ -393,14 +426,32 @@ describe("booking status rules (HTTP)", () => {
 
     it("are completed by the owner, not by who booked, and once", async () => {
       await setItem(k, { status: "confirmed" });
-      for (const u of [client, stranger]) {
-        expect((await ask(u, "completed")).status).toBe(403);
-      }
+      // api#899: a stranger is answered like a missing booking.
+      expect((await ask(client, "completed")).status).toBe(403);
+      const missing = await call(
+        "patch",
+        stranger,
+        `/${k}/bookings/00000000-0000-4000-8000-000000000000/status`,
+        { status: "completed" },
+      );
+      const strangers = await ask(stranger, "completed");
+      expect(strangers.status).toBe(missing.status);
+      expect(strangers.body).toEqual(missing.body);
+      // api#984: not before the customer confirms it, nor before it is over.
+      expect((await ask(host, "completed")).status).toBe(409);
+      await setItem(k, { status: "active" });
+      expect((await ask(host, "completed")).status).toBe(409);
+      expect((await item(k)).status).toBe("active");
+      // Nor while the customer still has time to report a problem.
+      await setItemEnd(k, new Date(Date.now() - day));
+      expect((await ask(host, "completed")).status).toBe(409);
       expect(payout[k]).not.toHaveBeenCalled();
+      await setItemEnd(k, new Date(Date.now() - 4 * day));
       const all = await Promise.all(
         [1, 2, 3].map(() => ask(host, "completed")),
       );
       expect(all.map((r) => r.status).sort()).toEqual([200, 409, 409]);
+      expect((await item(k)).status).toBe("completed");
       expect(payout[k]).toHaveBeenCalledTimes(1);
     });
 

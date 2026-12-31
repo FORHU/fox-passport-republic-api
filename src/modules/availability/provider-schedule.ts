@@ -1,4 +1,6 @@
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { manilaDays } from "../../utils/manila-day";
+import { serviceBookingOverlaps } from "../service-booking/service-sessions";
 import {
   AvailabilityCheckItem,
   RESERVING_TRANSACTION_STATUSES,
@@ -73,23 +75,9 @@ export function sameCity(a: Place, b: Place): boolean {
   return false;
 }
 
-/** UTC calendar days a range touches, inclusive; an end at exactly midnight
- * belongs to the day before. */
-export function dayKeys(start: Date, end: Date): string[] {
-  const last = new Date(end);
-  if (last > start && last.getTime() % DAY_MS === 0) {
-    last.setTime(last.getTime() - 1);
-  }
-  last.setUTCHours(0, 0, 0, 0);
-  const cursor = new Date(start);
-  cursor.setUTCHours(0, 0, 0, 0);
-  const keys: string[] = [];
-  while (cursor <= last) {
-    keys.push(cursor.toISOString().slice(0, 10));
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-  return keys;
-}
+/** Philippine calendar days a range touches, inclusive; an end at exactly
+ * midnight belongs to the day before. */
+export const dayKeys = manilaDays;
 
 export function shiftDay(key: string, days: number): string {
   const d = new Date(`${key}T00:00:00.000Z`);
@@ -114,7 +102,11 @@ export async function findProviderEngagements(
   db: AppTransactionClient | typeof prisma,
   ownerId: string,
   window: { start: Date; end: Date },
-  opts: { excludeBookingId?: string; excludeEventId?: string | null } = {},
+  opts: {
+    excludeBookingId?: string;
+    excludeEventId?: string | null;
+    excludeItemBookingId?: string;
+  } = {},
 ): Promise<ProviderEngagement[]> {
   const bookingExclusion = opts.excludeBookingId
     ? {
@@ -156,13 +148,17 @@ export async function findProviderEngagements(
       where: {
         service: { ownerId },
         status: { notIn: ["cancelled", "disputed"] },
-        scheduledDate: { lt: window.end },
-        OR: [
-          { endDate: { gt: window.start } },
-          { endDate: null, scheduledDate: { gt: window.start } },
-        ],
+        ...(opts.excludeItemBookingId && {
+          id: { not: opts.excludeItemBookingId },
+        }),
+        ...serviceBookingOverlaps(window.start, window.end),
       },
-      select: { scheduledDate: true, endDate: true, location: true },
+      select: {
+        scheduledDate: true,
+        endDate: true,
+        location: true,
+        sessions: { select: { startAt: true, endAt: true } },
+      },
     }),
   ]);
 
@@ -178,12 +174,18 @@ export async function findProviderEngagements(
           null,
       },
     })),
-    ...directRows.map((r) => ({
-      start: r.scheduledDate,
-      end: r.endDate ?? r.scheduledDate,
-      eventId: null,
-      place: { text: r.location },
-    })),
+    // api#857: each session is its own engagement, so the provider is free
+    // in the gaps; an older booking without sessions is its whole span.
+    ...directRows.flatMap((r) =>
+      (r.sessions.length > 0
+        ? r.sessions.map((s) => ({ start: s.startAt, end: s.endAt }))
+        : [{ start: r.scheduledDate, end: r.endDate ?? r.scheduledDate }]
+      ).map((span) => ({
+        ...span,
+        eventId: null,
+        place: { text: r.location },
+      })),
+    ),
   ];
 }
 

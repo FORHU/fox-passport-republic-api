@@ -1,7 +1,10 @@
 import { EventStatus } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
 import EventRequestRepo from "./event-request.repository";
-import { bookingForViewer } from "../booking/booking.view";
+import {
+  bookingForViewer,
+  withoutDeclineReasons,
+} from "../booking/booking.view";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import EventTemplateSvc from "../event-template/event-template.service";
 import PricingSvc from "../pricing/pricing.service";
@@ -15,6 +18,35 @@ import NotificationService from "../notifications/user-notification.service";
 import { announceAdminQueueChanged } from "../../infrastructure/socket/invalidate";
 
 export default class EventRequestSvc {
+  /** What a request for this package costs on these dates, before it is made. */
+  static async pricePackageRequest(
+    templateId: string,
+    dates: { startAt: Date; endAt: Date },
+  ) {
+    const template = await EventTemplateRepo.findTemplateById(templateId);
+    if (!template) throw notFound("Event template");
+    return this.pricePackage(template, dates);
+  }
+
+  private static async pricePackage(
+    template: NonNullable<
+      Awaited<ReturnType<typeof EventTemplateRepo.findTemplateById>>
+    >,
+    { startAt, endAt }: { startAt: Date; endAt: Date },
+  ) {
+    const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
+    const breakdown = await PricingSvc.calculatePackageBreakdown({
+      template,
+      commissionPct,
+      eventFoxerId: template.ownerId,
+      startAt,
+      endAt,
+      billing: template.billing,
+      eventPrice: template.eventPrice,
+    });
+    return { breakdown, commissionPct };
+  }
+
   /** A client's request for a package: it names where it will be held. */
   static async requestPackage(
     data: Parameters<typeof EventRequestSvc.spawnRequestFromTemplate>[0],
@@ -56,12 +88,9 @@ export default class EventRequestSvc {
     // with no items itself. A request with no Foxers yet costs nothing until
     // the EventFoxer adds them (Q6). The EventFoxer's rate is stored on the
     // Event, so this price never moves when they change it later.
-    const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
-    const breakdown = await PricingSvc.calculateEventBreakdown(
+    const { breakdown, commissionPct } = await this.pricePackage(
       template,
-      commissionPct,
-      undefined,
-      { eventFoxerId: template.ownerId },
+      data,
     );
     const {
       totalAmount,
@@ -93,6 +122,13 @@ export default class EventRequestSvc {
         platformFeeAmount,
         processingFeeAmount,
         commissionPct,
+        ...(breakdown.feePolicyId && {
+          feePolicy: { connect: { id: breakdown.feePolicyId } },
+        }),
+        // As booked, so changing the package never reprices it (api#858).
+        packageBilling: template.billing,
+        packagePrice:
+          template.billing === "per_event" ? template.eventPrice : null,
         targetCity: template.targetCity ?? undefined,
         targetState: template.targetState ?? undefined,
         targetCountry: template.targetCountry ?? undefined,
@@ -282,7 +318,7 @@ export default class EventRequestSvc {
 
     // Each booking's ticket is its own citizen's (api#552).
     return {
-      ...request,
+      ...withoutDeclineReasons(request, request.organizerId, viewer),
       bookings: request.bookings.map((b) => bookingForViewer(b, viewer)),
     };
   }

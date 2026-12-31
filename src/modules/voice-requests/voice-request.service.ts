@@ -1,4 +1,5 @@
 import type { VoiceRequest, VoiceRequestAudience } from "@prisma/client";
+import { ROLE_LABELS } from "../../utils/role-labels";
 import { AppError, notFound } from "../../utils/errors";
 import { isFoxer } from "../../utils/foxers";
 import { convertVoice } from "../../utils/voice";
@@ -8,6 +9,7 @@ import ConversationRepository from "../conversations/conversation.repository";
 import NotificationService from "../notifications/user-notification.service";
 import S3Svc from "../s3/s3.service";
 import VoiceShopRepo from "../voice/voice-shop.repository";
+import WalletReversalSvc from "../voice/wallet-reversal.service";
 import VoiceRequestRepo, { type VoicePerson } from "./voice-request.repository";
 
 // shortcut: requests are free while billing is set aside, bring the hold back
@@ -17,13 +19,6 @@ export const VOICE_REQUESTS_PER_DAY = 10;
 export const VOICE_HELLO_MAX_SECONDS = 30;
 const TTL_MS = 48 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
-
-const ROLE_LABELS: Record<string, string> = {
-  venueFoxer: "Venue Foxer",
-  providerFoxer: "Provider Foxer",
-  eventFoxer: "Event Foxer",
-  investor: "Partner",
-};
 
 const closed = () =>
   new AppError(
@@ -66,6 +61,7 @@ function view(r: VoiceRequest) {
 }
 
 function person(p: VoicePerson) {
+  // Event Coordinator isn't shown on a Voice card, as before (api#897).
   const roles = p.roleType.map((r) => ROLE_LABELS[r]).filter(Boolean);
   return {
     id: p.id,
@@ -253,7 +249,19 @@ export default class VoiceRequestService {
         createdAt: { gte: new Date(Date.now() - DAY_MS) },
       }),
     });
-    if (box === "out") return rows.map(view);
+    if (box === "out") {
+      // The sender's own list: who each request went to, and when it closes.
+      return Promise.all(
+        rows.map(async (r) => {
+          const to = await VoiceRequestRepo.person(r.toId);
+          return {
+            ...view(r),
+            to: to ? person(to) : null,
+            expiresAt: r.expiresAt,
+          };
+        }),
+      );
+    }
     return Promise.all(rows.map((r) => VoiceRequestService.detail(r)));
   }
 
@@ -353,10 +361,17 @@ export default class VoiceRequestService {
   private static async refund(r: VoiceRequest, status: "declined" | "expired") {
     const refunded = await VoiceRequestRepo.transaction(async (tx) => {
       if (!(await VoiceRequestRepo.close(tx, r.id, status))) return false;
+      await VoiceShopRepo.lockOwing(tx, r.fromId);
       await VoiceShopRepo.refundTokens(tx, r.fromId, {
         bought: r.holdBought,
         earned: r.holdEarned,
       });
+      await WalletReversalSvc.afterReturn(
+        tx,
+        r.fromId,
+        "token_pack",
+        r.holdBought,
+      );
       return true;
     });
     // Nobody will hear a hello that was turned down or ran out.

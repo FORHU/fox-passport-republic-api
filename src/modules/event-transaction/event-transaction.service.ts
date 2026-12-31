@@ -1,10 +1,12 @@
 import EventTransactionRepo from "./event-transaction.repository";
+import { billedQuantity } from "../../utils/pricing";
 import EventRequestRepo from "../event-request/event-request.repository";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import PricingSvc from "../pricing/pricing.service";
 import { commissionPctOf, lineSnapshot } from "../pricing/event-breakdown";
 import { SupplierDeclineReason, TransactionStatus } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { bookingCache } from "../../utils/cache-namespaces";
 import { bookingLink } from "../../utils/notification-links";
 import AvailabilitySvc from "../availability/availability.service";
 import TransactionStatusSvc from "../transaction-status/transaction-status.service";
@@ -106,21 +108,42 @@ export default class EventTransactionSvc {
     // keeps its old prices.
     const snapshots = new Map<string, ReturnType<typeof lineSnapshot>>();
     if (event.commissionPct != null) {
-      const breakdown = await PricingSvc.calculateEventBreakdown(
-        template,
-        commissionPctOf(event.commissionPct),
-        undefined,
-        { eventFoxerId: template.ownerId },
-      );
+      const commissionPct = commissionPctOf(event.commissionPct);
+      // An Event priced before api#858 keeps the pricing it was quoted with.
+      const breakdown = event.packageBilling
+        ? await PricingSvc.calculatePackageBreakdown({
+            template,
+            commissionPct,
+            eventFoxerId: template.ownerId,
+            startAt: event.startAt,
+            endAt: event.endAt,
+            billing: event.packageBilling,
+            eventPrice: event.packagePrice,
+            bookedUnder: event.feePolicyId,
+          })
+        : await PricingSvc.calculateEventBreakdown(
+            template,
+            commissionPct,
+            undefined,
+            { eventFoxerId: template.ownerId, bookedUnder: event.feePolicyId },
+          );
       for (const line of breakdown.lines) {
         if (line.itemId) snapshots.set(line.itemId, lineSnapshot(line));
       }
     }
 
     const dateRange = { start: event.startAt, end: event.endAt };
-    const assetItems = template.templateAssets.filter((item) => item.asset);
+    // A Supplier who left the package is neither priced nor booked.
+    const stays = (item: { supplierWithdrawnAt?: Date | null }) =>
+      !item.supplierWithdrawnAt;
+    const assetItems = template.templateAssets.filter(
+      (item) => item.asset && stays(item),
+    );
     const serviceItems = template.templateServices.filter(
-      (item) => item.service,
+      (item) => item.service && stays(item),
+    );
+    const venueItems = template.templateVenues.filter(
+      (item) => item.venue && stays(item),
     );
 
     const run = async (tx: AppTransactionClient) => {
@@ -139,13 +162,11 @@ export default class EventTransactionSvc {
         })),
         // Venues too, as bookFromTemplate does: a match used to leave its
         // venue free for the same dates (api#481).
-        ...template.templateVenues
-          .filter((item) => item.venue)
-          .map((item) => ({
-            kind: "venue" as const,
-            itemId: item.venueId!,
-            dateRange,
-          })),
+        ...venueItems.map((item) => ({
+          kind: "venue" as const,
+          itemId: item.venueId!,
+          dateRange,
+        })),
       ]);
 
       const created: unknown[] = [];
@@ -159,7 +180,9 @@ export default class EventTransactionSvc {
               assetId: item.assetId!,
               providerId: item.asset!.ownerId,
               quantity: item.quantity,
-              agreedPrice: item.asset!.price.toNumber() * item.quantity,
+              agreedPrice:
+                item.asset!.price.toNumber() *
+                billedQuantity(item.asset!.billingRate, item.quantity),
               ...snapshots.get(item.id),
               currency: item.currency,
             },
@@ -185,16 +208,15 @@ export default class EventTransactionSvc {
         );
       }
 
-      for (const item of template.templateVenues) {
-        if (!item.venue) continue;
+      for (const item of venueItems) {
         created.push(
           await EventTransactionRepo.createVenueTransaction(
             {
               eventId,
               bookingId,
               venueId: item.venueId!,
-              providerId: item.venue.mayorId,
-              agreedPrice: item.venue.price,
+              providerId: item.venue!.mayorId,
+              agreedPrice: item.venue!.price,
               ...snapshots.get(item.id),
               currency: item.currency,
               status: hasAgreed(item)
@@ -236,17 +258,21 @@ export default class EventTransactionSvc {
     /** The Supplier's reason and note on reject or decline (api#476). */
     answer?: { reason: SupplierDeclineReason; note?: string },
   ) {
-    const updated = await prisma.$transaction((tx) =>
-      TransactionStatusSvc.transition(tx, {
-        id,
-        kind: type,
-        action,
-        actorId,
-        cause,
-        reason: answer?.reason,
-        note: answer?.note,
-      }),
+    const updated = await prisma.$transaction(
+      (tx) =>
+        TransactionStatusSvc.transition(tx, {
+          id,
+          kind: type,
+          action,
+          actorId,
+          cause,
+          reason: answer?.reason,
+          note: answer?.note,
+        }),
+      // May close a payment opened for the old total, at Stripe.
+      { timeout: 20000 },
     );
+    await bookingCache.invalidateAll();
     if (action === "decline") {
       await this.notifyDeclined(type, updated, cause, answer?.reason).catch(
         (err) =>

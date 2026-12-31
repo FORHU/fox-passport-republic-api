@@ -1,4 +1,5 @@
 import {
+  sendAppError,
   sendFailure,
   sendServerError,
   sendClientError,
@@ -21,6 +22,17 @@ import { totalPages } from "../../utils/pagination";
 import { can } from "../../types/permissions";
 import { priceJoi, quantityJoi } from "../../utils/limits";
 import SupplierWithdrawalPriceSvc from "../event-template/supplier-withdrawal-price.service";
+
+/** A query's comma-separated ids, each once, at most 100. */
+const itemIdList = (text: string) =>
+  [
+    ...new Set(
+      text
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, 100);
 
 export default class BookingCtrl {
   static async getSupplierWithdrawalPriceReview(req: Request, res: Response) {
@@ -76,6 +88,8 @@ export default class BookingCtrl {
         excludedAssetIds: Joi.array().items(Joi.string()).optional(),
         excludedServiceIds: Joi.array().items(Joi.string()).optional(),
         excludedVenueIds: Joi.array().items(Joi.string()).optional(),
+        // The total the person was shown, only ever compared (api#850).
+        quotedTotal: Joi.number().min(0).optional(),
         // NOTE: totalAmount is intentionally NOT accepted here — it is always
         // computed server-side from the template's items + hostMarkupPercent +
         // platform fee. See docs/adr/0001-host-markup-and-server-computed-event-total.md
@@ -91,13 +105,6 @@ export default class BookingCtrl {
 
       return res.status(201).json({ success: true, data: result });
     } catch (e: unknown) {
-      if (e instanceof AppError) {
-        return res.status(e.status).json({
-          success: false,
-          message: e.message,
-          ...(e.code ? { code: e.code } : {}),
-        });
-      }
       return sendServerError(res, e, { success: true });
     }
   }
@@ -137,6 +144,29 @@ export default class BookingCtrl {
           ...(e.code ? { code: e.code } : {}),
         });
       }
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /** GET /v1/bookings/:id/items/prices?kind=&itemIds=a,b&quantity= */
+  static async previewAddedItems(req: Request, res: Response) {
+    try {
+      const { error, value } = Joi.object({
+        kind: Joi.string().valid("asset", "service").required(),
+        itemIds: Joi.string().max(5000).required(),
+        quantity: quantityJoi().optional(),
+      }).validate(req.query);
+      if (error) return sendClientError(res, error, 400, { success: true });
+      const itemIds = itemIdList(value.itemIds);
+      const data = await BookingSvc.previewAddedItems({
+        bookingId: req.params.id,
+        userId: req.user!.userId,
+        kind: value.kind,
+        itemIds,
+        quantity: value.quantity,
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
     }
   }
@@ -193,6 +223,8 @@ export default class BookingCtrl {
         totalAmount: priceJoi().optional(),
         specialRequests: Joi.string().optional(),
         voucherCode: Joi.string().trim().uppercase().allow("").optional(),
+        // The total the person was shown, only ever compared (api#850).
+        quotedTotal: Joi.number().min(0).optional(),
       }).xor("venueId", "eventId");
 
       const { error, value } = schema.validate(req.body);
@@ -231,8 +263,66 @@ export default class BookingCtrl {
       });
       return res.status(200).json({ success: true, data: pricing });
     } catch (e: unknown) {
-      const error = e as Error;
-      return sendClientError(res, error, 400, { success: true });
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
+  // GET /bookings/package-price-preview?templateId=&startAt=&endAt=
+  /** GET /v1/bookings/package-extra-prices?templateId=&kind=&itemIds=a,b&startAt=&endAt= */
+  static async previewPackageExtras(req: Request, res: Response) {
+    try {
+      const { error, value } = Joi.object({
+        templateId: Joi.string().required(),
+        kind: Joi.string().valid("asset", "service").required(),
+        itemIds: Joi.string().max(5000).required(),
+        startAt: Joi.date().iso(),
+        endAt: Joi.date().iso(),
+      })
+        .and("startAt", "endAt")
+        .validate(req.query);
+      if (error) return sendClientError(res, error, 400, { success: true });
+      const data = await BookingSvc.previewPackageExtras({
+        ...value,
+        itemIds: itemIdList(value.itemIds),
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  // The excluded ids are comma-separated lists of the package's own lines, as
+  // POST /bookings/from-template takes them.
+  static async previewPackagePrice(req: Request, res: Response) {
+    try {
+      const ids = Joi.string().allow("").max(5000).optional();
+      const schema = Joi.object({
+        templateId: Joi.string().required(),
+        startAt: Joi.date().iso().required(),
+        endAt: Joi.date().iso().required(),
+        excludedAssetIds: ids,
+        excludedServiceIds: ids,
+        excludedVenueIds: ids,
+      });
+      const { error, value } = schema.validate(req.query);
+      if (error) return sendClientError(res, error, 400, { success: true });
+
+      const list = (text?: string) =>
+        (text ?? "")
+          .split(",")
+          .map((id) => id.trim())
+          .filter(Boolean);
+      const quote = await BookingSvc.previewPackagePrice({
+        templateId: value.templateId,
+        startAt: value.startAt,
+        endAt: value.endAt,
+        excludedAssetIds: list(value.excludedAssetIds),
+        excludedServiceIds: list(value.excludedServiceIds),
+        excludedVenueIds: list(value.excludedVenueIds),
+      });
+      return res.status(200).json({ success: true, data: quote });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
     }
   }
 
@@ -478,6 +568,10 @@ export default class BookingCtrl {
       );
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
+      // The app acts on the code: a payment that is given back isn't a booking.
+      if (e instanceof AppError && e.code === "PAID_AFTER_CANCELLATION") {
+        return sendAppError(res, e, { success: true });
+      }
       const error = e as Error;
       return sendClientError(res, error, 400, { success: true });
     }

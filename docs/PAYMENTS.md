@@ -13,6 +13,21 @@ Neither replaces the other. Know which one a given screen is using before you to
 
 ## 1. The money model
 
+### 1.0 Which fees apply: the fee policy
+
+Every ordinary price is worked out under one of two policies, never both (`src/modules/fee-policy/fee-policy.ts`):
+
+- **`legacy`** (in force until a version is activated): the separate fees below. 5% on a direct booking; 5% plus a 3% processing fee on an Event.
+- **`unified`**: one FoxPassport service fee for Events, packages, venues, gear, services and anything added to them. The engine then reads no `PlatformFeeConfig` rule and charges no processing fee, so nothing has to be switched off by hand. It is a percentage of the Supplier's price only (after a discount, on a direct booking), never of the commission or of another fee. A rate for one kind of booking counts only while `overridesEnabled` is on.
+
+Sponsorships and Token purchases keep their own fees under both. The `lower_fees` and `service_lower_fees` perks still remove the fee on a direct booking.
+
+- **Versions** (`fee_policy_versions`): one draft at a time; an activated version never changes (database trigger). The last one activated is in force. Going back is a new version with mode `legacy`.
+- **A booking keeps its policy**: `feePolicyId` on `events`, `asset_bookings`, `service_bookings` and `match_quotes` (null = `legacy`). What is added to a booking, or replaced in it, is priced with `bookedUnder: booking.feePolicyId`.
+- **Admin** (`fees:manage`, under `/admin/platform-fee-configs`): `GET /policy` (in force, draft, history, and each kind's fees now and under the draft), `PUT` and `DELETE /policy/draft`, `POST /policy/draft/activate { id, reviewedAt, approvalReference }`, `POST /policy/legacy { approvalReference }`. Every change is audited (`feePolicy.*`).
+- **Activation is off** until the owner approves the rate: `UNIFIED_FEE_ACTIVATION_ALLOWED=1`. Going back never needs it.
+- While `unified` is in force, the separate fees only price additions to older bookings, so they can't be edited (`FEE_POLICY_UNIFIED`), except sponsorships.
+
 ### 1a. Event pricing: the per-line breakdown (#264, Nov 2026)
 
 Every Foxer line on an Event (venue, gear, service) is priced on its own, then summed. Decided in ADR 0009, which replaces ADR 0001.
@@ -30,35 +45,32 @@ each amount rounded half-up to 2 decimals per line; Event totals are sums of the
 
 - **Commission:** one rate per EventFoxer (`users.commissionPct`, 0–100), set with `GET`/`PUT /v1/profile/commission`. It applies to every Event they run. An Event copies the rate when it is created (`events.commissionPct`), so a later change never moves a booked Event's price.
 - **FoxPassport fee:** set by the admin per category, through `PlatformFeeConfig` rules with `transactionType = "event_item"` (`category` = item type, `subcategory` = listing category). The most specific rule wins. A default rule (5%, migration `20261109130000_add_default_event_item_fee_rule`) covers everything else. The fee is charged on the Foxer price only, never on the commission.
-- **Processing fee:** `PROCESSING_FEE_PERCENT` (default 3%), checked at startup.
+- **Processing fee:** an admin's `event_processing` fee rule, or `PROCESSING_FEE_PERCENT` (default 3%, checked at startup) without one.
+- **Setting the rates:** `GET /admin/platform-fee-configs/settings` gives what each fee is now, and `PUT /admin/platform-fee-configs/settings/:key` changes one: `event_item`, `event_processing`, `venue`, `asset`, `service` or `sponsorship`. The last four fall back to `PLATFORM_FEE_PERCENT`. A booking keeps the rates it was priced with.
 - **Code:** the pure maths is `buildEventBreakdown` in `src/modules/pricing/event-breakdown.ts`; `PricingSvc.calculateEventBreakdown` adds the fee rules. It prices Events in `BookingSvc.bookFromTemplate` and `EventRequestSvc.spawnRequestFromTemplate`, their lines in `EventTransactionSvc.createTransactionsFromTemplate`, an item added after booking in `BookingSvc.addAdHocItem`, and the template's displayed price in `EventTemplateSvc.getTemplateById`. Event checkout uses `calculateEventBreakdownForLines` for a line with no stored snapshot. On these paths the client never supplies a price. `EventRequestSvc.createDirectEvent` doesn't use it: a direct Event has no Foxers, so it stores `totalAmount: 0` and no rate, and ignores a client-sent total. Matching a Foxer (`matchItem`/`respondToMatch`) prices nothing.
 - **Stored:** the Event stores `commissionPct`, `itemsTotal`, `hostMarkupAmount` (= the commission total), `platformFeeAmount`, `processingFeeAmount` and `totalAmount`. Each transaction row stores its line's snapshot: `category`, `commissionPct`, `commissionAmount`, `platformFeePct`, `platformFeeAmount`, `processingFeeAmount`.
 - **Older Events** (`commissionPct` null) keep the old Host Markup pricing and checkout.
+- **An item added to an unpaid booking** (`POST /bookings/:id/items`) is priced the same way and goes into every stored total at once, with the booking's unpaid invoice (`moveAddedItem`, `src/modules/booking/added-item-totals.ts`). It comes out again when its Supplier refuses or doesn't answer, or the customer removes it before paying. `inTotal` on the line records which. `GET /bookings/:id/items/prices` gives what each listing would add, everything included, from the same calculation.
 - **Vouchers** aren't offered on these Events yet (`VOUCHERS_NOT_OFFERED_ON_EVENTS`).
 
 Worked example (10% commission): venue 10,000 (5% default fee) + catering 5,000 (6% catering rule) = 15,000 + 1,500 commission + 800 fees + 450 processing = **17,750**.
 
-Direct single-provider bookings and booking edit requests resolve their fee via `PricingSvc.resolvePricingRule` with the `PLATFORM_FEE_PERCENT` fallback (§1b).
+Direct single-provider bookings and booking edit requests get their fee from `PricingSvc.directBookingFee` (§1b).
 
 ### 1b. Direct single-provider bookings (Asset / Service / Venue) — no Host Markup
 
 ```
 itemsTotal          = calculateItemsTotal({ price, quantity, startDate, endDate, billingRate })
-effectiveFeePercent = ownerHasLowerFees ? 0 : PLATFORM_FEE_PERCENT   // "lower_fees" Passport perk
+effectiveFeePercent = PricingSvc.directBookingFee(...)   // 0 with the owner's "lower_fees" Passport perk
 platformFeeAmount   = itemsTotal * (effectiveFeePercent / 100)
 totalAmount         = itemsTotal + platformFeeAmount
 ```
 
 `AssetBookingSvc.create` (`src/modules/asset-booking/asset-booking.service.ts:42-95`), `ServiceBookingSvc` mirrors it. `src/utils/pricing.ts` (`calculateItemsTotal`, `calculateBillingPeriods`, `toStripeCents`) is the shared arithmetic — no pricing policy of its own.
 
-**Gap — this one is a real risk, not just documentation drift:** the direct **venue** booking path in `BookingSvc.createBooking` does:
+The server works out the total for all three; a `totalAmount` sent by an app is never used (`BookingSvc.priceVenueBooking` and its gear and service counterparts).
 
-```ts
-const totalAmount = data.totalAmount || itemsTotal.add(platformFeeAmount);
-// src/modules/booking/booking.service.ts:204-206
-```
-
-If the client sends a truthy `totalAmount`, **it's used instead of the server-computed value** — for the `Booking`/`Event.totalAmount` and for what's actually charged via `PaymentSvc.createPayment`. Every other path in the system enforces "never trust the client's price"; this one code path doesn't. Worth fixing before it's exploited.
+**Not paid in time.** A booking nobody paid for is cancelled 30 minutes after it was made (`PENDING_PAYMENT_TTL_MS`), so its dates are free again, and the customer is told. Venue and event bookings go through `PaymentRepo.cancelExpiredPayments`; gear and service bookings, which have no `Payment` until they are paid, through `lapseUnpaid`. A payment that still arrives is given back in full.
 
 ### 1c. Central Payment's pricing engine (`PricingSvc`) — a third, separate formula
 
@@ -83,25 +95,32 @@ subtotal → (voucher discount, if any) → discountedSubtotal → (+ platformFe
 **Sending a transfer (api#363, Nov 2026).**
 
 - **Funded from the client's charge.** Each payout creator passes the payment it is paid from (the line's paid invoice `Payment.providerReference`, else the booking's `stripePaymentId`). `fireTransfer` resolves it to the charge (`PaymentIntent.latest_charge`) once, stores it as `Payout.sourceChargeId`, and sends it as `source_transaction`, so the transfer waits for the charge's funds to settle instead of failing on the platform's available balance. If Stripe says that charge can't fund it (`param: "source_transaction"`), the same attempt falls back to the balance, as every transfer did before.
-- **Paid once.** Each attempt is claimed by bumping `Payout.transferAttempts` (only one caller wins an attempt number), and the transfer carries `metadata.payoutId` and the idempotency key `payout:<id>:<attempt>`. From the second attempt on, `fireTransfer` first lists the payout's `transfer_group` for a transfer with its `payoutId` and marks the payout paid with it instead of sending another. A database error after a successful transfer leaves the payout `pending`, never `failed`.
+- **Sent in the currency Stripe settled (`PAYOUTS_IN_SETTLED_CURRENCY=1`, off by default).** Pesos paid to our US account settle in dollars, and Stripe refuses a peso transfer. With the switch on, a payout takes the same share of what its charge settled at: ₱100 of a ₱105 charge that settled at $1.63 is sent as $1.55. The payout keeps its own amount and currency, plus what was sent (`settledAmount`, `settledCurrency`), and refunds take back the same share. If Stripe can't give the settled amount yet, the payout waits for the next sweep. A payout with no source charge (a booking with a paid later change) is still sent as before. This opens no new country: Connect doesn't pay out to the Philippines.
+- **Paid once (api#934).** What is sent is stored as a `PayoutSend` before Stripe is asked: idempotency key `payout:<id>:<attempt>`, amount, currency, account and charge. A partial unique index allows one open send per payout. It closes as `sent`, `refused` (Stripe answered 4xx: no money moved) or `dropped` (the payout was cancelled and Stripe has no such transfer). With no answer it stays open and the payout stays `pending`: `payout-sweep.job.ts` looks for the transfer by `metadata.payoutId`, then repeats the same request with the same key. Only a refusal allows a new key. A retry during an open send answers 409 `PAYOUT_BEING_SENT`. The sweep also sends payouts a stopped process left `pending`, only those with `autoSend` (made since api#934).
 - **Failures say why** (`Payout.failureReason`, `failureMessage`):
 
-  | `failureReason`   | Meaning                                                                                | Retried by                                                                                   |
-  | ----------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-  | `not_onboarded`   | No Connect account, or it can't receive payouts yet                                    | `account.updated` with `payouts_enabled` (`PayoutSvc.retryNotOnboardedForUser`), or an admin |
-  | `stripe_error`    | Stripe refused the transfer                                                            | An admin: `POST /v1/admin/payouts/:id/retry` (`payments:manage`)                             |
-  | `source_refunded` | The line was cancelled or refunded before anything was sent (`reversePayoutForSource`) | Never                                                                                        |
+  | `failureReason`   | Meaning                                                                    | Retried by                                                                                   |
+  | ----------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+  | `not_onboarded`   | No Connect account, or it can't receive payouts yet                        | `account.updated` with `payouts_enabled` (`PayoutSvc.retryNotOnboardedForUser`), or an admin |
+  | `stripe_error`    | Stripe refused the transfer                                                | An admin: `POST /v1/admin/payouts/:id/retry` (`payments:manage`)                             |
+  | `source_refunded` | Refunds took all of it before anything was sent (`reversePayoutForSource`) | Never                                                                                        |
 
   Admins list them with `GET /v1/admin/payouts?status=failed&failureReason=` (`payments:read:all`), in the web admin console's Payouts section (app#346). A retry is audited (`payout.retry`).
 
 - **Nothing to pay, no payout (api#395).** A share that rounds to ₱0 (a Direct venue booking's EventFoxer markup, a commission on lines never charged, a tiny sponsorship after fees) creates no `Payout` row: Stripe refuses a ₱0 transfer. A ₱0 row from before is never sent, skipped by the onboarding retry, and refused by the admin retry (`409 PAYOUT_ZERO_AMOUNT`).
+- **Refunds come off a payout by their amount (api#928, api#929).** Each refund records one `PayoutDeduction` per recipient, with a unique `key`, whether or not the payout exists yet. It is taken off under the payout's row lock: an unsent payout is lowered (`payoutAmount`; `allocationAmount` keeps the original) and is voided only at zero, a sent one is reversed by that much, and one that doesn't exist yet is lowered before its first transfer. A transfer that went out with more while it was being lowered is paid as sent and the difference is reversed. A reversal Stripe didn't answer is tried again by the refund sweep, which first looks for it by `metadata.deductionId`; one Stripe refused is noted in `reversalError` for an admin.
+- **Investors share a refund (api#937).** Their revenue share is of what is left after refunds. A deduction from the owner of a venue line or of the commission is split, once (`sharedAt`), between the owner and the `investor_revenue_share` payouts on the same `sourceId`, in the proportions of their `allocationAmount`: a refund of 500 on 800 + 200 takes 400 and 100. Later changes to an agreement don't move past proportions, and refunds taken off before this rule stay as they were. All payouts of a booking are recorded in one statement before any is sent (`payTogether`), so a refund always finds everyone it is shared by.
+- **Gear and service bookings follow the same rule (api#938).** A refund of one takes `refund × owner's amount ÷ what the client paid` off its payout, before or after it is sent. It used to void the whole unsent payout, or note a debt in `itemRefundAmount`; payouts noted that way stay as they are, for an admin.
+- **Refunds made in Stripe's dashboard (api#938).** Not supported, but detected: on `charge.refunded`, `refund.updated` and by an hourly search of the last 7 days (`OutsideRefundSvc`). A refund without our `metadata.refundId` is recorded once (`Refund.external`) and counts towards what can still be refunded. It comes off the payouts by itself when it is clear whose it was: a gear or service booking, an Event with one line, a sponsorship, or when nothing is left of what was paid. Otherwise a `RefundReview` is opened, payouts of those bookings are not sent (`PAYOUT_REFUND_UNASSIGNED` on a retry), and an admin says what it was for: `GET /v1/admin/refunds/unassigned`, `POST /v1/admin/refunds/:id/assign` with `{ for: "line", lineId }`, `{ for: "booking" }` (everyone gives back their part) or `{ for: "platform" }` (nobody does). `refunds:manage`, audited as `refund.assign`. A transfer reversed in the dashboard is counted on `transfer.reversed`, **which the Stripe webhook endpoint must be subscribed to**.
+- **Completed means payouts are due (api#954).** The write that completes a booking also sets its `payoutsDueAt`; recording its payouts clears it. The payout sweep records those still due after 5 minutes (`PayoutSvc.payMissing`). Write a completed status only through `statusChange` (`utils/booking-status.ts`). Bookings completed before this have no mark and are never paid by the sweep.
+- **Sent 72 hours later (api#984, ADR 0017).** Nothing is sent before 72 hours after the booking ends or the customer confirms it, whichever is later, nor while it is disputed, charged back or has an unsettled refund. `PayoutEligibilityRepo` decides at each send, from the booking as it is then; `Payout.eligibleAt` only tells the sweep when to try. Gear and service bookings stay open until then and are completed by `item-booking-completion.job.ts`.
 - **Cancelled while the transfer is in flight (api#395).** A payout is marked `paid` only if it is still `pending`. If `reversePayoutForSource` voided it meanwhile (`source_refunded`), the transfer that just went out is reversed in full, its id is kept on the row (`providerReference`), and the row stays `source_refunded`. `reversePayoutForSource` likewise reverses a transfer an earlier attempt sent but couldn't record (found by `metadata.payoutId`). Both use one idempotency key per transfer (`payout:<id>:reversal:<transfer>`); a failed reversal is logged and noted on the row for manual reconciliation.
 
 **Timing, as it is on `staging` (Nov 2026):**
 
 |                | Event lines (direct booking or Central Payment)                                                                                                                                                                                                | Sponsorships (Central Payment)                                                                                   |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Payout fires   | Only when the booking reaches `completed` (`PayoutSvc.createPayoutsForEventBooking`)                                                                                                                                                           | Immediately when the Stripe webhook confirms payment (`allocatePayouts`)                                         |
+| Payout fires   | Recorded at `completed` (`PayoutSvc.createPayoutsForEventBooking`), sent 72 hours after the booking ends (ADR 0017)                                                                                                                            | Immediately when the Stripe webhook confirms payment (`allocatePayouts`)                                         |
 | Gate           | Check-in / confirmed arrival; a `dispute` blocks it                                                                                                                                                                                            | None                                                                                                             |
 | Paid out       | Each Foxer: their line's stored price. The EventFoxer: the commission the paid invoice charged, on lines not rejected or cancelled (an older Event: its `hostMarkupAmount`). Investors with a revenue share take their cut out of the owner's. | Proposal amount minus proportional platform fee and a mocked gateway fee (`itemAmount * 0.029 + 15 * itemRatio`) |
 | Never paid out | The FoxPassport fee and the processing fee                                                                                                                                                                                                     | The platform fee                                                                                                 |
@@ -134,13 +153,13 @@ Key services: `InvoiceSvc` (`invoice.service.ts`), `CheckoutSvc` + `StripeAdapte
 
 **What each event does to a direct booking (api#362):**
 
-| Event | Payment | Booking |
-| --- | --- | --- |
-| `payment_intent.succeeded` | `pending` or `failed` → `paid` | `pending` → `confirmed` |
-| `payment_intent.payment_failed` | `pending` → `failed` (linked to the PaymentIntent) | unchanged (`pending`, unpaid); a retry that succeeds settles the same payment. Not retried within 30 minutes, the expiry sweep cancels the `failed` payment and the booking, as it does a `pending` one; a success that arrives after that is logged `[PAYMENT-ATTENTION]` |
-| `charge.refunded` | partial → `partially_refunded`, full → `refunded` (by Stripe's `amount_refunded`) | unchanged; a full refund on a `pending`/`confirmed`/`active` booking logs `[PAYMENT-ATTENTION]` for a person |
-| `refund.updated` (`succeeded`) | `partially_refunded` or `refunded`, by the succeeded `Refund` rows against the amount paid | unchanged |
-| `checkout.session.expired` | none (Event / Sponsorship invoices only, no booking) | — |
+| Event                           | Payment                                                                                    | Booking                                                                                                                                                                                                                                                                    |
+| ------------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `payment_intent.succeeded`      | `pending` or `failed` → `paid`                                                             | `pending` → `confirmed`                                                                                                                                                                                                                                                    |
+| `payment_intent.payment_failed` | `pending` → `failed` (linked to the PaymentIntent)                                         | unchanged (`pending`, unpaid); a retry that succeeds settles the same payment. Not retried within 30 minutes, the expiry sweep cancels the `failed` payment and the booking, as it does a `pending` one; a success that arrives after that is logged `[PAYMENT-ATTENTION]` |
+| `charge.refunded`               | partial → `partially_refunded`, full → `refunded` (by Stripe's `amount_refunded`)          | unchanged; a full refund on a `pending`/`confirmed`/`active` booking logs `[PAYMENT-ATTENTION]` for a person                                                                                                                                                               |
+| `refund.updated` (`succeeded`)  | `partially_refunded` or `refunded`, by the succeeded `Refund` rows against the amount paid | unchanged                                                                                                                                                                                                                                                                  |
+| `checkout.session.expired`      | none (Event / Sponsorship invoices only, no booking)                                       | —                                                                                                                                                                                                                                                                          |
 
 A `refunded` payment never moves back to `partially_refunded` (payouts count `partially_refunded` as money kept). The citizen cancellation refund and the admin retry / manual-resolve paths use the same amount rule.
 
@@ -197,7 +216,21 @@ Sponsorship checkout is the identical pattern via `ProposalActions.tsx` → `POS
 
 `AdminSvc.createItemizedRefund` caps a refund at the line's total on the paid invoice, minus every earlier refund on that line, including the cancellation's. It claws back the Foxer's price share and the EventFoxer's commission share.
 
-Failure handling: `getFailedRefunds`, `getFailureReason` (polls Stripe for the real reason), `retryRefund`, `resolveManual` (admin marks resolved without a real Stripe retry). `refund.updated` webhooks (`failed`/`succeeded`) route through the **old** flow's dispatcher — both systems share one Stripe account, so a Central-Payment-originated refund still needs to arrive as this same event type.
+**A replaced Supplier (api#922, api#924).** A replacement is on no invoice, so both kinds of refund trace it back to the invoiced line (`replaced-lines.ts`): it counts as that line's charge, plus or minus the difference that was really paid or refunded. A refund is spread over the payments that still hold money, the difference's own payment first, so one itemized refund can be two Stripe refunds. If Stripe refuses one of them, it waits with the failed refunds; if Stripe gives no answer, it stays pending and the refund sweep sends it again. What a refund takes back from the payouts is stored on it and taken once, when it goes through (`line-refund-clawback.ts`), also after a retry. An admin can't refund the line that was replaced, only the one that took its place.
+
+**A cancellation and a refund at the same moment (api#930).** `cancelEvent` claims the Event, works out every line's refund and payout deduction, and records them in one transaction. It locks the bookings, then the lines, then the payments; admin refunds take the same locks in the same order, so whichever comes second counts the first. Stripe is only called after that, by the refund queue, so a crash loses no refund or deduction (the invoice can still say `paid`).
+
+**A failed refund is still owed (api#927).** Its amount stays reserved on its line and its payment, so it can't be refunded anew: it is sent again through Stripe (`retryRefund`) or rejected, which closes it without sending money. A retry first checks that the money hasn't gone back another way (`refund-room.ts`), and looks for the refund at Stripe. Event and sponsorship cancellations send their refunds through the queue too (`refund-outbox.ts`). Until that is done its item takes no new refund (`REFUND_FAILED_BEFORE`). One whose money already went back in another refund can't be sent (`REFUND_ALREADY_COVERED`) and closes at what is left of it, often zero (`close-failed-refund.ts`), so nothing is counted twice. A refund of the same amount that Stripe has and we don't stops the retry (`REFUND_MAYBE_SENT`): an admin checks it in Stripe. A `succeeded` webhook for a refund that is failed or unknown here is checked with Stripe first.
+
+**An admin's refund of a booking (api#939).** `POST /admin/bookings/:id/refund` (`refunds:manage`, `Idempotency-Key` required) refunds an event or venue booking through Stripe. Body: `amount`, `reason` and `for`: `booking` (everyone paid from it gives back the same part of what they still have), `line` with `lineId` (that Supplier and the commission on it), or `platform` (FoxPassport bears it). It never goes past what is left of the payments, or of what the client paid for that item, and is refused while an earlier refund of the booking has failed and is still owed. Payouts are lowered or reversed once Stripe says it went through. A `pending` refund with no Stripe payment can be rejected like a failed one.
+
+**No payment records by hand (api#939).** `POST /payments/create` and `PUT /payments/:id` let an admin mark a payment paid or refunded without money moving. They answer 410 (`MANUAL_PAYMENT_RETIRED`), change nothing, and the attempt is audited.
+
+**No refunds by hand (api#939).** Every refund is sent through Stripe. `POST /admin/refunds/manual` and `POST /admin/refunds/:id/resolve-manual` only recorded money as given back; they answer 410 (`MANUAL_REFUND_RETIRED`), change nothing, and the attempt is audited. Refunds recorded that way before stay as they are and still count toward what can be refunded. A change that gives money back on a booking with no Stripe payment is kept as a `failed` refund, which can't be sent.
+
+**What a paid Supplier still holds (D21).** When Stripe refuses for good to take a refund's part back from a payout that was sent, `GET /admin/supplier-balances` (`payments:read:all`) shows it per person and currency, with each payout behind it. `owed` was refused; `pending` is still tried by the sweep, or waits for an admin to match it. Both are worked out from `PayoutDeduction`, so no second balance can disagree with it. A reversal made in Stripe afterwards pays it off. Nothing is taken from a later payout: that needs an agreement the Supplier signed that allows it (api#945).
+
+Failure handling: `getFailedRefunds`, `getFailureReason` (polls Stripe for the real reason), `retryRefund`. `refund.updated` webhooks (`failed`/`succeeded`) route through the **old** flow's dispatcher — both systems share one Stripe account, so a Central-Payment-originated refund still needs to arrive as this same event type.
 
 ---
 
@@ -208,7 +241,7 @@ Two mechanisms, not equivalent:
 1. **Booking-level dispute** — the booker reports a dispute (`AssetBookingSvc.dispute`/`ServiceBookingSvc.dispute`), moving status to `disputed`. This is what actually blocks a payout: it keeps the booking from ever reaching `completed`, which is the trigger `PayoutSvc` waits for.
 2. **Refund dispute queue** — `AdminSvc.getDisputes` reads disputed `Refund` rows; an admin approves (retries the refund) or rejects.
 
-3. **Chargebacks** (api#363) — the client's bank takes the money back. Stripe pulls the disputed amount and its fee from the platform balance at once, whoever was already paid out. `charge.dispute.created`/`.updated`/`.closed` → `PaymentDisputeSvc.recordFromStripe` keeps one `PaymentDispute` row per Stripe dispute (linked to the `Payment` by PaymentIntent, with the evidence deadline). Admins list them with `GET /v1/admin/payment-disputes` (`disputes:resolve`) and respond in the Stripe dashboard. Nothing is clawed back automatically.
+3. **Chargebacks** (api#363) — the client's bank takes the money back. Stripe pulls the disputed amount and its fee from the platform balance at once, whoever was already paid out. `charge.dispute.created`/`.updated`/`.closed` → `PaymentDisputeSvc.recordFromStripe` keeps one `PaymentDispute` row per Stripe dispute (linked to the `Payment` by PaymentIntent, with the evidence deadline). Admins list them with `GET /v1/admin/payment-disputes` (`disputes:resolve`) and respond in the Stripe dashboard. Nothing is clawed back automatically. Admins record who was responsible with `POST /v1/admin/payment-disputes/:id/assessments` (api#1003); every assessment is kept, the newest stands, and none moves money.
 
 **Resolution (Oct 2026):** `AdminSvc.resolveAssetBookingDispute` and `AdminSvc.resolveServiceBookingDispute` now explicitly invoke `PayoutSvc.createPayoutsForAssetBooking` / `PayoutSvc.createPayoutsForServiceBooking` when the admin resolves the dispute with status `completed` (in the provider's favor), guaranteeing payouts are unblocked and created.
 
@@ -222,6 +255,23 @@ Validated and priced by `PricingSvc.validateAndCalculateVoucher` — active wind
 
 ---
 
+## Tokens and voice packages
+
+Not refundable once bought (owner, 31 Dec 2026), but the payment can still be undone: a refund the law asks for, a card used without permission, a chargeback. `WalletReversalSvc` then takes back what is unspent. It reads the payment's whole state from Stripe on `charge.refunded`, a failed refund and every `charge.dispute.*`, so events may repeat or come out of order.
+
+- A part refund takes back that part, rounded up.
+- An open or lost chargeback takes it back; a won one returns it; an inquiry (`warning_*`) does nothing.
+- Earned Tokens and later top-ups are never used to cover it. What was already spent stays on the purchase (`reversedUnits - takenBackUnits`) and is logged as `[PAYMENT-ATTENTION]`.
+- FoxPassport bears what was spent (owner, D19). `WalletLoss` keeps it in pesos: rows are only added, one for each change, so a won chargeback adds a negative one. Admins read it with `GET /admin/wallet-losses`.
+- `GET /admin/payment-disputes` flags a chargeback when its payer has another one that wasn't won (`repeated`), or when the Tokens were already spent (`spent_before_dispute`). `?review=true` lists the flagged ones nobody assessed yet. A flag blocks nobody.
+
+## What Stripe charges us
+
+`StripeEntry` is our copy of every movement of the Stripe balance, taken from Stripe every hour (`jobs/stripe-ledger.job.ts`) and never changed. It keeps what the customer paid, what that settled at, the rate, and the cost by kind: processing, conversion, payout, dispute, other (owner, D20). It only reads from Stripe.
+
+- `GET /admin/stripe-costs?from=&to=` adds the costs up, per currency Stripe settled in.
+- `GET /admin/stripe-mismatches` lists payments and payouts that are missing on one side or differ in amount. The last 3 hours are left out, as they may not be copied yet.
+
 ## Summary of gaps worth someone's attention
 
 1. **`EventTemplate.platformFeePct` is write-only** — _(Superseded Nov 2026)_ Event fees now come from `event_item` fee rules per category (§1a); the template column is deprecated.
@@ -233,6 +283,6 @@ Validated and priced by `PricingSvc.validateAndCalculateVoucher` — active wind
 7. **A matched (`approved`) venue row is never charged at Event checkout** (it only invoices `pending` venue rows) but is still paid out at `completed`. Predates #264; open question. (§1c, §2)
 8. **Payouts that could never arrive** — _(Resolved Nov 2026, api#363)_ Connect events were refused (one webhook secret), transfers drew on the available balance, and a `failed` payout was never retried. See "Sending a transfer" (§2) and "Two signing secrets" (§3).
 9. **A Foxer can be put on an Event before setting up Stripe.** Their payout then waits as `not_onboarded` until they do. Whether to require onboarding first is an owner decision. (§2)
-10. **Platform country and cross-border payouts are unverified.** Accounts are created in the platform account's country (or `STRIPE_CONNECT_ACCOUNT_COUNTRY`), and each transfer is sent in the currency the client was charged in (`Payout.currency`, api#785; before that every transfer was sent as `php`). Event checkout bills pesos only and refuses a booking priced in another currency. Whether the platform account can hold a balance in those currencies is part of this gap. Stripe doesn't support accounts in the Philippines, and self-serve cross-border payouts only run between the US, UK, EEA, Canada and Switzerland (never to accounts on the recipient service agreement); Stripe points elsewhere to Global Payouts. So how a Foxer in the Philippines receives money in their own bank is unresolved. Pending owner decision. (§2)
+10. **Suppliers outside Stripe Connect's countries can't be paid.** Checked on 31 Dec 2026 in test mode: our platform account is in the US, payments in pesos settle in dollars, and a transfer in pesos is refused. `PAYOUTS_IN_SETTLED_CURRENCY=1` (§2) sends dollars instead, for Suppliers in countries Connect reaches; the Philippines isn't one. Event checkout bills pesos only and refuses a booking priced in another currency. Accounts are created in the platform account's country (or `STRIPE_CONNECT_ACCOUNT_COUNTRY`). The payout provider for the other countries isn't chosen.
 
 See `PRICING-ADMINISTRATION-PRODUCT.md` for the product-management position on gaps 1 and 3 above (platform fee and voucher/promotion configuration) — it treats "the schema supports it" and "an administrator can operate it" as two different completion states, and sets Platform Fee Administration as Priority 1 for closing the gap.

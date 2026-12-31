@@ -1,8 +1,10 @@
 import EventChatSvc from "../event-chat/event-chat.service";
 import { sendServerError } from "../../utils/errors";
 import express from "express";
+import BookingProblemCtrl from "../booking-problem/booking-problem.controller";
 import BookingCtrl from "./booking.controller";
 import AttendeeCtrl from "./attendee.controller";
+import { bookingVisible } from "./booking-visible.middleware";
 import BookingVisibilityCtrl from "../booking-visibility/booking-visibility.controller";
 import InvitationCtrl from "../invitation/invitation.controller";
 import { privateNoStore } from "../../middleware/no-store.middleware";
@@ -17,6 +19,17 @@ router.post("/from-template", authenticate, BookingCtrl.bookFromTemplate); // Bo
 router.post("/draft", authenticate, BookingCtrl.createDraftBooking); // Step 1: Create draft
 router.get("/venue-price-preview", authenticate, BookingCtrl.previewVenuePrice); // must be before /:id
 router.get(
+  "/package-price-preview",
+  authenticate,
+  BookingCtrl.previewPackagePrice,
+); // must be before /:id
+// What listings would add to a package before it is booked.
+router.get(
+  "/package-extra-prices",
+  authenticate,
+  BookingCtrl.previewPackageExtras,
+); // must be before /:id
+router.get(
   "/schedule-conflicts",
   authenticate,
   BookingCtrl.getScheduleConflicts,
@@ -29,17 +42,54 @@ router.get(
 // actual actor (provider for confirm/reject, booking owner for cancel), so
 // a second, booking-scoped "remove" route would just be a thinner
 // duplicate of the same call.
-router.post("/:id/items", authenticate, BookingCtrl.addAdHocItem);
+router.post(
+  "/:id/items",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.addAdHocItem,
+);
+// What each listing would add to the total, everything included.
+router.get(
+  "/:id/items/prices",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.previewAddedItems,
+);
 
 // ========== CANCELLATION & REFUND ROUTES ==========
-router.post("/:id/cancel/check", authenticate, BookingCtrl.cancelCheck);
-router.post("/:id/cancel", authenticate, BookingCtrl.cancelBooking);
+router.post(
+  "/:id/cancel/check",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.cancelCheck,
+);
+router.post(
+  "/:id/cancel",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.cancelBooking,
+);
 // The event's host leaves an unpaid booking they cannot attend (ADR 0011).
-router.post("/:id/decline", authenticate, BookingCtrl.hostDecline);
+router.post(
+  "/:id/decline",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.hostDecline,
+);
 
 // ========== GUEST MANAGEMENT ROUTES ==========
-router.post("/:id/finalize", authenticate, BookingCtrl.finalizeGuests);
-router.post("/:id/reopen-guests", authenticate, BookingCtrl.reopenGuests);
+router.post(
+  "/:id/finalize",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.finalizeGuests,
+);
+router.post(
+  "/:id/reopen-guests",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.reopenGuests,
+);
 // "Open group chat" (api#645): the chat's id, for someone who is in it.
 router.get("/:id/chat", authenticate, async (req, res) => {
   try {
@@ -49,8 +99,18 @@ router.get("/:id/chat", authenticate, async (req, res) => {
     sendServerError(res, e, { success: true });
   }
 });
-router.post("/:bookingId/attendees", authenticate, AttendeeCtrl.addGuest);
-router.put("/:id/attendees", authenticate, BookingCtrl.appendAttendees);
+router.post(
+  "/:bookingId/attendees",
+  authenticate,
+  bookingVisible,
+  AttendeeCtrl.addGuest,
+);
+router.put(
+  "/:id/attendees",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.appendAttendees,
+);
 router.delete("/attendees/:id", authenticate, AttendeeCtrl.removeGuest);
 // A new invitation link for one guest (api#569); InvitationSvc checks the
 // session user made the booking. On validate-rbac-guards' allow-list.
@@ -132,11 +192,31 @@ router.post(
 );
 router.get("/:id", authenticate, BookingCtrl.getBookingById); // BookingSvc.getBookingForViewer decides who
 router.post("/create", authenticate, BookingCtrl.createBooking);
-router.post("/:id/confirm", authenticate, BookingCtrl.confirmBooking);
+router.post(
+  "/:id/confirm",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.confirmBooking,
+);
 
 // ========== LIFECYCLE ROUTES (mirrors asset-booking.routes.ts / service-booking.routes.ts) ==========
-router.patch("/:id/status", authenticate, BookingCtrl.updateStatus);
+router.patch(
+  "/:id/status",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.updateStatus,
+);
 
-router.patch("/:id/confirm-arrival", authenticate, BookingCtrl.confirmArrival);
+router.patch(
+  "/:id/confirm-arrival",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.confirmArrival,
+);
+
+// A problem with a paid booking (api#1000): the person who booked only, 404 for
+// anyone else (BookingProblemSvc). Holds the booking's payouts.
+router.get("/:id/problems", authenticate, BookingProblemCtrl.listMine);
+router.post("/:id/problems", authenticate, BookingProblemCtrl.report);
 
 export default router;

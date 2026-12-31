@@ -9,8 +9,8 @@ import { validateOrganizerApplication } from "../src/modules/role-request/role-r
  * later edit to ROLE_TYPE_GRANTS cannot quietly turn the role into a global
  * pass over every Venue and Event.
  */
-describe("organizer role grants", () => {
-  it("grants a citizen holding only the Organizer role no permissions", () => {
+describe("retired Organizer account role", () => {
+  it("grants a stale Organizer session no permissions", () => {
     expect(
       permissionsForUser({ systemRole: "user", roleType: ["organizer"] }),
     ).toEqual([]);
@@ -28,7 +28,7 @@ describe("organizer role grants", () => {
     expect(both.sort()).toEqual(eventFoxer.sort());
   });
 
-  it("never grants payouts:onboard — Organizers are paid privately", () => {
+  it("does not grant payouts:onboard", () => {
     expect(
       permissionsForUser({ systemRole: "user", roleType: ["organizer"] }),
     ).not.toContain("payouts:onboard");

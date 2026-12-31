@@ -5,7 +5,7 @@ import Joi from "joi";
 import { parseWaveform } from "../../utils/waveform";
 import { postJoi } from "../../utils/limits";
 import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
-import FeedService, { FeedMode } from "./feed.service";
+import FeedService, { FEED_CATEGORIES, FeedMode } from "./feed.service";
 import {
   PostType,
   FeedTab,
@@ -39,11 +39,37 @@ function statusForError(err: Error): number {
   return 400;
 }
 
+/**
+ * `categories=photography,videography` (api#871): a comma list of at most 20
+ * known categories. Empty for none; false when one is unknown.
+ */
+export function parseFeedCategories(value: unknown): string[] | false {
+  if (value === undefined || value === "") return [];
+  if (typeof value !== "string") return false;
+  const list = [
+    ...new Set(
+      value
+        .split(",")
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0),
+    ),
+  ];
+  if (list.length > 20) return false;
+  return list.every((c) => FEED_CATEGORIES.includes(c)) ? list : false;
+}
+
 export default class FeedController {
   static async getFeed(req: Request, res: Response) {
     try {
       const { tab, type, authorId, search, limit, cursor, mode } = req.query;
       const parsedLimit = limit ? parseInt(limit as string, 10) : NaN;
+      const categories = parseFeedCategories(req.query.categories);
+      if (categories === false) {
+        return res.status(400).json({
+          success: false,
+          message: "Unknown category in categories",
+        });
+      }
 
       const result = await FeedService.getFeed({
         tab: tab && tab !== "all" ? (tab as FeedTab) : undefined,
@@ -56,6 +82,7 @@ export default class FeedController {
         cursor: cursor as string | undefined,
         viewerId: req.user?.userId,
         mode: parseFeedMode(mode),
+        ...(categories.length > 0 && { categories }),
       });
 
       return res.status(200).json({
@@ -63,6 +90,105 @@ export default class FeedController {
         data: result.posts,
         nextCursor: result.nextCursor,
         ...("anchor" in result ? { anchor: result.anchor } : {}),
+      });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /**
+   * GET /feed/map?north&south&east&west | lat&lng, categories, limit: the
+   * Home map's pins, inside a box or nearest a point (api#871).
+   */
+  static async getMap(req: Request, res: Response) {
+    const categories = parseFeedCategories(req.query.categories);
+    if (categories === false) {
+      return res.status(400).json({
+        success: false,
+        message: "Unknown category in categories",
+      });
+    }
+    const lat = Joi.number().min(-90).max(90);
+    const lng = Joi.number().min(-180).max(180);
+    const { error, value } = Joi.object({
+      categories: Joi.any(),
+      north: lat,
+      south: lat,
+      east: lng,
+      west: lng,
+      lat,
+      lng,
+      limit: Joi.number().integer().min(1).max(200),
+    })
+      .and("north", "south", "east", "west")
+      .and("lat", "lng")
+      .xor("north", "lat")
+      .validate(req.query, VALIDATE_ALL);
+    if (error) return sendValidationError(res, error, { success: true });
+    if (
+      value.north !== undefined &&
+      (value.north <= value.south ||
+        value.east <= value.west ||
+        value.north - value.south > 10 ||
+        value.east - value.west > 10)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "The box must be north of south, east of west, and at most 10 degrees a side",
+      });
+    }
+
+    try {
+      const pins = await FeedService.getMapPins({
+        ...(value.north !== undefined
+          ? {
+              box: {
+                north: value.north,
+                south: value.south,
+                east: value.east,
+                west: value.west,
+              },
+            }
+          : { near: { lat: value.lat, lng: value.lng } }),
+        categories,
+        limit: value.limit,
+      });
+      return res.status(200).json({ success: true, data: pins });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /**
+   * GET /feed/providers?categories&limit&cursor: Foxers with a listing in
+   * those categories and no reel yet (api#871).
+   */
+  static async getProviders(req: Request, res: Response) {
+    const categories = parseFeedCategories(req.query.categories);
+    if (categories === false) {
+      return res.status(400).json({
+        success: false,
+        message: "Unknown category in categories",
+      });
+    }
+    const { error, value } = Joi.object({
+      categories: Joi.any(),
+      limit: Joi.number().integer().min(1).max(50),
+      cursor: Joi.string().uuid(),
+    }).validate(req.query, VALIDATE_ALL);
+    if (error) return sendValidationError(res, error, { success: true });
+
+    try {
+      const result = await FeedService.getProvidersWithoutReels({
+        categories,
+        limit: value.limit,
+        cursor: value.cursor,
+      });
+      return res.status(200).json({
+        success: true,
+        data: result.items,
+        nextCursor: result.nextCursor,
       });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });

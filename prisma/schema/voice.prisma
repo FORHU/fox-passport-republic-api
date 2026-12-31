@@ -5,6 +5,7 @@ enum VoiceEntryType {
   purchase
   spend
   returned // given back: a message request declined or blocked
+  reversed // taken back: the payment that bought them was refunded or disputed
 }
 
 // What can be bought (api#659). Set by an admin; 5 Tokens = ₱1.
@@ -98,11 +99,37 @@ model WalletPurchase {
   stripeSessionId   String?        @unique
   checkoutUrl       String?
   paymentIntentId   String?
+  // Of the Tokens or messages this gave: how many the bank or a refund undid,
+  // and how many of those could be taken back. The rest were already spent.
+  reversedUnits     Int            @default(0)
+  takenBackUnits    Int            @default(0)
+  reversedAt        DateTime?
   createdAt         DateTime       @default(now())
   completedAt       DateTime?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, createdAt])
+  @@index([paymentIntentId])
   @@map("wallet_purchases")
+}
+
+/// What FoxPassport lost on a Token or voice purchase whose payment was undone
+/// after some of it was spent (owner's decision D19). Rows are only added: when
+/// a chargeback is won, or Tokens come back, a negative one is. The sum of a
+/// purchase's rows is its loss now. No foreign keys: it outlives the account.
+model WalletLoss {
+  id              String   @id @default(uuid())
+  purchaseId      String
+  userId          String
+  paymentIntentId String?
+  // Tokens or messages, and what was paid for them.
+  units           Int
+  amount          Decimal  @db.Decimal(12, 2)
+  currency        String   @default("PHP")
+  createdAt       DateTime @default(now())
+
+  @@index([purchaseId])
+  @@index([createdAt])
+  @@map("wallet_losses")
 }

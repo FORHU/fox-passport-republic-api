@@ -98,6 +98,7 @@ vi.mock("../src/modules/account-deletion/account-deletion.service", () => ({
         documentsLeftInStorage: 0,
         listingsArchived: 0,
         referralsVoided: 0,
+        facebookDisconnected: false,
       };
     }),
   },
@@ -152,7 +153,7 @@ beforeEach(() => {
       name: "Standard User",
       username: "user1",
       systemRole: "user",
-      roleType: ["organizer", "venueFoxer"],
+      roleType: ["providerFoxer", "venueFoxer"],
     },
   ];
   db.audits = [];

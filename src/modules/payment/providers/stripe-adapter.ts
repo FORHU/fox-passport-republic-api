@@ -1,6 +1,7 @@
 import Stripe from "stripe";
 import { STRIPE_SECRET_KEY } from "../../../config";
 import { toStripeCents } from "../../../utils/pricing";
+import { toStripeAmount } from "../../../utils/currency";
 import { constructStripeEvent } from "../../../utils/stripe-webhook";
 import {
   CheckoutSessionData,
@@ -13,6 +14,20 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
 });
 
+/**
+ * A Checkout Session for the payer's Stripe customer (api#879): Stripe's page
+ * then lists their saved cards and offers its own box to save a new one.
+ */
+function savedCardOptions(
+  customer?: string | null,
+): Partial<Stripe.Checkout.SessionCreateParams> {
+  if (!customer) return {};
+  return {
+    customer,
+    saved_payment_method_options: { payment_method_save: "enabled" },
+  };
+}
+
 export class StripeAdapter implements PaymentProvider {
   async createCheckout(
     invoiceId: string,
@@ -22,6 +37,7 @@ export class StripeAdapter implements PaymentProvider {
     cancelUrl: string,
     idempotencyKey?: string,
     allowedMethods?: string[],
+    customer?: string | null,
   ): Promise<CheckoutSessionData> {
     const sessionPayload: Stripe.Checkout.SessionCreateParams = {
       line_items: [
@@ -31,10 +47,10 @@ export class StripeAdapter implements PaymentProvider {
             product_data: {
               name: `Invoice ${invoiceId}`,
             },
-            // Stripe expects amount in smallest currency unit (e.g., cents for PHP/USD).
+            // In the smallest unit of the currency: cents, or whole yen.
             // For an Event this is the invoice's grossAmount: the breakdown
             // total the client was shown (#264 T12.3).
-            unit_amount: toStripeCents(amount),
+            unit_amount: toStripeAmount(amount, currency),
           },
           quantity: 1,
         },
@@ -43,6 +59,7 @@ export class StripeAdapter implements PaymentProvider {
       success_url: successUrl,
       cancel_url: cancelUrl,
       client_reference_id: invoiceId,
+      ...savedCardOptions(customer),
     };
 
     // If explicit payment methods are specified, pass them;
@@ -79,6 +96,7 @@ export class StripeAdapter implements PaymentProvider {
     pricePhp: number;
     successUrl: string;
     cancelUrl: string;
+    customer?: string | null;
   }): Promise<{ providerSessionId: string; url: string }> {
     const session = await stripe.checkout.sessions.create(
       {
@@ -97,6 +115,7 @@ export class StripeAdapter implements PaymentProvider {
         cancel_url: purchase.cancelUrl,
         client_reference_id: purchase.id,
         metadata: { walletPurchaseId: purchase.id },
+        ...savedCardOptions(purchase.customer),
       },
       { idempotencyKey: `wallet:${purchase.id}` },
     );
@@ -115,6 +134,7 @@ export class StripeAdapter implements PaymentProvider {
     id: string;
     name: string;
     pricePhp: number;
+    customer?: string | null;
   }): Promise<{ paymentIntentId: string; clientSecret: string }> {
     const intent = await stripe.paymentIntents.create(
       {
@@ -123,6 +143,9 @@ export class StripeAdapter implements PaymentProvider {
         automatic_payment_methods: { enabled: true },
         description: purchase.name,
         metadata: { walletPurchaseId: purchase.id },
+        // The buyer's Stripe customer: the app can save the card or pay
+        // with a saved one (api#879).
+        ...(purchase.customer ? { customer: purchase.customer } : {}),
       },
       { idempotencyKey: `wallet-intent:${purchase.id}` },
     );

@@ -38,14 +38,18 @@ const request = (
   roleType: string,
   claimedExperience: number | null,
   experience: number | string,
-) => ({
-  id: "req-1",
-  userId: "user-1",
-  roleType,
-  status: "pending",
-  user: { roleType: [] },
-  [`${roleType}Application`]: { claimedExperience, experience },
-});
+) => {
+  const applicationRole =
+    roleType === "eventCoordinator" ? "organizer" : roleType;
+  return {
+    id: "req-1",
+    userId: "user-1",
+    roleType,
+    status: "pending",
+    user: { roleType: [] },
+    [`${applicationRole}Application`]: { claimedExperience, experience },
+  };
+};
 
 beforeEach(() => {
   findRequestById.mockReset();
@@ -104,7 +108,7 @@ describe("settling a claim of more than 30 years", () => {
 
   it("restores the claim when the admin confirms it", async () => {
     // Lowered to 30 on a first review, then the CV was re-uploaded.
-    findRequestById.mockResolvedValue(request("organizer", 42, 30));
+    findRequestById.mockResolvedValue(request("eventCoordinator", 42, 30));
 
     await RoleRequestService.reviewApplication(
       "req-1",

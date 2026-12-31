@@ -9,8 +9,14 @@ import { Request, Response } from "express";
 import Joi from "joi";
 import { totalPages } from "../../utils/pagination";
 import EventTemplateSvc from "./event-template.service";
-import { EventCategory, MatchDeclineReason, Prisma } from "@prisma/client";
+import {
+  EventCategory,
+  MatchDeclineReason,
+  PackageBilling,
+  Prisma,
+} from "@prisma/client";
 import { announceAdminQueueChanged } from "../../infrastructure/socket/invalidate";
+import WaitlistSvc from "../waitlist/waitlist.service";
 import {
   EVENT_DESCRIPTION_MAX,
   descriptionJoi,
@@ -36,6 +42,8 @@ export default class EventTemplateCtrl {
         .required(),
       isPublic: Joi.boolean().optional(),
       imgIds: Joi.array().items(Joi.string().uuid()).max(5).optional(),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       targetCity: Joi.string().optional(),
       targetState: Joi.string().optional(),
       targetCountry: Joi.string().optional(),
@@ -46,6 +54,12 @@ export default class EventTemplateCtrl {
       // 400, but dropped here and never saved.
       hostMarkupPct: Joi.number().min(0).max(100).optional().strip(),
       maxAttendees: quantityJoi().optional(),
+      // Per day (the default) or once for the whole event (api#858).
+      billing: Joi.string()
+        .valid(...Object.values(PackageBilling))
+        .optional(),
+      // What a per-event package sells for, fees included.
+      eventPrice: priceJoi().greater(0).allow(null).optional(),
       // Booking windows (api#675), ISO dates in UTC; the service checks them
       // as a pair.
       priorityOpenAt: Joi.date().iso().allow(null).optional(),
@@ -84,6 +98,8 @@ export default class EventTemplateCtrl {
         .optional(),
       isPublic: Joi.boolean().optional(),
       imgIds: Joi.array().items(Joi.string().uuid()).max(5).optional(),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       targetCity: Joi.string().optional(),
       targetState: Joi.string().optional(),
       targetCountry: Joi.string().optional(),
@@ -97,6 +113,10 @@ export default class EventTemplateCtrl {
       // 400, but dropped here and never saved.
       hostMarkupPct: Joi.number().min(0).max(100).optional().strip(),
       maxAttendees: quantityJoi().allow(null).optional(),
+      billing: Joi.string()
+        .valid(...Object.values(PackageBilling))
+        .optional(),
+      eventPrice: priceJoi().greater(0).allow(null).optional(),
       // Booking windows (api#675); null clears one. The service checks the
       // pair the package will hold after the save.
       priorityOpenAt: Joi.date().iso().allow(null).optional(),
@@ -220,7 +240,14 @@ export default class EventTemplateCtrl {
       if (!template.isPublic) {
         return res.status(404).json({ message: "Template not found" });
       }
-      return res.status(200).json({ success: true, data: template });
+      // How full it is, so the app can offer the waitlist (api#865). Spots
+      // held for the waitlist count as taken.
+      const currentAttendees = template.maxAttendees
+        ? await WaitlistSvc.takenSpots(template.id)
+        : 0;
+      return res
+        .status(200)
+        .json({ success: true, data: { ...template, currentAttendees } });
     } catch (e: unknown) {
       if (e instanceof AppError) return sendAppError(res, e);
       const error = e as Error;

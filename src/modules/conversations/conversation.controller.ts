@@ -482,6 +482,28 @@ export default class ConversationController {
     }
   }
 
+  // PATCH /conversations/:id/admins-only — an event chat's Foxers let only
+  // themselves send, or everyone again (api#888).
+  static async setAdminsOnly(req: Request, res: Response) {
+    const schema = Joi.object({ on: Joi.boolean().required() });
+    const { error, value } = schema.validate(req.body);
+    if (error) return sendClientError(res, error, 400);
+
+    try {
+      const data = await ConversationService.setAdminsOnly(
+        req.params.id,
+        req.user!.userId,
+        value.on,
+      );
+      res.json({ success: true, data });
+    } catch (e: unknown) {
+      const err = e as Error;
+      res
+        .status(statusForError(err))
+        .json({ success: false, message: err.message });
+    }
+  }
+
   static async setPinned(req: Request, res: Response) {
     const schema = Joi.object({ pinned: Joi.boolean().required() });
     const { error, value } = schema.validate(req.body);

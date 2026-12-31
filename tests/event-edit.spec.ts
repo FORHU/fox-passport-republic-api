@@ -34,6 +34,11 @@ const db = vi.hoisted(() => ({
   stripeRefund: vi.fn(),
   payments: vi.fn(),
   createPayment: vi.fn(),
+  lockPayments: vi.fn(),
+  refundFindFirst: vi.fn(),
+  queueRefund: vi.fn(),
+  sendRefunds: vi.fn(),
+  advisoryLock: vi.fn(),
 }));
 
 vi.mock("stripe", () => ({
@@ -51,8 +56,21 @@ const stampLines = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("../src/modules/cancellation-policy/agreed-policy", () => ({
   stampEventLinePolicies: stampLines,
 }));
+// api#873: refunds are queued with the change and sent after it commits.
+vi.mock("../src/modules/refund/refund-outbox", () => ({
+  queueRefund: db.queueRefund,
+  sendRefunds: db.sendRefunds,
+}));
 vi.mock("../src/modules/payment/payment.repository", () => ({
-  default: { getBookingPayments: db.payments, createPayment: db.createPayment },
+  default: {
+    getBookingPayments: db.payments,
+    createPayment: db.createPayment,
+    lockPayments: db.lockPayments,
+  },
+}));
+// What the line still holds: event-replaced-line-refund.integration.test.ts.
+vi.mock("../src/modules/refund/refund-room", () => ({
+  lineRoom: async () => null,
 }));
 
 vi.mock("../src/utils/prisma", () => {
@@ -63,14 +81,36 @@ vi.mock("../src/utils/prisma", () => {
       update: db.assetTxUpdate,
     },
     asset: {
-      findMany: db.assetFindMany,
+      // Rows as the database would filter them: per billing rate and id, as
+      // replacements ask for them (api#914). A row with no rate is hourly.
+      findMany: async (args: {
+        where?: {
+          billingRate?: string;
+          id?: { not?: string; equals?: string };
+        };
+      }) => {
+        const rows = (await db.assetFindMany(args)) as
+          { id: string; billingRate?: string }[] | undefined;
+        const w = args?.where ?? {};
+        return (rows ?? []).filter(
+          (r) =>
+            (!w.billingRate || (r.billingRate ?? "hourly") === w.billingRate) &&
+            (w.id?.equals === undefined || r.id === w.id.equals) &&
+            (w.id?.not === undefined || r.id !== w.id.not),
+        );
+      },
       findUnique: db.assetFindOne,
       findUniqueOrThrow: db.assetFindOne,
     },
     eventTemplateAsset: { findMany: db.templateAssetMatches },
     booking: { findUnique: db.bookingFind, update: db.bookingUpdate },
     event: { update: db.eventUpdate, findUnique: db.eventFind },
-    refund: { create: db.refundCreate, findMany: db.refundFindMany },
+    refund: {
+      create: db.refundCreate,
+      findMany: db.refundFindMany,
+      findFirst: db.refundFindFirst,
+    },
+    $executeRaw: db.advisoryLock,
     eventEditProposal: {
       create: db.proposalCreate,
       findUnique: db.proposalFind,
@@ -183,6 +223,12 @@ const proposal = (over: Record<string, unknown> = {}) => ({
 
 beforeEach(() => {
   Object.values(db).forEach((f) => f.mockReset());
+  db.refundFindFirst.mockResolvedValue(null);
+  db.queueRefund.mockImplementation(async (_tx, order) => ({
+    id: `r-${order.sendKey}`,
+    ...order,
+  }));
+  db.sendRefunds.mockImplementation(async (rows) => rows);
   db.assetTxFind.mockResolvedValue(line());
   db.assetFindMany.mockResolvedValue([candidate]);
   db.eventFind.mockResolvedValue({ placeId: null, venueTransactions: [] });
@@ -802,8 +848,9 @@ describe("a paid booking (ADR 0010 slice 3)", () => {
         metadata: { eventEditProposalId: "p1" },
       }),
     );
-    expect(db.proposalUpdate).toHaveBeenCalledWith({
-      where: { id: "p1" },
+    // Stored only while the proposal is open and has no other payment.
+    expect(db.proposalUpdateMany).toHaveBeenCalledWith({
+      where: { id: "p1", status: "pending", deltaPaymentIntentId: null },
       data: { deltaPaymentIntentId: "pi_delta" },
     });
     expect(out).toMatchObject({
@@ -859,13 +906,28 @@ describe("a paid booking (ADR 0010 slice 3)", () => {
         where: { id: "e1" },
         data: { totalAmount: { increment: D(200) } },
       });
+      // Recorded in the change's own transaction (api#873).
       expect(db.createPayment).toHaveBeenCalledWith(
         expect.objectContaining({
           bookingId: "b1",
           amount: 200,
           transactionId: "pi_delta",
         }),
+        expect.anything(),
       );
+      expect(db.advisoryLock).toHaveBeenCalled();
+    });
+
+    it("doesn't make a change whose payment was already given back", async () => {
+      db.refundFindFirst.mockResolvedValue({ id: "r-undo" });
+
+      await expect(
+        EventEditSvc.confirmPayment("citizen1", "p1", NOW),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(db.assetTxCreate).not.toHaveBeenCalled();
+      expect(db.createPayment).not.toHaveBeenCalled();
+      // The refund that exists is the one; no second is queued.
+      expect(db.queueRefund).not.toHaveBeenCalled();
     });
 
     it("waits while the payment hasn't gone through", async () => {
@@ -888,10 +950,18 @@ describe("a paid booking (ADR 0010 slice 3)", () => {
       await expect(
         EventEditSvc.confirmPayment("citizen1", "p1", NOW),
       ).rejects.toMatchObject({ status: 409, code: "AVAILABILITY_CONFLICT" });
-      expect(db.stripeRefund).toHaveBeenCalledWith({
-        payment_intent: "pi_delta",
-      });
-      expect(db.refundCreate).toHaveBeenCalled();
+      // Queued under one key, then sent; the sweep retries it (api#873).
+      expect(db.queueRefund).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          target: { bookingId: "b1" },
+          intent: "pi_delta",
+          amount: D(200),
+          sendKey: "event-edit-undo-p1",
+        }),
+      );
+      expect(db.sendRefunds).toHaveBeenCalled();
+      expect(db.stripeRefund).not.toHaveBeenCalled();
       expect(db.createPayment).not.toHaveBeenCalled();
     });
 
@@ -903,7 +973,10 @@ describe("a paid booking (ADR 0010 slice 3)", () => {
       await expect(
         EventEditSvc.confirmPayment("citizen1", "p1", NOW),
       ).rejects.toMatchObject({ status: 409 });
-      expect(db.stripeRefund).toHaveBeenCalled();
+      expect(db.queueRefund).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ sendKey: "event-edit-undo-p1" }),
+      );
       expect(db.assetTxCreate).not.toHaveBeenCalled();
     });
 
@@ -972,16 +1045,24 @@ describe("a paid booking (ADR 0010 slice 3)", () => {
       where: { id: "b1" },
       data: { totalAmount: { increment: D(-300) } },
     });
-    // Only 200 was left on the payment after an earlier refund.
-    expect(db.stripeRefund).toHaveBeenCalledWith({
-      payment_intent: "pi_booking",
-      amount: 20000,
-    });
-    expect(db.refundCreate.mock.calls[0][0].data).toMatchObject({
+    // What went back before is read once the payment is held (api#935).
+    expect(db.lockPayments.mock.calls[0][0]).toEqual(["pay1"]);
+    expect(db.lockPayments.mock.invocationCallOrder[0]).toBeLessThan(
+      db.refundFindMany.mock.invocationCallOrder.at(-1)!,
+    );
+    // Only 200 was left on the payment after an earlier refund. Queued with
+    // the change and sent once it committed (api#873).
+    expect(db.queueRefund).toHaveBeenCalledTimes(1);
+    expect(db.queueRefund.mock.calls[0][1]).toMatchObject({
+      target: { bookingId: "b1" },
       paymentId: "pay1",
-      bookingId: "b1",
+      intent: "pi_booking",
+      amount: D(200),
       reason: "Event change — price decreased",
+      sendKey: "event-edit-decrease-p1-pay1",
     });
+    expect(db.sendRefunds).toHaveBeenCalled();
+    expect(db.stripeRefund).not.toHaveBeenCalled();
     expect(db.intentCreate).not.toHaveBeenCalled();
   });
 

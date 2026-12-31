@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { RoleType } from "@prisma/client";
+import { RoleApplicationType, RoleType } from "@prisma/client";
 
 const findUserById = vi.fn();
 const findPendingRequest = vi.fn();
@@ -55,14 +55,14 @@ describe("retired supply roles", () => {
   it.each(RETIRED)(
     "refuses a %s application with a pointer to providerFoxer",
     async (roleType) => {
-      expect(retiredRoleError(roleType)).toMatch(/providerFoxer/);
+      expect(retiredRoleError(roleType)).toMatch(/Provider Foxer/);
       await expect(
         RoleRequestService.submitApplication(
           "user-1",
           roleType as RoleType,
           {},
         ),
-      ).rejects.toThrow(/providerFoxer/);
+      ).rejects.toThrow(/Provider Foxer/);
       expect(findUserById).not.toHaveBeenCalled();
       expect(createRequest).not.toHaveBeenCalled();
     },
@@ -72,15 +72,15 @@ describe("retired supply roles", () => {
     "providerFoxer",
     "venueFoxer",
     "eventFoxer",
-    "organizer",
+    "eventCoordinator",
     "investor",
-  ] as RoleType[])("still accepts %s applications", async (roleType) => {
+  ] as RoleApplicationType[])("still accepts %s applications", async (roleType) => {
     expect(retiredRoleError(roleType)).toBeNull();
     findUserById.mockResolvedValue({
       id: "user-1",
       // An Investor, and an Event Coordinator (api#527), must already be a Provider.
       roleType:
-        roleType === "investor" || roleType === "organizer"
+        roleType === "investor" || roleType === "eventCoordinator"
           ? ["providerFoxer"]
           : [],
     });

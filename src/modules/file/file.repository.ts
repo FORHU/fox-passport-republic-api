@@ -23,6 +23,19 @@ export default class FileRepo {
     });
   }
 
+  /** Who uploaded a file and what it is, to check it before linking it. */
+  static async findOwnerAndType(id: string) {
+    return prisma.file.findUnique({
+      where: { id },
+      select: {
+        uploadedBy: true,
+        type: true,
+        isPrivate: true,
+        deletedAt: true,
+      },
+    });
+  }
+
   static async createPrivateFile(data: {
     storageKey: string;
     name: string;

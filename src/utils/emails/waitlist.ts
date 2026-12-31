@@ -5,12 +5,15 @@ export interface SendWaitlistSpotAvailableParams {
   to: string;
   eventName: string;
   templateId: string;
+  /** When the spot held for them ends, already formatted (api#865). */
+  heldUntil?: string;
 }
 
 export async function sendWaitlistSpotAvailableEmail({
   to,
   eventName,
   templateId,
+  heldUntil,
 }: SendWaitlistSpotAvailableParams): Promise<boolean> {
   const bookingUrl = `${FRONTEND_URL}/events/${templateId}`;
 
@@ -22,7 +25,7 @@ export async function sendWaitlistSpotAvailableEmail({
     </h1>
 
     <p style="margin: 0 0 24px; font-size: 15px; color: #55555c; line-height: 1.6;">
-      Good news — a spot just opened for <strong style="color:#111114;">${escapeHtml(eventName)}</strong>. Book now before it fills up again.
+      Good news — a spot just opened for <strong style="color:#111114;">${escapeHtml(eventName)}</strong>. ${heldUntil ? `It's held for you until ${escapeHtml(heldUntil)}.` : "Book now before it fills up again."}
     </p>
 
     <a href="${bookingUrl}" style="display:inline-block;padding:14px 32px;background:#111114;color:#ffffff;font-size:15px;font-weight:700;text-decoration:none;border-radius:10px;letter-spacing:-0.2px;">
@@ -30,7 +33,7 @@ export async function sendWaitlistSpotAvailableEmail({
     </a>
 
     <p style="margin: 24px 0 0; font-size: 14px; color: #55555c; line-height: 1.6;">
-      If you don't book soon, the spot may go to the next person on the waitlist.
+      ${heldUntil ? "If you don't book by then, it goes to the next person on the waitlist." : "If you don't book soon, the spot may go to the next person on the waitlist."}
     </p>
   `;
 

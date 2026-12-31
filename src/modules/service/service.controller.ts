@@ -18,6 +18,11 @@ import {
   sendClientError,
 } from "../../utils/errors";
 
+/** Every rate but `flat`, which is for gear only (api#859). */
+const SERVICE_RATES = Object.values(BillingRate).filter(
+  (r) => r !== BillingRate.flat,
+);
+
 /**
  * The route-level gate (`requirePermissionAny(["service:manage",
  * "performer:manage"])`) only asks whether the caller holds *either*
@@ -76,6 +81,7 @@ interface CreateServicePayload {
   currency?: string;
   billingRate?: BillingRate;
   imgIds?: string[];
+  videoFileId?: string | null;
   status?: ServiceStatus;
   cancellationPolicyId?: string;
 }
@@ -102,13 +108,15 @@ export default class ServiceCtrl {
       price: priceJoi().optional(),
       currency: Joi.string().trim().uppercase().length(3).optional(),
       billingRate: Joi.string()
-        .valid(...Object.values(BillingRate))
+        .valid(...SERVICE_RATES)
         .optional(),
       // Empty is fine for a draft; ServiceSvc requires an image past draft.
       imgIds: Joi.array()
         .items(Joi.string())
         .max(MAX_LISTING_IMAGES)
         .default([]),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       status: Joi.string()
         .valid(...Object.values(ServiceStatus))
         .optional(),
@@ -249,7 +257,7 @@ export default class ServiceCtrl {
       price: priceJoi().optional(),
       currency: Joi.string().trim().uppercase().length(3).optional(),
       billingRate: Joi.string()
-        .valid(...Object.values(BillingRate))
+        .valid(...SERVICE_RATES)
         .optional(),
       status: Joi.string()
         .valid(...Object.values(ServiceStatus))
@@ -260,6 +268,8 @@ export default class ServiceCtrl {
         .min(1)
         .max(MAX_LISTING_IMAGES)
         .optional(),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       cancellationPolicyId: Joi.string().uuid().optional(),
     }).min(1);
 

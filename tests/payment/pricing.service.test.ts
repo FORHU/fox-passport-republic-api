@@ -7,6 +7,8 @@ const Decimal = Prisma.Decimal;
 // Mock Prisma
 vi.mock("../../src/utils/prisma", () => ({
   prisma: {
+    // No fee policy version: the separate fees apply.
+    feePolicyVersion: { findFirst: async () => null },
     platformFeeConfig: {
       findMany: vi.fn(),
     },
@@ -16,6 +18,8 @@ vi.mock("../../src/utils/prisma", () => ({
     voucherRedemption: {
       count: vi.fn(),
     },
+    // No unpaid booking holds a voucher.
+    $queryRaw: vi.fn(async () => [{ all: 0, mine: 0 }]),
   },
 }));
 

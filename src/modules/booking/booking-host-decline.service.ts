@@ -1,11 +1,15 @@
 import Stripe from "stripe";
+import { Refund, RefundStatus } from "@prisma/client";
 import { AppError, notFound } from "../../utils/errors";
-import { prisma } from "../../utils/prisma";
+import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { bookingLink } from "../../utils/notification-links";
 import { STRIPE_SECRET_KEY } from "../../config";
 import BookingRepo from "./booking.repository";
 import { tellGuestsCancelled } from "./booking-guest-notice";
 import PaymentRepo from "../payment/payment.repository";
+import RefundSvc from "../refund/refund.service";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
+import { voidOpenChanges } from "../booking-edit-request/open-changes";
 import EventRequestSvc from "../event-request/event-request.service";
 import PromotionSvc from "../promotion/promotion.service";
 import NotificationService from "../notifications/user-notification.service";
@@ -43,10 +47,9 @@ export default class BookingHostDeclineSvc {
     // `pending` is an unpaid booking; anything else is past that.
     if (booking.status !== "pending") throw new DeclineAfterPaymentError();
 
-    await this.cancelPendingPayments(bookingId);
+    const open = await this.cancelPendingIntents(bookingId);
 
-    // The Suppliers' slots follow their rows' status, not the booking's, so
-    // each live row is moved to cancelled or the calendars stay held.
+    // The Suppliers to tell, read before their lines are cancelled.
     const live = {
       bookingId,
       status: { in: [...RESERVING_TRANSACTION_STATUSES] },
@@ -65,20 +68,16 @@ export default class BookingHostDeclineSvc {
         select: { providerId: true },
       }),
     ]);
-    await prisma.$transaction([
-      prisma.eventAssetTransaction.updateMany({
-        where: live,
-        data: { status: "cancelled" },
-      }),
-      prisma.eventServiceTransaction.updateMany({
-        where: live,
-        data: { status: "cancelled" },
-      }),
-      prisma.eventVenueTransaction.updateMany({
-        where: live,
-        data: { status: "cancelled" },
-      }),
-    ]);
+    // Checked again once the booking is held: a payment that landed meanwhile
+    // stops the decline (api#953).
+    if (!(await BookingRepo.cancelUnpaid(bookingId))) {
+      const now = await BookingRepo.findById(bookingId);
+      if (now?.status === "cancelled") {
+        throw new AppError("Booking is already cancelled", 409);
+      }
+      throw new DeclineAfterPaymentError();
+    }
+    for (const id of open) await BookingRepo.markPaymentCancelled(id);
 
     const updated = await BookingRepo.cancel(bookingId);
     await EventRequestSvc.syncStatusFromBookings(booking.eventId);
@@ -106,22 +105,87 @@ export default class BookingHostDeclineSvc {
     return updated;
   }
 
-  /** An unpaid booking may hold an open payment intent; release it. */
-  private static async cancelPendingPayments(bookingId: string) {
-    const payments = await PaymentRepo.getBookingPayments(bookingId);
+  /**
+   * Ends a booking the host turned down and gives back everything still held
+   * for it, whatever its cancellation policy says. The cancellation and what
+   * is owed are saved together, with [alongside], and Stripe is asked
+   * afterwards: if it doesn't answer, the refund sweep sends it. Returns the
+   * refunds, or null when the booking had already ended.
+   */
+  static async endWithFullRefund(
+    bookingId: string,
+    reason: string,
+    alongside: (tx: AppTransactionClient) => Promise<void>,
+  ): Promise<Refund[] | null> {
+    const open = await this.cancelPendingIntents(bookingId);
+    const owed: Refund[] = [];
+    const ended = await BookingRepo.claimPaidCancellation(
+      bookingId,
+      async (tx) => {
+        const paid = (
+          await PaymentRepo.getBookingPayments(bookingId, undefined, tx)
+        ).filter((p) => RefundSvc.isRefundable(p));
+        const ids = paid.map((p) => p.id);
+        // An admin's refund at the same moment is counted here, or counts this.
+        await PaymentRepo.lockPayments(ids, tx);
+        const refunded = await RefundSvc.refundedByPayment(ids, tx);
+        for (const payment of paid) {
+          const amount = payment.amount.sub(refunded.get(payment.id) ?? 0);
+          if (amount.lte(0)) continue;
+          const intent = payment.providerReference;
+          owed.push(
+            intent?.startsWith("pi_")
+              ? await queueRefund(tx, {
+                  target: { bookingId },
+                  paymentId: payment.id,
+                  intent,
+                  amount,
+                  reason,
+                  // One cancellation refunds a payment once (api#670).
+                  sendKey: `booking-cancel-${bookingId}-${payment.id}`,
+                })
+              : // Not paid through Stripe: what is owed stays on record.
+                await tx.refund.create({
+                  data: {
+                    bookingId,
+                    paymentId: payment.id,
+                    amount,
+                    reason,
+                    status: RefundStatus.pending,
+                  },
+                }),
+          );
+        }
+        await alongside(tx);
+      },
+    );
+    if (!ended) return null;
+    for (const id of open) await BookingRepo.markPaymentCancelled(id);
+    await voidOpenChanges("booking", bookingId);
+    return sendRefunds(owed);
+  }
+
+  /**
+   * An unpaid booking may hold an open payment intent; release it. Returns
+   * the open payments, to cancel once the booking is.
+   */
+  private static async cancelPendingIntents(bookingId: string) {
+    const open = (await PaymentRepo.getBookingPayments(bookingId)).filter(
+      (p) => p.status === "pending",
+    );
     const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
       apiVersion: "2025-08-27.basil",
     });
-    for (const payment of payments.filter((p) => p.status === "pending")) {
+    for (const payment of open) {
       if (payment.providerReference?.startsWith("pi_")) {
         try {
           await stripe.paymentIntents.cancel(payment.providerReference);
         } catch {
-          // Already settled or gone on Stripe's side; the row is cancelled below.
+          // Already settled or gone on Stripe's side; checked again under the lock.
         }
       }
-      await BookingRepo.markPaymentCancelled(payment.id);
     }
+    return open.map((p) => p.id);
   }
 
   private static async notify(

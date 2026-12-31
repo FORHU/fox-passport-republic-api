@@ -6,7 +6,7 @@ const MS_PER_DAY = MS_PER_HOUR * 24;
 /**
  * Number of full billing periods spanned between two dates for a given
  * BillingRate. Always at least 1 — a booking always charges for at least one
- * period, even same-day. `one_time` ignores duration entirely.
+ * period, even same-day. `one_time` and `flat` ignore duration entirely.
  *
  * `monthly`/`yearly` use a fixed 30/365-day approximation since there's no
  * calendar-aware billing elsewhere in this codebase to match.
@@ -16,7 +16,8 @@ export function calculateBillingPeriods(
   endDate: Date,
   billingRate: BillingRate,
 ): number {
-  if (billingRate === BillingRate.one_time) return 1;
+  if (billingRate === BillingRate.one_time || billingRate === BillingRate.flat)
+    return 1;
 
   const spanMs = Math.max(0, endDate.getTime() - startDate.getTime());
 
@@ -36,6 +37,18 @@ export function calculateBillingPeriods(
   }
 }
 
+/**
+ * The units a booking is charged for: [quantity], except a `flat` rate, which
+ * is one price for the booking whatever the quantity (api#859, B7). The
+ * quantity booked is still what is reserved and shown.
+ */
+export function billedQuantity(
+  billingRate: BillingRate | string | null | undefined,
+  quantity: number,
+): number {
+  return billingRate === BillingRate.flat ? 1 : quantity;
+}
+
 /** A peso amount as the integer minor-unit value the Stripe API expects. */
 export function toStripeCents(amount: number): number {
   return Math.round(amount * 100);
@@ -46,7 +59,10 @@ export function formatCurrency(amount: number | Prisma.Decimal): string {
   return `PHP ${amount.toFixed(2)}`;
 }
 
-/** itemsTotal for a direct Asset/Service booking: price * quantity * periods spanned. */
+/**
+ * itemsTotal for a direct Asset/Service booking: price * quantity * periods
+ * spanned. A `flat` rate is charged once, whatever the quantity and time.
+ */
 export function calculateItemsTotal(params: {
   price: number;
   quantity: number;
@@ -59,5 +75,7 @@ export function calculateItemsTotal(params: {
     params.endDate,
     params.billingRate,
   );
-  return params.price * params.quantity * periods;
+  return (
+    params.price * billedQuantity(params.billingRate, params.quantity) * periods
+  );
 }

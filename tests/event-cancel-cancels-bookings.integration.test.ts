@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { prisma } from "../src/utils/prisma";
+import { takesBookingBeforeLines } from "./helpers/lock-order";
 
 /**
  * api#704: cancelling an event cancels its live bookings with it, refuses
@@ -7,7 +8,9 @@ import { prisma } from "../src/utils/prisma";
  * `paid` instead of `partially_refunded`. Deletes only what it creates.
  */
 
-const refundsCreate = vi.hoisted(() => vi.fn());
+const refundsCreate = vi.hoisted(() =>
+  vi.fn(async () => ({ id: "re_test", status: "succeeded" })),
+);
 vi.mock("stripe", () => ({
   default: class {
     checkout = { sessions: { create: vi.fn() } };
@@ -261,6 +264,16 @@ describe("Cancelling an event cancels its bookings (api#704)", () => {
   it("cancels the booking of an event that was never paid", async () => {
     const { eventId, bookingId } = await setup(false);
     await EventCheckoutSvc.cancelEvent(eventId, clientId);
+    expect(await statusOf(bookingId)).toBe("cancelled");
+  });
+
+  it("takes the booking of an unpaid event before its lines (api#930)", async () => {
+    const { eventId, bookingId } = await setup(false);
+    expect(
+      await takesBookingBeforeLines(bookingId, () =>
+        EventCheckoutSvc.cancelEvent(eventId, clientId),
+      ),
+    ).toBe(true);
     expect(await statusOf(bookingId)).toBe("cancelled");
   });
 

@@ -26,10 +26,18 @@ router.post("/:id/confirm", authenticate, ServiceBookingCtrl.confirmPayment);
 // Protected — provider or booker updates status (e.g. active, completed)
 router.patch("/:id/status", authenticate, ServiceBookingCtrl.updateStatus);
 
+// Protected — what cancelling would refund; changes nothing
+router.get(
+  "/:id/cancel-preview",
+  authenticate,
+  ServiceBookingCtrl.previewCancel,
+);
+
 // Protected — cancel booking
 router.delete("/:id", authenticate, ServiceBookingCtrl.cancel);
 
-// Protected — client confirms provider arrived (releases escrow)
+// Protected — client confirms the service was done; it completes, and
+// is paid out, 72 hours after that or after it ends (api#984)
 router.patch(
   "/:id/confirm-arrival",
   authenticate,

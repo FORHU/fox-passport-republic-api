@@ -68,8 +68,35 @@ const MAX_UNGUARDED_ROUTES = 173;
 const ALLOW_LIST = new Set([
   // "users.routes.ts GET /:id/profile — self-service, no separate permission needed",
 
+  // Consent evidence (api#982). The policy endpoint answers only for the
+  // caller's own event/gear/service booking; acceptance and optional preference
+  // routes derive userId from the session; the records route reads only that
+  // session user's own evidence. Admin reads and draft creation carry
+  // `admin:access` and are audited in ConsentSvc.
+  "consent.routes.ts GET /cancellation-policy/:kind/:id",
+  "consent.routes.ts POST /acceptances",
+  "consent.routes.ts POST /optional-preferences",
+  "consent.routes.ts GET /acceptances/mine",
+
   // The waitlist dashboard reads only the signed-in Citizen's own entries.
   "waitlist.routes.ts GET /me",
+
+  // An Event's Foxers-only side chats. FoxerChatSvc.eventFor lets in only the
+  // Event's own Foxers (its organizer, organizer team, venue and suppliers),
+  // worked out from the Event itself; no role-wide permission says who they
+  // are, so none applies.
+  "event.routes.ts GET /:eventId/foxers",
+  "event.routes.ts GET /:eventId/foxer-chats",
+  "event.routes.ts POST /:eventId/foxer-chats",
+
+  // When the caller's own gear and service bookings are paid (api#984):
+  // PayoutSvc.getUpcomingForProvider reads only listings the session user owns.
+  "payout.routes.ts GET /me/upcoming",
+
+  // What cancelling a gear or service booking would refund (api#839): a read of
+  // the caller's own booking; the service answers 404 to anyone else.
+  "asset-booking.routes.ts GET /:id/cancel-preview",
+  "service-booking.routes.ts GET /:id/cancel-preview",
 
   // A citizen's own personal code (api#605): read it or replace it. Both act
   // only on the signed-in caller's own code; every account is a Citizen, so no
@@ -118,10 +145,19 @@ const ALLOW_LIST = new Set([
   "voice.routes.ts POST /packages/:id/pay",
   "voice.routes.ts POST /token-packs/:id/pay",
   "voice.routes.ts GET /purchases",
+  // Saved cards (api#879): the caller's own cards only, found through the
+  // Stripe customer stored on the session user; anyone else's card answers
+  // 404 (SavedCardsService.remove). Self-service, so no capability permission
+  // applies.
+  "payment.routes.ts GET /cards",
+  "payment.routes.ts DELETE /cards/:id",
 
   // Guest list (api#550). Only the citizen who booked reopens their own list
   // (BookingSvc). Ownership, not a capability, so no permission applies.
   "booking.routes.ts POST /:id/reopen-guests",
+  // BookingProblemSvc: the person who booked only, 404 for anyone else (api#1000).
+  "booking.routes.ts GET /:id/problems",
+  "booking.routes.ts POST /:id/problems",
   // Supplier withdrawal price review (D5, api#828). Both routes act only on
   // the Citizen's own booking; the service checks ownership and hides others.
   "booking.routes.ts GET /:id/supplier-withdrawal-price-review",
@@ -189,6 +225,20 @@ const ALLOW_LIST = new Set([
   "public-agreement.routes.ts POST /:id/decline",
   "public-agreement.routes.ts POST /:id/counter",
 
+  // A Foxer's own agreements with FoxPassport (api#942): AgreementSvc answers
+  // 404 for anyone else's. Applicants sign before they hold a role, so no
+  // capability permission applies.
+  "agreement.routes.ts GET /",
+  "agreement.routes.ts GET /:id/pdf",
+  "agreement.routes.ts GET /:id",
+  "agreement.routes.ts POST /:id/accept",
+  "agreement.routes.ts POST /:id/decline",
+  // Dispute submission and history are scoped by AgreementSvc to the Foxer's
+  // own signed agreement; no broader capability is required for self-service.
+  "agreement.routes.ts GET /:id/disputes",
+  "agreement.routes.ts POST /:id/disputes",
+  "agreement.routes.ts POST /:id/disputes/:disputeId/evidence",
+
   // Foxer Score management console: self-service operational metrics for authenticated Foxer.
   "foxer-score.routes.ts GET /me",
   // Achievements engine: self-service personal progress and rewards evaluation for authenticated user.
@@ -234,6 +284,10 @@ const ALLOW_LIST = new Set([
   // is in it; EventChatSvc.forBooking answers 404 to anyone who isn't. No
   // global permission describes that set.
   "conversation.routes.ts POST /:id/voice",
+  // "Only admins can send" in an event's group chat (api#888): the chat's own
+  // owner and admins, read from its participant roles in
+  // ConversationService.setAdminsOnly. No global permission describes them.
+  "conversation.routes.ts PATCH /:id/admins-only",
   "booking.routes.ts GET /:id/chat",
   // Check-in: authorized per Event by AppointmentAccess.canOnEvent inside
   // BookingSvc — Owner, Organizers, Check-in Helpers, and the staff of the
@@ -313,9 +367,23 @@ const ALLOW_LIST = new Set([
   "event-transaction.routes.ts POST /proposals/:id/confirm-payment",
   "event-transaction.routes.ts GET /:id/replacements",
   "event-transaction.routes.ts POST /:id/replace",
+  // What a published package costs for some dates (api#850): the same for
+  // everyone signed in, and it reads no booking.
+  "booking.routes.ts GET /package-price-preview",
+  // A booking change's price and what a booking was bought, paid and refunded
+  // at (api#851). The service checks the caller is the booking's citizen, or for
+  // the breakdown its provider or an admin.
+  "booking-edit-request.routes.ts POST /preview",
+  "booking-edit-request.routes.ts GET /breakdown",
   // The host leaves an unpaid booking (ADR 0011): the service allows only the
   // event's own organizer.
   "booking.routes.ts POST /:id/decline",
+  // What an added item would cost: the service answers 404 to anyone but the
+  // booking's own customer, as adding the item does.
+  "booking.routes.ts GET /:id/items/prices",
+  // What a public listing would add to a public, approved package: the same
+  // prices the package and listing pages show, and nothing about a person.
+  "booking.routes.ts GET /package-extra-prices",
   // The applicant withdraws their own open role application (api#367): the
   // service answers 404 for anyone else's request. Self-service, so no
   // capability permission applies.

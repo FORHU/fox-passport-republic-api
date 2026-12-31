@@ -525,9 +525,13 @@ describe("guest invitations (HTTP)", () => {
     it("replaces the link for the booker only; the old one stops working", async () => {
       const { row, token } = await invited({ userId: guest.id });
       const path = `/api/v1/bookings/attendees/${row.id}/invitation/resend`;
-      for (const u of [other, guest]) {
+      // api#899: the guest is told no; a stranger can't tell the guest exists.
+      for (const [u, status] of [
+        [other, 404],
+        [guest, 403],
+      ] as const) {
         const res = await request(app).post(path).set("Authorization", auth(u));
-        expect(res.status).toBe(403);
+        expect(res.status, u.email).toBe(status);
       }
       const res = await request(app)
         .post(path)

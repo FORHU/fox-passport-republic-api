@@ -29,6 +29,8 @@ export interface PaymentProvider {
     cancelUrl: string,
     idempotencyKey?: string,
     allowedMethods?: string[],
+    /** The payer's Stripe customer, for their saved cards (api#879). */
+    customer?: string | null,
   ): Promise<CheckoutSessionData>;
 
   /**

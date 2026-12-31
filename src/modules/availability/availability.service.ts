@@ -10,6 +10,7 @@ import {
   closedWeekdays,
 } from "./blocked-days";
 import { findBlockedRanges } from "./foxer-unavailability";
+import { serviceBookingOverlaps } from "../service-booking/service-sessions";
 import {
   bufferedWindow,
   findProviderEngagements,
@@ -124,6 +125,9 @@ export default class AvailabilitySvc {
         where: {
           assetId: item.itemId,
           status: { not: "cancelled" },
+          ...(item.excludeItemBookingId && {
+            id: { not: item.excludeItemBookingId },
+          }),
           startDate: { lt: end },
           endDate: { gt: start },
         },
@@ -136,7 +140,7 @@ export default class AvailabilitySvc {
 
     if (alreadyReserved + requestedQuantity > asset.quantity) {
       throw new AvailabilityConflictError(
-        `Asset ${item.itemId} does not have enough available quantity for the requested date range`,
+        "There aren't enough of this item left for those dates",
         "asset",
         item.itemId,
       );
@@ -166,17 +170,16 @@ export default class AvailabilitySvc {
         },
         select: { id: true },
       }),
-      // ServiceBooking.endDate is nullable — a null end is treated as a
-      // same-day service, so its effective end is its own scheduledDate.
+      // api#857: a booking's sessions, or for an older one its whole span
+      // (a null endDate is a same-day service).
       tx.serviceBooking.findFirst({
         where: {
           serviceId: item.itemId,
           status: { not: "cancelled" },
-          scheduledDate: { lt: end },
-          OR: [
-            { endDate: { gt: start } },
-            { endDate: null, scheduledDate: { gt: start } },
-          ],
+          ...(item.excludeItemBookingId && {
+            id: { not: item.excludeItemBookingId },
+          }),
+          ...serviceBookingOverlaps(start, end),
         },
         select: { id: true },
       }),
@@ -184,7 +187,7 @@ export default class AvailabilitySvc {
 
     if (templateConflict || directConflict) {
       throw new AvailabilityConflictError(
-        `Service ${item.itemId} is not available for the requested date range`,
+        "This service isn't available on those dates",
         "service",
         item.itemId,
       );
@@ -206,6 +209,7 @@ export default class AvailabilitySvc {
       findProviderEngagements(tx, service.ownerId, bufferedWindow(start, end), {
         excludeBookingId,
         excludeEventId: item.eventId,
+        excludeItemBookingId: item.excludeItemBookingId,
       }),
     ]);
     const clash = findScheduleConflict({ start, end }, place, engagements);
@@ -257,7 +261,7 @@ export default class AvailabilitySvc {
     const blockedConflict = blockedDayHitsRange(venue.blockedDates, start, end);
     if (blockedConflict) {
       throw new AvailabilityConflictError(
-        `Venue ${item.itemId} has a manually blocked date within the requested range`,
+        "This venue isn't available on one of those days",
         "venue",
         item.itemId,
       );
@@ -266,7 +270,7 @@ export default class AvailabilitySvc {
     // The venue's weekly opening days (api#549).
     if (closedDayHitsRange(closedWeekdays(venue.operatingHours), start, end)) {
       throw new AvailabilityConflictError(
-        `Venue ${item.itemId} is closed on a day within the requested range`,
+        "This venue is closed on one of those days",
         "venue",
         item.itemId,
       );
@@ -288,7 +292,7 @@ export default class AvailabilitySvc {
 
     if (transactionConflict) {
       throw new AvailabilityConflictError(
-        `Venue ${item.itemId} is not available for the requested date range`,
+        "This venue is already booked for those dates",
         "venue",
         item.itemId,
       );

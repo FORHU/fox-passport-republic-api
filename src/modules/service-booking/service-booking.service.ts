@@ -1,30 +1,56 @@
-import Stripe from "stripe";
+import LatePaymentSvc, { paidTooLate } from "../refund/late-payment.service";
 import {
   agreedPolicy,
   itemPolicySnapshot,
 } from "../cancellation-policy/agreed-policy";
 import ServiceBookingRepo from "./service-booking.repository";
 import { prisma } from "../../utils/prisma";
+import { manilaDay } from "../../utils/manila-day";
 import {
+  Prisma,
   ServiceBooking,
   BillingRate,
   ItemBookingStatus,
   RefundStatus,
 } from "@prisma/client";
+import { formatCurrency } from "../../utils/pricing";
 import {
-  calculateItemsTotal,
-  formatCurrency,
-  toStripeCents,
-} from "../../utils/pricing";
-import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
+  readSessions,
+  sessionPeriods,
+  sessionSpan,
+  type ServiceSession,
+} from "./service-sessions";
 import PayoutSvc from "../payout/payout.service";
 import NotificationService from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
-import { AppError } from "../../utils/errors";
-import { cannotChangeTo, statusesBefore } from "../../utils/booking-status";
+import {
+  noticeItemBookingDisputed,
+  noticeItemBookingLapsed,
+  noticeItemBookingPaid,
+} from "../payment/item-booking-notices";
+import { PENDING_PAYMENT_TTL_MS } from "../payment/payment.repository";
+import { AppError, notFound } from "../../utils/errors";
+import {
+  assertQuotedTotal,
+  buildPriceQuote,
+  type PriceQuote,
+} from "../pricing/price-quote";
+import { originalPriceLines } from "../pricing/booking-price-lines";
+import {
+  cancelItemBooking,
+  refundItemBooking,
+} from "../refund/item-booking-refund";
+import { voidOpenChanges } from "../booking-edit-request/open-changes";
+import {
+  cannotChangeTo,
+  ITEM_COMPLETE_TOO_EARLY_MESSAGE,
+  ITEM_OVER_CANCEL_MESSAGE,
+  itemBookingIsOver,
+  statusesBefore,
+} from "../../utils/booking-status";
 import AvailabilitySvc from "../availability/availability.service";
 import { sendBookingConfirmationEmail } from "../../utils/emails/confirmation";
 import {
@@ -40,10 +66,6 @@ import {
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
 
-const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-08-27.basil",
-});
-
 /** Mirrors `announceBookingChanged` in asset-booking.service.ts. */
 function announceBookingChanged(
   bookerId: string | null | undefined,
@@ -52,6 +74,57 @@ function announceBookingChanged(
   announceToUser(bookerId, "bookings");
   if (ownerId && ownerId !== bookerId) announceToUser(ownerId, "bookings");
   announceToAdmins("bookings");
+}
+
+/**
+ * The booking, for someone who has a part in it: the person who booked or the
+ * service's owner. Anyone else gets the same error as a missing booking, as
+ * GET /:id answers, so these routes can't confirm that an id exists
+ * (api#899). Each method still checks which of the two may act.
+ */
+function forParty<
+  T extends {
+    userId: string;
+    service?: { ownerId?: string | null; owner?: { id: string } | null } | null;
+  },
+>(booking: T | null, userId: string): T {
+  const ownerId = booking?.service?.ownerId ?? booking?.service?.owner?.id;
+  if (!booking || (booking.userId !== userId && ownerId !== userId)) {
+    throw new Error("Service booking not found");
+  }
+  return booking;
+}
+
+/**
+ * The quote for a service booking: its periods are the sessions' periods
+ * (`sessionPeriods`: each session for hourly and daily rates, shared periods
+ * for weekly and longer, api#916), and it lists the sessions (api#857). One session is the quote it always was.
+ */
+function sessionsQuote(
+  service: {
+    price: Prisma.Decimal;
+    billingRate: BillingRate;
+    currency: string;
+  },
+  pricing: Parameters<typeof buildPriceQuote>[0]["pricing"],
+  sessions: ServiceSession[],
+): PriceQuote & { sessions: { startAt: string; endAt: string }[] } {
+  const span = sessionSpan(sessions);
+  return {
+    ...buildPriceQuote({
+      pricing,
+      currency: service.currency,
+      billingRate: service.billingRate,
+      unitPrice: service.price,
+      periods: sessionPeriods(sessions, service.billingRate),
+      startAt: span.startAt,
+      endAt: span.endAt,
+    }),
+    sessions: sessions.map((s) => ({
+      startAt: s.startAt.toISOString(),
+      endAt: s.endAt.toISOString(),
+    })),
+  };
 }
 
 export default class ServiceBookingSvc {
@@ -111,7 +184,7 @@ export default class ServiceBookingSvc {
       engagements,
       location ? { text: location } : null,
     );
-    const today = now.toISOString().slice(0, 10);
+    const today = manilaDay(now);
     return {
       bookedDates: booked.filter((d) => d >= today),
       travelBlockedDates: travel.filter((d) => d >= today),
@@ -148,18 +221,14 @@ export default class ServiceBookingSvc {
       ownerId: string;
       category: string;
     },
-    startDate: Date,
-    endDate: Date,
+    sessions: ServiceSession[],
     userId: string,
     voucherCode?: string,
   ) {
-    const itemsTotal = calculateItemsTotal({
-      price: service.price.toNumber(),
-      quantity: 1,
-      startDate,
-      endDate,
-      billingRate: service.billingRate,
-    });
+    // api#857: the sessions' periods, not the gaps between them; weekly and
+    // longer rates share periods between sessions (api#916).
+    const itemsTotal =
+      service.price.toNumber() * sessionPeriods(sessions, service.billingRate);
 
     let discountAmount = 0;
     let voucherId: string | null = null;
@@ -198,17 +267,15 @@ export default class ServiceBookingSvc {
       service.ownerId,
       "service_lower_fees",
     );
-    const pricingRule = await PricingSvc.resolvePricingRule(voucherContext);
-    const feePct = ownerHasLowerFees
-      ? 0
-      : pricingRule?.percentage
-        ? pricingRule.percentage.toNumber()
-        : PLATFORM_FEE_PERCENT;
-    const fixedFee = ownerHasLowerFees
-      ? 0
-      : pricingRule?.fixedAmount
-        ? pricingRule.fixedAmount.toNumber()
-        : 0;
+    const {
+      percent: feePct,
+      fixed: fixedFee,
+      feePolicyId,
+    } = await PricingSvc.directBookingFee({
+      scope: "service",
+      category: service.category,
+      hasLowerFees: ownerHasLowerFees,
+    });
     const platformFeeAmount = discountedItemsTotal * (feePct / 100) + fixedFee;
     const totalAmount = discountedItemsTotal + platformFeeAmount;
 
@@ -219,6 +286,9 @@ export default class ServiceBookingSvc {
       voucherCode: voucherCodeResolved,
       platformFeeAmount,
       totalAmount,
+      feePercent: feePct,
+      fixedFee,
+      feePolicyId,
     };
   }
 
@@ -226,22 +296,21 @@ export default class ServiceBookingSvc {
   static async previewPrice(data: {
     serviceId: string;
     userId: string;
-    scheduledDate: string;
+    scheduledDate?: string;
     endDate?: string;
+    sessions?: { startAt: string; endAt: string }[];
     voucherCode?: string;
   }) {
     const service = await this.findBookableService(data.serviceId);
+    const sessions = readSessions(data);
 
-    const scheduledDate = new Date(data.scheduledDate);
-    const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;
-
-    return this.priceServiceBooking(
+    const pricing = await this.priceServiceBooking(
       service,
-      scheduledDate,
-      endDate,
+      sessions,
       data.userId,
       data.voucherCode,
     );
+    return sessionsQuote(service, pricing, sessions);
   }
 
   // NOTE: totalAmount is never accepted from the client — always computed
@@ -250,37 +319,46 @@ export default class ServiceBookingSvc {
   static async create(data: {
     serviceId: string;
     userId: string;
-    scheduledDate: string;
+    scheduledDate?: string;
     endDate?: string;
+    /** api#857: separate sessions, in place of one scheduledDate–endDate. */
+    sessions?: { startAt: string; endAt: string }[];
     guestCount?: number;
     location: string;
     notes?: string;
     voucherCode?: string;
+    /** The total the person was shown; refused when it is no longer right. */
+    quotedTotal?: number;
   }) {
     await this.requireVerifiedIdentity(data.userId);
 
     const service = await this.findBookableService(data.serviceId);
-
-    const scheduledDate = new Date(data.scheduledDate);
-    const endDate = data.endDate ? new Date(data.endDate) : scheduledDate;
+    const sessions = readSessions(data);
+    const { startAt: scheduledDate, endAt: endDate } = sessionSpan(sessions);
 
     const pricing = await this.priceServiceBooking(
       service,
-      scheduledDate,
-      endDate,
+      sessions,
       data.userId,
       data.voucherCode,
     );
+    assertQuotedTotal(data.quotedTotal, () =>
+      sessionsQuote(service, pricing, sessions),
+    );
 
     const booking = await prisma.$transaction(async (tx) => {
-      await AvailabilitySvc.reserve(tx, [
-        {
-          kind: "service",
+      await PricingSvc.holdVoucher(tx, pricing.voucherId, data.userId);
+      // api#857: each session is checked on its own, so the provider is
+      // only reserved for the sessions.
+      await AvailabilitySvc.reserve(
+        tx,
+        sessions.map((s) => ({
+          kind: "service" as const,
           itemId: data.serviceId,
-          dateRange: { start: scheduledDate, end: endDate },
+          dateRange: { start: s.startAt, end: s.endAt },
           location: data.location,
-        },
-      ]);
+        })),
+      );
 
       return ServiceBookingRepo.create(
         {
@@ -293,14 +371,23 @@ export default class ServiceBookingSvc {
           ),
           userId: data.userId,
           scheduledDate,
-          endDate: data.endDate ? endDate : undefined,
+          // An older app's same-day booking keeps no end, as before.
+          endDate: data.sessions || data.endDate ? endDate : undefined,
+          sessions,
           guestCount: data.guestCount,
           location: data.location,
           notes: data.notes,
           totalAmount: pricing.totalAmount,
           platformFeeAmount: pricing.platformFeeAmount,
+          feePolicyId: pricing.feePolicyId,
           discountAmount: pricing.discountAmount,
           voucherId: pricing.voucherId,
+          priceLines: originalPriceLines({
+            ...pricing,
+            unitPrice: service.price,
+            billingRate: service.billingRate,
+            units: sessionPeriods(sessions, service.billingRate),
+          }),
         },
         tx,
       );
@@ -344,16 +431,32 @@ export default class ServiceBookingSvc {
   ) {
     const booking = await ServiceBookingRepo.findById(id);
     if (!booking) throw new Error("Service booking not found");
+    // Stripe's webhook (null) may settle any booking; a person must have a
+    // part in it first (api#899).
+    if (requesterId !== null) forParty(booking, requesterId);
     if (requesterId !== null && booking.userId !== requesterId)
       throw new Error("Unauthorized");
-    // Charged for a cancelled booking: a person decides (refund or
-    // reinstate), as for an event booking's.
-    if (booking.status === ItemBookingStatus.cancelled)
+    // Charged for a cancelled booking: all of it goes back (api#964).
+    if (booking.status === ItemBookingStatus.cancelled) {
+      const late = await LatePaymentSvc.giveBackItem(
+        "service",
+        id,
+        transactionId,
+      );
+      if (late === "refunded") throw paidTooLate();
       throw new AppError("Booking is cancelled", 409);
+    }
     // The success page confirms again each time it opens.
     const sameConfirmed = (b: typeof booking) =>
       b.paymentStatus === "paid" && b.paymentTransactionId === transactionId;
     if (sameConfirmed(booking)) return booking;
+    if (booking.paymentStatus === "paid") {
+      await LatePaymentSvc.refuseSecondItemPayment(
+        "service",
+        id,
+        transactionId,
+      );
+    }
 
     await verifyItemPayment(booking, transactionId, booking.service);
 
@@ -385,6 +488,19 @@ export default class ServiceBookingSvc {
     if (!confirmed) {
       const now = await this.getById(id);
       if (sameConfirmed(now)) return now;
+      // Paid by another payment at the same moment.
+      await LatePaymentSvc.refuseSecondItemPayment(
+        "service",
+        id,
+        transactionId,
+      );
+      // Cancelled since it was looked at above.
+      const late = await LatePaymentSvc.giveBackItem(
+        "service",
+        id,
+        transactionId,
+      );
+      if (late === "refunded") throw paidTooLate();
       console.error(
         "[PAYMENT-ATTENTION] Service booking paid but not confirmed",
         {
@@ -412,6 +528,11 @@ export default class ServiceBookingSvc {
     }
 
     announceBookingChanged(booking.userId, booking.service?.ownerId);
+    noticeItemBookingPaid("service", {
+      id,
+      ownerId: booking.service?.ownerId,
+      name: booking.service?.name,
+    });
 
     // Fire-and-forget, mirroring BookingSvc.confirmBookingPayment — a failed
     // send must never fail a payment confirmation that already succeeded.
@@ -438,8 +559,10 @@ export default class ServiceBookingSvc {
    * `providerCancel`.
    */
   static async updateStatus(id: string, status: string, requesterId: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(
+      await ServiceBookingRepo.findById(id),
+      requesterId,
+    );
 
     const isOwner = booking.service?.owner?.id === requesterId;
     const isBooker = booking.userId === requesterId;
@@ -447,32 +570,132 @@ export default class ServiceBookingSvc {
       isOwner || (isBooker && status !== ItemBookingStatus.completed);
     if (!allowed) throw new AppError("Unauthorized", 403);
 
-    const updated = await ServiceBookingRepo.updateStatus(
-      id,
-      status as ItemBookingStatus,
-      statusesBefore(status),
-    );
-    if (!updated) throw cannotChangeTo(status);
-
-    if (status === ItemBookingStatus.completed) {
-      try {
-        await PayoutSvc.createPayoutsForServiceBooking(id);
-      } catch (err) {
-        console.error(`Payout failed for service booking ${id}`, err);
-      }
-      import("../users/specialization.service")
-        .then(({ default: SpecializationSvc }) => {
-          const serviceId = booking.service?.id ?? booking.serviceId;
-          const ownerId =
-            booking.service?.ownerId ?? booking.service?.owner?.id;
-          if (serviceId && ownerId)
-            return SpecializationSvc.checkProviderService(serviceId, ownerId);
-        })
-        .catch(() => {});
+    // api#984: a gear or service booking stays open until its providers may
+    // be paid, so the owner can't complete it before that.
+    const completing = status === ItemBookingStatus.completed;
+    const from = statusesBefore(status);
+    if (!(from as readonly string[]).includes(booking.status)) {
+      throw cannotChangeTo(status);
     }
+    const updated = completing
+      ? await ServiceBookingRepo.completeDue(id)
+      : await ServiceBookingRepo.updateStatus(
+          id,
+          status as ItemBookingStatus,
+          from,
+          isBooker,
+        );
+    if (!updated) {
+      throw completing
+        ? new AppError(ITEM_COMPLETE_TOO_EARLY_MESSAGE, 409)
+        : cannotChangeTo(status);
+    }
+
+    if (completing) await this.afterCompleted(updated);
 
     announceBookingChanged(booking.userId, booking.service?.ownerId);
     return updated;
+  }
+
+  /**
+   * Cancels service bookings nobody paid for in time, so their dates are free
+   * again: the same limit as an event or venue booking. A payment that still
+   * arrives is given back in full (`confirmPayment`). Returns how many.
+   */
+  static async lapseUnpaid(now: Date, take: number): Promise<number> {
+    const startedBefore = new Date(now.getTime() - PENDING_PAYMENT_TTL_MS);
+    let lapsed = 0;
+    for (const b of await ServiceBookingRepo.findUnpaid(
+      startedBefore,
+      now,
+      take,
+    )) {
+      if (!(await ServiceBookingRepo.cancelUnpaid(b.id, startedBefore, now)))
+        continue;
+      lapsed++;
+      await voidOpenChanges("service", b.id);
+      announceBookingChanged(b.userId, b.service.ownerId);
+      noticeItemBookingLapsed("service", {
+        id: b.id,
+        userId: b.userId,
+        name: b.service.name,
+      });
+    }
+    return lapsed;
+  }
+
+  /**
+   * The completion sweep (api#984): completes the service bookings whose
+   * protection period is over, and starts their payouts. Each completes in one
+   * guarded write, so one that was disputed, extended or completed meanwhile is
+   * left alone. `ids` limits it to those. Returns how many it completed.
+   */
+  static async completeOver(
+    now = new Date(),
+    limit = 50,
+    from?: Date,
+    ids?: string[],
+  ) {
+    const due = await ServiceBookingRepo.findDueToComplete(
+      now,
+      limit,
+      from,
+      ids,
+    );
+    let completed = 0;
+    for (const { id } of due) {
+      const done = await ServiceBookingRepo.completeDue(id, now);
+      if (!done) continue;
+      await this.afterCompleted(done);
+      announceBookingChanged(done.userId, done.service?.ownerId);
+      completed++;
+    }
+    return completed;
+  }
+
+  /** What follows a completed service booking: its payouts, then badges. */
+  private static async afterCompleted(booking: {
+    id: string;
+    serviceId: string;
+    service: { ownerId: string } | null;
+  }) {
+    try {
+      await PayoutSvc.createPayoutsForServiceBooking(booking.id);
+    } catch (err) {
+      // The payout sweep finds it by `payoutsDueAt` (api#954).
+      console.error(`Payout failed for service booking ${booking.id}`, err);
+    }
+    const ownerId = booking.service?.ownerId;
+    import("../users/specialization.service")
+      .then(({ default: SpecializationSvc }) => {
+        if (ownerId)
+          return SpecializationSvc.checkProviderService(
+            booking.serviceId,
+            ownerId,
+          );
+      })
+      .catch(() => {});
+  }
+
+  /** What cancelling would refund, for the person who booked it (api#839). */
+  static async previewCancel(id: string, requesterId: string) {
+    const booking = await ServiceBookingRepo.findById(id);
+    if (!booking || booking.userId !== requesterId) {
+      throw notFound("Service booking");
+    }
+    return RefundSvc.itemCancelPreview("service", {
+      id,
+      status: booking.status,
+      startAt: booking.scheduledDate,
+      endAt: booking.endDate ?? booking.scheduledDate,
+      totalAmount: booking.totalAmount,
+      paymentStatus: booking.paymentStatus,
+      paymentTransactionId: booking.paymentTransactionId,
+      policy: agreedPolicy(
+        booking.cancellationPolicySnapshot,
+        booking.service?.cancellationPolicy ?? null,
+      ),
+    });
   }
 
   /**
@@ -481,82 +704,48 @@ export default class ServiceBookingSvc {
    * exactly, keyed off `scheduledDate` instead of `startDate`.
    */
   static async cancelWithRefund(id: string, requesterId: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(
+      await ServiceBookingRepo.findById(id),
+      requesterId,
+    );
     if (booking.userId !== requesterId) {
       throw new Error("Only the person who booked this can cancel it");
     }
     if (["completed", "cancelled", "disputed"].includes(booking.status)) {
       throw new Error("Booking cannot be cancelled at this stage");
     }
+    if (itemBookingIsOver(booking.endDate ?? booking.scheduledDate)) {
+      throw new Error(ITEM_OVER_CANCEL_MESSAGE);
+    }
 
     // The cancellation wins before any money moves, so a second one, or a
-    // completion at the same moment, can't also refund or pay out.
-    const cancelled = await ServiceBookingRepo.cancel(id);
-    if (!cancelled) {
+    // completion at the same moment, can't also refund or pay out. Priced from
+    // the booking as it was cancelled: a change may have just been applied.
+    const done = await cancelItemBooking(
+      "service",
+      (tx) => ServiceBookingRepo.cancel(id, tx),
+      async (b, tx) => {
+        const { refundAmount, reason } = await RefundSvc.itemCancelRefund(
+          "service",
+          {
+            id,
+            startAt: b.scheduledDate,
+            totalAmount: b.totalAmount,
+            policy: agreedPolicy(
+              b.cancellationPolicySnapshot,
+              booking.service?.cancellationPolicy ?? null,
+            ),
+          },
+          tx,
+        );
+        return { amount: refundAmount, reason };
+      },
+    );
+    if (!done) {
       throw new Error("Booking cannot be cancelled at this stage");
     }
-
-    const { refundPercent, reason: policyReason } = RefundSvc.computeRefund(
-      booking.scheduledDate,
-      agreedPolicy(
-        booking.cancellationPolicySnapshot,
-        booking.service?.cancellationPolicy ?? null,
-      ),
-    );
-
-    let refund = null;
-    if (
-      cancelled.paymentStatus === "paid" &&
-      cancelled.paymentTransactionId?.startsWith("pi_")
-    ) {
-      const estimatedRefund = booking.totalAmount.mul(refundPercent).div(100);
-
-      if (refundPercent <= 0) {
-        refund = await prisma.refund.create({
-          data: {
-            serviceBookingId: id,
-            amount: 0,
-            providerReference: null,
-            status: RefundStatus.succeeded,
-            reason: policyReason,
-          },
-        });
-      } else {
-        try {
-          const sr = await stripe.refunds.create({
-            payment_intent: cancelled.paymentTransactionId,
-            amount: toStripeCents(estimatedRefund.toNumber()),
-          });
-          refund = await prisma.refund.create({
-            data: {
-              serviceBookingId: id,
-              amount: estimatedRefund,
-              providerReference: sr.id,
-              status:
-                sr.status === "succeeded"
-                  ? RefundStatus.succeeded
-                  : sr.status === "failed"
-                    ? RefundStatus.failed
-                    : RefundStatus.pending,
-              reason: policyReason,
-            },
-          });
-        } catch (e: unknown) {
-          const err = e as Error;
-          console.error(`Citizen-cancel refund failed for ${id}`, err);
-          refund = await prisma.refund.create({
-            data: {
-              serviceBookingId: id,
-              amount: estimatedRefund,
-              providerReference: null,
-              status: RefundStatus.failed,
-              reason: `Refund attempt failed: ${err.message}`,
-            },
-          });
-        }
-      }
-    }
+    const { booking: cancelled, refund } = done;
+    await voidOpenChanges("service", id);
 
     PromotionSvc.releaseRedemption({ serviceBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),
@@ -582,8 +771,10 @@ export default class ServiceBookingSvc {
   }
 
   static async confirmArrival(id: string, requesterId: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(
+      await ServiceBookingRepo.findById(id),
+      requesterId,
+    );
     if (booking.userId !== requesterId)
       throw new Error("Only the client can confirm arrival");
     const confirmed = await ServiceBookingRepo.confirmArrival(id);
@@ -595,8 +786,10 @@ export default class ServiceBookingSvc {
   }
 
   static async dispute(id: string, requesterId: string, reason?: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(
+      await ServiceBookingRepo.findById(id),
+      requesterId,
+    );
     if (booking.userId !== requesterId)
       throw new Error("Only the client can report a dispute");
     if (["completed", "cancelled", "disputed"].includes(booking.status))
@@ -606,14 +799,19 @@ export default class ServiceBookingSvc {
     announceBookingChanged(booking.userId, booking.service?.ownerId);
     // This is the only way a row reaches /admin/service-bookings/disputes.
     announceToAdmins("disputes");
+    noticeItemBookingDisputed(
+      "service",
+      { id, ownerId: booking.service?.ownerId, name: booking.service?.name },
+      reason,
+    );
     return disputed;
   }
 
   /**
    * Refunds everything that was paid, through Stripe, and records it. Used when
    * the customer is not at fault: the provider cancelled, or an admin ruled for
-   * the customer on a dispute. A Stripe failure is recorded as a failed refund
-   * for the admin refunds queue rather than thrown.
+   * the customer on a dispute. A refund Stripe can't make right now is sent again
+   * later (refund-outbox.ts) rather than thrown.
    */
   static async refundInFull(
     booking: Pick<
@@ -622,58 +820,36 @@ export default class ServiceBookingSvc {
     >,
     reason: string,
   ) {
-    if (
-      booking.paymentStatus === "paid" &&
-      booking.paymentTransactionId?.startsWith("pi_")
-    ) {
-      try {
-        const sr = await stripe.refunds.create({
-          payment_intent: booking.paymentTransactionId,
-          amount: toStripeCents(booking.totalAmount.toNumber()),
-        });
-        await prisma.refund.create({
-          data: {
-            serviceBookingId: booking.id,
-            amount: booking.totalAmount,
-            providerReference: sr.id,
-            status:
-              sr.status === "succeeded"
-                ? RefundStatus.succeeded
-                : RefundStatus.pending,
-            reason,
-          },
-        });
-      } catch (e: unknown) {
-        const err = e as Error;
-        console.error(`Full refund failed for ${booking.id}`, err);
-        await prisma.refund.create({
-          data: {
-            serviceBookingId: booking.id,
-            amount: booking.totalAmount,
-            providerReference: null,
-            status: RefundStatus.failed,
-            reason,
-          },
-        });
-      }
+    if (booking.paymentStatus === "paid") {
+      await refundItemBooking("service", booking, {
+        amount: booking.totalAmount,
+        reason,
+      });
     }
   }
 
   /** Mirrors AssetBookingSvc.providerCancel exactly — see its comment. */
   static async providerCancel(id: string, providerId: string, reason: string) {
-    const booking = await ServiceBookingRepo.findById(id);
-    if (!booking) throw new Error("Service booking not found");
+    const booking = forParty(await ServiceBookingRepo.findById(id), providerId);
     if (booking.service?.ownerId !== providerId)
       throw new Error("Only the owner can cancel this booking");
     if (["completed", "cancelled", "disputed"].includes(booking.status))
       throw new Error("Booking cannot be cancelled at this stage");
 
     // Won before any money moves; see cancelWithRefund.
-    const cancelled = await ServiceBookingRepo.providerCancel(id, reason);
-    if (!cancelled) {
+    const done = await cancelItemBooking(
+      "service",
+      (tx) => ServiceBookingRepo.providerCancel(id, reason, tx),
+      async (b) => ({
+        amount: b.totalAmount,
+        reason: `Provider cancelled: ${reason}`,
+      }),
+    );
+    if (!done) {
       throw new Error("Booking cannot be cancelled at this stage");
     }
-    await this.refundInFull(cancelled, `Provider cancelled: ${reason}`);
+    const { booking: cancelled } = done;
+    await voidOpenChanges("service", id);
 
     PromotionSvc.releaseRedemption({ serviceBookingId: id }).catch((e) =>
       console.error(`Failed to release voucher redemption for ${id}`, e),

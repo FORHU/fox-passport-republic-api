@@ -1,8 +1,14 @@
 import EventChatSvc from "../event-chat/event-chat.service";
 import { agreedPolicy } from "../cancellation-policy/agreed-policy";
 import { bookingDays } from "../../utils/booking-days";
+import { assertQuotedTotal, buildPriceQuote } from "../pricing/price-quote";
 import { venueItemsTotal } from "../pricing/venue-price";
+import { originalPriceLines } from "../pricing/booking-price-lines";
+import { voidOpenChanges } from "../booking-edit-request/open-changes";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
+import LatePaymentSvc, { paidTooLate } from "../refund/late-payment.service";
 import { AppError, notFound } from "../../utils/errors";
+import { manilaDay, manilaDays } from "../../utils/manila-day";
 import Stripe from "stripe";
 import BookingRepo from "./booking.repository";
 import {
@@ -32,29 +38,34 @@ import {
 } from "../event-template/package-venue";
 import PaymentSvc from "../payment/payment.service";
 import PaymentRepo from "../payment/payment.repository";
+import PayoutEligibilityRepo from "../payout/payout-eligibility.repository";
 import PayoutSvc from "../payout/payout.service";
 import PricingSvc from "../pricing/pricing.service";
 import {
   breakdownTotals,
   commissionPctOf,
+  EVENT_CURRENCY,
+  type EventBreakdown,
   lineSnapshot,
+  eventTemplateLines,
 } from "../pricing/event-breakdown";
+import { PackagePriceTooLowError } from "../pricing/package-price";
+import PackageRepriceNoticeSvc from "../event-template/package-reprice-notice.service";
 import PromotionSvc from "../promotion/promotion.service";
 import RefundSvc from "../refund/refund.service";
 import EventConflictSvc from "../event-transaction/event-conflict.service";
 import WaitlistSvc from "../waitlist/waitlist.service";
 import NotificationService from "../notifications/user-notification.service";
+import { AUTO_BOOK_MATCHED_ONLY, STRIPE_SECRET_KEY } from "../../config";
 import {
-  AUTO_BOOK_MATCHED_ONLY,
-  PLATFORM_FEE_PERCENT,
-  STRIPE_SECRET_KEY,
-} from "../../config";
-import { toStripeCents, formatCurrency } from "../../utils/pricing";
-import { fromStripeAmount } from "../../utils/currency";
+  billedQuantity,
+  calculateBillingPeriods,
+  formatCurrency,
+} from "../../utils/pricing";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { tellGuestsCancelled } from "./booking-guest-notice";
-import { prisma } from "../../utils/prisma";
+import { prisma, AppTransactionClient } from "../../utils/prisma";
 import {
   BOOKING_NOT_OPEN,
   bookingNotOpenMessage,
@@ -63,6 +74,7 @@ import {
   type BookingWindow,
 } from "./booking-window";
 import AvailabilitySvc from "../availability/availability.service";
+import { serviceBookingOverlaps } from "../service-booking/service-sessions";
 import {
   AvailabilityConflictError,
   type AvailabilityCheckItem,
@@ -78,16 +90,21 @@ import {
   Prisma,
   RefundStatus,
   TransactionStatus,
+  type PackageBilling,
   type Refund,
+  type BillingRate,
 } from "@prisma/client";
 import { can } from "../../types/permissions";
 import { bookingCache } from "../../utils/cache-namespaces";
+import { lineCharge, moveAddedItem } from "./added-item-totals";
 import {
   assertFoxerNotBlocked,
   blockedDayKeys,
 } from "../availability/foxer-unavailability";
 import { fingerprint } from "../../utils/cache.util";
 import { closedDayKeys } from "../availability/blocked-days";
+import { packageSupplierClosedDays } from "../availability/package-supplier-days";
+import { payByOf, withPayBy } from "./booking-pay-by";
 import {
   announceAdminQueueChanged,
   announceToAdmins,
@@ -100,6 +117,17 @@ import {
   PACKAGE_SUPPLIER_LEFT,
 } from "../event-template/template-partners";
 import InvitationSvc from "../invitation/invitation.service";
+
+type PublicTemplateWithOwners = NonNullable<
+  Awaited<ReturnType<typeof EventTemplateSvc.getPublicTemplateWithItemOwners>>
+>;
+
+/** The optional lines of a package a person left out, by package line id. */
+interface PackageChoices {
+  excludedAssetIds?: string[];
+  excludedServiceIds?: string[];
+  excludedVenueIds?: string[];
+}
 
 /*
  * Every cached booking read hangs off one version counter, and every write
@@ -159,6 +187,9 @@ function announceBookingChanged(
  * phone. Mapping them from message text would have been the alternative, and
  * that is how `checkInBooking` used to do it. Mirrors `RoleAssignmentError`.
  */
+/** The code a package booking is refused with when it leaves out a required item (api#856). */
+export const REQUIRED_ITEM_EXCLUDED = "REQUIRED_ITEM_EXCLUDED";
+
 export class BookingError extends AppError {
   constructor(message: string, status: number, code?: string) {
     super(message, status, code);
@@ -200,20 +231,15 @@ export function assertDoorOpen(booking: {
   }
 }
 
-/** A date as the booking page's calendar keys it: its UTC day, "2027-06-01". */
-const dayKey = (d: Date) => d.toISOString().split("T")[0];
+/** A date as the booking page's calendar keys it: its Philippine day, "2027-06-01". */
+const dayKey = manilaDay;
 
 /**
  * Every calendar day a booking from `start` to `end` touches. `end` itself is
  * exclusive, so an event ending at midnight does not close the next day.
  */
 function daysCovered(start: Date, end: Date): string[] {
-  const days: string[] = [];
-  const day = new Date(dayKey(start));
-  while (day < end) {
-    days.push(dayKey(day));
-    day.setUTCDate(day.getUTCDate() + 1);
-  }
+  const days = manilaDays(start, end);
   return days.length > 0 ? days : [dayKey(start)];
 }
 
@@ -281,6 +307,8 @@ export interface CreateBookingInput {
   attendees?: AttendeeInput[];
   /** Direct venue booking only — see the `venueId && !eventId` branch. */
   voucherCode?: string;
+  /** Direct venue booking only: the total the person was shown. */
+  quotedTotal?: number;
 }
 
 /** Caller identity used for role-based visibility filtering. */
@@ -288,6 +316,26 @@ export interface BookingViewerContext {
   userId?: string;
   systemRole?: string;
 }
+
+/** The most one booking line can hold (its `Decimal(12, 2)` column). */
+const LINE_AMOUNT_MAX = 9_999_999_999.99;
+
+/**
+ * An added item priced by its rate over a long event can come to more than
+ * a line can hold: refused plainly, not with a database error (api#860).
+ */
+function assertLineFits(amount: number) {
+  if (amount > LINE_AMOUNT_MAX) {
+    throw new BookingError(
+      "This item costs too much over the event's time to add. Choose fewer pieces or a different rate.",
+      400,
+      "LINE_TOO_LARGE",
+    );
+  }
+}
+
+/** After an event ends with nobody checked in (Owner, api#1000). */
+const UNATTENDED_COMPLETES_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
 export default class BookingSvc {
   /**
@@ -398,7 +446,7 @@ export default class BookingSvc {
   ) {
     // The venue's own price for the dates and guests: the one rule a
     // quotation's venue line uses too (api#526).
-    const { itemsTotal, extraGuests } = venueItemsTotal(
+    const { itemsTotal, extraGuests, periods } = venueItemsTotal(
       venue,
       startAt,
       endAt,
@@ -436,14 +484,14 @@ export default class BookingSvc {
       }
     }
     const discountedItemsTotal = itemsTotal.sub(discountAmount);
-    // Dynamically resolve fee rule from PlatformFeeConfig with fallback to configured rate.
-    const pricingRule = await PricingSvc.resolvePricingRule(voucherContext);
-    const feePct = pricingRule?.percentage
-      ? pricingRule.percentage.toNumber()
-      : PLATFORM_FEE_PERCENT;
-    const fixedFee = pricingRule?.fixedAmount
-      ? pricingRule.fixedAmount.toNumber()
-      : 0;
+    const {
+      percent: feePct,
+      fixed: fixedFee,
+      feePolicyId,
+    } = await PricingSvc.directBookingFee({
+      scope: "venue",
+      category: venue.category,
+    });
     const platformFeeAmount = discountedItemsTotal
       .mul(feePct / 100)
       .add(fixedFee);
@@ -459,6 +507,37 @@ export default class BookingSvc {
       totalAmount,
       needsApproval,
       extraGuests,
+      periods,
+      feePercent: feePct,
+      fixedFee,
+      feePolicyId,
+    };
+  }
+
+  private static venueQuote(
+    venue: { price: Prisma.Decimal; billingRate: string },
+    pricing: Awaited<ReturnType<typeof BookingSvc.priceVenueBooking>>,
+    startAt: Date,
+    endAt: Date,
+  ) {
+    return {
+      ...buildPriceQuote({
+        pricing,
+        // A venue has no currency of its own; its booking is charged in pesos.
+        currency: EVENT_CURRENCY,
+        billingRate: venue.billingRate,
+        unitPrice: venue.price,
+        periods: pricing.periods,
+        startAt,
+        endAt,
+      }),
+      needsApproval: pricing.needsApproval,
+      extraGuests: pricing.extraGuests,
+      /** The part of `itemsTotal` for guests over the venue's capacity. */
+      extraGuestsAmount: pricing.itemsTotal
+        .minus(venue.price.mul(pricing.periods))
+        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+        .toNumber(),
     };
   }
 
@@ -476,24 +555,17 @@ export default class BookingSvc {
     });
     if (!venue) throw notFound("Venue");
 
+    const startAt = new Date(data.startDate);
+    const endAt = new Date(data.endDate);
     const pricing = await this.priceVenueBooking(
       venue,
-      new Date(data.startDate),
-      new Date(data.endDate),
+      startAt,
+      endAt,
       data.userId,
       data.guestCount,
       data.voucherCode,
     );
-    return {
-      itemsTotal: pricing.itemsTotal.toNumber(),
-      discountAmount: pricing.discountAmount.toNumber(),
-      voucherId: pricing.voucherId,
-      voucherCode: pricing.voucherCode,
-      platformFeeAmount: pricing.platformFeeAmount.toNumber(),
-      totalAmount: pricing.totalAmount.toNumber(),
-      needsApproval: pricing.needsApproval,
-      extraGuests: pricing.extraGuests,
-    };
+    return this.venueQuote(venue, pricing, startAt, endAt);
   }
 
   /**
@@ -554,20 +626,21 @@ export default class BookingSvc {
           asset: { select: { name: true } },
         },
       }),
+      // api#857: a booking of separate sessions clashes only on a session.
       prisma.serviceBooking.findMany({
         where: {
           userId,
           status: { not: "cancelled" },
-          scheduledDate: { lt: end },
-          OR: [
-            { endDate: { gt: start } },
-            { endDate: null, scheduledDate: { gt: start } },
-          ],
+          ...serviceBookingOverlaps(start, end),
         },
         select: {
           id: true,
           scheduledDate: true,
           endDate: true,
+          sessions: {
+            select: { startAt: true, endAt: true },
+            orderBy: { position: "asc" },
+          },
           service: { select: { name: true } },
         },
       }),
@@ -592,13 +665,18 @@ export default class BookingSvc {
         startDate: b.startDate.toISOString(),
         endDate: b.endDate.toISOString(),
       })),
-      ...serviceBookings.map((b) => ({
-        id: b.id,
-        type: "service" as const,
-        title: b.service?.name ?? "Service",
-        startDate: b.scheduledDate.toISOString(),
-        endDate: (b.endDate ?? b.scheduledDate).toISOString(),
-      })),
+      ...serviceBookings.flatMap((b) =>
+        (b.sessions.length > 0
+          ? b.sessions.filter((s) => s.startAt < end && s.endAt > start)
+          : [{ startAt: b.scheduledDate, endAt: b.endDate ?? b.scheduledDate }]
+        ).map((s) => ({
+          id: b.id,
+          type: "service" as const,
+          title: b.service?.name ?? "Service",
+          startDate: s.startAt.toISOString(),
+          endDate: s.endAt.toISOString(),
+        })),
+      ),
     ];
   }
 
@@ -631,6 +709,7 @@ export default class BookingSvc {
       endDate,
       userId,
       voucherCode: _voucherCode,
+      quotedTotal,
       ...rest
     } = data;
 
@@ -675,6 +754,9 @@ export default class BookingSvc {
         data.guestCount || 1,
         data.voucherCode,
       );
+      assertQuotedTotal(quotedTotal, () =>
+        this.venueQuote(venue, pricing, startAt, endAt),
+      );
       const itemsTotal = pricing.itemsTotal;
       const discountAmount = pricing.discountAmount;
       const voucherId = pricing.voucherId;
@@ -696,6 +778,7 @@ export default class BookingSvc {
       // locked availability check rejects it, the Event, supplier line,
       // Booking, invoice and pending Payment all roll back together.
       const booking = await prisma.$transaction(async (tx) => {
+        await PricingSvc.holdVoucher(tx, voucherId, userId);
         const event = await EventRepo.create(
           {
             clientId: userId,
@@ -710,6 +793,7 @@ export default class BookingSvc {
             itemsTotal,
             hostMarkupAmount: 0,
             platformFeeAmount,
+            feePolicyId: pricing.feePolicyId,
             discountAmount,
             voucherId,
             requestStatus: "approved",
@@ -742,6 +826,20 @@ export default class BookingSvc {
             expiresAt,
             event: { connect: { id: event.id } },
             user: { connect: { id: userId } },
+            // What was agreed, for any later change (api#851).
+            priceLines: {
+              create: originalPriceLines({
+                ...pricing,
+                unitPrice: venue.price,
+                billingRate: venue.billingRate,
+                units: pricing.periods,
+                includedGuests: venue.capacity,
+                extraGuests: {
+                  unitPrice: venue.extraGuestRate ?? 0,
+                  units: pricing.extraGuests * pricing.periods,
+                },
+              }),
+            },
           },
           tx,
         );
@@ -1075,17 +1173,18 @@ export default class BookingSvc {
       AVAILABILITY_TTL,
       async () => {
         const now = new Date();
-        const [bookings, venueTaken, ownerBlocked] = await Promise.all([
-          BookingRepo.findBookedStartsByTemplate(templateId),
-          BookingRepo.findVenueTakenByTemplate(templateId),
-          // Days the package's Event Foxer marked themselves unavailable.
-          // Blocking or unblocking clears this cache (FoxerAvailabilitySvc).
-          BookingRepo.findTemplateOwnerBlocked(
-            templateId,
-            now,
-            new Date(now.getFullYear() + 3, 0, 1),
-          ),
-        ]);
+        const horizon = new Date(now.getFullYear() + 3, 0, 1);
+        const [bookings, venueTaken, ownerBlocked, supplierDays] =
+          await Promise.all([
+            BookingRepo.findBookedStartsByTemplate(templateId),
+            BookingRepo.findVenueTakenByTemplate(templateId),
+            // Days the package's Event Foxer marked themselves unavailable.
+            // Blocking or unblocking clears this cache (FoxerAvailabilitySvc).
+            BookingRepo.findTemplateOwnerBlocked(templateId, now, horizon),
+            // Days a service or gear Supplier in the package is booked or off
+            // (api#815), so "Every Supplier is free that day" is true.
+            packageSupplierClosedDays(templateId, { from: now, to: horizon }),
+          ]);
         // Every day this package's venue is taken elsewhere or blocked, so
         // the date picker closes it up front instead of the booking failing
         // with AVAILABILITY_CONFLICT. Past days are dropped here; the
@@ -1107,6 +1206,7 @@ export default class BookingSvc {
               ...bookings.map((b) => dayKey(b.startAt)),
               ...venueDays,
               ...blockedDayKeys(ownerBlocked, { from: today }),
+              ...supplierDays,
             ]),
           ].sort(),
         };
@@ -1126,9 +1226,10 @@ export default class BookingSvc {
    * admin - the key cannot depend on who is asking without multiplying the
    * entries by the audience.
    */
-  static async getBookingById(id: string) {
-    // Lazy cleanup
-    await PaymentSvc.sweepExpiredPayments();
+  static async getBookingById(id: string, { sweep = true } = {}) {
+    // Lazy cleanup. Skipped by a check made before acting on the booking:
+    // it could cancel a booking whose payment is about to be confirmed.
+    if (sweep) await PaymentSvc.sweepExpiredPayments();
     const booking = await bookingCache.cached(`byId:${id}`, BOOKING_TTL, () =>
       BookingRepo.findById(id),
     );
@@ -1174,9 +1275,27 @@ export default class BookingSvc {
       !!userId &&
       (booking.userId === userId ||
         booking.attendees.some((a) => "userId" in a && a.userId === userId));
-    if (!isParty || !booking.eventId) return booking;
+    // The deadline is for whoever pays: the citizen who booked (api#815).
+    const payBy =
+      !!userId && booking.userId === userId
+        ? {
+            payBy:
+              (
+                await payByOf([
+                  {
+                    id: booking.id,
+                    status: booking.status,
+                    expiresAt:
+                      "expiresAt" in booking ? booking.expiresAt : null,
+                  },
+                ])
+              ).get(booking.id) ?? null,
+          }
+        : {};
+    if (!isParty || !booking.eventId) return { ...booking, ...payBy };
     return {
       ...booking,
+      ...payBy,
       doorTeam: await AppointmentAccess.doorTeam(booking.eventId),
     };
   }
@@ -1196,11 +1315,22 @@ export default class BookingSvc {
     return bookings.map((b) => withViewerPlace(b, places.get(b.eventId)));
   }
 
+  /**
+   * Throws the same 404 as a missing booking unless `viewer` may see this one
+   * (GET /bookings/:id's rule). Run before the routes that act on a booking,
+   * so their own "only the client may…" answers can't confirm to a stranger
+   * that an id exists (api#899).
+   */
+  static async assertCanSee(id: string, viewer?: BookingViewerContext) {
+    await this.readBookingForViewer(id, viewer, { sweep: false });
+  }
+
   private static async readBookingForViewer(
     id: string,
     viewer?: BookingViewerContext,
+    opts: { sweep?: boolean } = {},
   ) {
-    const booking = await this.getBookingById(id);
+    const booking = await this.getBookingById(id, opts);
     const userId = viewer?.userId;
     if (!userId) throw notFound("Booking");
     const attendeeCount = booking.attendees.length;
@@ -1371,7 +1501,23 @@ export default class BookingSvc {
     }
 
     const booking = attendee.booking;
-    if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
+    if (booking.userId !== userId) {
+      // Someone who can see the booking (the guest, the event's team) hears
+      // they can't; anyone else hears what a missing guest answers (api#899).
+      const seesIt =
+        attendee.userId === userId ||
+        (await this.readBookingForViewer(
+          booking.id,
+          { userId },
+          {
+            sweep: false,
+          },
+        ).then(
+          () => true,
+          () => false,
+        ));
+      throw seesIt ? new AppError("Unauthorized", 403) : notFound("Attendee");
+    }
     if (booking.isGuestListLocked)
       throw new AppError("Guest list is locked", 409);
     // The door team works from this list once the event is on (api#590).
@@ -1474,7 +1620,10 @@ export default class BookingSvc {
         return { bookings: bookings.map(withPlace), total };
       },
     );
-    return { bookings: await this.withPlaces(bookings, viewer), total };
+    return {
+      bookings: await withPayBy(await this.withPlaces(bookings, viewer)),
+      total,
+    };
   }
 
   static async getUpcomingBookings(userId: string) {
@@ -1484,7 +1633,7 @@ export default class BookingSvc {
       async () =>
         (await BookingRepo.findUpcomingByUserId(userId)).map(withPlace),
     );
-    return this.withPlaces(bookings, { userId });
+    return withPayBy(await this.withPlaces(bookings, { userId }));
   }
 
   // The same lifecycle as gear and service bookings (utils/booking-status.ts).
@@ -1520,6 +1669,7 @@ export default class BookingSvc {
       id,
       status as ItemBookingStatus,
       statusesBefore(status),
+      isOwner,
     );
     if (!updated) throw cannotChangeTo(status);
     await this.afterStatusChange(booking, status);
@@ -1672,6 +1822,39 @@ export default class BookingSvc {
     return BookingRepo.findById(id);
   }
 
+  /**
+   * Completes the bookings of events nobody was checked in to, 7 days after
+   * they end, when no admin settled them (Owner, api#1000). Not one with a
+   * reported problem, a bank dispute or an unsettled refund. Their payouts
+   * still go through every check. No check-in or stamp follows from it.
+   */
+  static async completeUnattended(
+    now: Date,
+    from: Date,
+    limit = 500,
+    ids?: string[],
+  ) {
+    const before = new Date(now.getTime() - UNATTENDED_COMPLETES_AFTER_MS);
+    let completed = 0;
+    for (const { id } of await BookingRepo.findUnattended(
+      from,
+      before,
+      limit,
+      ids,
+    )) {
+      if (await PayoutEligibilityRepo.stopOn(id)) continue;
+      const booking = await BookingRepo.findById(id);
+      if (!booking) continue;
+      if (!(await BookingRepo.completeUnattended(id, from, before))) continue;
+      await this.afterStatusChange(booking, ItemBookingStatus.completed, {
+        byReview: true,
+      });
+      completed++;
+    }
+    if (completed > 0) announceAdminQueueChanged();
+    return completed;
+  }
+
   // Host scans the booking QR at the door: mark checked-in AND immediately
   // settle the booking so the host (and all providers) receive their payout.
   // What follows is the same as updateStatus (status -> completed).
@@ -1747,29 +1930,14 @@ export default class BookingSvc {
   // behaviour - see `docs/REDIS-PLAN.md` §0b.
 
   /**
-   * Book directly from an approved template: create the event, the booking, and
-   * one escrow row per included item.
-   *
-   * `totalAmount` is never taken from the client - it is computed from the
-   * template's items, the host markup and the platform fee. See
-   * `docs/adr/0001-host-markup-and-server-computed-event-total.md`.
+   * Which of a package's lines one booking leaves out: what the person chose,
+   * and what a departed Supplier took away. Shared by the price and the
+   * booking, so both count the same lines.
    */
-  static async bookFromTemplate(input: {
-    userId: string;
-    templateId: string;
-    guestCount: number;
-    startAt: Date;
-    endAt: Date;
-    excludedAssetIds?: string[];
-    excludedServiceIds?: string[];
-    excludedVenueIds?: string[];
-  }) {
-    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
-      input.templateId,
-    );
-    if (!template) {
-      throw new BookingError("Template not found or not approved", 404);
-    }
+  private static packageExclusions(
+    template: PublicTemplateWithOwners,
+    input: PackageChoices,
+  ) {
     // D5 (DEC-006): a line whose Supplier left takes no new booking. A
     // required one means the package can't be booked as advertised; an
     // optional one is left out, of the booking and of its price.
@@ -1787,6 +1955,27 @@ export default class BookingSvc {
         PACKAGE_SUPPLIER_LEFT,
       );
     }
+    // B9 (api#856): only optional gear and service lines can be left out.
+    // Venue lines are alternatives the person chooses between; leaving out
+    // every one is refused by the location check (VENUE_REQUIRED). Ids that
+    // aren't lines of this package are ignored, as before.
+    const required = (
+      lines: { id: string; isOptional?: boolean }[],
+      excluded: string[] | undefined,
+    ) =>
+      (excluded ?? []).some((id) =>
+        lines.some((line) => line.id === id && !line.isOptional),
+      );
+    if (
+      required(template.templateAssets, input.excludedAssetIds) ||
+      required(template.templateServices, input.excludedServiceIds)
+    ) {
+      throw new BookingError(
+        "This package can't be booked without its required items. Only optional items can be left out.",
+        400,
+        REQUIRED_ITEM_EXCLUDED,
+      );
+    }
     const withdrawnIds = (
       lines: { id: string; supplierWithdrawnAt?: Date | string | null }[],
     ) => lines.filter(hasWithdrawn).map((line) => line.id);
@@ -1802,6 +1991,184 @@ export default class BookingSvc {
       ...(input.excludedVenueIds ?? []),
       ...withdrawnIds(template.templateVenues),
     ];
+    return { excludedAssetIds, excludedServiceIds, excludedVenueIds };
+  }
+
+  /**
+   * What a package costs for these dates and choices. A `per_day` package
+   * (the default) costs its price for each day (`bookingDays`); a
+   * `per_event` one costs it once, whatever the number of days (api#858).
+   * `days` is how many times the price is charged. The Suppliers are paid
+   * by their own rates, whatever the package sells for.
+   */
+  private static async pricePackage(
+    template: PublicTemplateWithOwners,
+    exclusions: Required<PackageChoices>,
+    startAt: Date,
+    endAt: Date,
+  ) {
+    const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
+    const days =
+      template.billing === "per_event" ? 1 : bookingDays(startAt, endAt);
+    try {
+      const breakdown = await PricingSvc.calculatePackageBreakdown({
+        template,
+        commissionPct,
+        exclusions,
+        eventFoxerId: template.ownerId,
+        startAt,
+        endAt,
+        billing: template.billing,
+        eventPrice: template.eventPrice,
+      });
+      return { breakdown, commissionPct, days };
+    } catch (e) {
+      // Only the Event Foxer can fix it, so they are told (api#858).
+      if (e instanceof PackagePriceTooLowError) {
+        await PackageRepriceNoticeSvc.tellOwner(template, e, startAt, endAt);
+      }
+      throw e;
+    }
+  }
+
+  /** The quote for a package: the same lines and total its booking stores. */
+  private static packageQuote(
+    breakdown: EventBreakdown,
+    days: number,
+    startAt: Date,
+    endAt: Date,
+    billing: PackageBilling = "per_day",
+  ) {
+    const all = breakdownTotals(breakdown);
+    // A per-event price has its fees inside. What the Suppliers and fees take
+    // of it would tell the customer the Event Foxer's margin.
+    const totals =
+      billing === "per_event"
+        ? {
+            totalAmount: all.totalAmount,
+            itemsTotal: all.totalAmount,
+            hostMarkupAmount: 0,
+            platformFeeAmount: 0,
+            processingFeeAmount: 0,
+          }
+        : all;
+    const subtotal = new Prisma.Decimal(totals.totalAmount).minus(
+      totals.platformFeeAmount,
+    );
+    return {
+      ...buildPriceQuote({
+        pricing: {
+          itemsTotal: totals.itemsTotal,
+          discountAmount: 0,
+          voucherId: null,
+          voucherCode: null,
+          platformFeeAmount: totals.platformFeeAmount,
+          totalAmount: totals.totalAmount,
+        },
+        currency: breakdown.currency,
+        // A per-event package is charged once, like a one-time rate.
+        billingRate: billing === "per_event" ? "one_time" : "daily",
+        // Every line is a whole number of days, so this divides evenly
+        // unless commission was rounded on the whole stay; it is for
+        // display, and the totals are never rebuilt from it.
+        unitPrice: subtotal.dividedBy(days),
+        periods: days,
+        startAt,
+        endAt,
+      }),
+      hostMarkupAmount: totals.hostMarkupAmount,
+      processingFeeAmount: totals.processingFeeAmount,
+    };
+  }
+
+  /**
+   * The price of a package for these dates and choices, before booking it
+   * (api#850). `optionalItems` is what each optional line adds to the total
+   * for the whole stay, fees included, so an app can show what leaving one
+   * out saves. It answers the price only: whether the dates are free, the
+   * booking window and the capacity are checked when booking.
+   */
+  static async previewPackagePrice(
+    input: PackageChoices & { templateId: string; startAt: Date; endAt: Date },
+  ) {
+    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
+      input.templateId,
+    );
+    if (!template) {
+      throw new BookingError("Template not found or not approved", 404);
+    }
+    const { startAt, endAt } = input;
+    const chosen = this.packageExclusions(template, input);
+    const everything = this.packageExclusions(template, {});
+    const perEvent = template.billing === "per_event";
+    const now = await this.pricePackage(template, chosen, startAt, endAt);
+    // What the customer pays for each item. One price for the event covers
+    // whatever is kept, so there leaving an item out saves nothing.
+    const full = perEvent
+      ? null
+      : await PricingSvc.calculateEventBreakdown(
+          template,
+          now.commissionPct,
+          everything,
+          { eventFoxerId: template.ownerId, days: now.days },
+        );
+    const optional = new Set(
+      [...template.templateAssets, ...template.templateServices]
+        .filter((line) => line.isOptional)
+        .map((line) => line.id),
+    );
+    const left = new Set(Object.values(chosen).flat());
+    return {
+      ...this.packageQuote(
+        now.breakdown,
+        now.days,
+        startAt,
+        endAt,
+        template.billing,
+      ),
+      fullTotalAmount: full?.total ?? now.breakdown.total,
+      optionalItems: (full
+        ? full.lines
+        : eventTemplateLines(template, everything)
+      )
+        .filter((line) => line.itemId && optional.has(line.itemId))
+        .map((line) => ({
+          id: line.itemId!,
+          kind: line.kind,
+          totalAmount: "lineTotal" in line ? line.lineTotal : 0,
+          included: !left.has(line.itemId!),
+        })),
+    };
+  }
+
+  /**
+   * Book directly from an approved template: create the event, the booking, and
+   * one escrow row per included item.
+   *
+   * `totalAmount` is never taken from the client - it is computed from the
+   * template's items, the host markup and the platform fee. See
+   * `docs/adr/0001-host-markup-and-server-computed-event-total.md`.
+   */
+  static async bookFromTemplate(input: {
+    userId: string;
+    templateId: string;
+    guestCount: number;
+    startAt: Date;
+    endAt: Date;
+    excludedAssetIds?: string[];
+    excludedServiceIds?: string[];
+    excludedVenueIds?: string[];
+    /** The total the person was shown; refused when it is no longer right. */
+    quotedTotal?: number;
+  }) {
+    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
+      input.templateId,
+    );
+    if (!template) {
+      throw new BookingError("Template not found or not approved", 404);
+    }
+    const { excludedAssetIds, excludedServiceIds, excludedVenueIds } =
+      this.packageExclusions(template, input);
     // Before anything is created or reserved (api#675): a booking refused
     // for its window leaves no Event, reservation or payment behind.
     await this.assertBookingWindow(input.userId, template);
@@ -1818,10 +2185,14 @@ export default class BookingSvc {
     }
 
     if (template.maxAttendees) {
-      const currentAttendees = await WaitlistSvc.getCurrentAttendees(
+      // A spot held for someone on the waitlist counts as taken, unless it is
+      // held for this citizen (api#865).
+      const hasRoom = await WaitlistSvc.hasRoomFor(
         template.id,
+        template.maxAttendees,
+        input.userId,
       );
-      if (currentAttendees >= template.maxAttendees) {
+      if (!hasRoom) {
         throw new BookingError(
           "This event is at capacity. You can join the waitlist instead.",
           409,
@@ -1845,16 +2216,22 @@ export default class BookingSvc {
     // commission + the FoxPassport fee per category + the processing fee.
     // The rate used is stored on the Event (T8.2), so this Event's price
     // never moves when the EventFoxer later changes their rate.
-    const commissionPct = EventTemplateSvc.ownerCommissionPct(template);
-    // A package booked over several days costs its price for each day.
-    const breakdown = await PricingSvc.calculateEventBreakdown(
+    // A per-day package booked over several days costs its price for each
+    // day; a per-event package costs it once (api#858).
+    const { breakdown, commissionPct, days } = await this.pricePackage(
       template,
-      commissionPct,
       { excludedAssetIds, excludedServiceIds, excludedVenueIds },
-      {
-        eventFoxerId: template.ownerId,
-        days: bookingDays(input.startAt, input.endAt),
-      },
+      input.startAt,
+      input.endAt,
+    );
+    assertQuotedTotal(input.quotedTotal, () =>
+      this.packageQuote(
+        breakdown,
+        days,
+        input.startAt,
+        input.endAt,
+        template.billing,
+      ),
     );
     const {
       itemsTotal,
@@ -1930,6 +2307,12 @@ export default class BookingSvc {
             platformFeeAmount,
             processingFeeAmount,
             commissionPct,
+            feePolicyId: breakdown.feePolicyId ?? null,
+            // Kept with the Event, so changing the package later never
+            // reprices it (api#858).
+            packageBilling: template.billing,
+            packagePrice:
+              template.billing === "per_event" ? template.eventPrice : null,
             requestStatus: "approved",
             eventStatus: "pending",
             targetCity: template.targetCity ?? undefined,
@@ -2134,6 +2517,11 @@ export default class BookingSvc {
         ? await this.confirmFreeBooking(booking)
         : booking;
 
+    // Booked: their place in line, and a spot held for them, are used up.
+    await WaitlistSvc.booked(template.id, input.userId).catch((e) =>
+      console.error(`Waitlist entry of booking ${booking.id} not cleared`, e),
+    );
+
     // How many Suppliers must answer before the citizen can pay.
     return {
       booking: finalBooking,
@@ -2188,6 +2576,7 @@ export default class BookingSvc {
 
     try {
       const result = await this.executeAddAdHocItem(input);
+      await this.invalidateCaches();
       await IdempotencySvc.complete({
         endpoint: "POST /bookings/:id/items",
         idempotencyKey: input.idempotencyKey,
@@ -2209,23 +2598,209 @@ export default class BookingSvc {
 
   /**
    * How an item added after booking is priced (#264 T7): with the Event's own
-   * commission rate and today's fee rule, stored on the row like a template
-   * line, so checkout charges what was quoted. An Event booked before the new
-   * pricing (no stored rate) stores nothing, and checkout prices it the old
-   * way, as it always has.
+   * commission rate and the fee policy it was booked under, stored on the row
+   * like a template line, so checkout charges what was quoted. A venue booked
+   * on its own has no commission rate: its items pay FoxPassport's fee alone.
+   * `feePolicyId` is undefined only for a price shown before any booking.
    */
   private static async adHocSnapshot(
-    eventCommissionPct: Prisma.Decimal | null,
+    event: {
+      commissionPct: Prisma.Decimal | null;
+      feePolicyId: string | null | undefined;
+    },
     line: Parameters<
       typeof PricingSvc.calculateEventBreakdownForLines
-    >[0][number],
+    >[0][number] & { kind: "asset" | "service"; category: string },
+    agreedPrice: Prisma.Decimal,
   ) {
-    if (eventCommissionPct == null) return {};
+    if (event.commissionPct == null) {
+      return PricingSvc.itemOnDirectBooking(
+        line.kind,
+        line.category,
+        agreedPrice,
+        event.feePolicyId ?? null,
+      );
+    }
     const breakdown = await PricingSvc.calculateEventBreakdownForLines(
       [line],
-      commissionPctOf(eventCommissionPct),
+      commissionPctOf(event.commissionPct),
+      { bookedUnder: event.feePolicyId },
     );
     return lineSnapshot(breakdown.lines[0]);
+  }
+
+  /**
+   * What adding a listing to this Event costs: its own rate over the event's
+   * dates (api#860, B8: hourly by hours, daily by days, one-time once, flat
+   * gear once in all), with the commission and fees on the whole line. The
+   * price shown before adding and the one stored both come from here.
+   */
+  private static async priceAddedItem(
+    event: {
+      startAt: Date;
+      endAt: Date;
+      commissionPct: Prisma.Decimal | null;
+      feePolicyId: string | null | undefined;
+    },
+    kind: "asset" | "service",
+    listing: {
+      id: string;
+      category: string;
+      price: Prisma.Decimal;
+      billingRate: BillingRate;
+    },
+    quantity: number,
+  ) {
+    const periods = calculateBillingPeriods(
+      event.startAt,
+      event.endAt,
+      listing.billingRate,
+    );
+    const agreedPrice = listing.price
+      .mul(billedQuantity(listing.billingRate, quantity))
+      .mul(periods);
+    assertLineFits(agreedPrice.toNumber());
+    const line = {
+      agreedPrice,
+      billingRate: listing.billingRate,
+      periods,
+      ...(await this.adHocSnapshot(
+        event,
+        {
+          kind,
+          listingId: listing.id,
+          category: listing.category,
+          unitPrice: listing.price.mul(periods),
+          quantity,
+          billingRate: listing.billingRate,
+        },
+        agreedPrice,
+      )),
+    };
+    return { line, charge: lineCharge(line) };
+  }
+
+  /**
+   * What each listing would add to an unpaid booking's total, everything
+   * included, so the customer sees the full price before adding it. A listing
+   * that isn't offered now is left out. Whether it is free on the event's
+   * dates is checked when it is added.
+   */
+  static async previewAddedItems(input: {
+    bookingId: string;
+    userId: string;
+    kind: "asset" | "service";
+    itemIds: string[];
+    quantity?: number;
+  }) {
+    const booking = await prisma.booking.findUnique({
+      where: { id: input.bookingId },
+      include: { event: true },
+    });
+    if (!booking || booking.userId !== input.userId) {
+      throw new BookingError("Booking not found", 404);
+    }
+    const quantity = input.kind === "asset" ? (input.quantity ?? 1) : 1;
+    const listings = await this.listingsToPrice(input.kind, input.itemIds);
+    return {
+      totalAmount: booking.totalAmount.toNumber(),
+      items: await Promise.all(
+        listings.map(async (listing) => {
+          const { charge } = await this.priceAddedItem(
+            booking.event,
+            input.kind,
+            listing,
+            quantity,
+          );
+          return {
+            itemId: listing.id,
+            currency: listing.currency,
+            amount: charge.toNumber(),
+            newTotalAmount: booking.totalAmount.add(charge).toNumber(),
+          };
+        }),
+      ),
+    };
+  }
+
+  /**
+   * What each listing would add to a package that isn't booked yet, everything
+   * included: the Event Foxer's commission and the fees in force now. Without
+   * dates it is for one of the listing's own units (a day, an hour, once), as
+   * its price is shown.
+   */
+  static async previewPackageExtras(input: {
+    templateId: string;
+    kind: "asset" | "service";
+    itemIds: string[];
+    startAt?: Date;
+    endAt?: Date;
+  }) {
+    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
+      input.templateId,
+    );
+    if (!template) {
+      throw new BookingError("Template not found or not approved", 404);
+    }
+    const { startAt, endAt } = input;
+    const listings = await this.listingsToPrice(input.kind, input.itemIds);
+    const event = {
+      startAt: startAt ?? new Date(0),
+      endAt: endAt ?? new Date(0),
+      commissionPct: new Prisma.Decimal(
+        EventTemplateSvc.ownerCommissionPct(template),
+      ),
+      feePolicyId: undefined,
+    };
+    return {
+      items: await Promise.all(
+        listings.map(async (listing) => {
+          const { charge } = await this.priceAddedItem(
+            event,
+            input.kind,
+            // One unit costs the listing's price once.
+            startAt && endAt
+              ? listing
+              : { ...listing, billingRate: "one_time" as const },
+            1,
+          );
+          return {
+            itemId: listing.id,
+            currency: listing.currency,
+            billingRate: listing.billingRate,
+            amount: charge.toNumber(),
+          };
+        }),
+      ),
+    };
+  }
+
+  /** The listings among `itemIds` that can be added to a booking now. */
+  private static async listingsToPrice(
+    kind: "asset" | "service",
+    itemIds: string[],
+  ) {
+    const select = {
+      id: true,
+      category: true,
+      price: true,
+      billingRate: true,
+      currency: true,
+    } as const;
+    const id = { in: itemIds };
+    return kind === "asset"
+      ? prisma.asset.findMany({
+          where: {
+            id,
+            deletedAt: null,
+            status: { in: ["available", "reserved"] },
+          },
+          select,
+        })
+      : prisma.service.findMany({
+          where: { id, deletedAt: null, status: "available" },
+          select,
+        });
   }
 
   private static async executeAddAdHocItem(input: {
@@ -2265,91 +2840,111 @@ export default class BookingSvc {
     );
 
     try {
-      return await prisma.$transaction(async (tx) => {
-        await AvailabilitySvc.reserve(tx, [
-          {
-            kind: input.kind,
-            itemId: input.itemId,
-            dateRange,
-            eventId: booking.eventId,
-            quantity:
-              input.kind === "asset" ? (input.quantity ?? 1) : undefined,
-          },
-        ]);
+      return await prisma.$transaction(
+        async (tx) => {
+          // The booking before its listings, as checkout and a Supplier swap, and
+          // still unpaid: nothing is added to one that just closed (api#930).
+          await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${booking.id} FOR UPDATE`;
+          const now = await tx.booking.findUnique({
+            where: { id: booking.id },
+            select: { status: true },
+          });
+          if (now?.status !== BookingStatus.pending) {
+            throw new BookingError(
+              "Items can only be added while the booking is still pending payment",
+              400,
+            );
+          }
+          await AvailabilitySvc.reserve(tx, [
+            {
+              kind: input.kind,
+              itemId: input.itemId,
+              dateRange,
+              eventId: booking.eventId,
+              quantity:
+                input.kind === "asset" ? (input.quantity ?? 1) : undefined,
+            },
+          ]);
 
-        if (input.kind === "asset") {
-          const asset = await tx.asset.findUnique({
+          if (input.kind === "asset") {
+            const asset = await tx.asset.findUnique({
+              where: { id: input.itemId },
+            });
+            if (!asset || asset.deletedAt) {
+              throw new BookingError("Asset not found or unavailable", 404);
+            }
+            // Only gear its owner offers right now (`reserved` stays live).
+            if (asset.status !== "available" && asset.status !== "reserved") {
+              throw new BookingError(
+                "This item isn't currently offered",
+                409,
+                "LISTING_UNAVAILABLE",
+              );
+            }
+            const quantity = input.quantity ?? 1;
+            const { line } = await this.priceAddedItem(
+              booking.event,
+              "asset",
+              asset,
+              quantity,
+            );
+            await moveAddedItem(tx, booking, line, "in");
+            return tx.eventAssetTransaction.create({
+              data: {
+                eventId: booking.eventId,
+                bookingId: booking.id,
+                assetId: asset.id,
+                providerId: asset.ownerId,
+                quantity,
+                ...line,
+                inTotal: true,
+                currency: asset.currency,
+                status: "pending_provider_confirmation",
+                confirmationDeadline,
+                included: true,
+              },
+            });
+          }
+
+          const service = await tx.service.findUnique({
             where: { id: input.itemId },
           });
-          if (!asset || asset.deletedAt) {
-            throw new BookingError("Asset not found or unavailable", 404);
+          if (!service || service.deletedAt) {
+            throw new BookingError("Service not found or unavailable", 404);
           }
-          // Only gear its owner offers right now (`reserved` stays live).
-          if (asset.status !== "available" && asset.status !== "reserved") {
+          // A paused, archived or unapproved service can't be added.
+          if (service.status !== "available") {
             throw new BookingError(
-              "This item isn't currently offered",
+              "This service isn't currently offered",
               409,
               "LISTING_UNAVAILABLE",
             );
           }
-          const quantity = input.quantity ?? 1;
-          return tx.eventAssetTransaction.create({
+          const { line } = await this.priceAddedItem(
+            booking.event,
+            "service",
+            service,
+            1,
+          );
+          await moveAddedItem(tx, booking, line, "in");
+          return tx.eventServiceTransaction.create({
             data: {
               eventId: booking.eventId,
               bookingId: booking.id,
-              assetId: asset.id,
-              providerId: asset.ownerId,
-              quantity,
-              agreedPrice: asset.price.toNumber() * quantity,
-              ...(await this.adHocSnapshot(booking.event.commissionPct, {
-                kind: "asset",
-                listingId: asset.id,
-                category: asset.category,
-                unitPrice: asset.price,
-                quantity,
-              })),
-              currency: asset.currency,
+              serviceId: service.id,
+              providerId: service.ownerId,
+              ...line,
+              inTotal: true,
+              currency: service.currency,
               status: "pending_provider_confirmation",
               confirmationDeadline,
               included: true,
             },
           });
-        }
-
-        const service = await tx.service.findUnique({
-          where: { id: input.itemId },
-        });
-        if (!service || service.deletedAt) {
-          throw new BookingError("Service not found or unavailable", 404);
-        }
-        // A paused, archived or unapproved service can't be added.
-        if (service.status !== "available") {
-          throw new BookingError(
-            "This service isn't currently offered",
-            409,
-            "LISTING_UNAVAILABLE",
-          );
-        }
-        return tx.eventServiceTransaction.create({
-          data: {
-            eventId: booking.eventId,
-            bookingId: booking.id,
-            serviceId: service.id,
-            providerId: service.ownerId,
-            agreedPrice: service.price,
-            ...(await this.adHocSnapshot(booking.event.commissionPct, {
-              kind: "service",
-              listingId: service.id,
-              category: service.category,
-              unitPrice: service.price,
-            })),
-            currency: service.currency,
-            status: "pending_provider_confirmation",
-            confirmationDeadline,
-            included: true,
-          },
-        });
-      });
+        },
+        // May close a payment opened for the old total, at Stripe.
+        { timeout: 20000 },
+      );
     } catch (err) {
       if (err instanceof AvailabilityConflictError) {
         throw new BookingError(err.message, 409, "AVAILABILITY_CONFLICT");
@@ -2378,40 +2973,13 @@ export default class BookingSvc {
       apiVersion: "2025-08-27.basil",
     });
 
-    const cancellationPolicy = agreedPolicy(
-      booking.cancellationPolicySnapshot,
-      booking.event.template?.cancellationPolicy ??
-        booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
-        booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy,
-    );
-    const computed = RefundSvc.computeRefund(
-      booking.startAt,
-      cancellationPolicy,
-    );
-    const { hoursUntilEvent } = computed;
-
-    if (hoursUntilEvent <= 0) {
-      throw new BookingError(
-        "Event has already started — cancellation is no longer allowed",
-        400,
-      );
-    }
-
-    // A Supplier that was not replaced by its deadline refunds in full,
-    // whatever the policy says (ADR 0010 decision 2).
-    const fullRefund = await EventConflictSvc.fullRefundDue(booking.eventId);
-    const refundPercent = fullRefund ? 100 : computed.refundPercent;
-
-    const policyName = cancellationPolicy?.name ?? null;
-    const matchedRuleInfo = fullRefund
-      ? "Full refund: a Supplier was not replaced within its deadline"
-      : policyName
-        ? `Policy: ${policyName} — ${computed.reason}`
-        : computed.reason;
+    // Stops here before any payment is closed, if it has started.
+    let terms = await this.cancellationTerms(booking);
 
     const bookingPayments = await PaymentRepo.getBookingPayments(id);
-    const completedPayments = bookingPayments.filter(
-      (p) => p.status === PaymentStatus.paid,
+    // One partly refunded by an earlier change still holds the rest.
+    const completedPayments = bookingPayments.filter((p) =>
+      RefundSvc.isRefundable(p),
     );
     const pendingPayments = bookingPayments.filter(
       (p) => p.status === PaymentStatus.pending,
@@ -2425,16 +2993,23 @@ export default class BookingSvc {
           // fall through
         }
       }
-
-      await BookingRepo.markPaymentCancelled(payment.id);
     }
+    const closePending = async () => {
+      for (const p of pendingPayments) {
+        await BookingRepo.markPaymentCancelled(p.id);
+      }
+    };
 
     const eventName = booking.event?.name ?? "Unknown Event";
     const userEmail = booking.user?.email;
 
-    if (completedPayments.length === 0) {
-      // Nothing was paid: its Suppliers' dates open again (api#539).
-      await BookingRepo.cancelUnpaid(id);
+    // Nothing was paid: its Suppliers' dates open again (api#539). A payment
+    // that landed meanwhile is refunded below instead (api#953).
+    if (
+      completedPayments.length === 0 &&
+      (await BookingRepo.cancelUnpaid(id))
+    ) {
+      await closePending();
       const updated = await BookingRepo.cancel(id);
       await EventRequestSvc.syncStatusFromBookings(booking.eventId);
       await this.recordForPackage(
@@ -2477,8 +3052,77 @@ export default class BookingSvc {
 
     // The cancellation wins before any money moves, as for gear and services:
     // a second cancel at the same moment, or a check-in that completed the
-    // booking, loses here and refunds nothing (api#670, audit INT-05).
-    const updated = await BookingRepo.claimPaidCancellation(id);
+    // booking, loses here and refunds nothing (api#670, audit INT-05). What is
+    // owed is recorded in the same transaction, from the payments as they are
+    // once the booking is held: a change may have just been applied (api#851).
+    const owed: Refund[] = [];
+    let paidPayments = completedPayments;
+    const giveBack = async (tx: AppTransactionClient) => {
+      const { fullRefund, refundPercent, reason } = terms;
+      paidPayments = (
+        await PaymentRepo.getBookingPayments(id, undefined, tx)
+      ).filter((p) => RefundSvc.isRefundable(p));
+      // An admin's refund recorded meanwhile is counted too (api#930).
+      await PaymentRepo.lockPayments(
+        paidPayments.map((p) => p.id),
+        tx,
+      );
+      // What already went back (a change's difference) is not refunded twice.
+      const alreadyRefunded = await RefundSvc.refundedByPayment(
+        paidPayments.map((p) => p.id),
+        tx,
+      );
+      const share = fullRefund
+        ? null
+        : await RefundSvc.bookedShare({ bookingId: id }, tx);
+      for (const payment of paidPayments) {
+        const amount = RefundSvc.refundFor(
+          payment.amount,
+          alreadyRefunded.get(payment.id),
+          refundPercent,
+          share,
+        );
+        const intent = payment.providerReference;
+        if (amount.gt(0) && intent?.startsWith("pi_")) {
+          owed.push(
+            await queueRefund(tx, {
+              target: { bookingId: id },
+              paymentId: payment.id,
+              intent,
+              amount,
+              reason,
+              // One cancellation refunds a payment once (api#670).
+              sendKey: `booking-cancel-${id}-${payment.id}`,
+            }),
+          );
+          continue;
+        }
+        owed.push(
+          await tx.refund.create({
+            data: {
+              bookingId: id,
+              paymentId: payment.id,
+              amount,
+              reason,
+              // Stripe can't send back money that didn't come through it: the
+              // row keeps what is owed on record.
+              status: amount.gt(0)
+                ? RefundStatus.pending
+                : RefundStatus.succeeded,
+            },
+          }),
+        );
+      }
+    };
+    const updated = await BookingRepo.claimPaidCancellation(
+      id,
+      giveBack,
+      // Its date may have moved since it was read (api#953).
+      async (tx) => {
+        const held = await BookingRepo.findForCancellation(id, tx);
+        if (held) terms = await this.cancellationTerms(held, tx);
+      },
+    );
     if (!updated) {
       throw new AppError(
         "This booking was already cancelled or completed.",
@@ -2486,92 +3130,10 @@ export default class BookingSvc {
         "CANCEL_LOST",
       );
     }
-
-    const refunds: Refund[] = [];
-    // What already went back (a change's difference) is not refunded twice.
-    const alreadyRefunded = await RefundSvc.refundedByPayment(
-      completedPayments.map((p) => p.id),
-    );
-
-    for (const payment of completedPayments) {
-      let stripeRefundId: string | null = null;
-      let refundStatus: RefundStatus = RefundStatus.pending;
-      let failureReason: string | null = null;
-
-      const estimatedRefund = RefundSvc.refundFor(
-        payment.amount,
-        alreadyRefunded.get(payment.id),
-        refundPercent,
-      );
-
-      if (refundPercent <= 0 || estimatedRefund.lte(0)) {
-        refunds.push(
-          await BookingRepo.createRefund({
-            bookingId: id,
-            paymentId: payment.id,
-            amount: 0,
-            providerReference: null,
-            status: RefundStatus.succeeded,
-            reason: matchedRuleInfo,
-          }),
-        );
-        continue;
-      }
-
-      if (payment.providerReference?.startsWith("pi_")) {
-        try {
-          // One cancellation refunds a payment once, even if the request
-          // is retried (api#670).
-          const refund = await stripe.refunds.create(
-            {
-              payment_intent: payment.providerReference,
-              amount: toStripeCents(estimatedRefund.toNumber()),
-            },
-            { idempotencyKey: `booking-cancel-${id}-${payment.id}` },
-          );
-          stripeRefundId = refund.id;
-          refundStatus =
-            refund.status === "succeeded"
-              ? RefundStatus.succeeded
-              : RefundStatus.pending;
-          if (refund.status === "failed") {
-            failureReason = refund.failure_reason ?? "Unknown Stripe error";
-            refundStatus = RefundStatus.failed;
-          }
-        } catch (e: unknown) {
-          const err = e as Error;
-          stripeRefundId = null;
-          refundStatus = RefundStatus.failed;
-          failureReason = err.message ?? "Stripe refund failed";
-        }
-      }
-
-      // No `failureReason`/`initiatedBy` columns on `Refund` any more —
-      // logged for the record, not persisted; `reason` carries the policy
-      // explanation, the one piece worth keeping on the row itself.
-      if (failureReason) {
-        console.error(
-          `Refund failed for payment ${payment.id} (booking ${id}, requested by ${requesterId}): ${failureReason}`,
-        );
-      }
-
-      const refund = await BookingRepo.createRefund({
-        bookingId: id,
-        paymentId: payment.id,
-        amount: estimatedRefund,
-        providerReference: stripeRefundId,
-        status: refundStatus,
-        reason: matchedRuleInfo,
-      });
-
-      // By amount: a policy refund below 100% leaves the payment
-      // `partially_refunded`, not `refunded` (api#362).
-      if (refundStatus === "succeeded") {
-        await PaymentRepo.markRefundStatusFromRefunds(payment.id);
-      }
-
-      refunds.push(refund);
-    }
+    await closePending();
+    await voidOpenChanges("booking", id);
+    const refunds = await sendRefunds(owed);
+    await bookingCache.invalidateAll();
 
     // Its venue, gear and service dates opened again with the claim above
     // (api#545).
@@ -2589,7 +3151,7 @@ export default class BookingSvc {
       ),
     );
 
-    const totalPaid = completedPayments.reduce(
+    const totalPaid = paidPayments.reduce(
       (sum, p) => sum.add(p.amount),
       new Prisma.Decimal(0),
     );
@@ -2606,9 +3168,14 @@ export default class BookingSvc {
         startDate: booking.startAt?.toISOString() ?? "N/A",
         totalPaid: formatCurrency(totalPaid),
         refundAmount: formatCurrency(totalRefunded),
-        refundStatus: refunds.some((r) => r.status === RefundStatus.failed)
-          ? "Some refunds failed — contact support"
-          : "Processed successfully",
+        refundStatus:
+          paidPayments.length === 0
+            ? "No payment was collected"
+            : refunds.some((r) => r.status === RefundStatus.failed)
+              ? "Some refunds failed — contact support"
+              : refunds.some((r) => r.status === RefundStatus.pending)
+                ? "On its way"
+                : "Processed successfully",
       });
     }
 
@@ -2626,11 +3193,50 @@ export default class BookingSvc {
     return { booking: updated, refunds };
   }
 
+  /** What cancelling this booking now gives back, and why. */
+  private static async cancellationTerms(
+    booking: NonNullable<
+      Awaited<ReturnType<typeof BookingRepo.findForCancellation>>
+    >,
+    db?: AppTransactionClient,
+  ) {
+    const policy = agreedPolicy(
+      booking.cancellationPolicySnapshot,
+      booking.event.template?.cancellationPolicy ??
+        booking.event.venueTransactions?.[0]?.venue?.cancellationPolicy ??
+        booking.event.serviceTransactions?.[0]?.service?.cancellationPolicy,
+    );
+    const computed = RefundSvc.computeRefund(booking.startAt, policy);
+    if (computed.hoursUntilEvent <= 0) {
+      throw new BookingError(
+        "Event has already started — cancellation is no longer allowed",
+        400,
+      );
+    }
+    // A Supplier that was not replaced by its deadline refunds in full,
+    // whatever the policy says (ADR 0010 decision 2).
+    const fullRefund = await EventConflictSvc.fullRefundDue(
+      booking.eventId,
+      new Date(),
+      db,
+    );
+    const policyName = policy?.name ?? null;
+    return {
+      fullRefund,
+      refundPercent: fullRefund ? 100 : computed.refundPercent,
+      reason: fullRefund
+        ? "Full refund: a Supplier was not replaced within its deadline"
+        : policyName
+          ? `Policy: ${policyName} — ${computed.reason}`
+          : computed.reason,
+    };
+  }
+
   /** A cancelled booking may have freed a seat someone is queued for. */
   private static async notifyWaitlist(templateId: string | null | undefined) {
     if (!templateId) return;
     try {
-      await WaitlistSvc.notifyFirstInLine(templateId);
+      await WaitlistSvc.offerOpenSpots(templateId);
     } catch (err) {
       console.error("Failed to notify waitlist after cancellation:", err);
     }
@@ -2695,12 +3301,7 @@ export default class BookingSvc {
    * it always stamps `metadata.bookingId`) before trusting anything about
    * it, including its amount.
    *
-   * Three shapes arrive here once verified: the transaction already exists
-   * (Stripe retried, or the client did), there is a pending payment to
-   * complete, or there is neither and the payment has to be created
-   * outright. Keeping them apart is what avoids a unique-constraint
-   * collision on `transactionId` and preserves the deposit -> full payment
-   * transition.
+   * `PaymentSvc.recordIntentPayment` then records it, as the webhook does.
    */
   static async confirmPayment(
     bookingId: string,
@@ -2737,6 +3338,14 @@ export default class BookingSvc {
     if (paymentIntent.metadata.bookingId !== bookingId) {
       throw new AppError("This payment was not made for this booking", 403);
     }
+    // Cancelled before it landed: all of it goes back (api#964).
+    const late = await LatePaymentSvc.giveBack(
+      "event",
+      bookingId,
+      paymentIntent,
+    );
+    if (late === "refunded") throw paidTooLate();
+    if (late) throw new AppError("This booking was cancelled", 409);
     // Short or in another currency: the money is kept, the booking is not
     // confirmed, and a person decides (api#559).
     const shortfall = await PaymentSvc.intentShortfall(
@@ -2751,62 +3360,15 @@ export default class BookingSvc {
       );
       throw new AppError("This payment does not cover the booking", 409);
     }
-    const verifiedAmount = fromStripeAmount(
-      paymentIntent.amount,
-      paymentIntent.currency,
+    // Recorded once, whether this or the webhook comes first. Amount and
+    // currency come from Stripe, not the client's report of them.
+    const paymentId = await PaymentSvc.recordIntentPayment(
+      bookingId,
+      paymentIntent,
     );
-    const verifiedCurrency = paymentIntent.currency.toUpperCase();
-
-    const payments = await PaymentSvc.getBookingPayments(bookingId);
-    const pendingPayment = payments.find(
-      (p) => p.status === PaymentStatus.pending,
-    );
-    const existingTransaction = payments.find(
-      (p) => p.providerReference === input.transactionId,
-    );
-
-    let payment;
-
-    if (existingTransaction) {
-      if (existingTransaction.status !== PaymentStatus.paid) {
-        await PaymentSvc.updatePayment(existingTransaction.id, {
-          paymentStatus: PaymentStatus.paid,
-        });
-      }
-
-      await this.linkStripePayment(bookingId, input.transactionId);
-      payment = await PaymentSvc.getPaymentById(existingTransaction.id);
-    } else if (pendingPayment) {
-      // mark pending payment as completed
-      await PaymentSvc.updatePayment(pendingPayment.id, {
-        paymentStatus: PaymentStatus.paid,
-      });
-      // The transaction id Stripe itself confirmed above.
-      await BookingRepo.setPaymentTransaction(pendingPayment.id, {
-        transactionId: input.transactionId,
-        method: "stripe",
-      });
-      await this.linkStripePayment(bookingId, input.transactionId);
-      // Re-fetch payment so the included booking reflects the updated
-      // stripePaymentId
-      payment = await PaymentSvc.getPaymentById(pendingPayment.id);
-    } else {
-      // No pending payment found — create a fresh completed payment record.
-      // Amount and currency come from Stripe, not the client's report of them.
-      payment = await PaymentSvc.createPayment({
-        bookingId,
-        amount: verifiedAmount,
-        currency: verifiedCurrency,
-        method: "stripe",
-        paymentType: "full",
-        paymentStatus: PaymentStatus.paid,
-        transactionId: input.transactionId,
-      });
-
-      await this.linkStripePayment(bookingId, input.transactionId);
-      // Ensure returned payment includes latest booking data
-      payment = await PaymentSvc.getPaymentById(payment.id);
-    }
+    await this.linkStripePayment(bookingId, input.transactionId);
+    // Read last, so its booking has the updated stripePaymentId.
+    const payment = await PaymentSvc.getPaymentById(paymentId);
 
     // Paid, so no longer a payment under way; then confirm the booking and
     // approve its lines, from whichever branch recorded the payment (the
@@ -2814,6 +3376,10 @@ export default class BookingSvc {
     // webhook's own settlement (api#562).
     await PaymentSvc.paymentIntentPaid(bookingId, input.transactionId);
     await PaymentSvc.settleBooking(bookingId);
+    // Cancelled since it was looked at above.
+    if (await LatePaymentSvc.giveBack("event", bookingId, paymentIntent)) {
+      throw paidTooLate();
+    }
 
     // No bump here: every write above went through `PaymentRepo` or
     // `BookingRepo`, both of which retire the cache before they return. That
@@ -2821,35 +3387,6 @@ export default class BookingSvc {
     // invalidation moved to the write - this is the one place a stale answer is
     // worst, and it used to depend on remembering a line.
     const booking = await this.getBookingById(bookingId);
-
-    // Record the voucher redemption once payment actually clears — mirrors
-    // AssetBookingSvc/ServiceBookingSvc's confirmPayment. Only ever set by
-    // the direct-venue-booking path (Event.voucherId's schema comment), so
-    // this is a no-op for every template-based Event booking.
-    if (booking.eventId) {
-      prisma.event
-        .findUnique({
-          where: { id: booking.eventId },
-          select: { voucherId: true, discountAmount: true },
-        })
-        .then((event) => {
-          if (!event?.voucherId || event.discountAmount.toNumber() <= 0) return;
-          return prisma.voucherRedemption.create({
-            data: {
-              voucherId: event.voucherId,
-              userId: viewer.userId,
-              eventId: booking.eventId!,
-              discountAmount: event.discountAmount,
-            },
-          });
-        })
-        .catch((e) =>
-          console.error(
-            `Failed to record voucher redemption for booking ${bookingId}`,
-            e,
-          ),
-        );
-    }
 
     const eventHostId = booking.event?.host?.id as string | undefined;
     announceToUser(viewer.userId, "bookings");

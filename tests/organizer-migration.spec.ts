@@ -39,7 +39,7 @@ vi.mock("../src/modules/notifications/user-notification.service", () => ({
   default: { create: vi.fn() },
 }));
 
-import { RoleType } from "@prisma/client";
+import { RoleApplicationType, RoleType } from "@prisma/client";
 import RoleRequestService from "../src/modules/role-request/role-request.service";
 import {
   ALREADY_A_COORDINATOR,
@@ -63,7 +63,7 @@ describe("approving an Event Coordinator application", () => {
   const request = (held: string[]) => ({
     id: "req-1",
     userId: "user-1",
-    roleType: "organizer",
+    roleType: "eventCoordinator",
     status: "pending",
     user: { roleType: held },
     organizerApplication: { specializations: ["wedding", "indoor"] },
@@ -95,7 +95,7 @@ describe("approving an Event Coordinator application", () => {
     );
   });
 
-  it("keeps the event kinds it covers tagged organizer, out of Provider specialties", async () => {
+  it("keeps the event kinds it covers tagged eventCoordinator, out of Provider specialties", async () => {
     findRequestById.mockResolvedValue(request(["providerFoxer"]));
     await RoleRequestService.reviewApplication("req-1", "admin-1", "approved");
     const rows = createMany.mock.calls.flatMap(
@@ -103,7 +103,7 @@ describe("approving an Event Coordinator application", () => {
     );
     for (const category of ["wedding", "indoor"]) {
       expect(rows).toContainEqual(
-        expect.objectContaining({ roleType: "organizer", category }),
+        expect.objectContaining({ roleType: "eventCoordinator", category }),
       );
       expect(rows).not.toContainEqual(
         expect.objectContaining({ roleType: "providerFoxer", category }),
@@ -127,7 +127,7 @@ describe("applying to be an Event Coordinator", () => {
   const approvedClearance = [
     {
       status: "approved",
-      roleType: "organizer",
+      roleType: "eventCoordinator",
       organizerApplication: {
         backgroundClearanceFile: { uploadedBy: "user-1", deletedAt: null },
       },
@@ -155,7 +155,7 @@ describe("applying to be an Event Coordinator", () => {
     });
     findCoordinatorApproval.mockResolvedValue(approved);
     await expect(
-      RoleRequestService.whyCannotApply("user-1", RoleType.organizer),
+      RoleRequestService.whyCannotApply("user-1", RoleApplicationType.eventCoordinator),
     ).resolves.toBe(ALREADY_A_COORDINATOR);
   });
 
@@ -171,7 +171,7 @@ describe("applying to be an Event Coordinator", () => {
       roleRequests: approvedClearance,
     });
     await expect(
-      RoleRequestService.whyCannotApply("user-1", RoleType.organizer),
+      RoleRequestService.whyCannotApply("user-1", RoleApplicationType.eventCoordinator),
     ).resolves.toBeNull();
   });
 
@@ -189,32 +189,32 @@ describe("applying to be an Event Coordinator", () => {
       roleRequests: [],
     });
     await expect(
-      RoleRequestService.whyCannotApply("user-1", RoleType.organizer),
+      RoleRequestService.whyCannotApply("user-1", RoleApplicationType.eventCoordinator),
     ).resolves.toBeNull();
   });
 
   it("is open to a legacy organizer holder without an approved clearance", async () => {
     findUserById.mockResolvedValue({
       id: "user-1",
-      roleType: ["providerFoxer", "organizer"],
+      roleType: ["providerFoxer"],
     });
     findCoordinatorApproval.mockResolvedValue({
       id: "user-1",
-      roleType: ["providerFoxer", "organizer"],
+      roleType: ["providerFoxer"],
       foxerSpecializations: [
         { roleType: "providerFoxer", category: "event_coordinators" },
       ],
       roleRequests: [],
     });
     await expect(
-      RoleRequestService.whyCannotApply("user-1", RoleType.organizer),
+      RoleRequestService.whyCannotApply("user-1", RoleApplicationType.eventCoordinator),
     ).resolves.toBeNull();
   });
 
   it("still sends a non-Provider to the Provider application", async () => {
     findUserById.mockResolvedValue({ id: "user-1", roleType: [] });
     await expect(
-      RoleRequestService.whyCannotApply("user-1", RoleType.organizer),
+      RoleRequestService.whyCannotApply("user-1", RoleApplicationType.eventCoordinator),
     ).resolves.toBe(COORDINATOR_IS_A_SPECIALTY);
   });
 
@@ -222,6 +222,6 @@ describe("applying to be an Event Coordinator", () => {
     findUserById.mockResolvedValue({ id: "user-1", roleType: ["eventFoxer"] });
     await expect(
       RoleRequestService.whyCannotApply("user-1", RoleType.eventFoxer),
-    ).resolves.toMatch(/already has the eventFoxer role/);
+    ).resolves.toMatch(/already have the Event Foxer role/);
   });
 });

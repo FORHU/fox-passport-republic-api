@@ -66,7 +66,7 @@ const HOUR = 60 * 60 * 1000;
 const approvedCoordinator = (userId: string) => [
   {
     status: "approved",
-    roleType: "organizer",
+    roleType: "eventCoordinator",
     organizerApplication: {
       backgroundClearanceFile: { uploadedBy: userId, deletedAt: null },
     },
@@ -942,7 +942,7 @@ describe("Organizer requests", () => {
     expect(where.OR).toContainEqual({
       foxerSpecializations: {
         some: {
-          roleType: { in: ["organizer", "providerFoxer"] },
+          roleType: { in: ["eventCoordinator", "providerFoxer"] },
           category: { contains: "wedding", mode: "insensitive" },
         },
       },

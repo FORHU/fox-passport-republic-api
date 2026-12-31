@@ -1,7 +1,10 @@
 import express from "express";
+import BookingProblemCtrl from "../booking-problem/booking-problem.controller";
+import ChargebackAssessmentCtrl from "../payment/chargeback-assessment.controller";
 import AdminCtrl from "./admin.controller";
 import BookingCtrl from "../booking/booking.controller";
 import PayoutCtrl from "../payout/payout.controller";
+import StripeLedgerCtrl from "../stripe-ledger/stripe-ledger.controller";
 import {
   authenticate,
   requirePermission,
@@ -192,6 +195,20 @@ router.patch(
   AdminCtrl.resolveServiceBookingDispute,
 );
 
+// Problems reported on event, venue and package bookings (api#1000).
+router.get(
+  "/booking-problems",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  BookingProblemCtrl.list,
+);
+router.patch(
+  "/booking-problems/:id",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  BookingProblemCtrl.decide,
+);
+
 // Disputes & Refunds
 router.get(
   "/disputes",
@@ -255,6 +272,19 @@ router.post(
   requirePermission("payouts:hold"),
   PayoutCtrl.releaseHold,
 );
+// What Stripe charged us by kind (D20), and what doesn't match our records.
+router.get(
+  "/stripe-costs",
+  authenticate,
+  requirePermission("payments:read:all"),
+  StripeLedgerCtrl.costs,
+);
+router.get(
+  "/stripe-mismatches",
+  authenticate,
+  requirePermission("payments:read:all"),
+  StripeLedgerCtrl.mismatches,
+);
 // Stripe chargebacks (charge.dispute.*), recorded by the webhook.
 router.get(
   "/payment-disputes",
@@ -262,6 +292,33 @@ router.get(
   requirePermission("disputes:resolve"),
   PayoutCtrl.listPaymentDisputes,
 );
+// What FoxPassport lost on Tokens spent before their payment was undone (D19).
+router.get(
+  "/wallet-losses",
+  authenticate,
+  requirePermission("payments:read:all"),
+  PayoutCtrl.listWalletLosses,
+);
+// Refunded money that people who were already paid still hold (D21).
+router.get(
+  "/supplier-balances",
+  authenticate,
+  requirePermission("payments:read:all"),
+  PayoutCtrl.listSupplierBalances,
+);
+router.get(
+  "/payment-disputes/:id/assessments",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  ChargebackAssessmentCtrl.list,
+);
+router.post(
+  "/payment-disputes/:id/assessments",
+  authenticate,
+  requirePermission("disputes:resolve"),
+  ChargebackAssessmentCtrl.assess,
+);
+// Retired, answers 410 (api#939): refunds are sent by Stripe.
 router.post(
   "/refunds/manual",
   authenticate,
@@ -273,6 +330,20 @@ router.get(
   authenticate,
   requirePermission("refunds:manage"),
   AdminCtrl.getFailedRefunds,
+);
+// Refunds made in Stripe's dashboard that may be for several payouts, and what
+// an admin says they were for (api#938).
+router.get(
+  "/refunds/unassigned",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.getUnassignedRefunds,
+);
+router.post(
+  "/refunds/:id/assign",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.assignRefund,
 );
 router.get(
   "/refunds/:id/failure-reason",
@@ -286,14 +357,22 @@ router.post(
   requirePermission("refunds:manage"),
   AdminCtrl.retryRefund,
 );
+// Retired, answers 410 (api#939): retry or reject the refund instead.
 router.post(
   "/refunds/:id/resolve-manual",
   authenticate,
   requirePermission("refunds:manage"),
   AdminCtrl.resolveManualRefund,
 );
+// An event or venue booking: all of it, one item, or borne by FoxPassport.
+router.post(
+  "/bookings/:id/refund",
+  authenticate,
+  requirePermission("refunds:manage"),
+  AdminCtrl.refundBooking,
+);
 // Itemized (single asset/service transaction) refund — Phase B marketplace
-// admin capability, distinct from the whole-booking /refunds/manual above.
+// admin capability, sent by Stripe.
 router.post(
   "/transactions/:id/refund",
   authenticate,

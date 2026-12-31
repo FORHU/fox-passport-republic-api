@@ -1,0 +1,235 @@
+// Agreements between a Foxer and the company operating FoxPassport (api#942,
+// docs/adr/0016). Not the same as PublicEventAgreement, which is a venue owner
+// agreeing to one event going public.
+//
+// No table here has a foreign key to users, on purpose: these are legal
+// records. They must outlive the account, and must never block deleting it.
+// User ids are kept as plain values, as AuditLog does.
+//
+// Database triggers (migration 20261228120000_agreements) refuse changes to
+// published text, sent agreements, signatures and history. Prisma can't show
+// triggers, CHECKs or the partial unique indexes; the migration is the record:
+//   agreement_template_versions: one published version for each template
+//   agreements: one active agreement for each person and role
+
+enum AgreementTemplateVersionStatus {
+  draft
+  published
+  retired
+}
+
+enum AgreementStatus {
+  draft
+  awaiting_acceptance
+  awaiting_countersignature
+  active
+  expired
+  terminated
+  // Replaced by an amendment or a renewal.
+  superseded
+  // The Foxer said no, or took back an acceptance nobody had countersigned.
+  declined
+  // Closed before it was active: FoxPassport took it back, it wasn't signed in
+  // time, or another agreement for the role became active.
+  withdrawn
+}
+
+enum AgreementKind {
+  original
+  amendment
+  renewal
+}
+
+enum AgreementSignerCapacity {
+  foxer
+  company_representative
+}
+
+enum AgreementDisputeStatus {
+  open
+  resolved
+  dismissed
+}
+
+enum AgreementDisputeCategory {
+  payment
+  service_delivery
+  conduct
+  termination
+  other
+}
+
+enum AgreementDisputeEventType {
+  opened
+  evidence
+  decided
+  // A refund or payout made because of it. A record only: it moves no money.
+  adjustment
+}
+
+/// The standard agreement for one Foxer role.
+model AgreementTemplate {
+  id        String   @id @default(uuid())
+  role      RoleType @unique
+  createdAt DateTime @default(now())
+
+  versions AgreementTemplateVersion[]
+
+  @@map("agreement_templates")
+}
+
+model AgreementTemplateVersion {
+  id              String                         @id @default(uuid())
+  templateId      String
+  version         Int
+  status          AgreementTemplateVersionStatus @default(draft)
+  title           String
+  // [{ key, heading, body }], in reading order.
+  clauses         Json
+  // [{ key, label, type, required, after? }]: the commercial terms an
+  // agreement on this version must carry (agreement.terms.ts).
+  termsDefinition Json
+  createdById     String
+  publishedById   String?
+  publishedAt     DateTime?
+  retiredAt       DateTime?
+  createdAt       DateTime                       @default(now())
+  updatedAt       DateTime                       @updatedAt
+
+  template   AgreementTemplate @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  agreements Agreement[]
+
+  @@unique([templateId, version])
+  @@map("agreement_template_versions")
+}
+
+model Agreement {
+  id                  String          @id @default(uuid())
+  // The Foxer. No foreign key, see the top of this file.
+  userId              String
+  role                RoleType
+  kind                AgreementKind   @default(original)
+  // The agreement an amendment or a renewal replaces.
+  previousAgreementId String?
+  templateVersionId   String
+  // This person's own terms, checked against the version's termsDefinition.
+  // Money and percentages are decimal strings.
+  terms               Json
+  effectiveAt         DateTime
+  // Null: no end date.
+  expiresAt           DateTime?
+  // SHA-256 of the exact text and terms, set when it is sent to the Foxer.
+  contentHash         String?
+  // The person's name in the signed text, and the last moment both sides can
+  // sign. Set with the hash; the date isn't part of the text.
+  partyName           String?
+  signBy              DateTime?
+  status              AgreementStatus @default(draft)
+  createdById         String
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  templateVersion   AgreementTemplateVersion @relation(fields: [templateVersionId], references: [id], onDelete: Restrict)
+  previousAgreement Agreement?               @relation("AgreementChain", fields: [previousAgreementId], references: [id], onDelete: Restrict)
+  nextAgreements    Agreement[]              @relation("AgreementChain")
+  signatures        AgreementSignature[]
+  events            AgreementEvent[]
+  disputes          AgreementDispute[]
+  chargebacks       ChargebackAssessment[]
+
+  @@index([userId, role])
+  @@index([status, expiresAt])
+  @@index([status, signBy])
+  @@index([previousAgreementId])
+  @@index([templateVersionId])
+  @@map("agreements")
+}
+
+/// Never changed or deleted.
+model AgreementSignature {
+  id          String                  @id @default(uuid())
+  agreementId String
+  signerId    String
+  // The name at signing: the account's own name goes when it is deleted.
+  signerName  String
+  capacity    AgreementSignerCapacity
+  // What was signed; equals Agreement.contentHash.
+  contentHash String
+  ipAddress   String?
+  userAgent   String?
+  signedAt    DateTime                @default(now())
+
+  agreement Agreement @relation(fields: [agreementId], references: [id], onDelete: Restrict)
+
+  @@unique([agreementId, capacity])
+  @@map("agreement_signatures")
+}
+
+/// Every state change of an agreement. Never changed or deleted.
+model AgreementEvent {
+  id          String           @id @default(uuid())
+  agreementId String
+  // Null when the agreement was made.
+  fromStatus  AgreementStatus?
+  toStatus    AgreementStatus
+  // Null when the system did it (expiry).
+  actorId     String?
+  reason      String?
+  createdAt   DateTime         @default(now())
+
+  agreement Agreement @relation(fields: [agreementId], references: [id], onDelete: Restrict)
+
+  @@index([agreementId, createdAt])
+  @@map("agreement_events")
+}
+
+/// A dispute raised by either party to a signed agreement. The opening
+/// statement is permanent, and somebody else decides it. The partial unique
+/// indexes allow one open dispute for each category and booking (or agreement).
+model AgreementDispute {
+  id          String                   @id @default(uuid())
+  agreementId String
+  // Agreement.userId, kept here to find the payouts it holds.
+  foxerId     String
+  category    AgreementDisputeCategory
+  // A Booking, AssetBooking or ServiceBooking this Foxer is paid for. While the
+  // dispute is open, their payouts for it wait.
+  bookingId   String?
+  openedById  String
+  statement   String
+  status      AgreementDisputeStatus   @default(open)
+  decision    String?
+  decidedById String?
+  decidedAt   DateTime?
+  createdAt   DateTime                 @default(now())
+  updatedAt   DateTime                 @updatedAt
+
+  agreement Agreement               @relation(fields: [agreementId], references: [id], onDelete: Restrict)
+  events    AgreementDisputeEvent[]
+
+  @@index([agreementId, createdAt])
+  @@index([status, createdAt])
+  @@index([foxerId, bookingId])
+  @@map("agreement_disputes")
+}
+
+/// The dispute's audit trail. Never changed or deleted.
+model AgreementDisputeEvent {
+  id         String                    @id @default(uuid())
+  disputeId  String
+  type       AgreementDisputeEventType
+  fromStatus AgreementDisputeStatus?
+  toStatus   AgreementDisputeStatus
+  actorId    String
+  note       String
+  // Set on an adjustment: one of the two, and its amount at that moment.
+  refundId   String?
+  payoutId   String?
+  amount     Decimal?                  @db.Decimal(12, 2)
+  createdAt  DateTime                  @default(now())
+
+  dispute AgreementDispute @relation(fields: [disputeId], references: [id], onDelete: Restrict)
+
+  @@index([disputeId, createdAt])
+  @@map("agreement_dispute_events")
+}

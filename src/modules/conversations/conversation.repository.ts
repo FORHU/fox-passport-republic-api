@@ -1,5 +1,9 @@
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
-import type { BidStatus, InboxCounterpart } from "@prisma/client";
+import type {
+  BidStatus,
+  ConversationRole,
+  InboxCounterpart,
+} from "@prisma/client";
 import AppointmentAccess from "../appointment/appointment.access";
 
 // `roleType` lets the chat show what each person is on the platform (Venue
@@ -22,6 +26,14 @@ const INBOX_INCLUDE = {
   inboxVenue: { select: { id: true, name: true } },
   inboxEvent: { select: { id: true, name: true } },
   guest: { select: PARTICIPANT_SELECT },
+} as const;
+
+// An event's group chat names its Event, so a citizen can open the Event's
+// inbox from it (Text the Foxers).
+const EVENT_CHAT_INCLUDE = {
+  booking: { select: { eventId: true } },
+  // A Foxers-only side chat names its Event.
+  foxerEvent: { select: { id: true, name: true } },
 } as const;
 
 // Small preview, not the full Post shape — just enough for a chat bubble to
@@ -82,6 +94,28 @@ export default class ConversationRepository {
     });
   }
 
+  /** Messages someone sent in a chat, leaving out the app's own notices. */
+  static countSentBy(
+    conversationId: string,
+    senderId: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    return db.message.count({
+      where: { conversationId, senderId, type: { not: "system" } },
+    });
+  }
+
+  /**
+   * Holds the conversation's row until the transaction ends, so two sends
+   * that each check something about it before saving go one at a time.
+   * Answers the status it has once held.
+   */
+  static async lockForSend(id: string, db: AppTransactionClient) {
+    const rows = await db.$queryRaw<{ status: string }[]>`
+      SELECT status FROM conversations WHERE id = ${id} FOR UPDATE`;
+    return rows[0]?.status ?? null;
+  }
+
   static async findById(id: string) {
     return prisma.conversation.findUnique({
       where: { id },
@@ -120,6 +154,7 @@ export default class ConversationRepository {
         userA: { select: PAIR_SELECT },
         userB: { select: PAIR_SELECT },
         ...INBOX_INCLUDE,
+        ...EVENT_CHAT_INCLUDE,
         participants: { include: { user: { select: PARTICIPANT_SELECT } } },
         // Most recent message (any sender) for the list preview — a
         // different shape than the unread count below, so it's a separate
@@ -185,6 +220,7 @@ export default class ConversationRepository {
         userA: { select: PAIR_SELECT },
         userB: { select: PAIR_SELECT },
         ...INBOX_INCLUDE,
+        ...EVENT_CHAT_INCLUDE,
         participants: { include: { user: { select: PARTICIPANT_SELECT } } },
         messages: {
           orderBy: { createdAt: "desc" },
@@ -203,6 +239,28 @@ export default class ConversationRepository {
         },
         settings: { where: { userId } },
       },
+    });
+  }
+
+  /** A Foxers-only side chat of an Event, with each member's role. */
+  static async createFoxerChat(data: {
+    eventId: string;
+    creatorId: string;
+    name: string;
+    members: Map<string, ConversationRole>;
+  }) {
+    return prisma.conversation.create({
+      data: {
+        isGroup: true,
+        name: data.name,
+        initiatorId: data.creatorId,
+        status: "accepted",
+        foxerEventId: data.eventId,
+        participants: {
+          create: [...data.members].map(([userId, role]) => ({ userId, role })),
+        },
+      },
+      select: { id: true },
     });
   }
 
@@ -393,6 +451,10 @@ export default class ConversationRepository {
   // Group-membership notices ("X left the group", "X added Y") — attributed
   // to the acting user as senderId, but rendered client-side as a centered
   // notice rather than a bubble (see Message.type).
+  static setAdminsOnly(id: string, adminsOnly: boolean) {
+    return prisma.conversation.update({ where: { id }, data: { adminsOnly } });
+  }
+
   static async createSystemMessage(
     conversationId: string,
     senderId: string,

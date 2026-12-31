@@ -126,7 +126,9 @@ describe("the checks that were already there still hold", () => {
     expect(bookingRepo.setHasReview).toHaveBeenCalledWith("b1", true);
   });
 
-  it("refuses a booking belonging to somebody else", async () => {
+  // api#899: someone else's booking reads as missing, so a stranger can't
+  // learn that it exists.
+  it("refuses a booking belonging to somebody else as if it didn't exist", async () => {
     db.booking.findUnique.mockResolvedValue({
       id: "b1",
       userId: "someone-else",
@@ -140,7 +142,7 @@ describe("the checks that were already there still hold", () => {
     });
 
     await expect(ReviewSvc.createReview(VALID)).rejects.toThrow(
-      /does not belong to you/i,
+      /^Booking not found$/,
     );
   });
 

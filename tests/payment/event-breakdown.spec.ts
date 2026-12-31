@@ -14,7 +14,11 @@ import {
 const Decimal = Prisma.Decimal;
 
 vi.mock("../../src/utils/prisma", () => ({
-  prisma: { platformFeeConfig: { findMany: vi.fn() } },
+  prisma: {
+    // No fee policy version: the separate fees apply.
+    feePolicyVersion: { findFirst: async () => null },
+    platformFeeConfig: { findMany: vi.fn() },
+  },
 }));
 
 const findMany = prisma.platformFeeConfig.findMany as unknown as ReturnType<
@@ -162,6 +166,33 @@ describe("buildEventBreakdown (#264 T4)", () => {
       processingFee: 90,
       lineTotal: 3540,
     });
+  });
+
+  it("charges flat-rate gear once, whatever its quantity (api#859)", () => {
+    const rates = {
+      commissionPct: 10,
+      platformFees: [{ percentage: 5 }, { percentage: 5 }],
+      processingFeePct: 3,
+    };
+    const b = buildEventBreakdown(
+      [
+        { kind: "asset", unitPrice: 1500, quantity: 10, billingRate: "flat" },
+        {
+          kind: "asset",
+          unitPrice: 1500,
+          quantity: 10,
+          billingRate: "one_time",
+        },
+      ],
+      rates,
+    );
+    expect(b.lines[0]).toMatchObject({
+      quantity: 10,
+      price: 1500,
+      lineTotal: 1770,
+    });
+    // One-time gear is still per unit.
+    expect(b.lines[1]).toMatchObject({ quantity: 10, price: 15000 });
   });
 
   it("takes a 1% fee as 1%, never 100%", () => {

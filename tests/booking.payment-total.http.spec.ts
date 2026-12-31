@@ -11,6 +11,7 @@ import {
 const stripeApi = vi.hoisted(() => ({
   create: vi.fn(),
   retrieve: vi.fn(),
+  createCustomer: vi.fn(),
 }));
 vi.mock("stripe", () => ({
   default: class {
@@ -20,6 +21,7 @@ vi.mock("stripe", () => ({
       cancel: vi.fn(),
     };
     refunds = { create: vi.fn() };
+    customers = { create: stripeApi.createCustomer };
   },
 }));
 
@@ -226,9 +228,15 @@ describe("booking payments follow the total (HTTP)", () => {
     ).id;
   });
 
+  let customers = 0;
   beforeEach(async () => {
     stripeApi.create.mockReset();
     stripeApi.retrieve.mockReset();
+    // A new Stripe customer for whoever pays first (api#879).
+    stripeApi.createCustomer.mockReset();
+    stripeApi.createCustomer.mockImplementation(async () => ({
+      id: `cus_${run}_${customers++}`,
+    }));
     // Stripe remembers the intents it made: a second start asks it about the
     // first one before making another (api#562).
     const made = new Map<string, Record<string, unknown>>();
@@ -296,8 +304,9 @@ describe("booking payments follow the total (HTTP)", () => {
 
   describe("starting a payment", () => {
     it("is refused for someone else's booking", async () => {
+      // api#899: answered as if the booking didn't exist.
       const res = await startPay(stranger, { bookingId: bk.ph, amount: 100 });
-      expect(res.status).toBe(403);
+      expect(res.status).toBe(404);
       expect(stripeApi.create).not.toHaveBeenCalled();
     });
 
@@ -323,6 +332,33 @@ describe("booking payments follow the total (HTTP)", () => {
         metadata: { bookingId: bk.ph },
       });
       expect(options?.idempotencyKey).toEqual(expect.any(String));
+    });
+
+    it("is made for the payer's Stripe customer, so the card can be saved (api#879)", async () => {
+      stripeApi.createCustomer.mockResolvedValueOnce({ id: `cus_${run}` });
+      await prisma.user.update({
+        where: { id: client.id },
+        data: { stripeCustomerId: null },
+      });
+
+      const res = await startPay(client, { bookingId: bk.ph, amount: 100 });
+
+      expect(res.status).toBe(200);
+      const [params] = stripeApi.create.mock.calls[0];
+      expect(params.customer).toBe(`cus_${run}`);
+      const payer = await prisma.user.findUniqueOrThrow({
+        where: { id: client.id },
+        select: { stripeCustomerId: true },
+      });
+      expect(payer.stripeCustomerId).toBe(`cus_${run}`);
+      // A refused payment makes no customer.
+      stripeApi.createCustomer.mockClear();
+      await prisma.user.update({
+        where: { id: stranger.id },
+        data: { stripeCustomerId: null },
+      });
+      await startPay(stranger, { bookingId: bk.ph, amount: 100 });
+      expect(stripeApi.createCustomer).not.toHaveBeenCalled();
     });
 
     it("works without an amount, and refuses another currency", async () => {
@@ -395,7 +431,7 @@ describe("booking payments follow the total (HTTP)", () => {
       for (const id of [items.asset, items.service]) {
         expect(
           (await startPay(stranger, { bookingId: id, amount: 100 })).status,
-        ).toBe(403);
+        ).toBe(404);
         expect(
           (await startPay(client, { bookingId: id, amount: 5 })).status,
         ).toBe(409);

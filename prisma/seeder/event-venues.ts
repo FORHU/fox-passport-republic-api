@@ -5,6 +5,8 @@ import {
   TransactionStatus,
 } from "@prisma/client";
 
+import { BULK_EVENT_VENUE_INDEX, bulkVenueId } from "./realistic-data";
+
 type Db = PrismaClient | Prisma.TransactionClient;
 
 /**
@@ -158,8 +160,8 @@ export const EVENT_VENUES: Record<
 
 /** The bulk test events use the bulk test venue of their city. */
 export const BULK_EVENT_VENUES: Record<string, string> = {
-  Manila: "seed-venue-bulk-test-venue-32---manila",
-  Taguig: "seed-venue-bulk-test-venue-33---taguig",
+  Manila: bulkVenueId(BULK_EVENT_VENUE_INDEX.Manila),
+  Taguig: bulkVenueId(BULK_EVENT_VENUE_INDEX.Taguig),
 };
 
 /**

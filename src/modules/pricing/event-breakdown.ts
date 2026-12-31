@@ -1,5 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { AppError } from "../../utils/errors";
+import { billedQuantity } from "../../utils/pricing";
 import type { EventItemType } from "./event-item-fee";
 
 /**
@@ -60,6 +61,11 @@ export interface EventBreakdownInputLine {
    * Unset or 0 means 1, as event pricing has always read it (`quantity || 1`).
    */
   quantity?: number | null;
+  /**
+   * The gear's rate. `flat` is one price whatever the quantity (api#859);
+   * any other rate, or none, is charged per unit as before.
+   */
+  billingRate?: string | null;
 }
 
 /** One priced line, as the client sees it. Percentages are in percent. */
@@ -71,7 +77,10 @@ export interface EventBreakdownLine {
   category: string | null;
   quantity: number;
   unitPrice: number;
-  /** The Foxer's price for this line: unitPrice × quantity. Paid in full. */
+  /**
+   * The Foxer's price for this line: unitPrice × quantity, or unitPrice alone
+   * for `flat` gear. Paid in full.
+   */
   price: number;
   commissionPct: number;
   commission: number;
@@ -100,6 +109,11 @@ export interface EventBreakdown {
   /** Alias of `total` for current API consumers (plan §4.4). */
   estimatedTotal: number;
   currency: string;
+  /**
+   * The unified fee policy that priced it, for the booking to store
+   * (`Event.feePolicyId`). Absent under the older separate fees.
+   */
+  feePolicyId?: string;
 }
 
 /** The FoxPassport fee for one line, and the rule it came from. */
@@ -217,7 +231,9 @@ export function buildEventBreakdown(
     const unitPrice = money(
       toDecimal(line.unitPrice, `The ${line.kind} price`),
     );
-    const price = money(unitPrice.times(quantity));
+    const price = money(
+      unitPrice.times(billedQuantity(line.billingRate, quantity)),
+    );
     const fee = rates.platformFees[i];
     const feePct = checkPercent(fee.percentage, "The FoxPassport fee");
 
@@ -356,6 +372,14 @@ interface Listing {
   id?: string;
   price?: MoneyInput;
   category?: string | null;
+  /** What a Supplier is paid by (api#858); needed to price a booking. */
+  billingRate?: string;
+}
+
+/** Gear also needs its rate: `flat` gear is priced once (api#859). */
+interface GearListing extends Listing {
+  billingRate: string;
+  ownerId?: string;
 }
 
 /**
@@ -370,7 +394,7 @@ export interface EventTemplateForBreakdown {
         id?: string;
         supplierWithdrawnAt?: Date | string | null;
         quantity?: number | null;
-        asset?: (Listing & { ownerId?: string }) | null;
+        asset?: GearListing | null;
       }[]
     | null;
   templateServices?:
@@ -450,6 +474,7 @@ export function eventTemplateLines(
       category: requireCategory(ta.asset, "asset"),
       unitPrice: ta.asset.price,
       quantity: ta.quantity,
+      billingRate: ta.asset.billingRate,
     });
   }
   for (const ts of template.templateServices ?? []) {
@@ -463,6 +488,7 @@ export function eventTemplateLines(
       listingId: ts.service.id,
       foxerId: ts.service.ownerId,
       category: requireCategory(ts.service, "service"),
+      ...(ts.service.billingRate && { billingRate: ts.service.billingRate }),
       unitPrice: ts.service.price,
     });
   }
@@ -476,6 +502,7 @@ export function eventTemplateLines(
       listingId: tv.venue.id,
       foxerId: tv.venue.mayorId,
       category: requireCategory(tv.venue, "venue"),
+      ...(tv.venue.billingRate && { billingRate: tv.venue.billingRate }),
       unitPrice:
         (tv.venue.id !== undefined
           ? venuePrices?.get(tv.venue.id)

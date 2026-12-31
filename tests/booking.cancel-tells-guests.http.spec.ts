@@ -14,6 +14,7 @@ import { createTestToken } from "./setup";
 import app from "../src/app";
 import { bookingCache } from "../src/utils/cache-namespaces";
 import BookingEditRequestSvc from "../src/modules/booking-edit-request/booking-edit-request.service";
+import PaymentRepo from "../src/modules/payment/payment.repository";
 
 const emails = vi.hoisted(() => ({
   booker: vi.fn(async () => true),
@@ -68,6 +69,9 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
       where: { booking: { eventId } },
     });
     await prisma.eventVenueTransaction.deleteMany({ where: { eventId } });
+    const paidBy = { payerId: owner.id };
+    await prisma.payment.deleteMany({ where: { invoice: paidBy } });
+    await prisma.invoice.deleteMany({ where: paidBy });
     await prisma.booking.deleteMany({ where: { eventId } });
   };
 
@@ -239,6 +243,16 @@ describe("cancelling a booking tells its guests (HTTP)", () => {
         agreedPrice: 1000,
         status: "approved",
       },
+    });
+    await PaymentRepo.createPayment({
+      bookingId,
+      amount: 1_000_000,
+      currency: "PHP",
+      transactionId: `pi_told_${run}`,
+      method: "stripe",
+      paymentType: "full",
+      paymentStatus: "paid",
+      paidAt: new Date(),
     });
     const DAY = 86_400_000;
     const newStart = new Date(startAt.getTime() + DAY);

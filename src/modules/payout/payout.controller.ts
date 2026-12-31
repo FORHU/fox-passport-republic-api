@@ -5,6 +5,8 @@ import { PayoutFailureReason, PayoutStatus } from "@prisma/client";
 import PayoutSvc from "./payout.service";
 import PayoutHoldSvc from "./payout-hold.service";
 import PaymentDisputeSvc from "../payment/payment-dispute.service";
+import SupplierBalanceSvc from "./supplier-balance.service";
+import WalletReversalSvc from "../voice/wallet-reversal.service";
 
 const myPayoutsSchema = Joi.object({
   page: Joi.number().integer().min(1).default(1),
@@ -36,6 +38,7 @@ const holdListSchema = Joi.object({
 
 const disputeListSchema = Joi.object({
   status: Joi.string().max(40),
+  review: Joi.boolean(),
   page: Joi.number().integer().min(1).default(1),
   limit: Joi.number().integer().min(1).max(100).default(20),
 });
@@ -63,6 +66,16 @@ export default class PayoutCtrl {
         pagination: result.pagination,
         totals: result.totals,
       });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  // GET /v1/payouts/me/upcoming
+  static async getMyUpcoming(req: Request, res: Response) {
+    try {
+      const data = await PayoutSvc.getUpcomingForProvider(req.user!.userId);
+      return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
     }
@@ -153,7 +166,7 @@ export default class PayoutCtrl {
     }
   }
 
-  // GET /v1/admin/payment-disputes?status=&page=&limit=
+  // GET /v1/admin/payment-disputes?status=&review=&page=&limit=
   static async listPaymentDisputes(req: Request, res: Response) {
     try {
       const { error, value } = disputeListSchema.validate(req.query);
@@ -165,6 +178,57 @@ export default class PayoutCtrl {
         success: true,
         data: result.disputes,
         pagination: result.pagination,
+      });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  // GET /v1/admin/wallet-losses?page=&limit=
+  static async listWalletLosses(req: Request, res: Response) {
+    try {
+      const { error, value } = myPayoutsSchema.validate(req.query);
+      if (error) {
+        return sendClientError(res, error, 400, { success: true });
+      }
+      const { page, limit } = value;
+      const { entries, count, total } = await WalletReversalSvc.losses(
+        page,
+        limit,
+      );
+      return res.status(200).json({
+        success: true,
+        data: { entries, total: total.toFixed(2), currency: "PHP" },
+        pagination: {
+          page,
+          limit,
+          total: count,
+          totalPages: Math.max(1, Math.ceil(count / limit)),
+        },
+      });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  // GET /v1/admin/supplier-balances?page=&limit=
+  static async listSupplierBalances(req: Request, res: Response) {
+    try {
+      const { error, value } = myPayoutsSchema.validate(req.query);
+      if (error) {
+        return sendClientError(res, error, 400, { success: true });
+      }
+      const { page, limit } = value;
+      const { balances, total } = await SupplierBalanceSvc.list(page, limit);
+      return res.status(200).json({
+        success: true,
+        data: balances,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
       });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });

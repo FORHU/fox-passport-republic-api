@@ -14,6 +14,15 @@ const m = vi.hoisted(() => ({
   email: vi.fn(),
 }));
 
+// Covered in tests/late-payment.integration.test.ts (api#964).
+vi.mock("../../src/modules/refund/late-payment.service", async (original) => ({
+  ...(await original<object>()),
+  default: {
+    giveBack: vi.fn(async () => false),
+    giveBackItem: vi.fn(async () => false),
+  },
+}));
+
 vi.mock("../../src/infrastructure/socket/invalidate", () => ({
   announceToAdmins: vi.fn(),
   announceToUser: vi.fn(),
@@ -206,12 +215,13 @@ describe.each([
       expect(m.upsert).not.toHaveBeenCalled();
     });
 
+    // api#899: someone else is answered as if the booking didn't exist.
     it("still refuses someone else on the success page", async () => {
       vi.spyOn(Repo, "findById").mockResolvedValue(itemBooking() as never);
 
       await expect(
         Svc.confirmPayment("item_1", "pi_item_1", "stripe", "someone-else"),
-      ).rejects.toThrow("Unauthorized");
+      ).rejects.toThrow(/booking not found/);
     });
   },
 );

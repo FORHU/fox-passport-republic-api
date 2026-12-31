@@ -49,7 +49,10 @@ vi.mock("../src/utils/prisma", () => ({
     $transaction: async (run: (tx: unknown) => unknown) =>
       run({
         booking: {
-          findUnique: async () => ({ supplierWithdrawalPriceReview: null }),
+          findUnique: async () => ({
+            supplierWithdrawalPriceReview: null,
+            totalAmount: { toNumber: () => 1000 },
+          }),
         },
       }),
     eventVenueTransaction: { findFirst: m.venue },

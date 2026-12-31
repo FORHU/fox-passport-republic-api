@@ -1,5 +1,6 @@
 import { prisma } from "../../utils/prisma";
 import { venueCache } from "../../utils/cache-namespaces";
+import { LISTING_VIDEO } from "../../utils/listing-images";
 import {
   VenueStatus,
   BillingRate,
@@ -52,6 +53,7 @@ export default class VenueRepo {
     lng?: number;
     boundary?: Prisma.InputJsonValue;
     imgIds: string[];
+    videoFileId?: string | null;
     spaceType: string[];
     amenities: string[];
     techAv: string[];
@@ -94,6 +96,7 @@ export default class VenueRepo {
         include: {
           mayor: mayorSelect,
           images: true,
+          video: LISTING_VIDEO,
           packages: true,
           recommendedAssets: true,
           recommendedServices: true,
@@ -110,6 +113,7 @@ export default class VenueRepo {
       where: { id },
       include: {
         images: true,
+        video: LISTING_VIDEO,
         mayor: {
           select: {
             id: true,
@@ -219,6 +223,7 @@ export default class VenueRepo {
       queryArgs.include = {
         mayor: mayorSelect,
         images: true,
+        video: LISTING_VIDEO,
         packages: true,
         cancellationPolicy: {
           include: { rules: { orderBy: { hoursBeforeEvent: "desc" } } },
@@ -246,7 +251,7 @@ export default class VenueRepo {
         ...(filters?.status ? { status: filters.status } : {}),
       },
       orderBy: { createdAt: "desc" },
-      include: { mayor: mayorSelect, images: true },
+      include: { mayor: mayorSelect, images: true, video: LISTING_VIDEO },
     });
   }
 
@@ -256,6 +261,7 @@ export default class VenueRepo {
       include: {
         mayor: mayorSelect,
         images: true,
+        video: LISTING_VIDEO,
         packages: true,
         cancellationPolicy: {
           include: { rules: { orderBy: { hoursBeforeEvent: "desc" } } },
@@ -291,6 +297,7 @@ export default class VenueRepo {
       lng: number;
       boundary: Prisma.InputJsonValue;
       imgIds: string[];
+      videoFileId: string | null;
       spaceType: string[];
       amenities: string[];
       techAv: string[];
@@ -316,6 +323,7 @@ export default class VenueRepo {
         include: {
           mayor: mayorSelect,
           images: true,
+          video: LISTING_VIDEO,
           packages: true,
           recommendedAssets: true,
           recommendedServices: true,

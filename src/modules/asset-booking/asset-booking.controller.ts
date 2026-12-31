@@ -35,6 +35,8 @@ export default class AssetBookingCtrl {
       }),
       notes: Joi.string().allow("").optional(),
       voucherCode: Joi.string().trim().uppercase().allow("").optional(),
+      // The total the person was shown, only ever compared (api#850).
+      quotedTotal: Joi.number().min(0).optional(),
       // NOTE: totalAmount intentionally not accepted — always server-computed.
     });
 
@@ -183,6 +185,19 @@ export default class AssetBookingCtrl {
         req.user!.userId,
       );
       return res.status(200).json({ success: true, data: booking });
+    } catch (e: unknown) {
+      return sendFailure(res, e, 400, { success: true });
+    }
+  }
+
+  // GET /asset/bookings/:id/cancel-preview
+  static async previewCancel(req: Request, res: Response) {
+    try {
+      const preview = await AssetBookingSvc.previewCancel(
+        req.params.id,
+        req.user!.userId,
+      );
+      return res.status(200).json({ success: true, data: preview });
     } catch (e: unknown) {
       return sendFailure(res, e, 400, { success: true });
     }

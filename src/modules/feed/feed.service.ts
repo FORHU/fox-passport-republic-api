@@ -13,7 +13,12 @@ import {
   ReactionType,
   RoleType,
 } from "@prisma/client";
-import FeedRepo, { FeedFilters, QueryFeedOptions } from "./feed.repository";
+import FeedRepo, {
+  FEED_CATEGORIES,
+  FeedFilters,
+  MapBox,
+  QueryFeedOptions,
+} from "./feed.repository";
 import {
   FRESH_POOL_SIZE,
   OLDER_POOL_SIZE,
@@ -29,7 +34,7 @@ import {
 } from "../../utils/feed-ranking";
 import PassportSvc from "../passport/passport.service";
 import S3Svc from "../s3/s3.service";
-import { convertVoice } from "../../utils/voice";
+import { convertVoice, VOICE_MAX_SECONDS } from "../../utils/voice";
 import NotificationService from "../notifications/user-notification.service";
 import { feedTargetMetadata } from "../notifications/feed-notification-target";
 import { prisma } from "../../utils/prisma";
@@ -212,7 +217,7 @@ function broadcastCommentsCount(postId: string): void {
     .catch(() => {});
 }
 
-/** The marketplace roles that may post on Republic (api#644). */
+/** The marketplace roles whose posts take the full media allowance. */
 const POSTING_ROLES: RoleType[] = [
   RoleType.venueFoxer,
   RoleType.providerFoxer,
@@ -220,18 +225,37 @@ const POSTING_ROLES: RoleType[] = [
   RoleType.investor,
 ];
 
+/** How many photos a citizen's post holds; a video stands alone (api#882). */
+export const CITIZEN_MAX_PHOTOS = 4;
+
+/** A video, told by its file the way the feed's Videos query tells it. */
+const VIDEO_FILE = /\.(mp4|mov|webm|m4v)$/i;
+const isVideoUrl = (url: string) => VIDEO_FILE.test(url.split("?")[0]);
+
 /**
- * Only Foxers, and admins, write posts and reposts (api#644). Reading,
- * reacting, commenting, saving and sharing stay open to everyone, and posts
- * made before this stay with their authors.
+ * Everyone posts and reposts on Republic (api#882, after api#644 had kept it
+ * to Foxers). Foxers, Partners and admins keep the request's limit of 10
+ * photos or videos; anyone else's post holds up to CITIZEN_MAX_PHOTOS photos,
+ * or one video. Every video is held to 30 seconds when it is uploaded.
  */
-function assertCanPost(user: AuthenticatedUser) {
+function assertMediaAllowed(user: AuthenticatedUser, mediaUrls: string[]) {
   if (can(user, "feed:post-for-anyone")) return;
   if (user.roleType.some((r) => POSTING_ROLES.includes(r))) return;
-  throw new AppError("Only Foxers can post on Republic.", 403, "FOXERS_ONLY");
+  const videos = mediaUrls.filter(isVideoUrl).length;
+  const fits =
+    videos === 0
+      ? mediaUrls.length <= CITIZEN_MAX_PHOTOS
+      : mediaUrls.length === 1;
+  if (!fits) {
+    throw new AppError(
+      `A post can have up to ${CITIZEN_MAX_PHOTOS} photos, or one video.`,
+      400,
+      "CITIZEN_MEDIA_LIMIT",
+    );
+  }
 }
 
-const VOICE_COMMENT_MAX_SECONDS = 60;
+const VOICE_COMMENT_MAX_SECONDS = VOICE_MAX_SECONDS;
 
 /** A comment as the apps read it: its recording gathered under `voice`. */
 function withVoice<
@@ -256,6 +280,54 @@ function withVoice<
     // There is no way to pin a comment yet.
     pinned: false,
     likedByCreator: likedByCreator.has(comment.id),
+  };
+}
+
+/** One pin on the Home map (api#871). */
+export interface MapPin {
+  kind: "event" | "venue" | "service" | "asset";
+  id: string;
+  name: string;
+  /** The occasion for an event, `venues` for a venue, else the listing's. */
+  category: string;
+  city: string | null;
+  lat: number;
+  lng: number;
+  /** What it costs; null when it cannot be priced. */
+  price: number | null;
+  billingRate: string | null;
+  imageUrl: string | null;
+  /** Who runs it, so the app can open their profile; null when unknown. */
+  ownerId: string | null;
+  ownerName: string | null;
+  /** A video reel about it (or its owner's) to play; null when none. */
+  reelPostId: string | null;
+}
+
+/** Half-sizes, in degrees, of the boxes tried around a point, smallest first. */
+const NEAR_STEPS = [0.1, 0.3, 0.9, 2.7, 8.1];
+
+/** Squared flat-earth distance, enough to order pins. */
+function away(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number },
+) {
+  const dLat = a.lat - b.lat;
+  const dLng = (a.lng - b.lng) * Math.cos((b.lat * Math.PI) / 180);
+  return dLat * dLat + dLng * dLng;
+}
+
+/** The box `half` degrees of latitude around a point, as wide on the ground. */
+export function boxAround(
+  at: { lat: number; lng: number },
+  half: number,
+): MapBox {
+  const cos = Math.max(0.2, Math.cos((at.lat * Math.PI) / 180));
+  return {
+    north: Math.min(90, at.lat + half),
+    south: Math.max(-90, at.lat - half),
+    east: Math.min(180, at.lng + half / cos),
+    west: Math.max(-180, at.lng - half / cos),
   };
 }
 
@@ -298,6 +370,7 @@ export default class FeedService {
       authorId: options.authorId,
       search: options.search,
       viewerId,
+      categories: options.categories,
     };
     const followingIds: Set<string> = viewerId
       ? await FeedRepo.getFollowingIds(viewerId)
@@ -361,6 +434,161 @@ export default class FeedService {
       // skew can't hide or double-count a post.
       anchor: anchor.toISOString(),
     };
+  }
+
+  /**
+   * The Home map's pins (api#871). With `categories`, the listings in them
+   * (venues when `venues` is one, public event packages when `events` is,
+   * api#890); without, everything: events, venues, and Provider Foxers'
+   * services and gear.
+   *
+   * Inside `box`; or, from `near`, the nearest ones, nearest first: boxes
+   * around the point grow until enough are found, so the map always opens on
+   * something even far from anyone.
+   */
+  static async getMapPins(options: {
+    box?: MapBox;
+    near?: { lat: number; lng: number };
+    categories?: readonly string[];
+    limit?: number;
+  }): Promise<MapPin[]> {
+    const limit = options.limit ?? 100;
+    const categories =
+      options.categories && options.categories.length > 0
+        ? options.categories
+        : null;
+    if (options.box) {
+      return FeedService.mapPinsIn(options.box, categories, limit);
+    }
+    const near = options.near;
+    if (!near) return [];
+    const enough = Math.min(limit, 12);
+    let pins: MapPin[] = [];
+    for (const half of NEAR_STEPS) {
+      pins = await FeedService.mapPinsIn(
+        boxAround(near, half),
+        categories,
+        limit,
+      );
+      if (pins.length >= enough) break;
+    }
+    return pins.sort((a, b) => away(a, near) - away(b, near)).slice(0, limit);
+  }
+
+  private static async mapPinsIn(
+    box: MapBox,
+    categories: readonly string[] | null,
+    limit: number,
+  ): Promise<MapPin[]> {
+    const { default: EventTemplateSvc } =
+      await import("../event-template/event-template.service");
+    const [listings, events] = await Promise.all([
+      FeedRepo.findMapListings(box, categories, limit),
+      // Everything, or Events chosen (api#890): the public packages too.
+      categories === null || categories.includes("events")
+        ? EventTemplateSvc.getPublicTemplatesInBox({ ...box, limit })
+        : Promise.resolve([]),
+    ]);
+    const { venues, services, assets } = listings;
+    const reels = await FeedRepo.findMapReels({
+      venues: venues.map((v) => v.id),
+      services: services.map((v) => v.id),
+      assets: assets.map((v) => v.id),
+      templates: events.map((e) => e.id),
+      owners: [
+        ...venues.map((v) => ({
+          kind: "venue" as const,
+          id: v.id,
+          ownerId: v.mayor.id,
+        })),
+        ...services.map((v) => ({
+          kind: "service" as const,
+          id: v.id,
+          ownerId: v.owner.id,
+        })),
+        ...assets.map((v) => ({
+          kind: "asset" as const,
+          id: v.id,
+          ownerId: v.owner.id,
+        })),
+      ],
+    });
+
+    const pins: MapPin[] = [];
+    const listing = (
+      kind: "venue" | "service" | "asset",
+      l: {
+        id: string;
+        name: string;
+        city: string | null;
+        lat: number | null;
+        lng: number | null;
+        price: { toString(): string };
+        billingRate: string;
+        images: { url: string }[];
+      },
+      category: string,
+      owner: { id: string; name: string | null },
+    ) => {
+      if (l.lat == null || l.lng == null) return;
+      pins.push({
+        kind,
+        id: l.id,
+        name: l.name,
+        category,
+        city: l.city ?? null,
+        lat: l.lat,
+        lng: l.lng,
+        price: Number(l.price),
+        billingRate: l.billingRate,
+        imageUrl: l.images[0]?.url ?? null,
+        ownerId: owner.id,
+        ownerName: owner.name ?? null,
+        reelPostId: reels.get(`${kind}:${l.id}`) ?? null,
+      });
+    };
+    for (const e of events) {
+      if (e.lat == null || e.lng == null) continue;
+      const priced = "price" in e && typeof e.price === "number";
+      pins.push({
+        kind: "event",
+        id: e.id,
+        name: e.name,
+        category: e.category,
+        city: e.targetCity ?? e.templateVenues[0]?.venue?.city ?? null,
+        lat: e.lat,
+        lng: e.lng,
+        price: priced ? (e.price as number) : null,
+        billingRate: null,
+        imageUrl: e.images[0]?.url ?? null,
+        ownerId: e.owner?.id ?? null,
+        ownerName: e.owner?.name ?? null,
+        reelPostId: reels.get(`event:${e.id}`) ?? null,
+      });
+    }
+    for (const v of venues) listing("venue", v, "venues", v.mayor);
+    for (const v of services) listing("service", v, v.category, v.owner);
+    for (const v of assets) listing("asset", v, v.category, v.owner);
+    return pins;
+  }
+
+  /**
+   * Foxers in `categories` (every category when none is given) who have a
+   * listing but no reel yet, so Home can show their photos among the reels.
+   */
+  static async getProvidersWithoutReels(options: {
+    categories?: readonly string[];
+    limit?: number;
+    cursor?: string;
+  }) {
+    return FeedRepo.findProvidersWithoutReels({
+      categories:
+        options.categories && options.categories.length > 0
+          ? options.categories
+          : FEED_CATEGORIES,
+      limit: options.limit ?? 20,
+      cursor: options.cursor,
+    });
   }
 
   /**
@@ -451,7 +679,6 @@ export default class FeedService {
   }
 
   static async createPost(user: AuthenticatedUser, input: CreatePostInput) {
-    assertCanPost(user);
     const {
       type,
       content,
@@ -476,6 +703,7 @@ export default class FeedService {
     if (!content.trim() && mediaUrls.length === 0) {
       throw new AppError("Post must include text or media", 400);
     }
+    assertMediaAllowed(user, mediaUrls);
 
     if (mediaTags && mediaTags.length > 0) {
       await validateMediaTags(mediaTags, mediaUrls);
@@ -809,6 +1037,10 @@ export default class FeedService {
     if (input.content !== undefined && input.content.trim().length === 0) {
       throw new AppError("Post content cannot be empty", 400);
     }
+    // An edit can't take a citizen's post past what a new one may hold.
+    if (input.mediaUrls !== undefined) {
+      assertMediaAllowed(user, input.mediaUrls);
+    }
     return FeedRepo.updatePost(postId, {
       ...(input.content !== undefined ? { content: input.content.trim() } : {}),
       ...(input.mediaUrls !== undefined ? { mediaUrls: input.mediaUrls } : {}),
@@ -826,7 +1058,6 @@ export default class FeedService {
     user: AuthenticatedUser,
     caption: string,
   ) {
-    assertCanPost(user);
     const original = await FeedRepo.findPostById(postId, user.userId);
     if (!original) {
       throw notFound("Post");
@@ -1345,3 +1576,6 @@ export default class FeedService {
     return { success: true };
   }
 }
+
+/** The categories `GET /feed?categories=` accepts (api#871). */
+export { FEED_CATEGORIES } from "./feed.repository";

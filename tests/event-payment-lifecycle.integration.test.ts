@@ -59,6 +59,8 @@ const EventTransactionSvc = (
 const EventCheckoutSvc = (
   await import("../src/modules/payment/event-checkout.service")
 ).default;
+const BookingSvc = (await import("../src/modules/booking/booking.service"))
+  .default;
 const PayoutSvc = (await import("../src/modules/payout/payout.service"))
   .default;
 
@@ -179,7 +181,7 @@ describe("event payment lifecycle (database)", () => {
           category: "beach_resort",
           capacity: 100,
           price: 10000,
-          billingRate: "hourly",
+          billingRate: "daily",
           address: "1 Test St",
           city: "City",
           state: "State",
@@ -197,7 +199,7 @@ describe("event payment lifecycle (database)", () => {
           name: `Lifecycle catering ${runId}`,
           description: "desc",
           price: 5000,
-          billingRate: "hourly",
+          billingRate: "daily",
           status: "available",
           cancellationPolicyId: full.id,
         },
@@ -328,7 +330,22 @@ describe("event payment lifecycle (database)", () => {
   });
 
   it("pays each Foxer their price and the EventFoxer the commission, and pays no one the fees", async () => {
+    const beforePayment = await BookingSvc.getBookingById(ids.paidBooking, {
+      sweep: false,
+    });
+    expect(beforePayment.cancellationPolicySnapshot).toBeNull();
+
     const invoice = await pay(ids.paidEvent);
+    const afterPayment = await BookingSvc.getBookingById(ids.paidBooking, {
+      sweep: false,
+    });
+    expect(afterPayment.cancellationPolicySnapshot).not.toBeNull();
+    // Held, and over for longer than the protection period (api#984).
+    const endAt = new Date(Date.now() - 4 * 86_400_000);
+    await prisma.booking.update({
+      where: { id: ids.paidBooking },
+      data: { status: "completed", startAt: endAt, endAt },
+    });
     await PayoutSvc.createPayoutsForEventBooking(ids.paidBooking);
 
     const rows = await lines(ids.paidEvent);

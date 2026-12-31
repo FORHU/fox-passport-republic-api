@@ -43,6 +43,7 @@ interface CreateAssetPayload {
   lat?: number;
   lng?: number;
   imgIds?: string[];
+  videoFileId?: string | null;
   status?: AssetStatus;
   cancellationPolicyId?: string;
   venueId?: string;
@@ -80,6 +81,8 @@ export default class AssetCtrl {
         .items(Joi.string())
         .max(MAX_LISTING_IMAGES)
         .default([]),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       status: Joi.string()
         .valid(...Object.values(AssetStatus))
         .optional(),
@@ -234,6 +237,8 @@ export default class AssetCtrl {
         .min(1)
         .max(MAX_LISTING_IMAGES)
         .optional(),
+      // One optional video beside the photos; null removes it.
+      videoFileId: Joi.string().uuid().allow(null).optional(),
       cancellationPolicyId: Joi.string().uuid().optional(),
     }).min(1);
 

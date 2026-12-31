@@ -1,5 +1,15 @@
-import type { MatchRequestKind, MatchRequestState } from "@prisma/client";
-import { badRequest, conflict, forbidden, notFound } from "../../utils/errors";
+import {
+  Prisma,
+  type MatchRequestKind,
+  type MatchRequestState,
+} from "@prisma/client";
+import {
+  AppError,
+  badRequest,
+  conflict,
+  forbidden,
+  notFound,
+} from "../../utils/errors";
 import {
   ONLY_CITIZENS_SEND,
   ONLY_EVENT_FOXERS_RECEIVE,
@@ -9,6 +19,9 @@ import {
 import { prisma } from "../../utils/prisma";
 import { bookingCache, eventTemplateCache } from "../../utils/cache-namespaces";
 import MatchRequestRepo from "./match-request.repository";
+import { PackagePriceTooLowError } from "../pricing/package-price";
+import { PRICE_CHANGED } from "../pricing/price-quote";
+import PackageRepriceNoticeSvc from "../event-template/package-reprice-notice.service";
 import EventRequestSvc from "../event-request/event-request.service";
 import EventTransactionSvc from "../event-transaction/event-transaction.service";
 import BookingRepo from "../booking/booking.repository";
@@ -226,6 +239,13 @@ export default class MatchRequestSvc {
         startAt: input.startAt,
         endAt,
         guestCount: input.guestCount,
+        agreedTotal:
+          input.kind === "package"
+            ? await this.askedTotal(location.templateId, {
+                startAt: input.startAt,
+                endAt,
+              })
+            : null,
         note: input.note ?? null,
         state,
         mayorId,
@@ -372,14 +392,22 @@ export default class MatchRequestSvc {
       throw conflict("This request isn't waiting for you.", "REQUEST_CHANGED");
 
     if (accept) {
+      const price =
+        r.kind === "package" ? await this.assertPackageCoversItsCosts(r) : null;
       const to: MatchRequestState =
         r.kind === "package" ? "accepted" : "awaiting_quote";
       await this.move(r.id, "awaiting_foxer", to, foxerId);
+      // A request that could not be priced when it was asked has no agreed
+      // total yet. The price the Citizen is told now is the one they agree to,
+      // so a rise before they pay is refused, not charged (api#973).
+      if (price && r.agreedTotal == null) {
+        await MatchRequestRepo.setAgreedTotal(r.id, price.toNumber());
+      }
       await notify(
         r.clientId,
         "Match request accepted",
         to === "accepted"
-          ? `${r.foxer.name} accepted your request. You can pay to book it.`
+          ? `${r.foxer.name} accepted your request.${price ? ` It comes to PHP ${price.toFixed(2)}.` : ""} You can pay to book it.`
           : `${r.foxer.name} accepted your request and will send you a quotation.`,
         r.id,
       );
@@ -395,6 +423,72 @@ export default class MatchRequestSvc {
       );
     }
     return present((await MatchRequestRepo.findById(r.id))!);
+  }
+
+  /**
+   * The package may have been repriced since the Citizen asked. A higher total
+   * is never charged unannounced: the first try to pay it is refused with the
+   * new amount, which they then agree to by paying (api#858).
+   */
+  private static async assertStillTheAgreedPrice(
+    r: { id: string; agreedTotal: Prisma.Decimal | null },
+    total: number,
+  ) {
+    if (r.agreedTotal == null || r.agreedTotal.gte(total)) return;
+    await MatchRequestRepo.setAgreedTotal(r.id, total);
+    throw conflict(
+      `The price changed from PHP ${r.agreedTotal.toFixed(2)} to PHP ${total.toFixed(2)} since you asked. Nothing was charged. Pay again to book it at the new price.`,
+      PRICE_CHANGED,
+    );
+  }
+
+  /**
+   * What the package costs as the Citizen asks for it; null when it can't be
+   * priced yet, which its Foxer is told when accepting.
+   */
+  private static async askedTotal(
+    templateId: string | null | undefined,
+    dates: { startAt: Date; endAt: Date },
+  ) {
+    if (!templateId) return null;
+    try {
+      const { breakdown } = await EventRequestSvc.pricePackageRequest(
+        templateId,
+        dates,
+      );
+      return breakdown.total;
+    } catch (e) {
+      if (e instanceof AppError) return null;
+      throw e;
+    }
+  }
+
+  /**
+   * A package request is paid at its package's price, so one that price can't
+   * cover isn't accepted: the Foxer reprices it first, instead of the Citizen
+   * finding out when paying (api#858).
+   */
+  private static async assertPackageCoversItsCosts(r: {
+    templateId: string | null;
+    startAt: Date;
+    endAt: Date;
+  }) {
+    if (!r.templateId) return null;
+    try {
+      const { breakdown } = await EventRequestSvc.pricePackageRequest(
+        r.templateId,
+        r,
+      );
+      return new Prisma.Decimal(breakdown.total);
+    } catch (e) {
+      if (!(e instanceof PackagePriceTooLowError)) throw e;
+      throw new PackagePriceTooLowError(
+        e.sellingPrice,
+        e.cost,
+        e.remedy,
+        `Your package would sell for PHP ${e.sellingPrice.toFixed(2)} on these dates, but its Suppliers and fees come to PHP ${e.cost.toFixed(2)}. ${e.remedy}, then accept this request.`,
+      );
+    }
   }
 
   /** The Citizen withdraws a request they haven't started paying for. */
@@ -562,6 +656,7 @@ export default class MatchRequestSvc {
         platformFeeAmount: totals.platformFeeAmount,
         processingFeeAmount: totals.processingFeeAmount,
         totalAmount: totals.totalAmount,
+        feePolicyId: breakdown.feePolicyId ?? null,
       },
       lines,
       foxerId,
@@ -734,6 +829,29 @@ export default class MatchRequestSvc {
       : null;
 
     if (!made) {
+      if (fromPackage) {
+        // The package may have changed since it was accepted: tell its Foxer.
+        try {
+          const { breakdown } = await EventRequestSvc.pricePackageRequest(
+            r.templateId!,
+            r,
+          );
+          await this.assertStillTheAgreedPrice(r, breakdown.total);
+        } catch (e) {
+          if (e instanceof PackagePriceTooLowError)
+            await PackageRepriceNoticeSvc.tellOwner(
+              {
+                id: r.templateId!,
+                name: r.template?.name ?? "your package",
+                ownerId: r.foxerId,
+              },
+              e,
+              r.startAt,
+              r.endAt,
+            );
+          throw e;
+        }
+      }
       made = await prisma.$transaction(async (tx) => {
         const event = quote
           ? // The accepted quotation's prices and fees, exactly as sent. No
@@ -760,6 +878,7 @@ export default class MatchRequestSvc {
                 processingFeeAmount: quote.processingFeeAmount,
                 totalAmount: quote.totalAmount,
                 commissionPct: 0,
+                feePolicyId: quote.feePolicyId,
                 requestStatus: "approved",
                 eventStatus: "pending",
               },

@@ -33,8 +33,8 @@ import {
 } from "../../utils/partner-role-rules";
 import {
   EventCategory,
+  RoleApplicationType,
   RequestStatus,
-  RoleType,
   VenueCategory,
 } from "@prisma/client";
 import {
@@ -42,6 +42,7 @@ import {
   announceToUser,
 } from "../../infrastructure/socket/invalidate";
 import { recordAudit } from "../audit/audit.service";
+import { roleLabel } from "../../utils/role-labels";
 
 // Maps multer field names → application DB column names
 const FILE_FIELD_TO_DB_COLUMN: Record<string, string> = {
@@ -83,10 +84,10 @@ const FOXER_REQUIRED_DOCUMENTS: Record<string, string> = {
   selfieFileId: "a verification selfie",
 };
 const IDENTITY_DOCUMENTS = new Set(["validId1FileId", "selfieFileId"]);
-const FOXER_ROLES_NEEDING_DOCUMENTS = new Set<RoleType>([
-  RoleType.venueFoxer,
-  RoleType.eventFoxer,
-  RoleType.providerFoxer,
+const FOXER_ROLES_NEEDING_DOCUMENTS = new Set<RoleApplicationType>([
+  RoleApplicationType.venueFoxer,
+  RoleApplicationType.eventFoxer,
+  RoleApplicationType.providerFoxer,
 ]);
 
 // A list column the application table requires (`String[]`, no default): a
@@ -121,43 +122,44 @@ const requiredText = (label: string) =>
  * by ProviderSpecialtySvc, and an Organizer's other fields by
  * validateOrganizerApplication.
  */
-const REQUIRED_APPLICATION_FIELDS: Partial<Record<RoleType, Joi.ObjectSchema>> =
-  {
-    [RoleType.venueFoxer]: Joi.object({
-      businessName: requiredText("Business name"),
-      contactNumber: requiredText("Contact number"),
-      address: requiredText("Address"),
-      tinNumber: requiredText("TIN Number"),
-      specializations: requiredList("Specializations"),
-    }).unknown(true),
-    [RoleType.eventFoxer]: Joi.object({
-      specializations: requiredList("Specializations"),
-    }).unknown(true),
-    [RoleType.organizer]: Joi.object({
-      specializations: requiredList("Specializations"),
-    }).unknown(true),
-    [RoleType.investor]: Joi.object({
-      // Decimal(12, 2)
-      investmentRange: Joi.number()
-        .min(0)
-        .max(9_999_999_999.99)
-        .required()
-        .messages({
-          "any.required": "Investment range is required.",
-          "number.base": "Investment range must be a number.",
-          "number.min": "Investment range can't be negative.",
-          "number.max": "Investment range is too large.",
-        }),
-      interests: requiredList("Interests"),
-    }).unknown(true),
-  };
+const REQUIRED_APPLICATION_FIELDS: Partial<
+  Record<RoleApplicationType, Joi.ObjectSchema>
+> = {
+  [RoleApplicationType.venueFoxer]: Joi.object({
+    businessName: requiredText("Business name"),
+    contactNumber: requiredText("Contact number"),
+    address: requiredText("Address"),
+    tinNumber: requiredText("TIN Number"),
+    specializations: requiredList("Specializations"),
+  }).unknown(true),
+  [RoleApplicationType.eventFoxer]: Joi.object({
+    specializations: requiredList("Specializations"),
+  }).unknown(true),
+  [RoleApplicationType.eventCoordinator]: Joi.object({
+    specializations: requiredList("Specializations"),
+  }).unknown(true),
+  [RoleApplicationType.investor]: Joi.object({
+    // Decimal(12, 2)
+    investmentRange: Joi.number()
+      .min(0)
+      .max(9_999_999_999.99)
+      .required()
+      .messages({
+        "any.required": "Investment range is required.",
+        "number.base": "Investment range must be a number.",
+        "number.min": "Investment range can't be negative.",
+        "number.max": "Investment range is too large.",
+      }),
+    interests: requiredList("Interests"),
+  }).unknown(true),
+};
 
 /**
  * Checks `data` against its role's required fields and fills the defaults in
  * place. Returns the Joi error to answer with, or null.
  */
 export function checkRequiredFields(
-  roleType: RoleType,
+  roleType: RoleApplicationType,
   data: Record<string, unknown>,
 ): Joi.ValidationError | null {
   const schema = REQUIRED_APPLICATION_FIELDS[roleType];
@@ -418,7 +420,13 @@ export default class RoleRequestController {
         return res
           .status(401)
           .json({ success: false, message: "Unauthorized" });
-      const { roleType } = req.body;
+      const requestRoleType = req.body.roleType;
+      // Older installed clients called this application kind "organizer".
+      // It now maps to a separate request kind and is never a User RoleType.
+      const roleType =
+        requestRoleType === "organizer"
+          ? RoleApplicationType.eventCoordinator
+          : requestRoleType;
 
       // `data` is sent as a JSON string in multipart form-data
       const data = parseApplicationData(req.body.data);
@@ -437,7 +445,7 @@ export default class RoleRequestController {
       if (retired) {
         return res.status(400).json({ success: false, message: retired });
       }
-      if (!roleType || !Object.values(RoleType).includes(roleType)) {
+      if (!roleType || !Object.values(RoleApplicationType).includes(roleType)) {
         return res
           .status(400)
           .json({ success: false, message: "Invalid role type" });
@@ -460,7 +468,7 @@ export default class RoleRequestController {
       // A Provider names at least one catalog specialty and has no maximum.
       // Checked before any document is stored, so a refused application leaves
       // no private upload behind.
-      if (roleType === RoleType.providerFoxer) {
+      if (roleType === RoleApplicationType.providerFoxer) {
         const specialties = await ProviderSpecialtySvc.check(
           data.specializations,
         );
@@ -479,19 +487,29 @@ export default class RoleRequestController {
       }
 
       // Also before any document is stored.
-      if ([RoleType.venueFoxer, RoleType.providerFoxer].includes(roleType)) {
+      if (
+        [
+          RoleApplicationType.venueFoxer,
+          RoleApplicationType.providerFoxer,
+        ].includes(roleType)
+      ) {
         const tinError = checkTin(data);
         if (tinError) {
           return res.status(400).json({ success: false, message: tinError });
         }
       }
-      if (roleType === RoleType.venueFoxer) {
+      if (roleType === RoleApplicationType.venueFoxer) {
         const phoneError = checkContactNumber(data);
         if (phoneError) {
           return res.status(400).json({ success: false, message: phoneError });
         }
       }
-      if ([RoleType.eventFoxer, RoleType.providerFoxer].includes(roleType)) {
+      if (
+        [
+          RoleApplicationType.eventFoxer,
+          RoleApplicationType.providerFoxer,
+        ].includes(roleType)
+      ) {
         const links = checkPortfolioUrls(data.portfolioUrls);
         if (!links.ok) {
           return res
@@ -510,7 +528,7 @@ export default class RoleRequestController {
         }
         if (experience.years !== undefined) {
           data.experience =
-            roleType === RoleType.eventFoxer
+            roleType === RoleApplicationType.eventFoxer
               ? String(experience.years)
               : experience.years;
         }
@@ -576,7 +594,7 @@ export default class RoleRequestController {
       // Venue and Event Foxers declare at most 3 specializations; a Provider has
       // no maximum (checked above).
       if (
-        roleType !== RoleType.providerFoxer &&
+        roleType !== RoleApplicationType.providerFoxer &&
         Array.isArray(data.specializations) &&
         data.specializations.length > 3
       ) {
@@ -586,7 +604,7 @@ export default class RoleRequestController {
         });
       }
 
-      if (roleType === RoleType.providerFoxer) {
+      if (roleType === RoleApplicationType.providerFoxer) {
         if (
           typeof data.nbiClearanceIdNumber === "string" &&
           data.nbiClearanceIdNumber.length > 0 &&
@@ -611,7 +629,7 @@ export default class RoleRequestController {
         }
       }
 
-      if (roleType === RoleType.organizer) {
+      if (roleType === RoleApplicationType.eventCoordinator) {
         const organizerError = validateOrganizerApplication(data);
         if (organizerError) {
           return res
@@ -628,7 +646,7 @@ export default class RoleRequestController {
 
       return res.status(201).json({
         success: true,
-        message: `Application for ${roleType} submitted successfully`,
+        message: `Application for ${roleLabel(String(roleType))} submitted successfully`,
         data: application,
       });
     } catch (e: unknown) {

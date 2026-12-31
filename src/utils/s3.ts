@@ -24,6 +24,7 @@ import {
   AWS_VIDEO_SECRET_ACCESS_KEY,
   VIDEO_CDN_URL,
 } from "../config";
+import { assertPrivateDocumentsAccessVerified } from "./private-documents-access";
 
 // Static keys only when both are set (local MinIO, or running off AWS). On an
 // AWS host none are configured: the instance role grants S3 and the SDK's
@@ -359,6 +360,7 @@ export async function getVideoObject(
 // bucket policy must deny unsigned and CDN reads of users/*/private/*.
 
 const getPrivateBucket = () => {
+  assertPrivateDocumentsAccessVerified();
   if (!AWS_S3_BUCKET) {
     throw new Error("No storage bucket configured for confidential documents.");
   }

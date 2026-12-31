@@ -36,7 +36,7 @@ const coordinator = (id: string, approved: boolean) => ({
     ? [
         {
           status: "approved",
-          roleType: "organizer",
+          roleType: "eventCoordinator",
           organizerApplication: {
             backgroundClearanceFile: { uploadedBy: id, deletedAt: null },
           },

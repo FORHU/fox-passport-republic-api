@@ -1,6 +1,23 @@
 import { prisma } from "../../utils/prisma";
 
 export default class PlatformFeeConfigRepo {
+  /** The rule in force for a transaction type as a whole: no category. */
+  static async findGeneral(transactionType: string, now: Date) {
+    return prisma.platformFeeConfig.findFirst({
+      where: {
+        transactionType,
+        category: null,
+        OR: [{ subcategory: null }, { subcategory: "" }],
+        active: true,
+        effectiveFrom: { lte: now },
+        AND: [
+          { OR: [{ effectiveUntil: null }, { effectiveUntil: { gt: now } }] },
+        ],
+      },
+      orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
+    });
+  }
+
   static async findAll(includeInactive = false) {
     return prisma.platformFeeConfig.findMany({
       where: includeInactive ? {} : { active: true },

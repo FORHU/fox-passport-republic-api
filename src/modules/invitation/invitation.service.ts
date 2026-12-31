@@ -231,7 +231,13 @@ export default class InvitationSvc {
     const guest = await InvitationRepo.findById(attendeeId);
     if (!guest) throw notFound();
     const { booking } = guest;
-    if (booking.userId !== userId) throw new AppError("Unauthorized", 403);
+    if (booking.userId !== userId) {
+      // The guest knows the invitation exists; anyone else hears what a
+      // missing one answers (api#899).
+      throw guest.userId === userId
+        ? new AppError("Unauthorized", 403)
+        : notFound();
+    }
     if (guest.inviteStatus === InviteStatus.cancelled || !guest.invitedAt) {
       throw new AppError(
         "This guest hasn't been sent an invitation yet.",

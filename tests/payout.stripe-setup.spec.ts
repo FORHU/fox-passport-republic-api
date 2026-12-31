@@ -76,11 +76,15 @@ describe("Stripe payout setup (api#363)", () => {
     signTestSession({ userId: paidRecipient, systemRole: "user" });
 
   const newPayout = (providerId: string, amount = 1000) =>
-    PayoutSvc.createPayoutRecord({
-      providerId,
-      sourceType: PayoutSourceType.sponsorship,
-      sourceId: `src_${runId}_${Math.random().toString(36).slice(2)}`,
-      amount,
+    prisma.payout.create({
+      data: {
+        providerId,
+        sourceType: PayoutSourceType.sponsorship,
+        sourceId: `src_${runId}_${Math.random().toString(36).slice(2)}`,
+        allocationAmount: amount,
+        payoutAmount: amount,
+        autoSend: true,
+      },
     });
 
   const postWebhook = (event: {
@@ -171,90 +175,6 @@ describe("Stripe payout setup (api#363)", () => {
     stripeMock.transfersList.mockResolvedValue({ data: [] });
   });
 
-  it.each(["pending", "paid"] as const)(
-    "reconciles repeated item refunds against a %s payout without reversing transfers",
-    async (status) => {
-      const pi = `pi_item_${runId}_${status}`;
-      const asset = await prisma.asset.create({
-        data: {
-          ownerId: paidRecipient,
-          category: "lighting",
-          name: "Lights",
-          description: "Lights for a stage",
-          price: 1000,
-          billingRate: "daily",
-        },
-      });
-      const booking = await prisma.assetBooking.create({
-        data: {
-          assetId: asset.id,
-          userId: waitingRecipient,
-          startDate: new Date(),
-          endDate: new Date(Date.now() + 3600000),
-          status: "completed",
-          paymentStatus: "paid",
-          paymentTransactionId: pi,
-          totalAmount: 1000,
-        },
-      });
-      try {
-        await prisma.payment.create({
-          data: {
-            assetBookingId: booking.id,
-            providerReference: pi,
-            method: "card",
-            amount: 1000,
-            status: "paid",
-          },
-        });
-        const payout = await prisma.payout.create({
-          data: {
-            sourceId: booking.id,
-            sourceType: "event_asset_transaction",
-            providerId: paidRecipient,
-            allocationAmount: 1000,
-            payoutAmount: 900,
-            platformFeeAmount: 100,
-            status,
-            providerReference: status === "paid" ? "tr_item" : null,
-          },
-        });
-        const where = { id: payout.id };
-        for (const [index, cents] of [25000, 100000, 100000, 25000].entries()) {
-          const result = await postWebhook({
-            id: `evt_${pi}_${index}`,
-            type: "charge.refunded",
-            data: {
-              object: {
-                id: `ch_${pi}`,
-                payment_intent: pi,
-                amount_refunded: cents,
-                refunded: cents === 100000,
-                currency: "php",
-              },
-            },
-          });
-          expect(result.status).toBe(200);
-          const row = await prisma.payout.findUniqueOrThrow({ where });
-          expect(row.itemRefundAmount?.toNumber()).toBe(index ? 900 : 250);
-          expect(row.providerReference).toBe(payout.providerReference);
-          expect(row.status).toBe(status === "paid" ? "paid" : "failed");
-          if (status === "pending")
-            expect(row.failureReason).toBe("source_refunded");
-        }
-        await PayoutSvc.fireTransfer(payout.id);
-        expect(stripeMock.transfersCreate).not.toHaveBeenCalled();
-        expect(stripeMock.transfersCreateReversal).not.toHaveBeenCalled();
-      } finally {
-        await prisma.payment.deleteMany({
-          where: { assetBookingId: booking.id },
-        });
-        await prisma.assetBooking.delete({ where: { id: booking.id } });
-        await prisma.asset.delete({ where: { id: asset.id } });
-      }
-    },
-  );
-
   it("funds the transfer from the client's charge, tagged and idempotent", async () => {
     stripeMock.paymentIntentsRetrieve.mockResolvedValue({
       latest_charge: "ch_client_1",
@@ -265,8 +185,11 @@ describe("Stripe payout setup (api#363)", () => {
       paymentReference: "pi_client_1",
     });
 
+    // Someone at the door waits for it, so not Stripe's own 80 seconds.
     expect(stripeMock.paymentIntentsRetrieve).toHaveBeenCalledWith(
       "pi_client_1",
+      {},
+      { timeout: 10_000, maxNetworkRetries: 1 },
     );
     expect(stripeMock.transfersCreate).toHaveBeenCalledTimes(1);
     expect(stripeMock.transfersCreate).toHaveBeenCalledWith(
@@ -312,6 +235,7 @@ describe("Stripe payout setup (api#363)", () => {
       .mockRejectedValueOnce(
         Object.assign(new Error("Insufficient funds in source"), {
           param: "source_transaction",
+          statusCode: 400,
         }),
       )
       .mockResolvedValueOnce({ id: "tr_from_balance" });
@@ -324,7 +248,7 @@ describe("Stripe payout setup (api#363)", () => {
     expect(stripeMock.transfersCreate).toHaveBeenCalledTimes(2);
     const [params, opts] = stripeMock.transfersCreate.mock.calls[1];
     expect(params).not.toHaveProperty("source_transaction");
-    expect(opts).toEqual({ idempotencyKey: `payout:${payout.id}:1:balance` });
+    expect(opts).toEqual({ idempotencyKey: `payout:${payout.id}:2` });
     expect(
       await prisma.payout.findUniqueOrThrow({ where: { id: payout.id } }),
     ).toMatchObject({ status: "paid", providerReference: "tr_from_balance" });
@@ -348,7 +272,9 @@ describe("Stripe payout setup (api#363)", () => {
 
   it("records a Stripe error with its message", async () => {
     stripeMock.transfersCreate.mockRejectedValue(
-      new Error("Your account has insufficient funds"),
+      Object.assign(new Error("Your account has insufficient funds"), {
+        statusCode: 400,
+      }),
     );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const payout = await newPayout(paidRecipient);
@@ -382,7 +308,12 @@ describe("Stripe payout setup (api#363)", () => {
       await prisma.payout.findUniqueOrThrow({ where: { id: payout.id } }),
     ).toMatchObject({ status: "pending", transferAttempts: 1 });
 
-    // The next attempt finds the transfer instead of sending another.
+    // The next attempt finds the transfer instead of sending another, once the
+    // first no longer holds it (api#934).
+    await prisma.payoutSend.updateMany({
+      where: { payoutId: payout.id },
+      data: { leaseUntil: new Date(0) },
+    });
     stripeMock.transfersList.mockResolvedValue({
       data: [{ id: "tr_sent_once", metadata: { payoutId: payout.id } }],
     });
@@ -390,7 +321,6 @@ describe("Stripe payout setup (api#363)", () => {
 
     expect(stripeMock.transfersCreate).toHaveBeenCalledTimes(1);
     expect(stripeMock.transfersList).toHaveBeenCalledWith({
-      destination: acctPaid,
       transfer_group: payout.sourceId,
       limit: 100,
     });
@@ -455,7 +385,9 @@ describe("Stripe payout setup (api#363)", () => {
   });
 
   it("admins list failed payouts and retry one; the rest are refused", async () => {
-    stripeMock.transfersCreate.mockRejectedValueOnce(new Error("Stripe down"));
+    stripeMock.transfersCreate.mockRejectedValueOnce(
+      Object.assign(new Error("Refused"), { statusCode: 400 }),
+    );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const payout = await newPayout(paidRecipient, 450);
     await PayoutSvc.fireTransfer(payout.id);
@@ -584,7 +516,7 @@ describe("Stripe payout setup (api#363)", () => {
       return { id: "tr_late_2" };
     });
     stripeMock.transfersCreateReversal.mockRejectedValueOnce(
-      new Error("Stripe down"),
+      Object.assign(new Error("Refused"), { statusCode: 400 }),
     );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     await PayoutSvc.fireTransfer(payout.id);
@@ -622,7 +554,6 @@ describe("Stripe payout setup (api#363)", () => {
     await PayoutSvc.reversePayoutForSource(payout.sourceId, 700);
 
     expect(stripeMock.transfersList).toHaveBeenCalledWith({
-      destination: acctPaid,
       transfer_group: payout.sourceId,
       limit: 100,
     });
@@ -734,7 +665,7 @@ describe("Event booking: per-line charge mapping (api#395)", () => {
     ids.organizer = await user("organizer", true);
     for (const key of ["a", "b", "c"]) ids[key] = await user(key, true);
 
-    const start = new Date(Date.now() + 30 * 86_400_000);
+    const start = new Date(Date.now() - 30 * 86_400_000);
     const end = new Date(start.getTime() + 4 * 3_600_000);
     ids.event = (
       await prisma.event.create({

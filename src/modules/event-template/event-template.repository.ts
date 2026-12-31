@@ -13,9 +13,11 @@ import {
   VenueStatus,
   BookingStatus,
   TransactionStatus,
+  type PackageBilling,
 } from "@prisma/client";
 import { toEnum } from "../../utils/enums";
 import { cityNeedle, eventCategoriesMatching } from "../../utils/search-terms";
+import { LISTING_VIDEO } from "../../utils/listing-images";
 
 /** A package line's answer and price, with the Supplier who gives it. */
 export interface LineSupplier {
@@ -74,6 +76,73 @@ const ITEM_PROVIDER = {
  */
 const NO_REJECTION_REASON = { rejectionReason: true } as const;
 
+/** What an event card shows: the public browse and the Home map (api#871). */
+const PUBLIC_TEMPLATE_LITE_SELECT = {
+  id: true,
+  name: true,
+  category: true,
+  targetCity: true,
+  targetState: true,
+  targetCountry: true,
+  lat: true,
+  lng: true,
+  images: { take: 1, select: { url: true } },
+  // Per day or per event (api#858): cards show it beside the price.
+  billing: true,
+  eventPrice: true,
+  // Every item, with what the price breakdown needs (#264 T6): the
+  // card's price is the whole Event's, not the first venue's alone.
+  // The venue's `city` is still selected for the card's location.
+  templateAssets: {
+    select: {
+      id: true,
+      quantity: true,
+      asset: {
+        select: {
+          id: true,
+          price: true,
+          // Flat-rate gear is priced once, whatever the quantity (api#859).
+          billingRate: true,
+          category: true,
+          ownerId: true,
+        },
+      },
+    },
+  },
+  templateServices: {
+    select: {
+      id: true,
+      service: {
+        select: {
+          id: true,
+          price: true,
+          category: true,
+          ownerId: true,
+        },
+      },
+    },
+  },
+  templateVenues: {
+    select: {
+      id: true,
+      venue: {
+        select: {
+          id: true,
+          // Cards name the venue with its city (api#511). Never the
+          // street address.
+          name: true,
+          city: true,
+          price: true,
+          category: true,
+          mayorId: true,
+        },
+      },
+    },
+  },
+  place: { select: PUBLIC_PLACE_SELECT },
+  owner: { select: { id: true, name: true, commissionPct: true } },
+} satisfies Prisma.EventTemplateSelect;
+
 export default class EventTemplateRepo {
   /**
    * Retires the cached template reads.
@@ -97,7 +166,10 @@ export default class EventTemplateRepo {
     category: EventCategory;
     isPublic?: boolean;
     imgIds?: string[];
+    videoFileId?: string | null;
     maxAttendees?: number;
+    billing?: PackageBilling;
+    eventPrice?: number | null;
     priorityOpenAt?: Date | null;
     publicOpenAt?: Date | null;
   }) {
@@ -115,6 +187,7 @@ export default class EventTemplateRepo {
             select: { id: true, name: true, commissionPct: true },
           },
           images: true,
+          video: LISTING_VIDEO,
         },
       }),
     );
@@ -174,6 +247,7 @@ export default class EventTemplateRepo {
           },
           place: { select: PUBLIC_PLACE_SELECT },
           images: true,
+          video: LISTING_VIDEO,
         },
         orderBy: { createdAt: "desc" },
         skip,
@@ -256,66 +330,7 @@ export default class EventTemplateRepo {
     const [templates, total] = await Promise.all([
       prisma.eventTemplate.findMany({
         where,
-        select: {
-          id: true,
-          name: true,
-          category: true,
-          targetCity: true,
-          targetState: true,
-          targetCountry: true,
-          lat: true,
-          lng: true,
-          images: { take: 1, select: { url: true } },
-          // Every item, with what the price breakdown needs (#264 T6): the
-          // card's price is the whole Event's, not the first venue's alone.
-          // The venue's `city` is still selected for the card's location.
-          templateAssets: {
-            select: {
-              id: true,
-              quantity: true,
-              asset: {
-                select: {
-                  id: true,
-                  price: true,
-                  category: true,
-                  ownerId: true,
-                },
-              },
-            },
-          },
-          templateServices: {
-            select: {
-              id: true,
-              service: {
-                select: {
-                  id: true,
-                  price: true,
-                  category: true,
-                  ownerId: true,
-                },
-              },
-            },
-          },
-          templateVenues: {
-            select: {
-              id: true,
-              venue: {
-                select: {
-                  id: true,
-                  // Cards name the venue with its city (api#511). Never the
-                  // street address.
-                  name: true,
-                  city: true,
-                  price: true,
-                  category: true,
-                  mayorId: true,
-                },
-              },
-            },
-          },
-          place: { select: PUBLIC_PLACE_SELECT },
-          owner: { select: { id: true, name: true, commissionPct: true } },
-        },
+        select: PUBLIC_TEMPLATE_LITE_SELECT,
         skip,
         take: limit,
         orderBy: { createdAt: "desc" },
@@ -324,6 +339,27 @@ export default class EventTemplateRepo {
     ]);
 
     return { templates, total };
+  }
+
+  /** Public templates pinned inside a box, newest first (the Home map, api#871). */
+  static async findPublicTemplatesInBox(box: {
+    north: number;
+    south: number;
+    east: number;
+    west: number;
+    limit: number;
+  }) {
+    return prisma.eventTemplate.findMany({
+      where: {
+        isPublic: true,
+        status: EventTemplateStatus.published,
+        lat: { gte: box.south, lte: box.north },
+        lng: { gte: box.west, lte: box.east },
+      },
+      select: PUBLIC_TEMPLATE_LITE_SELECT,
+      orderBy: { createdAt: "desc" },
+      take: box.limit,
+    });
   }
 
   // FIND BY ID
@@ -510,6 +546,7 @@ export default class EventTemplateRepo {
         },
         place: { select: PUBLIC_PLACE_SELECT },
         images: true,
+        video: LISTING_VIDEO,
       },
     });
   }
@@ -554,6 +591,7 @@ export default class EventTemplateRepo {
           },
           place: { select: PUBLIC_PLACE_SELECT },
           images: true,
+          video: LISTING_VIDEO,
         },
       }),
     );
@@ -640,7 +678,11 @@ export default class EventTemplateRepo {
         status: AssetStatus.available,
         deletedAt: null,
       },
-      include: { owner: { select: { id: true, name: true } }, images: true },
+      include: {
+        owner: { select: { id: true, name: true } },
+        images: true,
+        video: LISTING_VIDEO,
+      },
       orderBy: { createdAt: "desc" },
     });
   }
@@ -739,7 +781,11 @@ export default class EventTemplateRepo {
         status: ServiceStatus.available,
         deletedAt: null,
       },
-      include: { owner: { select: { id: true, name: true } }, images: true },
+      include: {
+        owner: { select: { id: true, name: true } },
+        images: true,
+        video: LISTING_VIDEO,
+      },
       orderBy: { createdAt: "desc" },
     });
   }
@@ -995,6 +1041,8 @@ export default class EventTemplateRepo {
         targetState: true,
         targetCountry: true,
         maxAttendees: true,
+        // Per day or per event (api#858), shown beside the price.
+        billing: true,
         // Private documents keep `url` empty; only pictures are shown.
         images: { where: { url: { not: "" } }, select: { url: true }, take: 6 },
         owner: { select: { id: true, name: true, imgId: true } },

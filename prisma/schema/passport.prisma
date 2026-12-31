@@ -140,6 +140,12 @@ model Review {
   updatedAt     DateTime @updatedAt
   user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   booking       Booking? @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  /// api#886: a gear or service booking made straight from its listing. A
+  /// review names exactly one of bookingId, assetBookingId, serviceBookingId.
+  assetBookingId   String?         @unique
+  serviceBookingId String?         @unique
+  assetBooking     AssetBooking?   @relation(fields: [assetBookingId], references: [id], onDelete: Cascade)
+  serviceBooking   ServiceBooking? @relation(fields: [serviceBookingId], references: [id], onDelete: Cascade)
   posts         Post[]
 
   reviewReplies ReviewReply[]

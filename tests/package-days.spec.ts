@@ -11,6 +11,8 @@ import { bookingDays, MAX_BOOKING_DAYS } from "../src/utils/booking-days";
 
 vi.mock("../src/utils/prisma", () => ({
   prisma: {
+    // No fee policy version: the separate fees apply.
+    feePolicyVersion: { findFirst: async () => null },
     platformFeeConfig: { findMany: vi.fn() },
     venueEventFoxerAffiliation: { findMany: vi.fn() },
   },

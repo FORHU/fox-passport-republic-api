@@ -111,7 +111,7 @@ describe("event payment refunds and payouts (database)", () => {
           category: "beach_resort",
           capacity: 100,
           price: 10000,
-          billingRate: "hourly",
+          billingRate: "daily",
           address: "1 Test St",
           city: "City",
           state: "State",
@@ -134,7 +134,7 @@ describe("event payment refunds and payouts (database)", () => {
             name: `Refunds ${category} ${runId}`,
             description: "desc",
             price,
-            billingRate: "hourly",
+            billingRate: "daily",
             status: "available",
             cancellationPolicyId: full,
           },
@@ -394,7 +394,6 @@ describe("event payment refunds and payouts (database)", () => {
       status: args.amount === 200000 ? "pending" : "succeeded",
       amount: args.amount,
     }));
-    const reverse = vi.spyOn(PayoutSvc, "reversePayoutForSource");
 
     // api#710: after the client paid, the venue moves to the 100% policy and
     // its old 50% policy is edited to 0%. Neither changes this refund: the
@@ -436,16 +435,18 @@ describe("event payment refunds and payouts (database)", () => {
 
     // The Foxer's share only: venue 10,000 × 50%, catering 5,000, and the DJ
     // price's share of the 2,000 refund (2,000 × 2,000 / 2,360).
-    const clawed = reverse.mock.calls
-      .map(([, amount]) => new Prisma.Decimal(amount).toNumber())
+    const deductions = await prisma.payoutDeduction.findMany({
+      where: { key: { startsWith: `event-cancel:${ids.event}:` } },
+    });
+    const clawed = deductions
+      .map((d) => d.amount.toNumber())
       .sort((a, b) => a - b);
     expect(clawed).toEqual([1694.92, 5000, 5000]);
     // Each reversal names the Foxer, so an investor's payout on the same
     // line is never the one reversed.
-    for (const [, , target] of reverse.mock.calls) {
-      expect(target?.providerId).toBeTruthy();
+    for (const { providerId } of deductions) {
+      expect(providerId).toBeTruthy();
     }
-    reverse.mockRestore();
     stripeMock.refundsCreate.mockImplementation(async (args) => ({
       id: `re_test_${Math.random().toString(36).slice(2)}`,
       status: "succeeded",

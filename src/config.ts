@@ -359,6 +359,14 @@ export const FACEBOOK_PAGES_REDIRECT_URI =
   process.env.FACEBOOK_PAGES_REDIRECT_URI?.trim() ||
   `${BETTER_AUTH_URL.replace(/\/+$/, "")}/api/v1/integrations/facebook/callback`;
 
+/**
+ * 1 lets an admin activate the one FoxPassport service fee. Off until the owner
+ * approves its percentage: before that it can only be drafted and compared.
+ * Going back to the older fees never needs it.
+ */
+export const UNIFIED_FEE_ACTIVATION_ALLOWED =
+  process.env.UNIFIED_FEE_ACTIVATION_ALLOWED?.trim() === "1";
+
 /** 1 charges for voice messages between citizens (api#658). */
 export const VOICE_CHARGING_ENABLED = Number(
   process.env.VOICE_CHARGING_ENABLED ?? 0,

@@ -340,6 +340,42 @@ export default class PaymentRepo {
   }
 
   /**
+   * The payment a succeeded PaymentIntent settles: the one that already holds
+   * its id, else the booking's unpaid one, which takes the id here. Null when
+   * there is none, and the caller creates it.
+   *
+   * The page and Stripe's webhook report the same charge at the same moment.
+   * They take turns on the booking's row, and the id is stored before anything
+   * is marked paid, so the second always finds the first one's payment.
+   */
+  static async claimForIntent(bookingId: string, intentId: string) {
+    return this.retiring(
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${bookingId} FOR UPDATE`;
+        const recorded = await tx.payment.findUnique({
+          where: { providerReference: intentId },
+        });
+        if (recorded) return recorded;
+        const payments = await this.getBookingPayments(
+          bookingId,
+          undefined,
+          tx,
+        );
+        // A declined attempt left its payment `failed`; the retry that
+        // succeeds settles it rather than recording a second one.
+        const open =
+          payments.find((p) => p.status === PaymentStatus.pending) ??
+          payments.find((p) => p.status === PaymentStatus.failed);
+        if (!open) return null;
+        return tx.payment.update({
+          where: { id: open.id },
+          data: { providerReference: intentId, method: "stripe" },
+        });
+      }),
+    );
+  }
+
+  /**
    * Stripe declined the payment. Only a `pending` payment moves: a success
    * that was already recorded is never undone by a late failure event. The
    * booking stays as it was (unpaid); a retry that succeeds settles the
@@ -374,6 +410,16 @@ export default class PaymentRepo {
         },
       }),
     );
+  }
+
+  /**
+   * Holds payments until the transaction ends, so what was refunded from them
+   * is counted once every other refund of them is recorded (api#930). Taken
+   * after a booking's or a line's lock, never before.
+   */
+  static async lockPayments(ids: string[], tx: AppTransactionClient) {
+    if (ids.length === 0) return;
+    await tx.$executeRaw`SELECT id FROM payments WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`;
   }
 
   /**
@@ -426,11 +472,15 @@ export default class PaymentRepo {
    * a runaway retry loop cannot turn the booking page into a thousand-row
    * response.
    */
-  static async getBookingPayments(bookingId: string, take = PAYMENT_LIMIT) {
-    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId);
+  static async getBookingPayments(
+    bookingId: string,
+    take = PAYMENT_LIMIT,
+    tx: AppTransactionClient = prisma,
+  ) {
+    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId, tx);
     if (invoiceIds.length === 0) return [];
 
-    return prisma.payment.findMany({
+    return tx.payment.findMany({
       where: { invoiceId: { in: invoiceIds } },
       orderBy: {
         createdAt: "desc",
@@ -487,6 +537,7 @@ export default class PaymentRepo {
       where: { id: { in: bookingIds }, status: "pending" },
       select: {
         id: true,
+        userId: true,
         eventId: true,
         startAt: true,
         event: { select: { name: true } },

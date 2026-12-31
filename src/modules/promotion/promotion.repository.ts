@@ -1,5 +1,5 @@
 import { Prisma } from "@prisma/client";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import { AUTO_APPLY_CODE_PREFIX } from "./promotion.constants";
 
 /**
@@ -171,8 +171,46 @@ export default class PromotionRepo {
    * (see the schema comment on `VoucherRedemption`), so one delete covers
    * the lot; there's no partial-cancel path that would need to keep some.
    */
-  static async releaseInvoiceRedemptions(invoiceId: string) {
-    await prisma.voucherRedemption.deleteMany({ where: { invoiceId } });
+  static async releaseInvoiceRedemptions(
+    invoiceId: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    await db.voucherRedemption.deleteMany({ where: { invoiceId } });
+  }
+
+  /**
+   * The unpaid bookings that hold one of a promotion's vouchers, in all and
+   * for one person. A redemption is only recorded once a booking is paid, so
+   * without these a voucher for one use could be put on several bookings that
+   * are then all paid. A booking lets go of it when it is cancelled, by its
+   * customer or because nobody paid in time.
+   */
+  static async unpaidHolds(
+    promotionId: string,
+    userId: string | null,
+    db: AppTransactionClient = prisma,
+  ): Promise<{ all: number; mine: number }> {
+    const [held] = await db.$queryRaw<{ all: number; mine: number }[]>`
+      SELECT COUNT(*)::int AS "all",
+             (COUNT(*) FILTER (WHERE h."userId" = ${userId}))::int AS "mine"
+      FROM (
+        SELECT "voucherId", "userId" FROM asset_bookings
+        WHERE status = 'pending' AND "voucherId" IS NOT NULL
+        UNION ALL
+        SELECT "voucherId", "userId" FROM service_bookings
+        WHERE status = 'pending' AND "voucherId" IS NOT NULL
+        UNION ALL
+        SELECT e."voucherId", b."userId" FROM bookings b
+        JOIN events e ON e.id = b."eventId"
+        WHERE b.status = 'pending' AND e."voucherId" IS NOT NULL
+          -- Paid, and waiting for the venue's answer: already counted.
+          AND NOT EXISTS (
+            SELECT 1 FROM voucher_redemptions r WHERE r."eventId" = e.id
+          )
+      ) h
+      JOIN vouchers v ON v.id = h."voucherId"
+      WHERE v."promotionId" = ${promotionId}`;
+    return held ?? { all: 0, mine: 0 };
   }
 
   static async getRedemptionAnalytics(promotionId: string) {

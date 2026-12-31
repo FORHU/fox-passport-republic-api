@@ -87,14 +87,7 @@ export async function stampEventLinePolicies(
       },
     }),
   ]);
-  for (const l of venues) {
-    await db.eventVenueTransaction.update({
-      where: { id: l.id },
-      data: {
-        cancellationPolicySnapshot: snapshotOf(l.venue.cancellationPolicy),
-      },
-    });
-  }
+  // Gear, services, venues: the order every change locks them in (api#930).
   for (const l of assets) {
     await db.eventAssetTransaction.update({
       where: { id: l.id },
@@ -111,6 +104,14 @@ export async function stampEventLinePolicies(
       },
     });
   }
+  for (const l of venues) {
+    await db.eventVenueTransaction.update({
+      where: { id: l.id },
+      data: {
+        cancellationPolicySnapshot: snapshotOf(l.venue.cancellationPolicy),
+      },
+    });
+  }
 }
 
 /**
@@ -122,11 +123,13 @@ export async function stampEventLinePolicies(
 export async function stampAgreedPolicies(
   bookingId: string,
   db: AppTransactionClient = prisma,
+  pendingOnly = false,
 ) {
   const booking = await db.booking.findUnique({
     where: { id: bookingId },
     select: {
       eventId: true,
+      status: true,
       cancellationPolicySnapshot: true,
       event: {
         select: {
@@ -146,10 +149,18 @@ export async function stampAgreedPolicies(
     },
   });
   if (!booking) return;
-  if (booking.cancellationPolicySnapshot === null) {
+  let stamped = false;
+  if (
+    booking.cancellationPolicySnapshot === null &&
+    (!pendingOnly || booking.status === "pending")
+  ) {
     const ev = booking.event;
-    await db.booking.update({
-      where: { id: bookingId },
+    const updated = await db.booking.updateMany({
+      where: {
+        id: bookingId,
+        cancellationPolicySnapshot: { equals: Prisma.DbNull },
+        ...(pendingOnly ? { status: "pending" } : {}),
+      },
       data: {
         cancellationPolicySnapshot: snapshotOf(
           ev?.template?.cancellationPolicy ??
@@ -158,8 +169,50 @@ export async function stampAgreedPolicies(
         ),
       },
     });
+    stamped = updated.count > 0;
   }
-  await stampEventLinePolicies(booking.eventId, db);
+  if (!pendingOnly || stamped) {
+    await stampEventLinePolicies(booking.eventId, db);
+  }
+  return stamped;
+}
+
+/** The event booking policy at read time, without changing the booking. */
+export async function eventPolicySnapshot(
+  bookingId: string,
+  db: AppTransactionClient = prisma,
+) {
+  const booking = await db.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      cancellationPolicySnapshot: true,
+      event: {
+        select: {
+          template: { select: { cancellationPolicy: policySelect } },
+          venueTransactions: {
+            take: 1,
+            select: { venue: { select: { cancellationPolicy: policySelect } } },
+          },
+          serviceTransactions: {
+            take: 1,
+            select: {
+              service: { select: { cancellationPolicy: policySelect } },
+            },
+          },
+        },
+      },
+    },
+  });
+  if (!booking) return null;
+  if (booking.cancellationPolicySnapshot !== null) {
+    return booking.cancellationPolicySnapshot;
+  }
+  const ev = booking.event;
+  return snapshotOf(
+    ev?.template?.cancellationPolicy ??
+      ev?.venueTransactions[0]?.venue?.cancellationPolicy ??
+      ev?.serviceTransactions[0]?.service?.cancellationPolicy,
+  );
 }
 
 /** Snapshot for a new Gear or Service booking, from its listing's policy. */

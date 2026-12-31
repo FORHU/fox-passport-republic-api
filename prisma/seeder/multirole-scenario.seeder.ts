@@ -8,6 +8,7 @@ import {
   VENUE_ORGANIZER_PERMISSIONS,
 } from "../../src/types/permissions";
 import { assertSchemaIsMigrated } from "../preflight";
+import { makeApprovedCoordinator } from "./coordinator.seeder";
 import { withSeedMarker } from "./seed-marker";
 import {
   assertNotProductionSeed,
@@ -18,8 +19,8 @@ import {
 /**
  * The multi-role scenario.
  *
- * One login that holds every Foxer role at once (Venue, Event, Gear, Talent,
- * Performer) plus Organizer, with data behind each space, so every dashboard
+ * One login that holds Venue, Event and Provider roles, including the Event
+ * Coordinator specialty, with data behind each space, so every dashboard
  * in the mobile app can be seen filled: listings, requests waiting for an
  * answer, an event happening now, payouts over the last eight weeks, and an
  * Organizer invitation.
@@ -87,7 +88,7 @@ const CAST = {
   // The account to sign in with.
   multi: {
     name: "Mika Multirole",
-    roleType: ["venueFoxer", "eventFoxer", "providerFoxer", "organizer"],
+    roleType: ["venueFoxer", "eventFoxer", "providerFoxer"],
   },
   // A client who asks Mika for things.
   client: { name: "Cora Client", roleType: [] },
@@ -348,6 +349,7 @@ async function main() {
   console.log("Seeding the multi-role scenario…");
 
   const u = await seedCast();
+  await makeApprovedCoordinator(prisma, u.multi, null);
   const now = Date.now();
 
   // Venue Foxer: two venues.

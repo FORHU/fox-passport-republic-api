@@ -38,7 +38,7 @@ vi.mock("../src/modules/event-template/event-template.service", () => ({
   default: templates,
 }));
 
-const pricing = vi.hoisted(() => ({ calculateEventBreakdown: vi.fn() }));
+const pricing = vi.hoisted(() => ({ calculatePackageBreakdown: vi.fn() }));
 vi.mock("../src/modules/pricing/pricing.service", () => ({
   default: pricing,
 }));
@@ -155,7 +155,7 @@ beforeEach(() => {
   users.set("verified", { identityVerifiedAt: new Date("2026-10-01") });
   users.set("unverified", { identityVerifiedAt: null });
   withWindow({});
-  pricing.calculateEventBreakdown.mockResolvedValue({
+  pricing.calculatePackageBreakdown.mockResolvedValue({
     lines: [
       {
         kind: "asset",

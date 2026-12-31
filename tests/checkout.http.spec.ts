@@ -12,6 +12,9 @@ import { prisma } from "../src/utils/prisma";
 // fail on that constraint for a reason that has nothing to do with what's
 // under test.
 let sessionCounter = 0;
+const expireSession = vi.hoisted(() =>
+  vi.fn(async (id: string) => ({ id, status: "expired" })),
+);
 vi.mock("stripe", () => {
   return {
     default: class {
@@ -26,10 +29,7 @@ vi.mock("stripe", () => {
           retrieve: vi
             .fn()
             .mockImplementation(async (id: string) => ({ id, status: "open" })),
-          expire: vi.fn().mockImplementation(async (id: string) => ({
-            id,
-            status: "expired",
-          })),
+          expire: expireSession,
         },
       };
     },
@@ -545,6 +545,23 @@ describe("Central Payment checkout — HTTP layer", () => {
         url: "http://checkout.url",
         status: "active",
       });
+    });
+
+    it("closes the earlier Stripe page when checkout is opened again", async () => {
+      const proposal = await makeAcceptedSponsorshipProposal(2500);
+      const open = () =>
+        request(app)
+          .post(`/api/v1/partnerships/${proposal.id}/checkout`)
+          .set("Authorization", `Bearer ${clientToken}`)
+          .send({});
+      const first = await open();
+      expect(first.status).toBe(201);
+      const { providerSessionId } = await prisma.checkout.findUniqueOrThrow({
+        where: { id: first.body.checkoutId },
+      });
+      expireSession.mockClear();
+      expect((await open()).status).toBe(201);
+      expect(expireSession).toHaveBeenCalledWith(providerSessionId);
     });
 
     it("a retry reuses the same invoice", async () => {

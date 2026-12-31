@@ -115,6 +115,9 @@ vi.mock("../src/utils/prisma", () => ({
         async ({ where }: any) => db.rules.get(where.action) ?? null,
       ),
     },
+    // Nothing is bought here; the wallet reads these for bought Tokens.
+    walletPurchase: { findMany: vi.fn(async () => []) },
+    voiceRequest: { findMany: vi.fn(async () => []) },
     rewardEvent: {
       ...(() => {
         const api = eventApi();

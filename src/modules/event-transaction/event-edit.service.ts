@@ -1,20 +1,38 @@
 import PlaceAccessSvc from "../place/place-access.service";
 import Stripe from "stripe";
 import { stampEventLinePolicies } from "../cancellation-policy/agreed-policy";
-import { PaymentStatus, Prisma, RefundStatus } from "@prisma/client";
+import {
+  BillingRate,
+  PaymentStatus,
+  Prisma,
+  Refund,
+  type PackageBilling,
+} from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import {
   bookingLink,
   providerRequestsLink,
 } from "../../utils/notification-links";
 import { STRIPE_SECRET_KEY } from "../../config";
-import { toStripeCents } from "../../utils/pricing";
+import {
+  billedQuantity,
+  calculateBillingPeriods,
+  toStripeCents,
+} from "../../utils/pricing";
+import { swapRefundKey } from "../payment/replaced-lines";
 import PaymentRepo from "../payment/payment.repository";
 import RefundSvc from "../refund/refund.service";
+import { lineRoom } from "../refund/refund-room";
+import { queueRefund, sendRefunds } from "../refund/refund-outbox";
+import type { AppTransactionClient } from "../../utils/prisma";
 import { AppError, notFound } from "../../utils/errors";
 import NotificationSvc from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
 import { commissionPctOf, lineSnapshot } from "../pricing/event-breakdown";
+import {
+  PackagePriceTooLowError,
+  settlePackagePrice,
+} from "../pricing/package-price";
 import AvailabilitySvc from "../availability/availability.service";
 import { AvailabilityConflictError } from "../availability/availability.types";
 import EventConflictSvc, {
@@ -23,6 +41,7 @@ import EventConflictSvc, {
 } from "./event-conflict.service";
 import { acceptedMatchListings } from "../event-template/template-partners";
 import EventRescheduleSvc from "./event-reschedule.service";
+import SavedCardsSvc from "../payment/saved-cards.service";
 
 /**
  * Replacing a Supplier on a booked event (ADR 0010). The Event Foxer proposes
@@ -44,6 +63,9 @@ const CONFIRM_HOURS = 24;
 const LIVE = ["pending", "pending_provider_confirmation", "approved"];
 /** Bookings a Supplier can still be replaced on: unpaid, or paid and to come. */
 const EDITABLE = ["pending", "confirmed"];
+/** The sweep of paid, unsettled changes reads at most this many rows a run. */
+const SETTLE_SWEEP_PAGE_SIZE = 50;
+const SETTLE_SWEEP_PAGES = 20;
 
 let stripeClient: Stripe | null = null;
 const stripe = () =>
@@ -70,6 +92,12 @@ export interface ReplacementCandidate {
   /** The Supplier's price for the line (before the host's commission and fees). */
   price: Prisma.Decimal;
   /**
+   * Set when the line replaced is an item added to a booking (api#911): the
+   * replacement is priced by its own rate over the event's time, as adding it
+   * would be (api#860), and its line keeps this rate and these periods.
+   */
+  billing?: { billingRate: BillingRate; periods: number };
+  /**
    * The Supplier already works with this Event Foxer: a venue affiliation
    * its Mayor approved, or a template match the Supplier accepted. Listed
    * first, and booked without asking the Supplier to confirm.
@@ -84,6 +112,13 @@ export interface ReplacementCandidate {
 
 /** The radius suggestions are limited to, unless the host asks wider. */
 export const DEFAULT_REPLACEMENT_RADIUS_KM = 10;
+
+/** How many replacements are offered at a time. */
+const SHOWN = 20;
+/** Listings beyond the radius whose dates are checked, only to count them. */
+const OUTSIDE_CHECKED = 100;
+/** Date checks run side by side; each holds a database connection. */
+const CHECKED_AT_ONCE = 5;
 
 /** Straight-line distance in km between two coordinates. */
 export function distanceKm(
@@ -109,6 +144,10 @@ interface LineRow {
   bookingId: string | null;
   status: string;
   quantity: number;
+  /** The periods an added item was charged for (api#860); null otherwise. */
+  periods: number | null;
+  /** An added item: whether the booking's totals count it (null: older). */
+  inTotal: boolean | null;
   /** The line's full charge as booked: the Supplier's price plus fees. */
   charge: Prisma.Decimal;
   listingId: string;
@@ -122,6 +161,9 @@ interface LineRow {
     startAt: Date;
     endAt: Date;
     commissionPct: Prisma.Decimal | null;
+    feePolicyId: string | null;
+    /** Null for an event booked before api#858, or not from a package. */
+    packageBilling: PackageBilling | null;
   };
 }
 
@@ -134,6 +176,8 @@ const EVENT_FIELDS = {
     startAt: true,
     endAt: true,
     commissionPct: true,
+    feePolicyId: true,
+    packageBilling: true,
   },
 } as const;
 
@@ -155,6 +199,14 @@ const chargeOf = (r: {
     .add(r.commissionAmount ?? 0)
     .add(r.platformFeeAmount ?? 0)
     .add(r.processingFeeAmount ?? 0);
+
+/**
+ * Whether the booking's total leaves this added item out: it was turned down
+ * or removed before paying. Its replacement is then paid in full, not for the
+ * difference.
+ */
+const leftOut = (row: Pick<LineRow, "periods" | "inTotal">) =>
+  row.periods != null && row.inTotal === false;
 
 /** Sentinel used to roll back an availability check that passed. */
 class Probe extends Error {}
@@ -201,6 +253,8 @@ export default class EventEditSvc {
           bookingId: true,
           status: true,
           quantity: true,
+          periods: true,
+          inTotal: true,
           ...PRICED,
           asset: { select: { id: true, category: true, name: true } },
           event: EVENT_FIELDS,
@@ -223,6 +277,8 @@ export default class EventEditSvc {
           eventId: true,
           bookingId: true,
           status: true,
+          periods: true,
+          inTotal: true,
           ...PRICED,
           service: { select: { id: true, category: true, name: true } },
           event: EVENT_FIELDS,
@@ -255,6 +311,8 @@ export default class EventEditSvc {
         row = {
           ...t,
           quantity: 1,
+          periods: null,
+          inTotal: null,
           charge: chargeOf(t),
           listingId: t.venue.id,
           category: t.venue.category,
@@ -296,37 +354,32 @@ export default class EventEditSvc {
   ): Promise<{
     candidates: ReplacementCandidate[];
     radiusKm: number | null;
-    /** How many free listings were left out for being beyond the radius. */
+    /**
+     * How many free listings were left out for being beyond the radius, of
+     * the `OUTSIDE_CHECKED` cheapest.
+     */
     outsideRadius: number;
   }> {
     const row = await this.line(kind, transactionId, hostId);
     const venue = await this.eventLocation(row, hostId);
-    // Look further than 20, as the radius drops some of them.
-    const candidates = await this.listingsLike(kind, row, hostId, 100);
-    const kept: ReplacementCandidate[] = [];
-    let outsideRadius = 0;
-    for (const c of candidates) {
-      if (!(await this.isFree(kind, c.itemId, row))) continue;
-      const hasPlace = c.lat != null && c.lng != null;
+    const near: ReplacementCandidate[] = [];
+    const far: ReplacementCandidate[] = [];
+    for (const c of await this.listingsLike(kind, row, hostId)) {
+      const { lat, lng, ...rest } = c;
       const km =
-        venue && hasPlace
-          ? distanceKm(venue, { lat: c.lat!, lng: c.lng! })
+        venue && lat != null && lng != null
+          ? distanceKm(venue, { lat, lng })
           : null;
-      const { lat: _lat, lng: _lng, ...rest } = c;
       const out =
         !c.partner && km !== null && radiusKm !== null && km > radiusKm;
-      if (out) {
-        outsideRadius++;
-        continue;
-      }
-      kept.push({
+      (out ? far : near).push({
         ...rest,
         distanceKm: km === null ? null : Math.round(km * 10) / 10,
       });
     }
     // Partners first; then the nearer ones, those with no saved location
     // last (api#653), each group cheapest first.
-    kept.sort((x, y) => {
+    near.sort((x, y) => {
       if (x.partner !== y.partner) return x.partner ? -1 : 1;
       const xn = x.distanceKm == null;
       const yn = y.distanceKm == null;
@@ -336,7 +389,37 @@ export default class EventEditSvc {
       }
       return x.price.comparedTo(y.price);
     });
-    return { candidates: kept.slice(0, 20), radiusKm, outsideRadius };
+    // Dates are checked in the order shown, so a full page of taken or far
+    // listings never hides a free one further down (api#921).
+    const candidates = await this.firstFree(kind, near, row, SHOWN);
+    const outside = await this.firstFree(
+      kind,
+      far.slice(0, OUTSIDE_CHECKED),
+      row,
+    );
+    return { candidates, radiusKm, outsideRadius: outside.length };
+  }
+
+  /** The first `take` of `list` that are free on the event's dates, in order. */
+  private static async firstFree(
+    kind: ConflictKind,
+    list: readonly ReplacementCandidate[],
+    row: LineRow,
+    take = Infinity,
+  ): Promise<ReplacementCandidate[]> {
+    const free: ReplacementCandidate[] = [];
+    for (
+      let i = 0;
+      i < list.length && free.length < take;
+      i += CHECKED_AT_ONCE
+    ) {
+      const some = list.slice(i, i + CHECKED_AT_ONCE);
+      const ok = await Promise.all(
+        some.map((c) => this.isFree(kind, c.itemId, row)),
+      );
+      free.push(...some.filter((_, n) => ok[n]));
+    }
+    return free.slice(0, take);
   }
 
   /**
@@ -375,27 +458,63 @@ export default class EventEditSvc {
     return null;
   }
 
+  /**
+   * A candidate's price for the line. A package's own item keeps its price as
+   * listed; an item added to the booking (it stores periods) is priced by the
+   * candidate's own rate over the event's time (api#911).
+   */
+  private static ownRate(
+    row: LineRow,
+    billingRate: BillingRate,
+    price: Prisma.Decimal,
+  ): Pick<ReplacementCandidate, "price" | "billing"> {
+    // A package's own item is paid by its rate too since api#858; before, it
+    // kept its price as listed.
+    if (row.periods == null && !row.event.packageBilling) return { price };
+    const periods = calculateBillingPeriods(
+      row.event.startAt,
+      row.event.endAt,
+      billingRate,
+    );
+    return {
+      price: price.mul(periods),
+      // Only an added item stores them: it is how the two are told apart.
+      ...(row.periods != null && { billing: { billingRate, periods } }),
+    };
+  }
+
+  /**
+   * Same-category listings that could replace `row`, partners first, then by
+   * what each would cost for this event (api#914). All of them: the order a
+   * host sees also depends on who is a partner and how far each one is, so a
+   * cut by price here would drop some that belong at the top (api#921).
+   * With `itemId`, just that listing, if it qualifies: propose and accept
+   * find any listing the host was shown, not only the cheapest few.
+   */
   private static async listingsLike(
     kind: ConflictKind,
     row: LineRow,
     hostId: string,
-    take = 20,
+    itemId?: string,
   ): Promise<ReplacementCandidate[]> {
+    const id = itemId
+      ? { not: row.listingId, equals: itemId }
+      : { not: row.listingId };
     if (kind === "asset") {
       const rows = await prisma.asset.findMany({
         where: {
           category: row.category,
           status: "available",
           deletedAt: null,
-          id: { not: row.listingId },
+          id,
         },
-        orderBy: { price: "asc" },
-        take,
+        orderBy: [{ price: "asc" }, { id: "asc" }],
         select: {
           id: true,
           name: true,
           category: true,
           price: true,
+          billingRate: true,
           lat: true,
           lng: true,
           owner: { select: { name: true } },
@@ -412,7 +531,12 @@ export default class EventEditSvc {
           name: r.name,
           supplierName: r.owner.name,
           category: r.category,
-          price: r.price.mul(row.quantity || 1),
+          ...this.ownRate(
+            row,
+            r.billingRate,
+            // Flat-rate gear is one price whatever the quantity (api#859).
+            r.price.mul(billedQuantity(r.billingRate, row.quantity || 1)),
+          ),
           partner: matched.has(r.id),
           lat: r.lat,
           lng: r.lng,
@@ -425,15 +549,15 @@ export default class EventEditSvc {
           category: row.category as Prisma.EnumServiceCategoryFilter["equals"],
           status: "available",
           deletedAt: null,
-          id: { not: row.listingId },
+          id,
         },
-        orderBy: { price: "asc" },
-        take,
+        orderBy: [{ price: "asc" }, { id: "asc" }],
         select: {
           id: true,
           name: true,
           category: true,
           price: true,
+          billingRate: true,
           lat: true,
           lng: true,
           owner: { select: { name: true } },
@@ -450,7 +574,7 @@ export default class EventEditSvc {
           name: r.name,
           supplierName: r.owner.name,
           category: r.category,
-          price: r.price,
+          ...this.ownRate(row, r.billingRate, r.price),
           partner: matched.has(r.id),
           lat: r.lat,
           lng: r.lng,
@@ -461,15 +585,15 @@ export default class EventEditSvc {
       where: {
         category: row.category,
         status: "available",
-        id: { not: row.listingId },
+        id,
       },
-      orderBy: { price: "asc" },
-      take,
+      orderBy: [{ price: "asc" }, { id: "asc" }],
       select: {
         id: true,
         name: true,
         category: true,
         price: true,
+        billingRate: true,
         lat: true,
         lng: true,
         mayor: { select: { name: true } },
@@ -490,7 +614,11 @@ export default class EventEditSvc {
           category: r.category,
           // The Mayor's agreed price for this Event Foxer replaces the
           // listing price, as it does when a template is priced.
-          price: deal && deal.gte(0) ? deal : r.price,
+          ...this.ownRate(
+            row,
+            r.billingRate,
+            deal && deal.gte(0) ? deal : r.price,
+          ),
           partner: deal !== undefined || matched.has(r.id),
           lat: r.lat,
           lng: r.lng,
@@ -539,6 +667,96 @@ export default class EventEditSvc {
     return true;
   }
 
+  /**
+   * Moves what the Event and booking store for a package's lines (Suppliers,
+   * the Event Foxer's commission, fees) from the old line to its replacement.
+   * The commission of an event paid in one payment is paid out from there, so
+   * left as it was the Event Foxer would keep a share the new Supplier is now
+   * paid (api#858). An added item is in these totals too, unless it was added
+   * before that was recorded.
+   */
+  private static async moveStoredShares(
+    tx: Prisma.TransactionClient,
+    kind: ConflictKind,
+    row: LineRow,
+    bookingId: string,
+    snapshot: Awaited<ReturnType<typeof this.priceReplacement>>["snapshot"],
+  ) {
+    if (row.periods != null && row.inTotal == null) return;
+    if (!("commissionAmount" in snapshot)) return;
+    const args = {
+      where: { id: row.id },
+      select: {
+        agreedPrice: true,
+        commissionAmount: true,
+        platformFeeAmount: true,
+        processingFeeAmount: true,
+      },
+    } as const;
+    const stored =
+      kind === "asset"
+        ? await tx.eventAssetTransaction.findUniqueOrThrow(args)
+        : kind === "service"
+          ? await tx.eventServiceTransaction.findUniqueOrThrow(args)
+          : await tx.eventVenueTransaction.findUniqueOrThrow(args);
+    // Priced before lines stored their parts: nothing to move.
+    if (stored.commissionAmount == null) return;
+    const zero = new Prisma.Decimal(0);
+    const old = leftOut(row)
+      ? {
+          agreedPrice: zero,
+          commissionAmount: zero,
+          platformFeeAmount: zero,
+          processingFeeAmount: zero,
+        }
+      : stored;
+    const change = (now: Prisma.Decimal.Value, was: Prisma.Decimal | null) => ({
+      increment: new Prisma.Decimal(now).sub(was ?? 0),
+    });
+    const commission = change(snapshot.commissionAmount, old.commissionAmount);
+    const platformFee = change(
+      snapshot.platformFeeAmount,
+      old.platformFeeAmount,
+    );
+    const processingFee = change(
+      snapshot.processingFeeAmount,
+      old.processingFeeAmount,
+    );
+    await tx.event.update({
+      where: { id: row.eventId },
+      data: {
+        itemsTotal: change(snapshot.agreedPrice, old.agreedPrice),
+        hostMarkupAmount: commission,
+        platformFeeAmount: platformFee,
+        processingFeeAmount: processingFee,
+      },
+    });
+    await tx.booking.update({
+      where: { id: bookingId },
+      data: { hostMarkup: commission, platformFee, processingFee },
+    });
+  }
+
+  /** Under the booking's lock: the item is in or out of the total as read. */
+  private static async stillCounted(
+    tx: Prisma.TransactionClient,
+    kind: ConflictKind,
+    row: LineRow,
+  ) {
+    const args = { where: { id: row.id }, select: { inTotal: true } } as const;
+    const now =
+      kind === "asset"
+        ? await tx.eventAssetTransaction.findUniqueOrThrow(args)
+        : await tx.eventServiceTransaction.findUniqueOrThrow(args);
+    if (now.inTotal !== row.inTotal) {
+      throw new AppError(
+        "This item changed since the replacement was proposed. Ask your host to propose it again.",
+        409,
+        "PROPOSAL_PRICE_CHANGED",
+      );
+    }
+  }
+
   /** The replacement's price and how it is charged, from the server's rates. */
   private static async priceReplacement(
     kind: ConflictKind,
@@ -546,26 +764,67 @@ export default class EventEditSvc {
     candidate: ReplacementCandidate,
   ) {
     if (row.event.commissionPct == null) {
+      // An item added to a venue booked on its own carries its own fee.
+      if (candidate.billing && kind !== "venue") {
+        const snapshot = {
+          agreedPrice: candidate.price,
+          ...candidate.billing,
+          ...(await PricingSvc.itemOnDirectBooking(
+            kind,
+            candidate.category,
+            candidate.price,
+            row.event.feePolicyId,
+          )),
+        };
+        return {
+          snapshot,
+          charge: candidate.price.add(snapshot.platformFeeAmount),
+        };
+      }
       // An Event booked before per-line pricing: checkout prices the line.
       return {
-        snapshot: { agreedPrice: candidate.price },
+        snapshot: { agreedPrice: candidate.price, ...candidate.billing },
         charge: candidate.price,
       };
     }
-    const quantity = kind === "asset" ? row.quantity || 1 : 1;
-    const breakdown = await PricingSvc.calculateEventBreakdownForLines(
-      [
-        {
-          kind,
-          listingId: candidate.itemId,
-          category: candidate.category,
-          unitPrice: candidate.price.div(quantity),
-          quantity,
-        },
-      ],
-      commissionPctOf(row.event.commissionPct),
-    );
-    const snapshot = lineSnapshot(breakdown.lines[0]);
+    // `candidate.price` is already the whole line (per unit × quantity, or
+    // once for flat-rate gear), so it is priced as one line.
+    const priced = (commissionPct: number) =>
+      PricingSvc.calculateEventBreakdownForLines(
+        [
+          {
+            kind,
+            listingId: candidate.itemId,
+            category: candidate.category,
+            unitPrice: candidate.price,
+          },
+        ],
+        commissionPct,
+        { bookedUnder: row.event.feePolicyId },
+      );
+    if (row.event.packageBilling === "per_event" && row.periods == null) {
+      // The event was sold for one price, which never moves: the replacement
+      // takes this item's share of it, and the Event Foxer bears the
+      // difference (api#858).
+      try {
+        const held = settlePackagePrice(row.charge, await priced(0));
+        return { snapshot: lineSnapshot(held.lines[0]), charge: row.charge };
+      } catch (e) {
+        if (!(e instanceof PackagePriceTooLowError)) throw e;
+        throw new PackagePriceTooLowError(
+          e.sellingPrice,
+          e.cost,
+          e.remedy,
+          "This listing costs more than its share of the package price, and the customer's price can't go up. Pick one that costs less.",
+        );
+      }
+    }
+    const breakdown = await priced(commissionPctOf(row.event.commissionPct));
+    const snapshot = {
+      ...lineSnapshot(breakdown.lines[0]),
+      // An added item's replacement keeps its rate and periods (api#911).
+      ...candidate.billing,
+    };
     return { snapshot, charge: chargeOf(snapshot) };
   }
 
@@ -621,8 +880,11 @@ export default class EventEditSvc {
       );
     }
 
-    const candidate = (await this.listingsLike(input.kind, row, hostId)).find(
-      (c) => c.itemId === input.itemId,
+    const [candidate] = await this.listingsLike(
+      input.kind,
+      row,
+      hostId,
+      input.itemId,
     );
     if (!candidate) {
       throw new AppError(
@@ -639,6 +901,7 @@ export default class EventEditSvc {
     }
 
     const { charge } = await this.priceReplacement(input.kind, row, candidate);
+    const current = leftOut(row) ? new Prisma.Decimal(0) : row.charge;
     let proposal;
     try {
       proposal = await prisma.eventEditProposal.create({
@@ -650,9 +913,9 @@ export default class EventEditSvc {
           replacesTransactionId: row.id,
           itemId: candidate.itemId,
           quantity: input.kind === "asset" ? row.quantity || 1 : 1,
-          currentPrice: row.charge,
+          currentPrice: current,
           proposedPrice: charge,
-          priceDelta: charge.sub(row.charge),
+          priceDelta: charge.sub(current),
           note: input.note?.trim() || null,
           expiresAt: new Date(now.getTime() + PROPOSAL_HOURS * 3_600_000),
         },
@@ -854,7 +1117,7 @@ export default class EventEditSvc {
   /**
    * Ends a proposal no one answered in time. A payment begun for it is
    * cancelled so it can't go through later; one that already went through is
-   * applied or refunded by confirmPayment.
+   * applied or refunded by settlePayment (the app, the webhook or the sweep).
    */
   private static async expire(id: string, paymentIntentId: string | null) {
     await prisma.eventEditProposal.updateMany({
@@ -868,7 +1131,8 @@ export default class EventEditSvc {
     try {
       await stripe().paymentIntents.cancel(paymentIntentId);
     } catch {
-      // Already succeeded or cancelled: confirmPayment settles a paid one.
+      // Already succeeded or cancelled. A paid one is settled by Stripe's
+      // webhook or the sweep (settleUnsettledPaid): refunded in full (api#873).
     }
   }
 
@@ -880,30 +1144,38 @@ export default class EventEditSvc {
     proposedById: string;
     itemId: string | null;
     proposedPrice: Prisma.Decimal;
+    currentPrice: Prisma.Decimal;
   }) {
     const p = swapOf(proposal);
     const kind = p.kind as ConflictKind;
     const row = await this.line(kind, p.replacesTransactionId, p.proposedById);
-    const candidate = (await this.listingsLike(kind, row, p.proposedById)).find(
-      (c) => c.itemId === p.itemId,
-    );
+    const [candidate] = p.itemId
+      ? await this.listingsLike(kind, row, p.proposedById, p.itemId)
+      : [];
     if (!candidate) {
       throw new AppError("That listing is no longer available", 409);
     }
-    const { snapshot, charge } = await this.priceReplacement(
-      kind,
-      row,
-      candidate,
-    );
-    // The citizen agreed to the price they were shown. If the listing's price
-    // has moved since, this proposal ends and the host proposes it again.
-    if (!charge.equals(p.proposedPrice)) {
-      throw new AppError(
+    const priceMoved = () =>
+      new AppError(
         "The price changed since this was proposed. Ask your host to propose it again.",
         409,
         "PROPOSAL_PRICE_CHANGED",
       );
-    }
+    const { snapshot, charge } = await this.priceReplacement(
+      kind,
+      row,
+      candidate,
+    ).catch((e) => {
+      // It fitted the package's price when proposed (api#858). The reason is
+      // the host's business, not the citizen's.
+      throw e instanceof PackagePriceTooLowError ? priceMoved() : e;
+    });
+    // The citizen agreed to the price they were shown. If the listing's price
+    // has moved since, this proposal ends and the host proposes it again.
+    if (!charge.equals(p.proposedPrice)) throw priceMoved();
+    // Turned down or removed since: the difference they agreed to is no longer
+    // what the replacement adds.
+    if (leftOut(row) && !p.currentPrice.isZero()) throw priceMoved();
     return { kind, row, candidate, snapshot };
   }
 
@@ -938,24 +1210,36 @@ export default class EventEditSvc {
     }
     const delta = p.priceDelta;
 
-    if (paid && delta.gt(0)) return this.startPayment(p, delta);
+    if (paid && delta.gt(0)) return this.startPayment(citizenId, p, delta);
 
-    const applied = await this.apply(p, prepared, delta, now);
-    if (paid && delta.lt(0)) await this.refundDifference(p, delta.abs());
+    // A lower price on a paid booking: what is owed back is queued in the
+    // same transaction as the change, and sent once it has committed (api#873).
+    const { refunds, ...applied } = await this.apply(p, prepared, delta, now, {
+      giveBack: paid && delta.lt(0),
+    });
+    await this.sendDecrease(p.id, refunds);
     return applied;
   }
 
   /**
    * The PaymentIntent for the difference, created once per proposal: accepting
-   * again (the app was closed mid-payment) resumes the same one.
+   * again (the app was closed mid-payment) resumes the same one. Only the one
+   * stored on the proposal is ever handed out, since that is the one settled.
    */
   private static async startPayment(
+    citizenId: string,
     p: { id: string; deltaPaymentIntentId: string | null },
     delta: Prisma.Decimal,
   ) {
     const amount = toStripeCents(delta.toNumber());
+    // The citizen's Stripe customer: they can save the card or pay with a
+    // saved one (api#879).
+    const customer = await SavedCardsSvc.customerFor(citizenId);
     if (p.deltaPaymentIntentId) {
-      const pi = await stripe().paymentIntents.retrieve(p.deltaPaymentIntentId);
+      const pi = await SavedCardsSvc.withCustomer(
+        await stripe().paymentIntents.retrieve(p.deltaPaymentIntentId),
+        customer,
+      );
       if (pi.status !== "canceled") {
         return {
           proposalId: p.id,
@@ -974,25 +1258,50 @@ export default class EventEditSvc {
       metadata: { eventEditProposalId: p.id },
       description: "Event change — price difference",
       automatic_payment_methods: { enabled: true },
+      ...(customer ? { customer } : {}),
     });
-    await prisma.eventEditProposal.update({
-      where: { id: p.id },
+    const stored = await prisma.eventEditProposal.updateMany({
+      where: {
+        id: p.id,
+        status: "pending",
+        deltaPaymentIntentId: p.deltaPaymentIntentId,
+      },
       data: { deltaPaymentIntentId: pi.id },
     });
+    if (stored.count === 1) {
+      return {
+        proposalId: p.id,
+        paymentRequired: true as const,
+        amount: delta,
+        clientSecret: pi.client_secret,
+        paid: false,
+      };
+    }
+    // Accepted twice at once, or ended meanwhile: this payment is not the
+    // proposal's, so it is cancelled and never given to the app.
+    await this.cancelIntent(pi.id);
+    const now = await prisma.eventEditProposal.findUniqueOrThrow({
+      where: { id: p.id },
+      select: { status: true, deltaPaymentIntentId: true },
+    });
+    if (now.status !== "pending" || !now.deltaPaymentIntentId) {
+      throw new AppError(`This proposal was already ${now.status}`, 409);
+    }
+    const current = await stripe().paymentIntents.retrieve(
+      now.deltaPaymentIntentId,
+    );
     return {
       proposalId: p.id,
       paymentRequired: true as const,
       amount: delta,
-      clientSecret: pi.client_secret,
-      paid: false,
+      clientSecret: current.client_secret,
+      paid: current.status === "succeeded",
     };
   }
 
   /**
-   * After the citizen paid the difference: checks the payment with Stripe,
-   * applies the swap and records the payment against the booking. If the swap
-   * can no longer apply (the listing was taken, the price moved, the host
-   * withdrew it), the payment is refunded in full.
+   * After the citizen paid the difference: the app's confirm call. Settled by
+   * the same code as Stripe's webhook and the sweep (api#873).
    */
   static async confirmPayment(
     citizenId: string,
@@ -1000,6 +1309,25 @@ export default class EventEditSvc {
     now: Date = new Date(),
   ) {
     const p = await this.load(citizenId, proposalId);
+    return this.settlePayment(p.id, now);
+  }
+
+  /**
+   * The difference was paid: applies the swap and records the payment, once,
+   * whoever gets here first (the app's confirm call, Stripe's webhook, or the
+   * sweep of ended proposals). If the swap can no longer apply (the listing
+   * was taken, the price moved, the host withdrew it), the payment is refunded
+   * in full through the refund queue instead (api#873).
+   */
+  static async settlePayment(proposalId: string, now: Date = new Date()) {
+    const p = await prisma.eventEditProposal.findUnique({
+      where: { id: proposalId },
+      include: {
+        booking: { select: { userId: true, status: true } },
+        event: { select: { name: true, organizerId: true } },
+      },
+    });
+    if (!p) throw notFound("Proposal");
     if (p.status === "accepted" && p.appliedTransactionId) {
       return { proposalId: p.id, transactionId: p.appliedTransactionId };
     }
@@ -1020,7 +1348,17 @@ export default class EventEditSvc {
     }
     const delta = p.priceDelta;
     if (pi.amount !== toStripeCents(delta.toNumber())) {
-      throw new AppError("The payment doesn't match this change", 409);
+      // Never kept: what was taken is given back, whatever it was.
+      await this.refundUnapplied(
+        p,
+        pi.id,
+        new Prisma.Decimal(pi.amount).div(100),
+      );
+      throw new AppError(
+        "The payment doesn't match this change. It was refunded.",
+        409,
+        "PAYMENT_MISMATCH",
+      );
     }
 
     // Paid in time even if the proposal lapsed while the card was charged.
@@ -1032,28 +1370,25 @@ export default class EventEditSvc {
         throw new AppError(`This proposal was already ${p.status}`, 409);
       }
       const prepared = await this.prepare(p);
-      const applied = await this.apply(p, prepared, delta, now, [
-        "pending",
-        "expired",
-      ]);
-      await PaymentRepo.createPayment({
-        bookingId: p.bookingId,
-        amount: delta.toNumber(),
-        currency: "PHP",
-        method: "stripe",
-        paymentType: "full",
-        paymentStatus: PaymentStatus.paid,
-        transactionId: pi.id,
-        paidAt: now,
+      const applied = await this.apply(p, prepared, delta, now, {
+        claimFrom: ["pending", "expired"],
+        paidBy: pi.id,
       });
-      return applied;
+      return {
+        proposalId: applied.proposalId,
+        transactionId: applied.transactionId,
+      };
     } catch (err) {
-      if (!(err instanceof AppError)) throw err;
-      await this.refundIntent(p.id, p.bookingId, pi.id, delta);
-      await prisma.eventEditProposal.updateMany({
-        where: { id: p.id, status: { in: ["pending", "expired"] } },
-        data: { status: "expired" },
+      // Another caller applied it meanwhile: the same answer, nothing to undo.
+      const again = await prisma.eventEditProposal.findUnique({
+        where: { id: p.id },
+        select: { status: true, appliedTransactionId: true },
       });
+      if (again?.status === "accepted" && again.appliedTransactionId) {
+        return { proposalId: p.id, transactionId: again.appliedTransactionId };
+      }
+      if (!(err instanceof AppError)) throw err;
+      await this.refundUnapplied(p, pi.id, delta);
       throw new AppError(
         `${err.message} Your payment of the difference was refunded.`,
         409,
@@ -1062,104 +1397,198 @@ export default class EventEditSvc {
     }
   }
 
-  /** Gives back a difference that was paid for a change that didn't apply. */
-  private static async refundIntent(
-    proposalId: string,
-    bookingId: string,
-    paymentIntentId: string,
-    amount: Prisma.Decimal,
-  ) {
-    let status: RefundStatus = RefundStatus.failed;
-    let reference: string | null = null;
-    try {
-      const r = await stripe().refunds.create({
-        payment_intent: paymentIntentId,
-      });
-      reference = r.id;
-      status =
-        r.status === "succeeded"
-          ? RefundStatus.succeeded
-          : RefundStatus.pending;
-    } catch (e) {
-      console.error(`Refund of proposal ${proposalId}'s payment failed`, e);
-    }
-    await prisma.refund.create({
-      data: {
-        bookingId,
-        amount,
-        providerReference: reference,
-        status,
-        reason: "Event change not applied — difference refunded",
-      },
-    });
+  /** One settling of a proposal's payment at a time: applied or given back. */
+  private static async lockSettling(tx: AppTransactionClient, id: string) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`event-change-settle:${id}`}))`;
   }
 
   /**
-   * Refunds a paid booking the amount its total went down by, from its paid
-   * payments, newest first, never more than is left on each.
+   * Gives back a difference that was paid for a change that didn't apply:
+   * queued once under the settle lock (never for a change another caller has
+   * just applied), then sent; the refund sweep sends it again if Stripe
+   * doesn't answer.
    */
-  private static async refundDifference(
+  private static async refundUnapplied(
     p: { id: string; bookingId: string },
+    intent: string,
     amount: Prisma.Decimal,
   ) {
-    const payments = (await PaymentRepo.getBookingPayments(p.bookingId))
+    const refund = await prisma.$transaction(async (tx) => {
+      await this.lockSettling(tx, p.id);
+      const now = await tx.eventEditProposal.findUnique({
+        where: { id: p.id },
+        select: { appliedTransactionId: true },
+      });
+      if (now?.appliedTransactionId) return null;
+      await tx.eventEditProposal.updateMany({
+        where: { id: p.id, status: { in: ["pending", "expired"] } },
+        data: { status: "expired" },
+      });
+      const done = await tx.refund.findFirst({
+        where: { providerIntent: intent },
+      });
+      return (
+        done ??
+        (await queueRefund(tx, {
+          target: { bookingId: p.bookingId },
+          intent,
+          amount,
+          currency: "PHP",
+          reason: "Event change not applied — difference refunded",
+          sendKey: `event-edit-undo-${p.id}`,
+        }))
+      );
+    });
+    if (refund) await sendRefunds([refund]);
+  }
+
+  /**
+   * What a paid booking gets back when its total goes down: from its paid
+   * payments, newest first, never more than is left on each, or on the line.
+   * Worked out and queued in the change's transaction (api#873), once the
+   * booking, the line and the payments are held, so a refund made at the same
+   * moment is counted here or counts this one (api#935).
+   */
+  private static async queueDecrease(
+    tx: AppTransactionClient,
+    p: { id: string; bookingId: string; eventId: string },
+    replaced: { kind: ConflictKind; id: string },
+    amount: Prisma.Decimal,
+  ): Promise<Refund[]> {
+    if (replaced.kind === "asset") {
+      await tx.$executeRaw`SELECT id FROM event_asset_transactions WHERE id = ${replaced.id} FOR UPDATE`;
+    } else if (replaced.kind === "service") {
+      await tx.$executeRaw`SELECT id FROM event_service_transactions WHERE id = ${replaced.id} FOR UPDATE`;
+    } else {
+      await tx.$executeRaw`SELECT id FROM event_venue_transactions WHERE id = ${replaced.id} FOR UPDATE`;
+    }
+    const payments = (
+      await PaymentRepo.getBookingPayments(p.bookingId, undefined, tx)
+    )
       .filter(
         (x) =>
-          x.status === PaymentStatus.paid &&
-          x.providerReference?.startsWith("pi_"),
+          // One partly refunded by an earlier change still holds the rest.
+          RefundSvc.isRefundable(x) && x.providerReference?.startsWith("pi_"),
       )
       .sort((a, b) => (b.paidAt?.getTime() ?? 0) - (a.paidAt?.getTime() ?? 0));
+    await PaymentRepo.lockPayments(
+      payments.map((x) => x.id),
+      tx,
+    );
     const refunded = await RefundSvc.refundedByPayment(
       payments.map((x) => x.id),
+      tx,
     );
-    let left = amount;
-    let firstRefundId: string | null = null;
+    // An admin may have given the replaced line back already.
+    const room = await lineRoom(p.eventId, replaced.id, tx);
+    let left = room ? Prisma.Decimal.min(amount, room) : amount;
+    const owed: Refund[] = [];
     for (const payment of payments) {
       if (left.lte(0)) break;
-      const room = payment.amount.sub(
+      const held = payment.amount.sub(
         refunded.get(payment.id) ?? new Prisma.Decimal(0),
       );
-      if (room.lte(0)) continue;
-      const part = Prisma.Decimal.min(room, left);
-      let status: RefundStatus = RefundStatus.failed;
-      let reference: string | null = null;
-      try {
-        const r = await stripe().refunds.create({
-          payment_intent: payment.providerReference!,
-          amount: toStripeCents(part.toNumber()),
-        });
-        reference = r.id;
-        firstRefundId ??= r.id;
-        status =
-          r.status === "succeeded"
-            ? RefundStatus.succeeded
-            : RefundStatus.pending;
-      } catch (e) {
-        console.error(`Refund for proposal ${p.id} failed`, e);
-      }
-      await prisma.refund.create({
-        data: {
-          bookingId: p.bookingId,
+      if (held.lte(0)) continue;
+      const part = Prisma.Decimal.min(held, left);
+      owed.push(
+        await queueRefund(tx, {
+          target: { bookingId: p.bookingId },
           paymentId: payment.id,
+          intent: payment.providerReference!,
           amount: part,
-          providerReference: reference,
-          status,
+          currency: "PHP",
           reason: "Event change — price decreased",
-        },
-      });
+          sendKey: `${swapRefundKey(p.id)}${payment.id}`,
+        }),
+      );
       left = left.sub(part);
-    }
-    if (firstRefundId) {
-      await prisma.eventEditProposal.update({
-        where: { id: p.id },
-        data: { deltaRefundId: firstRefundId },
-      });
     }
     if (left.gt(0)) {
       console.error(
-        `Proposal ${p.id}: ${left.toString()} of the difference had no payment left to refund`,
+        `[PAYMENT-ATTENTION] Proposal ${p.id}: ${left.toString()} of the difference had no payment left to refund`,
       );
     }
+    return owed;
+  }
+
+  /** Sends the decrease refunds once the change has committed. */
+  private static async sendDecrease(proposalId: string, refunds: Refund[]) {
+    if (refunds.length === 0) return;
+    const sent = await sendRefunds(refunds);
+    const first = sent.find((r) => r.providerReference)?.providerReference;
+    if (first) {
+      await prisma.eventEditProposal
+        .update({ where: { id: proposalId }, data: { deltaRefundId: first } })
+        .catch((e) =>
+          console.error(`Proposal ${proposalId}: refund id not stored`, e),
+        );
+    }
+  }
+
+  /**
+   * Paid proposals that ended without being applied or given back: the app
+   * closed after paying and the webhook didn't get through, or a payment
+   * went through as the proposal was withdrawn. Run by the refund sweep;
+   * each is settled like the app's confirm call (applied if it still can be,
+   * refunded otherwise). Returns how many were looked at.
+   */
+  static async settleUnsettledPaid(now: Date = new Date()): Promise<number> {
+    const quiet = new Date(now.getTime() - 10 * 60_000);
+    const since = new Date(now.getTime() - 30 * 86_400_000);
+    // A row with nothing left to do is marked and drops out, and the rest are
+    // read page by page, so old rows can never hide newer ones (api#873).
+    const done = (id: string) =>
+      prisma.eventEditProposal
+        .update({ where: { id }, data: { settleCheckedAt: now } })
+        .catch((e) => console.error(`Proposal ${id}: not marked checked`, e));
+    let looked = 0;
+    let after: string | undefined;
+    for (let page = 0; page < SETTLE_SWEEP_PAGES; page++) {
+      const rows = await prisma.eventEditProposal.findMany({
+        where: {
+          type: { not: "reschedule" },
+          deltaPaymentIntentId: { not: null },
+          appliedTransactionId: null,
+          settleCheckedAt: null,
+          status: { in: ["pending", "expired", "declined", "withdrawn"] },
+          updatedAt: { lte: quiet, gte: since },
+          // After the last page, not a cursor: a row marked on its page
+          // no longer matches, and a cursor on it would skip the next one.
+          ...(after && { id: { gt: after } }),
+        },
+        orderBy: { id: "asc" },
+
+        take: SETTLE_SWEEP_PAGE_SIZE,
+        select: { id: true, deltaPaymentIntentId: true },
+      });
+      if (rows.length === 0) break;
+      after = rows[rows.length - 1].id;
+      looked += rows.length;
+      for (const row of rows) {
+        const given = await prisma.refund.findFirst({
+          where: { providerIntent: row.deltaPaymentIntentId },
+          select: { id: true },
+        });
+        if (given) {
+          await done(row.id);
+          continue;
+        }
+        try {
+          const pi = await stripe().paymentIntents.retrieve(
+            row.deltaPaymentIntentId!,
+          );
+          // Cancelled: never charged, nothing to give back.
+          if (pi.status === "canceled") await done(row.id);
+          if (pi.status !== "succeeded") continue;
+          await this.settlePayment(row.id, now);
+        } catch (e) {
+          if (e instanceof AppError) continue; // refunded, or nothing to do
+          console.error(`Proposal ${row.id} couldn't be settled`, e);
+        }
+      }
+      if (rows.length < SETTLE_SWEEP_PAGE_SIZE) break;
+    }
+    return looked;
   }
 
   /**
@@ -1177,8 +1606,15 @@ export default class EventEditSvc {
     prepared: Awaited<ReturnType<typeof EventEditSvc.prepare>>,
     delta: Prisma.Decimal,
     now: Date,
-    claimFrom: ("pending" | "expired")[] = ["pending"],
+    opts: {
+      claimFrom?: ("pending" | "expired")[];
+      /** The difference was paid on this intent: recorded with the change. */
+      paidBy?: string;
+      /** The booking was paid and its price goes down: the rest goes back. */
+      giveBack?: boolean;
+    } = {},
   ) {
+    const { claimFrom = ["pending"], paidBy, giveBack = false } = opts;
     const { kind, row, candidate, snapshot } = prepared;
     // A partner already agreed to work with this Event Foxer, so their line
     // is booked now. Anyone else confirms within CONFIRM_HOURS.
@@ -1198,9 +1634,33 @@ export default class EventEditSvc {
       included: true,
     };
 
-    let created: { id: string; providerId: string };
+    let created: { id: string; providerId: string; refunds: Refund[] };
     try {
       created = await prisma.$transaction(async (tx) => {
+        if (paidBy) {
+          // Its payment was given back already: a repeated event from Stripe
+          // must not make the change for free (api#873).
+          await this.lockSettling(tx, p.id);
+          const undone = await tx.refund.findFirst({
+            where: { providerIntent: paidBy },
+            select: { id: true },
+          });
+          if (undone) throw new AppError("This change was not made.", 409);
+        }
+        // The booking may have been cancelled since it was read: checked
+        // under its row lock, so a change never lands on a cancelled booking.
+        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${p.bookingId} FOR UPDATE`;
+        const current = await tx.booking.findUnique({
+          where: { id: p.bookingId },
+          select: { status: true },
+        });
+        if (!current || !EDITABLE.includes(current.status)) {
+          throw new AppError(
+            "This booking can no longer be changed.",
+            409,
+            "BOOKING_NOT_EDITABLE",
+          );
+        }
         // Taken first, so two answers to the same proposal apply once.
         const claimed = await tx.eventEditProposal.updateMany({
           where: { id: p.id, status: { in: claimFrom } },
@@ -1220,6 +1680,12 @@ export default class EventEditSvc {
         ]);
 
         let line: { id: string; providerId: string };
+        const counted =
+          row.inTotal == null
+            ? {}
+            : await this.stillCounted(tx, kind, row).then(() => ({
+                inTotal: true,
+              }));
         if (kind === "asset") {
           const asset = await tx.asset.findUniqueOrThrow({
             where: { id: candidate.itemId },
@@ -1228,6 +1694,7 @@ export default class EventEditSvc {
           line = await tx.eventAssetTransaction.create({
             data: {
               ...base,
+              ...counted,
               assetId: candidate.itemId,
               providerId: asset.ownerId,
               quantity: p.quantity,
@@ -1249,6 +1716,7 @@ export default class EventEditSvc {
           line = await tx.eventServiceTransaction.create({
             data: {
               ...base,
+              ...counted,
               serviceId: candidate.itemId,
               providerId: service.ownerId,
               currency: service.currency,
@@ -1285,6 +1753,7 @@ export default class EventEditSvc {
           where: { id: p.id },
           data: { appliedTransactionId: line.id },
         });
+        await this.moveStoredShares(tx, kind, row, p.bookingId, snapshot);
         // What the booking comes to now: checkout and the app's pay button
         // read it, and a later refund is worked out against it.
         if (!delta.isZero()) {
@@ -1299,7 +1768,26 @@ export default class EventEditSvc {
         }
         // api#710: the customer accepted this line under its current policy.
         await stampEventLinePolicies(row.eventId, tx);
-        return line;
+        // The change and its money move together (api#873).
+        if (paidBy) {
+          await PaymentRepo.createPayment(
+            {
+              bookingId: p.bookingId,
+              amount: delta.toNumber(),
+              currency: "PHP",
+              method: "stripe",
+              paymentType: "full",
+              paymentStatus: PaymentStatus.paid,
+              transactionId: paidBy,
+              paidAt: now,
+            },
+            tx,
+          );
+        }
+        const refunds = giveBack
+          ? await this.queueDecrease(tx, p, { kind, id: row.id }, delta.abs())
+          : [];
+        return { ...line, refunds };
       });
     } catch (err) {
       if (err instanceof AvailabilityConflictError) {
@@ -1347,7 +1835,11 @@ export default class EventEditSvc {
           }),
     ]).catch((e) => console.error(`Proposal ${p.id} answer not announced`, e));
 
-    return { proposalId: p.id, transactionId: created.id };
+    return {
+      proposalId: p.id,
+      transactionId: created.id,
+      refunds: created.refunds,
+    };
   }
 
   /** The citizen declines; the line still needs replacing. */

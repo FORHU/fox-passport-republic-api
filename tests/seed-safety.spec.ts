@@ -223,7 +223,7 @@ describe("seed safety", () => {
     if (manifest.prisma?.seed)
       seedScripts.push(["prisma.seed", manifest.prisma.seed]);
 
-    expect(seedScripts).toHaveLength(17);
+    expect(seedScripts).toHaveLength(18);
     for (const [name, command] of seedScripts) {
       const target = command.match(
         /prisma\/(?:seeder\/[^\s]+\.ts|seed\.ts)/,
