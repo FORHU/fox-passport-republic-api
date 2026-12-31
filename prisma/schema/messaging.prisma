@@ -310,3 +310,18 @@ model EventChatRemoval {
   @@id([bookingId, userId])
   @@map("event_chat_removals")
 }
+
+/// A Citizen declined a Foxer's message request: that Foxer can't send them a
+/// new one for a while (REQUEST_COOLDOWN_DAYS). Declining again moves the date.
+model MessageRequestDecline {
+  foxerId    String
+  citizenId  String
+  declinedAt DateTime @default(now())
+
+  foxer   User @relation("MessageRequestDeclinesSent", fields: [foxerId], references: [id], onDelete: Cascade)
+  citizen User @relation("MessageRequestDeclinesReceived", fields: [citizenId], references: [id], onDelete: Cascade)
+
+  @@id([foxerId, citizenId])
+  @@index([citizenId])
+  @@map("message_request_declines")
+}

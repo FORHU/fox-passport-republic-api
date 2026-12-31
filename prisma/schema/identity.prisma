@@ -124,6 +124,8 @@ model User {
   walletPurchases         WalletPurchase[]
   conversationsAsB        Conversation[]                @relation("ConversationUserB")
   inboxConversations      Conversation[]                @relation("ConversationGuest")
+  messageRequestDeclinesSent     MessageRequestDecline[] @relation("MessageRequestDeclinesSent")
+  messageRequestDeclinesReceived MessageRequestDecline[] @relation("MessageRequestDeclinesReceived")
   messagesSent            Message[]
   posts                   Post[]
   postComments            PostComment[]
