@@ -202,6 +202,36 @@ function assertMaySend(
   }
 }
 
+/**
+ * A group outside an event is typed, so it is for Foxers only: a group with a
+ * citizen in it would get around the voice-only rule between citizens
+ * (api#657). Whoever starts or adds to one must be a Foxer, and so must the
+ * people they bring in, with no block between them either way.
+ */
+async function assertFoxerGroup(requesterId: string, userIds: string[]) {
+  const ids = [...new Set([requesterId, ...userIds])];
+  const people = await prisma.user.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, roleType: true, systemRole: true },
+  });
+  if (people.length !== ids.length) throw notFound("User");
+  if (!people.every(isFoxer)) {
+    throw new AppError(
+      "Only Foxers can be in a group chat.",
+      403,
+      "GROUP_FOXERS_ONLY",
+    );
+  }
+  const blocked = await BlockRepo.getBlockedEitherWayIds(requesterId);
+  if (userIds.some((id) => blocked.includes(id))) {
+    throw new AppError(
+      "You can't add one of these people.",
+      403,
+      "GROUP_BLOCKED",
+    );
+  }
+}
+
 function assertNotEventChat({ bookingId }: { bookingId: string | null }) {
   if (bookingId) {
     throw new AppError(
@@ -849,6 +879,7 @@ export default class ConversationService {
     if (input.participantIds.length < 2) {
       throw new AppError("A group needs at least 2 other participants", 400);
     }
+    await assertFoxerGroup(input.creatorId, input.participantIds);
     const conversation = await ConversationRepository.createGroup(input);
     return ConversationService.formatConversation(
       conversation,
@@ -1010,6 +1041,7 @@ export default class ConversationService {
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
+    await assertFoxerGroup(requesterId, newUserIds);
     const [requester, newUsers] = await Promise.all([
       prisma.user.findUnique({
         where: { id: requesterId },
