@@ -13,6 +13,7 @@ import MatchRequestSvc, {
   MAYOR_WINDOW_MS,
 } from "../src/modules/match-request/match-request.service";
 import PaymentSvc from "../src/modules/payment/payment.service";
+import PayoutSvc from "../src/modules/payout/payout.service";
 import request from "supertest";
 import app from "../src/app";
 import { signTestSession } from "./helpers/test-session";
@@ -640,6 +641,10 @@ describe("a match request", () => {
           clientSecret: "pi_test_secret",
           paymentIntentId: "pi_test",
         });
+      // Check-in starts the payout, which would ask the real Stripe.
+      const charge = vi
+        .spyOn(PayoutSvc, "resolveChargeId")
+        .mockResolvedValue(null);
       try {
         const r = await submit({ templateId: ids.svcPkg });
         await expect(
@@ -795,6 +800,7 @@ describe("a match request", () => {
         });
       } finally {
         intent.mockRestore();
+        charge.mockRestore();
       }
     });
 

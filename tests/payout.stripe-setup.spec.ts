@@ -185,8 +185,11 @@ describe("Stripe payout setup (api#363)", () => {
       paymentReference: "pi_client_1",
     });
 
+    // Someone at the door waits for it, so not Stripe's own 80 seconds.
     expect(stripeMock.paymentIntentsRetrieve).toHaveBeenCalledWith(
       "pi_client_1",
+      {},
+      { timeout: 10_000, maxNetworkRetries: 1 },
     );
     expect(stripeMock.transfersCreate).toHaveBeenCalledTimes(1);
     expect(stripeMock.transfersCreate).toHaveBeenCalledWith(

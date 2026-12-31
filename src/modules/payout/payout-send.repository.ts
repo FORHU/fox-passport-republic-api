@@ -4,6 +4,7 @@ import {
   type PayoutSend,
 } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
+import { settledPart, type Settlement } from "./settled-amount";
 
 /**
  * How long one try holds a send: longer than the Stripe client's own timeout and
@@ -33,6 +34,7 @@ export default class PayoutSendRepo {
       destination: string;
       currency: string;
       sourceChargeId: string | null;
+      settlement: Settlement | null;
     },
   ): Promise<{ send: PayoutSend; triedBefore: boolean } | null> {
     return prisma.$transaction(async (tx) => {
@@ -49,21 +51,35 @@ export default class PayoutSendRepo {
         },
       });
       if (busy > 0 || held > 0 || payout.payoutAmount.lte(0)) return null;
+      const { settlement, ...send } = to;
+      const settled = {
+        settledAmount:
+          settlement &&
+          settledPart(payout.payoutAmount, to.currency, settlement),
+        settledCurrency: settlement?.currency ?? null,
+      };
+      // Less than a cent of what it settled at: nothing to send.
+      if (settled.settledAmount?.lte(0)) return null;
       const attempt = payout.transferAttempts + 1;
       await tx.payout.update({
         where: { id: payoutId },
-        data: { transferAttempts: attempt, currency: to.currency },
+        data: {
+          transferAttempts: attempt,
+          currency: to.currency,
+          ...settled,
+        },
       });
-      const send = await tx.payoutSend.create({
+      const made = await tx.payoutSend.create({
         data: {
           payoutId,
           idempotencyKey: `payout:${payoutId}:${attempt}`,
           amount: payout.payoutAmount,
-          ...to,
+          ...send,
+          ...settled,
           leaseUntil: lease(),
         },
       });
-      return { send, triedBefore: attempt > 1 };
+      return { send: made, triedBefore: attempt > 1 };
     });
   }
 

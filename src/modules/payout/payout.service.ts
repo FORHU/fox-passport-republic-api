@@ -24,6 +24,11 @@ import PayoutDeductionRepo, {
   type Reversal,
 } from "./payout-deduction.repository";
 import PayoutSendRepo from "./payout-send.repository";
+import {
+  fromTransferUnits,
+  type SettledPayout,
+  type Settlement,
+} from "./settled-amount";
 import RefundReviewRepo from "../refund/refund-review.repository";
 import {
   isIdempotencyMismatch,
@@ -33,7 +38,6 @@ import {
 import {
   DEFAULT_CURRENCY,
   decimalsOf,
-  fromStripeAmount,
   toStripeAmount,
 } from "../../utils/currency";
 import PayableRepo from "../payment/payable.repository";
@@ -83,11 +87,32 @@ const payoutKey = (
   p: Pick<PayoutOrder, "providerId" | "sourceType" | "sourceId">,
 ) => `${p.sourceType}:${p.sourceId}:${p.providerId}`;
 
+const asPayout = (send: PayoutSend): SettledPayout => ({
+  payoutAmount: send.amount,
+  currency: send.currency,
+  settledAmount: send.settledAmount,
+  settledCurrency: send.settledCurrency,
+});
+
+/** What Stripe is asked to transfer, as it counts it. */
+const sentUnits = (send: PayoutSend) =>
+  toStripeAmount(
+    (send.settledAmount ?? send.amount).toNumber(),
+    send.settledCurrency ?? send.currency,
+  );
+
 const messageOf = (e: unknown) => (e as Error).message ?? "unknown error";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
 });
+
+/**
+ * Check-in at the door waits for this lookup, so it gives up long before
+ * Stripe's own 80 seconds. The charge is asked for again when the payout is
+ * sent.
+ */
+const CHARGE_LOOKUP = { timeout: 10_000, maxNetworkRetries: 1 };
 
 /**
  * Unified payout ledger — see docs/adr/0002-stripe-connect-payouts.md.
@@ -368,10 +393,12 @@ export default class PayoutSvc {
       return;
     }
 
+    const settlement = await this.settlementOf(payout.sourceChargeId, currency);
     const started = await PayoutSendRepo.start(payoutId, {
       destination: stripeAccountId,
       currency,
       sourceChargeId: payout.sourceChargeId,
+      settlement,
     });
     if (!started) return; // someone else is sending it, or it changed
     const { send, triedBefore } = started;
@@ -392,6 +419,39 @@ export default class PayoutSvc {
       if (existing) return this.recordFound(send, existing);
     }
     await this.send(send, payout.sourceId);
+  }
+
+  /**
+   * What the client's payment settled at, when that is another currency than
+   * they paid in: only that can be transferred. Null: send it as it is. Off
+   * unless `PAYOUTS_IN_SETTLED_CURRENCY=1`. Throws when Stripe can't say, so
+   * the payout waits and is tried again.
+   */
+  private static async settlementOf(
+    chargeId: string | null,
+    currency: string,
+  ): Promise<Settlement | null> {
+    if (process.env.PAYOUTS_IN_SETTLED_CURRENCY !== "1" || !chargeId) {
+      return null;
+    }
+    const charge = await stripe.charges.retrieve(chargeId, {
+      expand: ["balance_transaction"],
+    });
+    const settled = charge.balance_transaction;
+    if (!settled || typeof settled === "string") {
+      throw new Error(`charge ${chargeId} hasn't settled yet`);
+    }
+    if (settled.currency.toUpperCase() === currency) return null;
+    if (charge.currency.toUpperCase() !== currency) {
+      throw new Error(
+        `charge ${chargeId} was paid in ${charge.currency}, not ${currency}`,
+      );
+    }
+    return {
+      charged: charge.amount,
+      settled: settled.amount,
+      currency: settled.currency.toUpperCase(),
+    };
   }
 
   /**
@@ -452,8 +512,8 @@ export default class PayoutSvc {
     try {
       transfer = await stripe.transfers.create(
         {
-          amount: toStripeAmount(send.amount.toNumber(), send.currency),
-          currency: send.currency.toLowerCase(),
+          amount: sentUnits(send),
+          currency: (send.settledCurrency ?? send.currency).toLowerCase(),
           destination: send.destination,
           transfer_group: transferGroup,
           metadata: { payoutId },
@@ -488,6 +548,14 @@ export default class PayoutSvc {
           destination: send.destination,
           currency: send.currency,
           sourceChargeId: null,
+          // At the same rate.
+          settlement: send.settledCurrency
+            ? {
+                charged: toStripeAmount(send.amount.toNumber(), send.currency),
+                settled: sentUnits(send),
+                currency: send.settledCurrency,
+              }
+            : null,
         });
         if (again) await this.send(again.send, transferGroup);
         return;
@@ -535,8 +603,8 @@ export default class PayoutSvc {
     await this.recordSent(
       send,
       found.id,
-      found.amount
-        ? new Prisma.Decimal(fromStripeAmount(found.amount, send.currency))
+      found.amount && found.amount !== sentUnits(send)
+        ? fromTransferUnits(found.amount, asPayout(send))
         : send.amount,
     );
     if (!(found.amount_reversed > 0)) return;
@@ -549,7 +617,10 @@ export default class PayoutSvc {
         reversedAmount: 0,
       },
       data: {
-        reversedAmount: fromStripeAmount(found.amount_reversed, send.currency),
+        reversedAmount: fromTransferUnits(
+          found.amount_reversed,
+          asPayout(send),
+        ),
         reversalError: `Transfer ${found.id} was already reversed at Stripe when it was found; check what the recipient is still owed`,
       },
     });
@@ -733,7 +804,11 @@ export default class PayoutSvc {
     }
     if (!paymentReference.startsWith("pi_")) return null;
     try {
-      const intent = await stripe.paymentIntents.retrieve(paymentReference);
+      const intent = await stripe.paymentIntents.retrieve(
+        paymentReference,
+        {},
+        CHARGE_LOOKUP,
+      );
       const charge = intent.latest_charge;
       return typeof charge === "string" ? charge : (charge?.id ?? null);
     } catch (e: unknown) {
@@ -1114,8 +1189,7 @@ export default class PayoutSvc {
         await stripe.transfers.listReversals(r.transferId, { limit: 100 })
       ).data.filter(
         (reversal) =>
-          !reversal.metadata?.deductionId &&
-          reversal.amount === toStripeAmount(r.amount.toNumber(), r.currency),
+          !reversal.metadata?.deductionId && reversal.amount === r.units,
       );
       const recorded = await PayoutDeductionRepo.recordedOutsideReversalIds(
         payoutId,
@@ -1150,7 +1224,7 @@ export default class PayoutSvc {
         await stripe.transfers.createReversal(
           r.transferId,
           {
-            amount: toStripeAmount(r.amount.toNumber(), r.currency),
+            amount: r.units,
             metadata: { deductionId: r.deductionId },
           },
           {
@@ -1919,7 +1993,7 @@ export default class PayoutSvc {
       await PayoutDeductionRepo.reversedOutside(
         payout.id,
         r.id,
-        new Prisma.Decimal(fromStripeAmount(r.amount, payout.currency)),
+        await PayoutDeductionRepo.amountOfUnits(payout, r.amount),
       );
     }
   }

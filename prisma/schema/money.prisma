@@ -309,6 +309,10 @@ model Payout {
   // settle instead of failing on the platform's available balance. Null when
   // it couldn't be resolved: the transfer then draws on the balance as before.
   sourceChargeId   String?
+  // What was sent for `payoutAmount`, when Stripe settled the client's payment
+  // in another currency. Null: sent as it is.
+  settledAmount    Decimal?             @db.Decimal(12, 2)
+  settledCurrency  String?
   // Why the last transfer attempt failed (null unless status is `failed`).
   // `not_onboarded` payouts are retried when the recipient's Connect account
   // can receive payouts (StripeConnectSvc.handleAccountUpdated).
@@ -366,6 +370,9 @@ model PayoutSend {
   idempotencyKey String             @unique
   amount         Decimal            @db.Decimal(12, 2)
   currency       String
+  // What Stripe is asked for instead, when the payment settled in another one.
+  settledAmount   Decimal?          @db.Decimal(12, 2)
+  settledCurrency String?
   destination    String
   // The transfer's `source_transaction`; null draws on the platform balance.
   sourceChargeId String?

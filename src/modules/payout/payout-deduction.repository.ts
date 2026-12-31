@@ -3,6 +3,7 @@ import {
   PayoutSourceType,
   PayoutStatus,
   Prisma,
+  type Payout,
 } from "@prisma/client";
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import {
@@ -10,6 +11,7 @@ import {
   fromStripeAmount,
   toStripeAmount,
 } from "../../utils/currency";
+import { fromTransferUnits, toTransferUnits } from "./settled-amount";
 
 export interface DeductionOrder {
   /** What it is for: a second one with the same key is not recorded. */
@@ -27,6 +29,8 @@ export interface Reversal {
   amount: Prisma.Decimal;
   transferId: string;
   currency: string;
+  /** `amount` of the transfer, as Stripe counts it. */
+  units: number;
   /** Asked before without an answer: it may have been made. */
   triedBefore: boolean;
   /** How often Stripe refused it for a reason that passes. */
@@ -340,6 +344,7 @@ export default class PayoutDeductionRepo {
             amount,
             transferId,
             currency: payout.currency,
+            units: toTransferUnits(amount, payout),
             triedBefore: d.reversalTriedAt !== null,
             refusals: d.refusals,
           });
@@ -423,6 +428,29 @@ export default class PayoutDeductionRepo {
         data: { reversalError: refused?.refusedNote ?? null },
       });
     });
+  }
+
+  /**
+   * What a dashboard reversal of [units] took off the payout. When it matches
+   * an open deduction, exactly that: a conversion back can be a centavo off.
+   */
+  static async amountOfUnits(payout: Payout, units: number) {
+    const open = payout.settledAmount
+      ? await prisma.payoutDeduction.findMany({
+          where: {
+            providerId: payout.providerId,
+            sourceType: payout.sourceType,
+            sourceId: payout.sourceId,
+            settledAt: null,
+            refundId: { not: null },
+          },
+          select: { amount: true },
+        })
+      : [];
+    return (
+      open.find((d) => toTransferUnits(d.amount, payout) === units)?.amount ??
+      fromTransferUnits(units, payout)
+    );
   }
 
   /** A reversal somebody made in Stripe's dashboard, counted once (api#938). */
