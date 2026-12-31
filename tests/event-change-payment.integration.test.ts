@@ -25,11 +25,26 @@ const stripeState = vi.hoisted(() => ({
   refunds: [] as { id: string; payment_intent: string; key?: string }[],
   /** What goes wrong with the next refund calls, in order. */
   trouble: [] as "refused"[],
+  /** Runs while Stripe is making a payment. */
+  whileCreating: null as null | (() => Promise<unknown>),
   n: 0,
 }));
 vi.mock("stripe", () => ({
   default: class {
     paymentIntents = {
+      create: async (a: { amount: number; metadata: object }) => {
+        const id = `pi_new_${Math.random().toString(36).slice(2)}`;
+        const pi = {
+          id,
+          amount: a.amount,
+          metadata: a.metadata,
+          status: "requires_payment_method",
+          client_secret: `${id}_secret`,
+        };
+        stripeState.intents.set(id, pi);
+        await stripeState.whileCreating?.();
+        return pi;
+      },
       retrieve: async (id: string) => stripeState.intents.get(id),
       cancel: async (id: string) => {
         const pi = stripeState.intents.get(id)!;
@@ -70,6 +85,12 @@ vi.mock("stripe", () => ({
           .map((r) => ({ ...r, status: "succeeded" })),
       }),
     };
+  },
+}));
+vi.mock("../src/modules/payment/saved-cards.service", () => ({
+  default: {
+    customerFor: async () => null,
+    withCustomer: async (pi: unknown) => pi,
   },
 }));
 vi.mock("../src/modules/notifications/user-notification.service", () => ({
@@ -244,7 +265,25 @@ describe("an event change's paid difference (api#873)", () => {
   beforeEach(() => {
     stripeState.refunds.length = 0;
     stripeState.trouble.length = 0;
+    stripeState.whileCreating = null;
   });
+
+  /** The same change, accepted but with no payment begun yet. */
+  const unpaid = async () => {
+    const c = await proposed();
+    await prisma.eventEditProposal.update({
+      where: { id: c.proposal.id },
+      data: { deltaPaymentIntentId: null },
+    });
+    stripeState.intents.delete(c.intent);
+    return c;
+  };
+  const payable = (proposalId: string) =>
+    [...stripeState.intents.values()].filter(
+      (pi) =>
+        (pi.metadata as { eventEditProposalId?: string })
+          .eventEditProposalId === proposalId && pi.status !== "canceled",
+    );
 
   afterAll(async () => {
     const events = await prisma.event.findMany({
@@ -266,6 +305,51 @@ describe("an event change's paid difference (api#873)", () => {
     await prisma.event.deleteMany({ where: { id: eventId } });
     await prisma.asset.deleteMany({ where: { id: { in: assets } } });
     await prisma.user.deleteMany({ where: { id: { in: users } } });
+  });
+
+  it("leaves one payment to make when the citizen accepts twice at once", async () => {
+    const c = await unpaid();
+    // Both have asked Stripe before either is stored.
+    let waiting = 0;
+    let go = () => {};
+    const both = new Promise<void>((r) => (go = r));
+    stripeState.whileCreating = async () => {
+      if (++waiting === 2) go();
+      await both;
+    };
+
+    const answers = (await Promise.all([
+      EventEditSvc.accept(citizen, c.proposal.id),
+      EventEditSvc.accept(citizen, c.proposal.id),
+    ])) as { clientSecret: string }[];
+
+    const open = payable(c.proposal.id);
+    expect(open).toHaveLength(1);
+    expect(answers.map((a) => a.clientSecret)).toEqual([
+      `${open[0].id}_secret`,
+      `${open[0].id}_secret`,
+    ]);
+    const s = await state(c.proposal.id, open[0].id);
+    expect(s.proposal.deltaPaymentIntentId).toBe(open[0].id);
+
+    // Whoever pays, the change is made and the payment recorded.
+    open[0].status = "succeeded";
+    await webhook(open[0]);
+    const after = await state(c.proposal.id, open[0].id);
+    expect(after.proposal.status).toBe("accepted");
+    expect(after.payments).toBe(1);
+  });
+
+  it("leaves nothing to pay when the host withdraws while the payment is made", async () => {
+    const c = await unpaid();
+    stripeState.whileCreating = () =>
+      EventEditSvc.withdraw(host, c.proposal.id);
+
+    await expect(
+      EventEditSvc.accept(citizen, c.proposal.id),
+    ).rejects.toMatchObject({ status: 409 });
+
+    expect(payable(c.proposal.id)).toHaveLength(0);
   });
 
   it("is applied by Stripe's webhook alone when the app closed after paying", async () => {

@@ -848,8 +848,9 @@ describe("a paid booking (ADR 0010 slice 3)", () => {
         metadata: { eventEditProposalId: "p1" },
       }),
     );
-    expect(db.proposalUpdate).toHaveBeenCalledWith({
-      where: { id: "p1" },
+    // Stored only while the proposal is open and has no other payment.
+    expect(db.proposalUpdateMany).toHaveBeenCalledWith({
+      where: { id: "p1", status: "pending", deltaPaymentIntentId: null },
       data: { deltaPaymentIntentId: "pi_delta" },
     });
     expect(out).toMatchObject({
