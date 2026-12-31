@@ -299,6 +299,13 @@ router.get(
   requirePermission("payments:read:all"),
   PayoutCtrl.listWalletLosses,
 );
+// Refunded money that people who were already paid still hold (D21).
+router.get(
+  "/supplier-balances",
+  authenticate,
+  requirePermission("payments:read:all"),
+  PayoutCtrl.listSupplierBalances,
+);
 router.get(
   "/payment-disputes/:id/assessments",
   authenticate,
