@@ -1,6 +1,7 @@
 import type Stripe from "stripe";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
+import { fromStripeAmount } from "../../utils/currency";
 
 const idOf = (v: string | { id: string } | null | undefined) =>
   typeof v === "string" ? v : (v?.id ?? null);
@@ -31,8 +32,10 @@ export default class PaymentDisputeSvc {
       stripeChargeId: idOf(dispute.charge) ?? "",
       paymentIntentId,
       paymentId: payment?.id ?? null,
-      // Stripe amounts are in the smallest unit; PHP has two decimals.
-      amount: new Prisma.Decimal(dispute.amount).div(100),
+      // Stripe amounts are in the currency's smallest unit; yen has no cents.
+      amount: new Prisma.Decimal(
+        fromStripeAmount(dispute.amount, dispute.currency),
+      ),
       currency: dispute.currency,
       reason: dispute.reason,
       status: dispute.status,

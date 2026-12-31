@@ -32,8 +32,11 @@ const sum = (rows: { amount: { toNumber(): number } }[]) =>
   rows.reduce((total, r) => total + r.amount.toNumber(), 0);
 
 export default class PayableRepo {
-  static async find(id: string): Promise<Payable | null> {
-    const booking = await prisma.booking.findUnique({
+  static async find(
+    id: string,
+    db: AppTransactionClient = prisma,
+  ): Promise<Payable | null> {
+    const booking = await db.booking.findUnique({
       where: { id },
       select: {
         id: true,
@@ -63,7 +66,7 @@ export default class PayableRepo {
         userId: booking.userId,
         open: booking.status === BookingStatus.pending,
         total: booking.totalAmount.toNumber(),
-        paid: await PayableRepo.paidForBooking(booking.id),
+        paid: await PayableRepo.paidForBooking(booking.id, undefined, db),
         country:
           booking.event?.place?.country ??
           booking.venueTransactions[0]?.venue.country ??
@@ -77,7 +80,7 @@ export default class PayableRepo {
     }
 
     const paid = { where: { status: PaymentStatus.paid } };
-    const gear = await prisma.assetBooking.findUnique({
+    const gear = await db.assetBooking.findUnique({
       where: { id },
       select: {
         userId: true,
@@ -102,7 +105,7 @@ export default class PayableRepo {
       };
     }
 
-    const service = await prisma.serviceBooking.findUnique({
+    const service = await db.serviceBooking.findUnique({
       where: { id },
       select: {
         userId: true,
@@ -300,7 +303,10 @@ export default class PayableRepo {
    * happens, the one a booking payment must be made in (api#559). A booking's
    * own invoice is not asked: it carries what the app sent when booking.
    */
-  static async chargedCurrency(sourceId: string): Promise<string> {
+  static async chargedCurrency(
+    sourceId: string,
+    db: AppTransactionClient = prisma,
+  ): Promise<string> {
     const paidInvoice = {
       status: {
         in: [
@@ -311,7 +317,7 @@ export default class PayableRepo {
       },
     };
     const select = { invoice: { select: { currency: true } } };
-    const billed = await prisma.invoiceItem.findFirst({
+    const billed = await db.invoiceItem.findFirst({
       where: {
         sourceId,
         sourceType: { not: InvoiceSourceType.booking },
@@ -323,15 +329,15 @@ export default class PayableRepo {
 
     const where = { where: { id: sourceId }, select: { bookingId: true } };
     const lines = await Promise.all([
-      prisma.eventVenueTransaction.findUnique(where),
-      prisma.eventAssetTransaction.findUnique(where),
-      prisma.eventServiceTransaction.findUnique(where),
+      db.eventVenueTransaction.findUnique(where),
+      db.eventAssetTransaction.findUnique(where),
+      db.eventServiceTransaction.findUnique(where),
     ]);
     const bookingId = lines.find((l) => l?.bookingId)?.bookingId ?? sourceId;
 
-    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId);
+    const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId, db);
     if (invoiceIds.length) {
-      const lineInvoice = await prisma.invoiceItem.findFirst({
+      const lineInvoice = await db.invoiceItem.findFirst({
         where: {
           invoiceId: { in: invoiceIds },
           sourceType: { not: InvoiceSourceType.booking },
@@ -342,7 +348,7 @@ export default class PayableRepo {
       if (lineInvoice) return lineInvoice.invoice.currency.toUpperCase();
     }
 
-    const payable = await PayableRepo.find(bookingId);
+    const payable = await PayableRepo.find(bookingId, db);
     return payable ? currencyForCountry(payable.country) : DEFAULT_CURRENCY;
   }
 
