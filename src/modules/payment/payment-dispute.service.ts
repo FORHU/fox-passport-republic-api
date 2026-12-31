@@ -2,7 +2,13 @@ import type Stripe from "stripe";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../utils/prisma";
 import { fromStripeAmount } from "../../utils/currency";
+import { announceToAdmins } from "../../infrastructure/socket/invalidate";
 import WalletReversalSvc from "../voice/wallet-reversal.service";
+import PaymentDisputeRepo, {
+  AGAINST_US,
+  PAYER,
+  payerOf,
+} from "./payment-dispute.repository";
 
 const idOf = (v: string | { id: string } | null | undefined) =>
   typeof v === "string" ? v : (v?.id ?? null);
@@ -24,15 +30,21 @@ export default class PaymentDisputeSvc {
     const payment = paymentIntentId
       ? await prisma.payment.findUnique({
           where: { providerReference: paymentIntentId },
-          select: { id: true },
+          select: { id: true, ...PAYER },
         })
       : null;
+    const purchase =
+      !payment && paymentIntentId
+        ? await PaymentDisputeRepo.purchaseOf(paymentIntentId)
+        : null;
 
     const dueBy = dispute.evidence_details?.due_by;
     const data = {
       stripeChargeId: idOf(dispute.charge) ?? "",
       paymentIntentId,
       paymentId: payment?.id ?? null,
+      payerId: payment ? payerOf(payment) : (purchase?.userId ?? null),
+      walletPurchaseId: purchase?.id ?? null,
       // Stripe amounts are in the currency's smallest unit; yen has no cents.
       amount: new Prisma.Decimal(
         fromStripeAmount(dispute.amount, dispute.currency),
@@ -58,14 +70,25 @@ export default class PaymentDisputeSvc {
     if (!payment && paymentIntentId) {
       await WalletReversalSvc.sync(paymentIntentId);
     }
+    announceToAdmins("disputes");
     return record;
   }
 
-  /** Admin list, newest first, optionally by Stripe dispute status. */
-  static async list(params: { status?: string; page: number; limit: number }) {
-    const where: Prisma.PaymentDisputeWhereInput = params.status
-      ? { status: params.status }
-      : {};
+  /**
+   * Admin list, newest first, optionally by Stripe dispute status, or only the
+   * ones to review: flagged, and assessed by nobody yet. A flag says why it is
+   * worth a look; it restricts nobody by itself (owner's decision D19).
+   */
+  static async list(params: {
+    status?: string;
+    review?: boolean;
+    page: number;
+    limit: number;
+  }) {
+    const where: Prisma.PaymentDisputeWhereInput = {
+      ...(params.status && { status: params.status }),
+      ...(params.review && (await PaymentDisputeRepo.toReview())),
+    };
     const [disputes, total] = await Promise.all([
       prisma.paymentDispute.findMany({
         where,
@@ -73,6 +96,7 @@ export default class PaymentDisputeSvc {
         skip: (params.page - 1) * params.limit,
         take: params.limit,
         include: {
+          _count: { select: { assessments: true } },
           payment: {
             select: {
               id: true,
@@ -88,7 +112,7 @@ export default class PaymentDisputeSvc {
       prisma.paymentDispute.count({ where }),
     ]);
     return {
-      disputes,
+      disputes: await this.withFlags(disputes),
       pagination: {
         page: params.page,
         limit: params.limit,
@@ -96,5 +120,34 @@ export default class PaymentDisputeSvc {
         totalPages: Math.max(1, Math.ceil(total / params.limit)),
       },
     };
+  }
+
+  /** Who paid, what a Token purchase cost FoxPassport, and why to look at it. */
+  private static async withFlags<
+    T extends {
+      status: string;
+      payerId: string | null;
+      walletPurchaseId: string | null;
+      _count: { assessments: number };
+    },
+  >(disputes: T[]) {
+    const { payers, repeated, purchases, losses } =
+      await PaymentDisputeRepo.context(disputes);
+    return disputes.map(({ _count, ...d }) => {
+      const loss = losses.get(d.walletPurchaseId ?? "");
+      const counts = AGAINST_US.includes(d.status);
+      const flags = [
+        ...(counts && repeated.has(d.payerId ?? "") ? ["repeated"] : []),
+        ...(counts && loss?.gt(0) ? ["spent_before_dispute"] : []),
+      ];
+      return {
+        ...d,
+        payer: payers.get(d.payerId ?? "") ?? null,
+        purchase: purchases.get(d.walletPurchaseId ?? "") ?? null,
+        loss: loss?.toFixed(2) ?? null,
+        flags,
+        needsReview: flags.length > 0 && _count.assessments === 0,
+      };
+    });
   }
 }

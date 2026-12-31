@@ -246,7 +246,9 @@ Not refundable once bought (owner, 31 Dec 2026), but the payment can still be un
 
 - A part refund takes back that part, rounded up.
 - An open or lost chargeback takes it back; a won one returns it; an inquiry (`warning_*`) does nothing.
-- Earned Tokens and later top-ups are never used to cover it. What was already spent stays on the purchase (`reversedUnits - takenBackUnits`) and is logged as `[PAYMENT-ATTENTION]`. Whether to recover it is an owner decision.
+- Earned Tokens and later top-ups are never used to cover it. What was already spent stays on the purchase (`reversedUnits - takenBackUnits`) and is logged as `[PAYMENT-ATTENTION]`.
+- FoxPassport bears what was spent (owner, D19). `WalletLoss` keeps it in pesos: rows are only added, one for each change, so a won chargeback adds a negative one. Admins read it with `GET /admin/wallet-losses`.
+- `GET /admin/payment-disputes` flags a chargeback when its payer has another one that wasn't won (`repeated`), or when the Tokens were already spent (`spent_before_dispute`). `?review=true` lists the flagged ones nobody assessed yet. A flag blocks nobody.
 
 ## Summary of gaps worth someone's attention
 

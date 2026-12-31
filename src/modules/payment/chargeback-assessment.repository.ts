@@ -27,6 +27,7 @@ export default class ChargebackAssessmentRepo {
     const dispute = await prisma.paymentDispute.findUnique({
       where: { id: disputeId },
       select: {
+        payerId: true,
         payment: {
           select: {
             invoice: {
@@ -64,6 +65,7 @@ export default class ChargebackAssessmentRepo {
       },
     });
     const payers = [
+      dispute.payerId,
       invoice?.payerId,
       assetBooking?.userId,
       serviceBooking?.userId,

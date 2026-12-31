@@ -258,6 +258,7 @@ export default class AccountDeletionSvc {
       where: { status: { notIn: ["won", "lost", "warning_closed"] } },
       select: {
         stripeChargeId: true,
+        payerId: true,
         payment: {
           select: {
             invoice: { select: { payerId: true } },
@@ -281,8 +282,9 @@ export default class AccountDeletionSvc {
     });
     const charges = new Set(paidFrom.map((p) => p.sourceChargeId));
     return open.filter(
-      ({ stripeChargeId, payment: p }) =>
+      ({ stripeChargeId, payerId, payment: p }) =>
         charges.has(stripeChargeId) ||
+        payerId === userId ||
         [
           p?.invoice?.payerId,
           p?.assetBooking?.userId,
