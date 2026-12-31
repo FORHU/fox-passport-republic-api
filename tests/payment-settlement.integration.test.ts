@@ -541,6 +541,157 @@ describe("settled once, by every way of paying", () => {
   });
 });
 
+describe("the page and Stripe's webhook at the same moment", () => {
+  const confirm = (bookingId: string, transactionId: string) =>
+    BookingSvc.confirmPayment(
+      bookingId,
+      { amount: TOTAL, method: "stripe", transactionId },
+      { userId: client },
+    );
+  const paymentsOf = (bookingId: string) =>
+    prisma.payment.findMany({
+      where: { invoice: { items: { some: { sourceId: bookingId } } } },
+      select: { status: true, providerReference: true, amount: true },
+    });
+
+  it.each([
+    ["a payment is waiting", true, false],
+    ["a card was declined first", true, true],
+    ["no payment was made yet", false, false],
+  ])(
+    "records one payment for one charge when %s",
+    async (_, waiting, declined) => {
+      for (let i = 0; i < 8; i++) {
+        notices.create.mockClear();
+        notices.email.mockClear();
+        const { bookingId } = await book({ pendingPayment: waiting });
+        const { paymentIntentId } = await startIntent(bookingId);
+        if (declined) {
+          await PaymentSvc.handleStripeEvent({
+            type: "payment_intent.payment_failed",
+            data: { object: { ...fake.intents.get(paymentIntentId)! } },
+          } as never);
+        }
+        fake.intents.get(paymentIntentId)!.status = "succeeded";
+
+        const done = await Promise.allSettled([
+          confirm(bookingId, paymentIntentId),
+          intentSucceeds(paymentIntentId),
+          intentSucceeds(paymentIntentId),
+        ]);
+
+        expect(done.filter((d) => d.status === "rejected")).toEqual([]);
+        const paid = await paymentsOf(bookingId);
+        expect(paid).toHaveLength(1);
+        expect(paid[0]).toMatchObject({
+          status: "paid",
+          providerReference: paymentIntentId,
+        });
+        expect(paid[0].amount.toNumber()).toBe(TOTAL);
+        expect((await bookingOf(bookingId)).status).toBe("confirmed");
+        expectOneConfirmation(bookingId);
+      }
+    },
+  );
+
+  it("records one payment when the webhook lands while the page is recording", async () => {
+    const { bookingId } = await book();
+    const { paymentIntentId } = await startIntent(bookingId);
+    fake.intents.get(paymentIntentId)!.status = "succeeded";
+    const real = PaymentSvc.updatePayment.bind(PaymentSvc);
+    const update = vi
+      .spyOn(PaymentSvc, "updatePayment")
+      .mockImplementationOnce(async (...args) => {
+        const updated = await real(...args);
+        await intentSucceeds(paymentIntentId);
+        return updated;
+      });
+    try {
+      await confirm(bookingId, paymentIntentId);
+      expect(update).toHaveBeenCalled();
+    } finally {
+      update.mockRestore();
+    }
+    expect(await paymentsOf(bookingId)).toHaveLength(1);
+  });
+
+  it("settles the waiting payment, not an older declined one", async () => {
+    const { bookingId } = await book();
+    const declined = await PaymentSvc.createPayment({
+      bookingId,
+      amount: TOTAL,
+      currency: "PHP",
+      method: "stripe",
+      paymentType: "full",
+      paymentStatus: "failed",
+      transactionId: `pi_old_${run}`,
+    });
+    const { paymentIntentId } = await startIntent(bookingId);
+    await intentSucceeds(paymentIntentId);
+    const rows = await paymentsOf(bookingId);
+    expect(rows).toHaveLength(2);
+    expect(
+      rows.find((r) => r.providerReference === declined.providerReference)
+        ?.status,
+    ).toBe("failed");
+    expect(
+      rows.find((r) => r.providerReference === paymentIntentId)?.status,
+    ).toBe("paid");
+  });
+
+  it("leaves a refunded payment refunded when the page is opened again", async () => {
+    const { bookingId } = await book();
+    const { paymentIntentId } = await startIntent(bookingId);
+    await intentSucceeds(paymentIntentId);
+    await prisma.payment.update({
+      where: { providerReference: paymentIntentId },
+      data: { status: "partially_refunded" },
+    });
+    await confirm(bookingId, paymentIntentId).catch(() => undefined);
+    await intentSucceeds(paymentIntentId);
+    expect((await paymentsOf(bookingId)).map((p) => p.status)).toEqual([
+      "partially_refunded",
+    ]);
+  });
+
+  it("counts a venue voucher once, also when only the webhook arrives", async () => {
+    const promotion = await prisma.promotion.create({
+      data: {
+        name: `Settle ${run}`,
+        discountType: "fixed",
+        discountValue: 100,
+        vouchers: { create: { code: `SETTLE-${run}` } },
+      },
+      include: { vouchers: true },
+    });
+    const voucherId = promotion.vouchers[0].id;
+    try {
+      for (const pageToo of [false, true]) {
+        const { bookingId, eventId } = await book();
+        await prisma.event.update({
+          where: { id: eventId },
+          data: { voucherId, discountAmount: 100 },
+        });
+        const { paymentIntentId } = await startIntent(bookingId);
+        await intentSucceeds(paymentIntentId);
+        if (pageToo) await confirm(bookingId, paymentIntentId);
+        await intentSucceeds(paymentIntentId);
+        expect(
+          await prisma.voucherRedemption.count({ where: { eventId } }),
+        ).toBe(1);
+      }
+    } finally {
+      await prisma.voucherRedemption.deleteMany({ where: { voucherId } });
+      await prisma.event.updateMany({
+        where: { voucherId },
+        data: { voucherId: null },
+      });
+      await prisma.voucher.deleteMany({ where: { id: voucherId } });
+      await prisma.promotion.delete({ where: { id: promotion.id } });
+    }
+  });
+});
+
 describe("one balance: paid once, by either way", () => {
   it("paid by PaymentIntent → Pay Now refused", async () => {
     const { eventId, bookingId } = await book();

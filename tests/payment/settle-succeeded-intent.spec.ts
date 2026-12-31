@@ -52,15 +52,15 @@ function setup(
             event: { organizerId: "o1" },
           }) as never,
     ),
-    recorded: vi
-      .spyOn(PaymentRepo, "getPaymentByTransactionId")
-      .mockResolvedValue((over.recorded ?? null) as never),
-    list: vi
-      .spyOn(PaymentSvc, "getBookingPayments")
-      .mockResolvedValue((over.pending ?? [pendingPayment]) as never),
-    setRef: vi
-      .spyOn(PaymentRepo, "setTransactionId")
-      .mockResolvedValue({} as never),
+    // Which payment it picks is checked on a real database, in
+    // payment-settlement.integration.test.ts.
+    claim: vi
+      .spyOn(PaymentRepo, "claimForIntent")
+      .mockResolvedValue(
+        (over.recorded ??
+          (over.pending ?? [pendingPayment])[0] ??
+          null) as never,
+      ),
     update: vi
       .spyOn(PaymentSvc, "updatePayment")
       .mockResolvedValue({} as never),
@@ -86,11 +86,11 @@ describe("settleSucceededIntent", () => {
     setup();
     await settle();
 
-    expect(spies.setRef).toHaveBeenCalledWith("pay_1", "pi_test_1");
+    expect(spies.claim).toHaveBeenCalledWith("bk_1", "pi_test_1");
     expect(spies.update).toHaveBeenCalledWith("pay_1", {
       paymentStatus: PaymentStatus.paid,
     });
-    expect(spies.setRef.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(spies.claim.mock.invocationCallOrder[0]).toBeLessThan(
       spies.update.mock.invocationCallOrder[0],
     );
     expect(spies.link).toHaveBeenCalledWith("bk_1", "pi_test_1");
@@ -126,7 +126,7 @@ describe("settleSucceededIntent", () => {
     });
     await settle();
 
-    expect(spies.setRef).toHaveBeenCalledWith("pay_1", "pi_test_1");
+    expect(spies.claim).toHaveBeenCalledWith("bk_1", "pi_test_1");
     expect(spies.update).toHaveBeenCalledWith("pay_1", {
       paymentStatus: PaymentStatus.paid,
     });
@@ -144,7 +144,6 @@ describe("settleSucceededIntent", () => {
     });
     await settle();
 
-    expect(spies.setRef).not.toHaveBeenCalled();
     expect(spies.update).toHaveBeenCalledWith("pay_1", {
       paymentStatus: PaymentStatus.paid,
     });
@@ -171,24 +170,6 @@ describe("settleSucceededIntent", () => {
     expect(spies.settle).not.toHaveBeenCalled();
   });
 
-  it("prefers a pending payment over an older failed one", async () => {
-    setup({
-      pending: [
-        {
-          id: "pay_failed",
-          status: PaymentStatus.failed,
-          providerReference: "pi_old",
-        },
-        pendingPayment,
-      ],
-    });
-    await settle();
-
-    expect(spies.update).toHaveBeenCalledWith("pay_1", {
-      paymentStatus: PaymentStatus.paid,
-    });
-  });
-
   it("finishes a payment a previous delivery only got as far as tagging", async () => {
     setup({
       recorded: {
@@ -200,7 +181,6 @@ describe("settleSucceededIntent", () => {
     await settle();
 
     // The retry must complete the same payment, not record a second one.
-    expect(spies.setRef).not.toHaveBeenCalled();
     expect(spies.create).not.toHaveBeenCalled();
     expect(spies.update).toHaveBeenCalledWith("pay_1", {
       paymentStatus: PaymentStatus.paid,
@@ -225,7 +205,6 @@ describe("settleSucceededIntent", () => {
 
     await expect(settle()).resolves.toBeUndefined();
 
-    expect(spies.setRef).not.toHaveBeenCalled();
     expect(spies.update).not.toHaveBeenCalled();
     expect(spies.create).not.toHaveBeenCalled();
     expect(spies.link).not.toHaveBeenCalled();

@@ -732,6 +732,82 @@ export default class PaymentSvc {
   }
 
   /**
+   * Records a succeeded PaymentIntent as its booking's payment, once, for both
+   * the page's confirmation and the webhook. Returns the payment's id. One
+   * already paid or refunded stays as it is.
+   */
+  static async recordIntentPayment(
+    bookingId: string,
+    intent: { id: string; amount: number; currency: string },
+  ): Promise<string> {
+    let target = await PaymentRepo.claimForIntent(bookingId, intent.id);
+    if (!target) {
+      try {
+        const created = await this.createPayment({
+          bookingId,
+          amount: fromStripeAmount(intent.amount, intent.currency),
+          currency: intent.currency.toUpperCase(),
+          method: "stripe",
+          paymentType: "full",
+          paymentStatus: PaymentStatus.paid,
+          transactionId: intent.id,
+        });
+        return created.id;
+      } catch (err) {
+        // The other report of this charge created it first.
+        if (!isUniqueViolation(err)) throw err;
+        target = await PaymentRepo.claimForIntent(bookingId, intent.id);
+        if (!target) throw err;
+      }
+    }
+    // Swept as expired (`cancelExpiredPayments`) before this success arrived,
+    // while the booking is still on: a person decides.
+    if (target.status === PaymentStatus.cancelled) {
+      throw new AppError(
+        "Payment was cancelled before Stripe confirmed it",
+        409,
+      );
+    }
+    if (
+      target.status === PaymentStatus.pending ||
+      target.status === PaymentStatus.failed
+    ) {
+      await this.updatePayment(target.id, {
+        paymentStatus: PaymentStatus.paid,
+      });
+    }
+    return target.id;
+  }
+
+  /**
+   * A direct venue booking's voucher counts as used once it is paid, whether
+   * the page or only the webhook reported it. `Event.voucherId` is set for no
+   * other booking. Never throws: the payment is already recorded.
+   */
+  private static async redeemVenueVoucher(eventId: string, userId: string) {
+    try {
+      const event = await prisma.event.findUnique({
+        where: { id: eventId },
+        select: { voucherId: true, discountAmount: true },
+      });
+      if (!event?.voucherId || event.discountAmount.toNumber() <= 0) return;
+      await prisma.voucherRedemption.createMany({
+        data: [
+          {
+            voucherId: event.voucherId,
+            userId,
+            eventId,
+            discountAmount: event.discountAmount,
+          },
+        ],
+        skipDuplicates: true,
+      });
+    } catch (e) {
+      console.error(`Failed to record voucher redemption for ${eventId}`, e);
+    }
+  }
+
+  /**
    * A booking's PaymentIntent was paid: it is no longer an attempt under way
    * that another way of paying has to ask Stripe about (api#562). Clears only
    * that intent, so a newer one stays.
@@ -808,6 +884,10 @@ export default class PaymentSvc {
       }
     }
     await this.approveBookingTransactions(bookingId);
+    // Again on a repeat, so one that failed the first time is still counted.
+    if (payable.total > 0) {
+      await this.redeemVenueVoucher(booking.eventId, booking.userId);
+    }
     if (toStripeAmount(payable.total - payable.paid, currency) <= 0) {
       await prisma.booking.updateMany({
         where: {
@@ -1223,54 +1303,7 @@ export default class PaymentSvc {
       // against the state Stripe's delivery arrived at.
       const booking = await BookingRepo.findPaymentContext(bookingId);
 
-      const recorded = await PaymentRepo.getPaymentByTransactionId(
-        paymentIntent.id,
-      );
-      // A declined attempt left the payment `failed` (`markIntentFailed`);
-      // the retry that succeeds may come on a new PaymentIntent, so it
-      // settles that payment too rather than recording a second one.
-      const payments = recorded ? [] : await this.getBookingPayments(bookingId);
-      const openPayment =
-        payments.find((p) => p.status === PaymentStatus.pending) ??
-        payments.find((p) => p.status === PaymentStatus.failed);
-      const target = recorded ?? openPayment;
-
-      if (target) {
-        // Swept as expired (`cancelExpiredPayments`) before this success
-        // arrived, while the booking is still on: a person decides; logged
-        // below as an AppError.
-        if (target.status === PaymentStatus.cancelled) {
-          throw new AppError(
-            "Payment was cancelled before Stripe confirmed it",
-            409,
-          );
-        }
-        if (target.providerReference !== paymentIntent.id) {
-          await PaymentRepo.setTransactionId(target.id, paymentIntent.id);
-        }
-        if (
-          target.status === PaymentStatus.pending ||
-          target.status === PaymentStatus.failed
-        ) {
-          await this.updatePayment(target.id, {
-            paymentStatus: PaymentStatus.paid,
-          });
-        }
-      } else {
-        // If no pending payment found, create a completed one
-        await this.createPayment({
-          bookingId,
-          amount: fromStripeAmount(
-            paymentIntent.amount,
-            paymentIntent.currency,
-          ),
-          currency: paymentIntent.currency.toUpperCase(),
-          method: "stripe",
-          paymentType: "full",
-          paymentStatus: PaymentStatus.paid,
-          transactionId: paymentIntent.id,
-        });
-      }
+      await this.recordIntentPayment(bookingId, paymentIntent);
 
       // Link the Stripe PaymentIntent id to the Booking (idempotent).
       if (booking && booking.stripePaymentId !== paymentIntent.id) {
