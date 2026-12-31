@@ -68,6 +68,20 @@ export default class VoiceRepo {
     return done.count === 1;
   }
 
+  /** Takes this many messages, or as many as are left. */
+  static async takeUpTo(tx: Db, userId: string, messages: number) {
+    await tx.$executeRaw`SELECT "userId" FROM voice_balances WHERE "userId" = ${userId} FOR UPDATE`;
+    const balance = await tx.voiceBalance.findUnique({ where: { userId } });
+    const taken = Math.min(balance?.remaining ?? 0, messages);
+    if (taken > 0) {
+      await tx.voiceBalance.update({
+        where: { userId },
+        data: { remaining: { decrement: taken } },
+      });
+    }
+    return taken;
+  }
+
   static record(tx: Db, entry: Prisma.VoiceEntryUncheckedCreateInput) {
     return tx.voiceEntry.create({ data: entry });
   }

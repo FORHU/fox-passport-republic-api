@@ -19,6 +19,7 @@ import PayoutDeductionRepo, {
 } from "../payout/payout-deduction.repository";
 import PayoutSvc, { type EventDue } from "../payout/payout.service";
 import { clawBackLineRefund } from "./line-refund-clawback";
+import WalletReversalSvc from "../voice/wallet-reversal.service";
 import RefundReviewRepo from "./refund-review.repository";
 import {
   isLine,
@@ -55,7 +56,12 @@ export default class OutsideRefundSvc {
   /** Records the refunds of a Stripe payment that aren't ours. Safe to repeat. */
   static async importFor(intent: string): Promise<void> {
     const paid = await this.paidBy(intent);
-    if (!paid) return; // not a payment of ours
+    if (!paid) {
+      // Tokens and voice packages pay no invoice, so they have no payout or
+      // refund of ours: only what they bought is taken back.
+      await WalletReversalSvc.sync(intent);
+      return;
+    }
     const found: Stripe.Refund[] = [];
     for await (const r of stripe.refunds.list({
       payment_intent: intent,

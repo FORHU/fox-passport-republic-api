@@ -369,6 +369,17 @@ export default class RewardService {
           createdAt: p.completedAt ?? p.createdAt,
         };
       }),
+      // A top-up whose payment was refunded or disputed.
+      ...bought.purchases
+        .filter((p) => p.kind === "token_pack" && p.takenBackUnits > 0)
+        .map((p): WalletBoughtItem => ({
+          id: `${p.id}:reversed`,
+          type: "bought",
+          boughtFor: "top_up",
+          coinsDelta: -p.takenBackUnits,
+          reason: "Top-up payment reversed",
+          createdAt: p.reversedAt ?? p.createdAt,
+        })),
       ...bought.requests.map((r): WalletBoughtItem => ({
         id: r.id,
         type: "bought",

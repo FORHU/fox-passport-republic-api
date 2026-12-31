@@ -9,6 +9,7 @@ import ConversationRepository from "../conversations/conversation.repository";
 import NotificationService from "../notifications/user-notification.service";
 import S3Svc from "../s3/s3.service";
 import VoiceShopRepo from "../voice/voice-shop.repository";
+import WalletReversalSvc from "../voice/wallet-reversal.service";
 import VoiceRequestRepo, { type VoicePerson } from "./voice-request.repository";
 
 // shortcut: requests are free while billing is set aside, bring the hold back
@@ -360,10 +361,17 @@ export default class VoiceRequestService {
   private static async refund(r: VoiceRequest, status: "declined" | "expired") {
     const refunded = await VoiceRequestRepo.transaction(async (tx) => {
       if (!(await VoiceRequestRepo.close(tx, r.id, status))) return false;
+      await VoiceShopRepo.lockOwing(tx, r.fromId);
       await VoiceShopRepo.refundTokens(tx, r.fromId, {
         bought: r.holdBought,
         earned: r.holdEarned,
       });
+      await WalletReversalSvc.afterReturn(
+        tx,
+        r.fromId,
+        "token_pack",
+        r.holdBought,
+      );
       return true;
     });
     // Nobody will hear a hello that was turned down or ran out.

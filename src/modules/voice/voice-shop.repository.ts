@@ -1,4 +1,4 @@
-import type { Prisma, PurchaseStatus } from "@prisma/client";
+import type { Prisma, PurchaseKind, PurchaseStatus } from "@prisma/client";
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
 
 type Db = AppTransactionClient;
@@ -45,6 +45,63 @@ export default class VoiceShopRepo {
 
   static findByKey(key: string) {
     return prisma.walletPurchase.findUnique({ where: { key } });
+  }
+
+  static findByIntent(paymentIntentId: string) {
+    return prisma.walletPurchase.findFirst({ where: { paymentIntentId } });
+  }
+
+  /** Locked until the transaction ends, so its reversals go one at a time. */
+  static async lockPurchase(db: Db, id: string) {
+    await db.$executeRaw`SELECT id FROM wallet_purchases WHERE id = ${id} FOR UPDATE`;
+    return db.walletPurchase.findUniqueOrThrow({ where: { id } });
+  }
+
+  static setReversal(
+    db: Db,
+    id: string,
+    data: { reversedUnits: number; takenBackUnits: number; reversedAt: Date },
+  ) {
+    return db.walletPurchase.update({ where: { id }, data });
+  }
+
+  /**
+   * Before a balance is given anything back: a reversal locks its purchase and
+   * then the balance, so a return takes them in the same order.
+   */
+  static lockOwing(db: Db, userId: string) {
+    return db.$executeRaw`SELECT id FROM wallet_purchases WHERE "userId" = ${userId} AND "reversedUnits" > "takenBackUnits" ORDER BY id FOR UPDATE`;
+  }
+
+  /** Purchases undone after some of what they gave was spent, oldest first. */
+  static async stillOwing(db: Db, userId: string, kind: PurchaseKind) {
+    const rows = await db.walletPurchase.findMany({
+      where: { userId, kind, status: "completed", reversedUnits: { gt: 0 } },
+      orderBy: { createdAt: "asc" },
+      select: { id: true, reversedUnits: true, takenBackUnits: true },
+    });
+    return rows.filter((r) => r.reversedUnits > r.takenBackUnits);
+  }
+
+  /** Takes bought Tokens, or as many as are left. Earned ones are never used. */
+  static async takeBoughtTokens(db: Db, userId: string, tokens: number) {
+    const locked = await db.passport.updateMany({
+      where: { userId },
+      data: { updatedAt: new Date() },
+    });
+    if (locked.count === 0) return 0;
+    const passport = await db.passport.findUnique({
+      where: { userId },
+      select: { purchasedCoins: true },
+    });
+    const taken = Math.min(passport!.purchasedCoins, tokens);
+    if (taken > 0) {
+      await db.passport.update({
+        where: { userId },
+        data: { purchasedCoins: { decrement: taken } },
+      });
+    }
+    return taken;
   }
 
   static findPurchase(id: string) {

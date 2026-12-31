@@ -11,6 +11,7 @@ import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { stillBookedShare } from "../pricing/booking-price-lines";
 import { sendRefund, nextSendKey } from "./refund-outbox";
 import OutsideRefundSvc from "./outside-refund.service";
+import WalletReversalSvc from "../voice/wallet-reversal.service";
 import { clawBackLineRefund } from "./line-refund-clawback";
 import { hasRoomToRetry } from "./refund-room";
 import { itemPayments } from "./item-booking-refund";
@@ -698,7 +699,17 @@ export default class RefundSvc {
         nextAttemptAt: null,
       },
     });
-    if (count === 0) return;
+    if (count === 0) {
+      // Not one of ours. If it was for Tokens or voice messages, the payment
+      // stands after all, so they go back.
+      const intent = refund.payment_intent;
+      if (!refund.metadata?.refundId && intent) {
+        await WalletReversalSvc.sync(
+          typeof intent === "string" ? intent : intent.id,
+        );
+      }
+      return;
+    }
 
     const existing = await this.findEnrichedRefund(refund.id);
     if (!existing) return;

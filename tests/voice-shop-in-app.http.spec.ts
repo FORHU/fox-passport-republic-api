@@ -23,6 +23,12 @@ let mockEvent: { id: string; type: string; data: { object: unknown } };
 vi.mock("stripe", () => ({
   default: class {
     webhooks = { constructEvent: vi.fn(() => mockEvent) };
+    // Nothing here is refunded; see wallet-reversal.integration.test.ts.
+    paymentIntents = {
+      retrieve: vi.fn(async () => ({
+        latest_charge: { amount: 5000, amount_refunded: 0, disputed: false },
+      })),
+    };
   },
 }));
 
