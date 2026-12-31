@@ -476,6 +476,10 @@ model PaymentDispute {
   paymentIntentId String?
   // The Payment row whose providerReference is this PaymentIntent, when found.
   paymentId       String?
+  // Who paid, and the Token or voice purchase it was for, if it was one. No
+  // foreign keys: the record outlives the account.
+  payerId          String?
+  walletPurchaseId String?
   amount          Decimal   @db.Decimal(12, 2)
   currency        String
   reason          String
@@ -489,6 +493,7 @@ model PaymentDispute {
 
   @@index([paymentId])
   @@index([status])
+  @@index([payerId])
   @@map("payment_disputes")
 }
 

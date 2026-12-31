@@ -292,6 +292,13 @@ router.get(
   requirePermission("disputes:resolve"),
   PayoutCtrl.listPaymentDisputes,
 );
+// What FoxPassport lost on Tokens spent before their payment was undone (D19).
+router.get(
+  "/wallet-losses",
+  authenticate,
+  requirePermission("payments:read:all"),
+  PayoutCtrl.listWalletLosses,
+);
 router.get(
   "/payment-disputes/:id/assessments",
   authenticate,
