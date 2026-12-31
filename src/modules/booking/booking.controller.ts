@@ -1,4 +1,5 @@
 import {
+  sendAppError,
   sendFailure,
   sendServerError,
   sendClientError,
@@ -510,6 +511,10 @@ export default class BookingCtrl {
       );
       return res.status(200).json({ success: true, data: result });
     } catch (e: unknown) {
+      // The app acts on the code: a payment that is given back isn't a booking.
+      if (e instanceof AppError && e.code === "PAID_AFTER_CANCELLATION") {
+        return sendAppError(res, e, { success: true });
+      }
       const error = e as Error;
       return sendClientError(res, error, 400, { success: true });
     }

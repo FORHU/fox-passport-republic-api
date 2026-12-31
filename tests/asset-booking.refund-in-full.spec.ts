@@ -21,6 +21,9 @@ vi.mock("../src/utils/redis.util", () => ({
   default: { getClient: () => null },
 }));
 
+vi.mock("../src/modules/payment/payable.repository", () => ({
+  default: { chargedCurrency: async () => "PHP" },
+}));
 vi.mock("../src/utils/prisma", async () => {
   const { refundRows } = await import("./helpers/refund-rows");
   const prisma = {

@@ -4,6 +4,7 @@ import { prisma, AppTransactionClient } from "../../utils/prisma";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { DEFAULT_CURRENCY, toStripeAmount } from "../../utils/currency";
 import PaymentRepo from "../payment/payment.repository";
+import PayableRepo from "../payment/payable.repository";
 import EventCancellationRepo from "../payment/event-cancellation.repository";
 import PayoutSvc from "../payout/payout.service";
 import { isPassingRefusal, isStripeRefusal } from "../../utils/stripe-errors";
@@ -49,6 +50,7 @@ export interface RefundOrder {
   paymentId?: string | null;
   intent: string;
   amount: Prisma.Decimal;
+  /** What the payment was charged in; worked out from the booking if not given. */
   currency?: string;
   reason: string;
   editRequestId?: string;
@@ -70,10 +72,15 @@ export interface RefundOrder {
 }
 
 /** Records a refund that is owed. Call `sendRefund` once [tx] has committed. */
-export function queueRefund(
+export async function queueRefund(
   tx: AppTransactionClient,
   order: RefundOrder,
 ): Promise<Refund> {
+  const { bookingId, assetBookingId, serviceBookingId } = order.target;
+  const booked = bookingId ?? assetBookingId ?? serviceBookingId;
+  const currency =
+    order.currency ??
+    (booked ? await PayableRepo.chargedCurrency(booked, tx) : DEFAULT_CURRENCY);
   return tx.refund.create({
     data: {
       ...order.target,
@@ -84,7 +91,7 @@ export function queueRefund(
       reason: order.reason,
       status: RefundStatus.pending,
       providerIntent: order.intent,
-      currency: order.currency ?? DEFAULT_CURRENCY,
+      currency,
       sendKey: order.sendKey,
       nextAttemptAt: new Date(),
     },

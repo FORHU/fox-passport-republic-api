@@ -6,9 +6,10 @@ import EventRequestSvc from "../event-request/event-request.service";
 import EventTemplateRepo from "../event-template/event-template.repository";
 import EventRequestRepo from "../event-request/event-request.repository";
 import NotificationSvc from "../notifications/user-notification.service";
-import PaymentSvc from "../payment/payment.service";
+import PromotionSvc from "../promotion/promotion.service";
 import { prisma } from "../../utils/prisma";
 import BookingRepo from "../booking/booking.repository";
+import HostDeclineSvc from "../booking/booking-host-decline.service";
 import AppointmentAccess from "../appointment/appointment.access";
 import { venueRequired } from "../event-template/package-venue";
 import { assertFoxerNotBlocked } from "../availability/foxer-unavailability";
@@ -254,33 +255,63 @@ export default class MatchSvc {
     }
   }
 
+  /**
+   * Turns a match down. Its client gets back everything they paid. Declining
+   * again finishes one that stopped before all its bookings had ended.
+   */
   static async declineMatch(eventId: string, foxerId: string, reason?: string) {
     const event = await prisma.event.findUnique({
       where: { id: eventId },
-      include: { bookings: { select: { id: true, stripePaymentId: true } } },
+      include: { bookings: { select: { id: true, status: true } } },
     });
     if (!event) throw notFound("Match");
     if (event.organizerId !== foxerId) throw new AppError("Unauthorized", 403);
-    if (event.requestStatus !== "pending")
+    const live = event.bookings.filter(
+      (b) => b.status !== "cancelled" && b.status !== "completed",
+    );
+    const unfinished = event.requestStatus === "rejected" && live.length > 0;
+    if (event.requestStatus !== "pending" && !unfinished)
       throw new AppError("Match already processed", 409);
 
-    await EventRequestRepo.rejectRequest(eventId, reason);
-
-    for (const booking of event.bookings) {
-      if (booking.stripePaymentId) {
-        await PaymentSvc.refundPayment(booking.stripePaymentId);
-      }
+    let refunding = false;
+    for (const booking of live) {
       // Paid or not, its dates open again (api#545).
-      await BookingRepo.cancelAndFreeDates(booking.id);
+      const refunds = await HostDeclineSvc.endWithFullRefund(
+        booking.id,
+        "Match declined",
+        async (tx) => {
+          // With the refund: never declined and still holding the money, nor
+          // refunded when it was accepted meanwhile.
+          const { count } = await tx.event.updateMany({
+            where: {
+              id: eventId,
+              requestStatus: { in: ["pending", "rejected"] },
+            },
+            data: {
+              requestStatus: "rejected",
+              ...(reason !== undefined && { rejectionReason: reason }),
+            },
+          });
+          if (count === 0) throw new AppError("Match already processed", 409);
+        },
+      );
+      // Another decline or cancellation ended it first.
+      if (!refunds) throw new AppError("Match already processed", 409);
+      refunding ||= refunds.length > 0;
     }
+    if (live.length === 0)
+      await EventRequestRepo.rejectRequest(eventId, reason);
     await EventRequestSvc.syncStatusFromBookings(eventId);
+    PromotionSvc.releaseRedemption({ eventId }).catch((e) =>
+      console.error(`Voucher release failed for event ${eventId}`, e),
+    );
 
     if (event.clientId) {
       await NotificationSvc.create({
         userId: event.clientId,
         type: "MATCH_DECLINED",
         title: "Match Declined",
-        message: `Your match request "${event.name}" was not accepted.`,
+        message: `Your match request "${event.name}" was not accepted.${refunding ? " Your payment is being refunded." : ""}`,
         metadata: { link: "/user/passport" },
       });
     }

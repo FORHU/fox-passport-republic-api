@@ -28,6 +28,9 @@ vi.mock("../src/config", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   STRIPE_SECRET_KEY: "sk_test",
 }));
+vi.mock("../src/modules/payment/payable.repository", () => ({
+  default: { chargedCurrency: async () => "PHP" },
+}));
 vi.mock("../src/utils/prisma", async () => {
   const { refundRows } = await import("./helpers/refund-rows");
   return {
