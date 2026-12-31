@@ -5,7 +5,11 @@ import {
   Prisma,
 } from "@prisma/client";
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
-import { fromStripeAmount, toStripeAmount } from "../../utils/currency";
+import {
+  decimalsOf,
+  fromStripeAmount,
+  toStripeAmount,
+} from "../../utils/currency";
 
 export interface DeductionOrder {
   /** What it is for: a second one with the same key is not recorded. */
@@ -237,7 +241,10 @@ export default class PayoutDeductionRepo {
             ? left
             : Prisma.Decimal.min(
                 left,
-                d.amount.mul(p.allocationAmount).div(all).toDecimalPlaces(2),
+                d.amount
+                  .mul(p.allocationAmount)
+                  .div(all)
+                  .toDecimalPlaces(decimalsOf(p.currency)),
               );
           left = left.sub(amount);
           return {

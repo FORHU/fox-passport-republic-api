@@ -1,7 +1,7 @@
 import { prisma } from "../../utils/prisma";
 import { PayoutSourceType } from "@prisma/client";
 import PayoutSvc from "../payout/payout.service";
-import { toStripeAmount } from "../../utils/currency";
+import { roundTo, toStripeAmount } from "../../utils/currency";
 
 /**
  * See docs/adr/0002-stripe-connect-payouts.md's "Addendum: why there are two
@@ -77,10 +77,17 @@ export default class PaymentPayoutSvc {
 
         // Proportional logic
         const itemRatio = itemAmount / subtotalNum;
-        const itemPlatformFee = platformFeeNum * itemRatio;
+        // Rounded first, so the parts on record add up to the whole.
+        const itemPlatformFee = roundTo(
+          platformFeeNum * itemRatio,
+          invoice.currency,
+        );
 
         // Mock Gateway Fee for Stripe (e.g., 2.9% + $0.30/Php15)
-        const gatewayFee = itemAmount * 0.029 + 15 * itemRatio;
+        const gatewayFee = roundTo(
+          itemAmount * 0.029 + 15 * itemRatio,
+          invoice.currency,
+        );
 
         // A Foxer-owned voucher scoped to this exact line item (see
         // PricingSvc.resolveEventLineItemDiscounts / InvoiceItem.
@@ -92,8 +99,10 @@ export default class PaymentPayoutSvc {
         // always comes out of that item's own provider, never the platform.
         const itemDiscountAmount = item.discountAmount.toNumber();
 
-        const payoutAmount =
-          itemAmount - itemDiscountAmount - itemPlatformFee - gatewayFee;
+        const payoutAmount = roundTo(
+          itemAmount - itemDiscountAmount - itemPlatformFee - gatewayFee,
+          invoice.currency,
+        );
 
         // Venue/asset/service transactions are deliberately *not* paid out
         // here, even though this function knows their provider and amount —

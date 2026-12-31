@@ -73,6 +73,10 @@ const ZERO_DECIMAL = new Set([
 const minorUnits = (currency: string) =>
   ZERO_DECIMAL.has(currency.toUpperCase()) ? 1 : 100;
 
+/** How many decimals an amount in [currency] can have. */
+export const decimalsOf = (currency: string) =>
+  minorUnits(currency) === 1 ? 0 : 2;
+
 /** An amount as Stripe takes it in [currency]. */
 export function toStripeAmount(amount: number, currency: string): number {
   return Math.round(amount * minorUnits(currency));
@@ -82,3 +86,7 @@ export function toStripeAmount(amount: number, currency: string): number {
 export function fromStripeAmount(amount: number, currency: string): number {
   return amount / minorUnits(currency);
 }
+
+/** To what [currency] can pay: centavos, or whole yen. */
+export const roundTo = (amount: number, currency: string) =>
+  fromStripeAmount(toStripeAmount(amount, currency), currency);

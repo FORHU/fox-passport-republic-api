@@ -7,6 +7,7 @@ import SavedCardsSvc from "./saved-cards.service";
 import WebhookSvc from "./webhook.service";
 import VoiceShopService from "../voice/voice-shop.service";
 import Stripe from "stripe";
+import { fromStripeAmount } from "../../utils/currency";
 import { constructStripeEvent } from "../../utils/stripe-webhook";
 
 /** The Checkout Session of a Token or voice package purchase, if it is one. */
@@ -347,10 +348,11 @@ export default class PaymentController {
           await WebhookSvc.handlePaymentSuccess(
             session.id,
             providerReference,
-            // Stripe reports amount_total in the smallest currency unit;
-            // the invoice/checkout amounts here are whole-currency, matching
-            // how `StripeAdapter.createCheckout` sent it (`amount * 100`).
-            (session.amount_total ?? 0) / 100,
+            // As `StripeAdapter.createCheckout` sent it.
+            fromStripeAmount(
+              session.amount_total ?? 0,
+              session.currency ?? "php",
+            ),
             session.currency ?? "php",
             paymentMethod,
           );
