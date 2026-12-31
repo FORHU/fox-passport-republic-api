@@ -5,6 +5,7 @@ import { VALIDATE_ALL, sendValidationError } from "../../utils/validation";
 import PlatformFeeConfigSvc, {
   KNOWN_TRANSACTION_TYPES,
   ALL_RULE_CATEGORIES,
+  FEE_SETTING_KEYS,
 } from "./platform-fee-config.service";
 
 const actorOf = (req: Request) => ({
@@ -87,6 +88,42 @@ export default class PlatformFeeConfigCtrl {
 
       const entries = await PlatformFeeConfigSvc.history(value.id);
       return res.status(200).json({ success: true, data: entries });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /** GET /settings: each fee's rate now. */
+  static async settings(_req: Request, res: Response) {
+    try {
+      const data = await PlatformFeeConfigSvc.settings();
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
+  /** PUT /settings/:key `{ percentage }`: 0 to 100, at most 2 decimals. */
+  static async setSetting(req: Request, res: Response) {
+    try {
+      const { error, value } = Joi.object({
+        key: Joi.string()
+          .valid(...FEE_SETTING_KEYS)
+          .required(),
+        percentage: Joi.number().min(0).max(100).precision(2).required(),
+      })
+        .prefs({ convert: false })
+        .validate(
+          { key: req.params.key, percentage: req.body?.percentage },
+          VALIDATE_ALL,
+        );
+      if (error) return sendValidationError(res, error);
+      const data = await PlatformFeeConfigSvc.setSetting(
+        value.key,
+        value.percentage,
+        actorOf(req),
+      );
+      return res.status(200).json({ success: true, data });
     } catch (e: unknown) {
       return sendServerError(res, e, { success: true });
     }

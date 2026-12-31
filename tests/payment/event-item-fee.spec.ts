@@ -117,7 +117,7 @@ describe("PricingSvc.resolveEventItemFeeRates (#264 T3)", () => {
     // a fixed-amount-only one, or one with a bare `subcategory` can't take
     // over Event lines (review findings 1-3).
     expect(where.AND[1]).toEqual({
-      transactionType: "event_item",
+      transactionType: { in: ["event_item", "event_processing"] },
       percentage: { not: null },
     });
   });
@@ -150,7 +150,7 @@ describe("admin preview for event_item matches checkout", () => {
     expect(rule?.id).toBe("catering");
     expect(rule?.percentage).toBe(1);
     expect(findMany.mock.calls[0][0].where.AND[1]).toEqual({
-      transactionType: "event_item",
+      transactionType: { in: ["event_item", "event_processing"] },
       percentage: { not: null },
     });
   });
