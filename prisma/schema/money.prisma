@@ -677,3 +677,33 @@ model CancellationRule {
 
   @@map("cancellation_rules")
 }
+
+/// One movement of our Stripe balance, copied from Stripe as it was
+/// (`balance_transactions`), with what it cost by kind (owner's decision D20).
+/// Never changed after. Amounts are in `currency`, the one Stripe settled in;
+/// `sourceAmount` is what the customer or Supplier saw.
+model StripeEntry {
+  // Stripe's own id, so nothing is copied twice.
+  id              String   @id
+  type            String
+  sourceId        String?
+  paymentIntentId String?
+  sourceAmount    Decimal? @db.Decimal(14, 2)
+  sourceCurrency  String?
+  amount          Decimal  @db.Decimal(14, 2)
+  net             Decimal  @db.Decimal(14, 2)
+  currency        String
+  // Settled money for one unit of `sourceCurrency`. Null: not converted.
+  exchangeRate    Decimal? @db.Decimal(20, 10)
+  processingCost  Decimal  @default(0) @db.Decimal(14, 2)
+  conversionCost  Decimal  @default(0) @db.Decimal(14, 2)
+  payoutCost      Decimal  @default(0) @db.Decimal(14, 2)
+  disputeCost     Decimal  @default(0) @db.Decimal(14, 2)
+  otherCost       Decimal  @default(0) @db.Decimal(14, 2)
+  createdAt       DateTime // At Stripe.
+
+  @@index([createdAt])
+  @@index([paymentIntentId])
+  @@index([sourceId])
+  @@map("stripe_entries")
+}

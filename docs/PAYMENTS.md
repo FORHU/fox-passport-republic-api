@@ -248,6 +248,13 @@ Not refundable once bought (owner, 31 Dec 2026), but the payment can still be un
 - An open or lost chargeback takes it back; a won one returns it; an inquiry (`warning_*`) does nothing.
 - Earned Tokens and later top-ups are never used to cover it. What was already spent stays on the purchase (`reversedUnits - takenBackUnits`) and is logged as `[PAYMENT-ATTENTION]`. Whether to recover it is an owner decision.
 
+## What Stripe charges us
+
+`StripeEntry` is our copy of every movement of the Stripe balance, taken from Stripe every hour (`jobs/stripe-ledger.job.ts`) and never changed. It keeps what the customer paid, what that settled at, the rate, and the cost by kind: processing, conversion, payout, dispute, other (owner, D20). It only reads from Stripe.
+
+- `GET /admin/stripe-costs?from=&to=` adds the costs up, per currency Stripe settled in.
+- `GET /admin/stripe-mismatches` lists payments and payouts that are missing on one side or differ in amount. The last 3 hours are left out, as they may not be copied yet.
+
 ## Summary of gaps worth someone's attention
 
 1. **`EventTemplate.platformFeePct` is write-only** — _(Superseded Nov 2026)_ Event fees now come from `event_item` fee rules per category (§1a); the template column is deprecated.
