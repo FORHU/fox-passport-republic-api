@@ -170,7 +170,7 @@ describe("a replacement's price (api#911)", () => {
     });
     const replacement = await gear(12);
 
-    // The host is shown the price the citizen will pay for (api#911).
+    // The host is shown the Supplier's price, before fees (api#911).
     const { candidates } = await EventEditSvc.replacements(
       host,
       "asset",
@@ -188,9 +188,10 @@ describe("a replacement's price (api#911)", () => {
     expect(line.agreedPrice.toString()).toBe("96");
     expect(line.billingRate).toBe("hourly");
     expect(line.periods).toBe(8);
-    // No commission on this older event: the citizen pays the line itself.
-    expect(proposal.proposedPrice.toString()).toBe("96");
-    expect(proposal.priceDelta.toString()).toBe("16");
+    // No commission on this event, so the line carries the 5% direct booking
+    // fee, as adding the item would. The older line of 80 was stored without.
+    expect(proposal.proposedPrice.toString()).toBe("100.8");
+    expect(proposal.priceDelta.toString()).toBe("20.8");
   });
 
   it("charges the same fees as adding the item would, on an event with commission", async () => {
@@ -279,7 +280,7 @@ describe("a replacement's price (api#911)", () => {
     });
     // 0.50 an hour × 8 hours.
     expect(line.agreedPrice.toString()).toBe("4");
-    expect(proposal.proposedPrice.toString()).toBe("4");
+    expect(proposal.proposedPrice.toString()).toBe("4.2");
     expect(line.billingRate).toBe("hourly");
     expect(line.periods).toBe(8);
   });
