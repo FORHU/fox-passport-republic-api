@@ -250,13 +250,21 @@ export default class PaymentSvc {
         await PayableRepo.lockForPayment(data.bookingId, tx);
         const review = await tx.booking.findUnique({
           where: { id: data.bookingId },
-          select: { supplierWithdrawalPriceReview: true },
+          select: { supplierWithdrawalPriceReview: true, totalAmount: true },
         });
         if (review?.supplierWithdrawalPriceReview != null) {
           throw new AppError(
             "Review the updated package price before paying for this booking.",
             409,
             "PRICE_REVIEW_REQUIRED",
+          );
+        }
+        // An item was added or removed since it was read, without the lock.
+        if (review && review.totalAmount.toNumber() !== payable.total) {
+          throw new AppError(
+            "This booking's price just changed. Check the new total and try again.",
+            409,
+            "AMOUNT_MISMATCH",
           );
         }
         // api#710: the policy shown now is what the customer pays under.

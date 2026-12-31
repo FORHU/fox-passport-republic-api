@@ -137,6 +137,36 @@ export default class BookingCtrl {
     }
   }
 
+  /** GET /v1/bookings/:id/items/prices?kind=&itemIds=a,b&quantity= */
+  static async previewAddedItems(req: Request, res: Response) {
+    try {
+      const { error, value } = Joi.object({
+        kind: Joi.string().valid("asset", "service").required(),
+        itemIds: Joi.string().max(5000).required(),
+        quantity: quantityJoi().optional(),
+      }).validate(req.query);
+      if (error) return sendClientError(res, error, 400, { success: true });
+      const itemIds = [
+        ...new Set(
+          (value.itemIds as string)
+            .split(",")
+            .map((id) => id.trim())
+            .filter(Boolean),
+        ),
+      ].slice(0, 100);
+      const data = await BookingSvc.previewAddedItems({
+        bookingId: req.params.id,
+        userId: req.user!.userId,
+        kind: value.kind,
+        itemIds,
+        quantity: value.quantity,
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   // CREATE BOOKING
   static async createBooking(req: Request, res: Response) {
     try {
