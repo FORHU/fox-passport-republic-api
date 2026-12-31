@@ -1154,7 +1154,8 @@ export default class EventEditSvc {
 
   /**
    * The PaymentIntent for the difference, created once per proposal: accepting
-   * again (the app was closed mid-payment) resumes the same one.
+   * again (the app was closed mid-payment) resumes the same one. Only the one
+   * stored on the proposal is ever handed out, since that is the one settled.
    */
   private static async startPayment(
     citizenId: string,
@@ -1190,16 +1191,42 @@ export default class EventEditSvc {
       automatic_payment_methods: { enabled: true },
       ...(customer ? { customer } : {}),
     });
-    await prisma.eventEditProposal.update({
-      where: { id: p.id },
+    const stored = await prisma.eventEditProposal.updateMany({
+      where: {
+        id: p.id,
+        status: "pending",
+        deltaPaymentIntentId: p.deltaPaymentIntentId,
+      },
       data: { deltaPaymentIntentId: pi.id },
     });
+    if (stored.count === 1) {
+      return {
+        proposalId: p.id,
+        paymentRequired: true as const,
+        amount: delta,
+        clientSecret: pi.client_secret,
+        paid: false,
+      };
+    }
+    // Accepted twice at once, or ended meanwhile: this payment is not the
+    // proposal's, so it is cancelled and never given to the app.
+    await this.cancelIntent(pi.id);
+    const now = await prisma.eventEditProposal.findUniqueOrThrow({
+      where: { id: p.id },
+      select: { status: true, deltaPaymentIntentId: true },
+    });
+    if (now.status !== "pending" || !now.deltaPaymentIntentId) {
+      throw new AppError(`This proposal was already ${now.status}`, 409);
+    }
+    const current = await stripe().paymentIntents.retrieve(
+      now.deltaPaymentIntentId,
+    );
     return {
       proposalId: p.id,
       paymentRequired: true as const,
       amount: delta,
-      clientSecret: pi.client_secret,
-      paid: false,
+      clientSecret: current.client_secret,
+      paid: current.status === "succeeded",
     };
   }
 
