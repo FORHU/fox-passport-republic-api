@@ -227,6 +227,28 @@ describe("an item added to an unpaid booking", () => {
     );
   });
 
+  it("charges FoxPassport's fee on an item added to a venue booked on its own", async () => {
+    const booking = await booked();
+    await prisma.event.update({
+      where: { id: booking.eventId },
+      data: { commissionPct: null },
+    });
+    const { id } = await add(booking.id, (await gear()).id);
+    // 2,000 for the two days + 5%, and no commission or processing fee.
+    expect(await stored(booking.id)).toMatchObject({
+      total: 7100,
+      items: 6300,
+      commission: [400, 400],
+      platformFee: [300, 300],
+      processingFee: [100, 100],
+      invoice: 7100,
+      pending: 7100,
+    });
+    // Refused: all of it comes out again.
+    await answer(id, "reject");
+    expect(await stored(booking.id)).toEqual(BEFORE);
+  });
+
   it("doesn't show another person's booking prices", async () => {
     const booking = await booked();
     await expect(

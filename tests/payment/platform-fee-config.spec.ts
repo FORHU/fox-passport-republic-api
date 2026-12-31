@@ -6,6 +6,8 @@ const Decimal = Prisma.Decimal;
 
 vi.mock("../../src/utils/prisma", () => ({
   prisma: {
+    // No fee policy version: the separate fees apply.
+    feePolicyVersion: { findFirst: async () => null },
     platformFeeConfig: {
       findMany: vi.fn(),
       findUnique: vi.fn(),

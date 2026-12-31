@@ -23,6 +23,17 @@ import { can } from "../../types/permissions";
 import { priceJoi, quantityJoi } from "../../utils/limits";
 import SupplierWithdrawalPriceSvc from "../event-template/supplier-withdrawal-price.service";
 
+/** A query's comma-separated ids, each once, at most 100. */
+const itemIdList = (text: string) =>
+  [
+    ...new Set(
+      text
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, 100);
+
 export default class BookingCtrl {
   static async getSupplierWithdrawalPriceReview(req: Request, res: Response) {
     try {
@@ -146,14 +157,7 @@ export default class BookingCtrl {
         quantity: quantityJoi().optional(),
       }).validate(req.query);
       if (error) return sendClientError(res, error, 400, { success: true });
-      const itemIds = [
-        ...new Set(
-          (value.itemIds as string)
-            .split(",")
-            .map((id) => id.trim())
-            .filter(Boolean),
-        ),
-      ].slice(0, 100);
+      const itemIds = itemIdList(value.itemIds);
       const data = await BookingSvc.previewAddedItems({
         bookingId: req.params.id,
         userId: req.user!.userId,
@@ -264,6 +268,29 @@ export default class BookingCtrl {
   }
 
   // GET /bookings/package-price-preview?templateId=&startAt=&endAt=
+  /** GET /v1/bookings/package-extra-prices?templateId=&kind=&itemIds=a,b&startAt=&endAt= */
+  static async previewPackageExtras(req: Request, res: Response) {
+    try {
+      const { error, value } = Joi.object({
+        templateId: Joi.string().required(),
+        kind: Joi.string().valid("asset", "service").required(),
+        itemIds: Joi.string().max(5000).required(),
+        startAt: Joi.date().iso(),
+        endAt: Joi.date().iso(),
+      })
+        .and("startAt", "endAt")
+        .validate(req.query);
+      if (error) return sendClientError(res, error, 400, { success: true });
+      const data = await BookingSvc.previewPackageExtras({
+        ...value,
+        itemIds: itemIdList(value.itemIds),
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (e: unknown) {
+      return sendServerError(res, e, { success: true });
+    }
+  }
+
   // The excluded ids are comma-separated lists of the package's own lines, as
   // POST /bookings/from-template takes them.
   static async previewPackagePrice(req: Request, res: Response) {

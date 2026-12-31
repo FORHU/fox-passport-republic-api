@@ -109,6 +109,11 @@ export interface EventBreakdown {
   /** Alias of `total` for current API consumers (plan §4.4). */
   estimatedTotal: number;
   currency: string;
+  /**
+   * The unified fee policy that priced it, for the booking to store
+   * (`Event.feePolicyId`). Absent under the older separate fees.
+   */
+  feePolicyId?: string;
 }
 
 /** The FoxPassport fee for one line, and the rule it came from. */

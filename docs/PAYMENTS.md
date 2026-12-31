@@ -13,6 +13,21 @@ Neither replaces the other. Know which one a given screen is using before you to
 
 ## 1. The money model
 
+### 1.0 Which fees apply: the fee policy
+
+Every ordinary price is worked out under one of two policies, never both (`src/modules/fee-policy/fee-policy.ts`):
+
+- **`legacy`** (in force until a version is activated): the separate fees below. 5% on a direct booking; 5% plus a 3% processing fee on an Event.
+- **`unified`**: one FoxPassport service fee for Events, packages, venues, gear, services and anything added to them. The engine then reads no `PlatformFeeConfig` rule and charges no processing fee, so nothing has to be switched off by hand. It is a percentage of the Supplier's price only (after a discount, on a direct booking), never of the commission or of another fee. A rate for one kind of booking counts only while `overridesEnabled` is on.
+
+Sponsorships and Token purchases keep their own fees under both. The `lower_fees` and `service_lower_fees` perks still remove the fee on a direct booking.
+
+- **Versions** (`fee_policy_versions`): one draft at a time; an activated version never changes (database trigger). The last one activated is in force. Going back is a new version with mode `legacy`.
+- **A booking keeps its policy**: `feePolicyId` on `events`, `asset_bookings`, `service_bookings` and `match_quotes` (null = `legacy`). What is added to a booking, or replaced in it, is priced with `bookedUnder: booking.feePolicyId`.
+- **Admin** (`fees:manage`, under `/admin/platform-fee-configs`): `GET /policy` (in force, draft, history, and each kind's fees now and under the draft), `PUT` and `DELETE /policy/draft`, `POST /policy/draft/activate { id, reviewedAt, approvalReference }`, `POST /policy/legacy { approvalReference }`. Every change is audited (`feePolicy.*`).
+- **Activation is off** until the owner approves the rate: `UNIFIED_FEE_ACTIVATION_ALLOWED=1`. Going back never needs it.
+- While `unified` is in force, the separate fees only price additions to older bookings, so they can't be edited (`FEE_POLICY_UNIFIED`), except sponsorships.
+
 ### 1a. Event pricing: the per-line breakdown (#264, Nov 2026)
 
 Every Foxer line on an Event (venue, gear, service) is priced on its own, then summed. Decided in ADR 0009, which replaces ADR 0001.
@@ -40,13 +55,13 @@ each amount rounded half-up to 2 decimals per line; Event totals are sums of the
 
 Worked example (10% commission): venue 10,000 (5% default fee) + catering 5,000 (6% catering rule) = 15,000 + 1,500 commission + 800 fees + 450 processing = **17,750**.
 
-Direct single-provider bookings and booking edit requests resolve their fee via `PricingSvc.resolvePricingRule` with the `PLATFORM_FEE_PERCENT` fallback (§1b).
+Direct single-provider bookings and booking edit requests get their fee from `PricingSvc.directBookingFee` (§1b).
 
 ### 1b. Direct single-provider bookings (Asset / Service / Venue) — no Host Markup
 
 ```
 itemsTotal          = calculateItemsTotal({ price, quantity, startDate, endDate, billingRate })
-effectiveFeePercent = ownerHasLowerFees ? 0 : PLATFORM_FEE_PERCENT   // "lower_fees" Passport perk
+effectiveFeePercent = PricingSvc.directBookingFee(...)   // 0 with the owner's "lower_fees" Passport perk
 platformFeeAmount   = itemsTotal * (effectiveFeePercent / 100)
 totalAmount         = itemsTotal + platformFeeAmount
 ```
@@ -84,10 +99,10 @@ subtotal → (voucher discount, if any) → discountedSubtotal → (+ platformFe
 - **Paid once (api#934).** What is sent is stored as a `PayoutSend` before Stripe is asked: idempotency key `payout:<id>:<attempt>`, amount, currency, account and charge. A partial unique index allows one open send per payout. It closes as `sent`, `refused` (Stripe answered 4xx: no money moved) or `dropped` (the payout was cancelled and Stripe has no such transfer). With no answer it stays open and the payout stays `pending`: `payout-sweep.job.ts` looks for the transfer by `metadata.payoutId`, then repeats the same request with the same key. Only a refusal allows a new key. A retry during an open send answers 409 `PAYOUT_BEING_SENT`. The sweep also sends payouts a stopped process left `pending`, only those with `autoSend` (made since api#934).
 - **Failures say why** (`Payout.failureReason`, `failureMessage`):
 
-  | `failureReason`   | Meaning                                                                                | Retried by                                                                                   |
-  | ----------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-  | `not_onboarded`   | No Connect account, or it can't receive payouts yet                                    | `account.updated` with `payouts_enabled` (`PayoutSvc.retryNotOnboardedForUser`), or an admin |
-  | `stripe_error`    | Stripe refused the transfer                                                            | An admin: `POST /v1/admin/payouts/:id/retry` (`payments:manage`)                             |
+  | `failureReason`   | Meaning                                                                    | Retried by                                                                                   |
+  | ----------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+  | `not_onboarded`   | No Connect account, or it can't receive payouts yet                        | `account.updated` with `payouts_enabled` (`PayoutSvc.retryNotOnboardedForUser`), or an admin |
+  | `stripe_error`    | Stripe refused the transfer                                                | An admin: `POST /v1/admin/payouts/:id/retry` (`payments:manage`)                             |
   | `source_refunded` | Refunds took all of it before anything was sent (`reversePayoutForSource`) | Never                                                                                        |
 
   Admins list them with `GET /v1/admin/payouts?status=failed&failureReason=` (`payments:read:all`), in the web admin console's Payouts section (app#346). A retry is audited (`payout.retry`).
@@ -105,7 +120,7 @@ subtotal → (voucher discount, if any) → discountedSubtotal → (+ platformFe
 
 |                | Event lines (direct booking or Central Payment)                                                                                                                                                                                                | Sponsorships (Central Payment)                                                                                   |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| Payout fires   | Recorded at `completed` (`PayoutSvc.createPayoutsForEventBooking`), sent 72 hours after the booking ends (ADR 0017)                                                                                                                                                           | Immediately when the Stripe webhook confirms payment (`allocatePayouts`)                                         |
+| Payout fires   | Recorded at `completed` (`PayoutSvc.createPayoutsForEventBooking`), sent 72 hours after the booking ends (ADR 0017)                                                                                                                            | Immediately when the Stripe webhook confirms payment (`allocatePayouts`)                                         |
 | Gate           | Check-in / confirmed arrival; a `dispute` blocks it                                                                                                                                                                                            | None                                                                                                             |
 | Paid out       | Each Foxer: their line's stored price. The EventFoxer: the commission the paid invoice charged, on lines not rejected or cancelled (an older Event: its `hostMarkupAmount`). Investors with a revenue share take their cut out of the owner's. | Proposal amount minus proportional platform fee and a mocked gateway fee (`itemAmount * 0.029 + 15 * itemRatio`) |
 | Never paid out | The FoxPassport fee and the processing fee                                                                                                                                                                                                     | The platform fee                                                                                                 |
@@ -138,13 +153,13 @@ Key services: `InvoiceSvc` (`invoice.service.ts`), `CheckoutSvc` + `StripeAdapte
 
 **What each event does to a direct booking (api#362):**
 
-| Event | Payment | Booking |
-| --- | --- | --- |
-| `payment_intent.succeeded` | `pending` or `failed` → `paid` | `pending` → `confirmed` |
-| `payment_intent.payment_failed` | `pending` → `failed` (linked to the PaymentIntent) | unchanged (`pending`, unpaid); a retry that succeeds settles the same payment. Not retried within 30 minutes, the expiry sweep cancels the `failed` payment and the booking, as it does a `pending` one; a success that arrives after that is logged `[PAYMENT-ATTENTION]` |
-| `charge.refunded` | partial → `partially_refunded`, full → `refunded` (by Stripe's `amount_refunded`) | unchanged; a full refund on a `pending`/`confirmed`/`active` booking logs `[PAYMENT-ATTENTION]` for a person |
-| `refund.updated` (`succeeded`) | `partially_refunded` or `refunded`, by the succeeded `Refund` rows against the amount paid | unchanged |
-| `checkout.session.expired` | none (Event / Sponsorship invoices only, no booking) | — |
+| Event                           | Payment                                                                                    | Booking                                                                                                                                                                                                                                                                    |
+| ------------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `payment_intent.succeeded`      | `pending` or `failed` → `paid`                                                             | `pending` → `confirmed`                                                                                                                                                                                                                                                    |
+| `payment_intent.payment_failed` | `pending` → `failed` (linked to the PaymentIntent)                                         | unchanged (`pending`, unpaid); a retry that succeeds settles the same payment. Not retried within 30 minutes, the expiry sweep cancels the `failed` payment and the booking, as it does a `pending` one; a success that arrives after that is logged `[PAYMENT-ATTENTION]` |
+| `charge.refunded`               | partial → `partially_refunded`, full → `refunded` (by Stripe's `amount_refunded`)          | unchanged; a full refund on a `pending`/`confirmed`/`active` booking logs `[PAYMENT-ATTENTION]` for a person                                                                                                                                                               |
+| `refund.updated` (`succeeded`)  | `partially_refunded` or `refunded`, by the succeeded `Refund` rows against the amount paid | unchanged                                                                                                                                                                                                                                                                  |
+| `checkout.session.expired`      | none (Event / Sponsorship invoices only, no booking)                                       | —                                                                                                                                                                                                                                                                          |
 
 A `refunded` payment never moves back to `partially_refunded` (payouts count `partially_refunded` as money kept). The citizen cancellation refund and the admin retry / manual-resolve paths use the same amount rule.
 

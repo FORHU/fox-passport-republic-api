@@ -18,7 +18,6 @@ import {
   calculateItemsTotal,
   formatCurrency,
 } from "../../utils/pricing";
-import { PLATFORM_FEE_PERCENT } from "../../config";
 import PayoutSvc from "../payout/payout.service";
 import NotificationService from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
@@ -132,10 +131,9 @@ export default class AssetBookingSvc {
    * Shared by `create` and `previewPrice` so the checkout screen's live
    * total (before the booking exists) can never drift from what actually
    * gets charged. Voucher discount applies to the pre-fee subtotal, same
-   * order as `PricingSvc.calculatePrice` uses for the Central Payment flow —
-   * this doesn't call that function directly since the platform-fee model
-   * here (`PLATFORM_FEE_PERCENT` + the `lower_fees` perk) is a separate,
-   * older system from `PlatformFeeConfig`/`resolvePricingRule`.
+   * order as `PricingSvc.calculatePrice` uses for the Central Payment flow.
+   * The fee comes from `PricingSvc.directBookingFee`, less the owner's
+   * `lower_fees` perk.
    */
   private static async priceAssetBooking(
     asset: {
@@ -196,17 +194,15 @@ export default class AssetBookingSvc {
       asset.ownerId,
       "lower_fees",
     );
-    const pricingRule = await PricingSvc.resolvePricingRule(voucherContext);
-    const feePct = ownerHasLowerFees
-      ? 0
-      : pricingRule?.percentage
-        ? pricingRule.percentage.toNumber()
-        : PLATFORM_FEE_PERCENT;
-    const fixedFee = ownerHasLowerFees
-      ? 0
-      : pricingRule?.fixedAmount
-        ? pricingRule.fixedAmount.toNumber()
-        : 0;
+    const {
+      percent: feePct,
+      fixed: fixedFee,
+      feePolicyId,
+    } = await PricingSvc.directBookingFee({
+      scope: "asset",
+      category: asset.category,
+      hasLowerFees: ownerHasLowerFees,
+    });
     const platformFeeAmount = discountedItemsTotal * (feePct / 100) + fixedFee;
     const totalAmount = discountedItemsTotal + platformFeeAmount;
 
@@ -219,6 +215,7 @@ export default class AssetBookingSvc {
       totalAmount,
       feePercent: feePct,
       fixedFee,
+      feePolicyId,
     };
   }
 
@@ -330,6 +327,7 @@ export default class AssetBookingSvc {
           notes: data.notes,
           totalAmount: pricing.totalAmount,
           platformFeeAmount: pricing.platformFeeAmount,
+          feePolicyId: pricing.feePolicyId,
           discountAmount: pricing.discountAmount,
           voucherId: pricing.voucherId,
           priceLines: originalPriceLines({

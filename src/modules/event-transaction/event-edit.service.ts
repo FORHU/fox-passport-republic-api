@@ -161,6 +161,7 @@ interface LineRow {
     startAt: Date;
     endAt: Date;
     commissionPct: Prisma.Decimal | null;
+    feePolicyId: string | null;
     /** Null for an event booked before api#858, or not from a package. */
     packageBilling: PackageBilling | null;
   };
@@ -175,6 +176,7 @@ const EVENT_FIELDS = {
     startAt: true,
     endAt: true,
     commissionPct: true,
+    feePolicyId: true,
     packageBilling: true,
   },
 } as const;
@@ -762,6 +764,23 @@ export default class EventEditSvc {
     candidate: ReplacementCandidate,
   ) {
     if (row.event.commissionPct == null) {
+      // An item added to a venue booked on its own carries its own fee.
+      if (candidate.billing && kind !== "venue") {
+        const snapshot = {
+          agreedPrice: candidate.price,
+          ...candidate.billing,
+          ...(await PricingSvc.itemOnDirectBooking(
+            kind,
+            candidate.category,
+            candidate.price,
+            row.event.feePolicyId,
+          )),
+        };
+        return {
+          snapshot,
+          charge: candidate.price.add(snapshot.platformFeeAmount),
+        };
+      }
       // An Event booked before per-line pricing: checkout prices the line.
       return {
         snapshot: { agreedPrice: candidate.price, ...candidate.billing },
@@ -781,6 +800,7 @@ export default class EventEditSvc {
           },
         ],
         commissionPct,
+        { bookedUnder: row.event.feePolicyId },
       );
     if (row.event.packageBilling === "per_event" && row.periods == null) {
       // The event was sold for one price, which never moves: the replacement

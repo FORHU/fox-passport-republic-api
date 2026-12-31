@@ -148,6 +148,9 @@ model MatchQuote {
   totalAmount         Decimal          @db.Decimal(12, 2)
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
+  /// The fee policy it was priced under; later items use it too. Null: the older separate fees.
+  feePolicyId String?
+  feePolicy   FeePolicyVersion? @relation(fields: [feePolicyId], references: [id], onDelete: Restrict)
 
   matchRequest MatchRequest     @relation(fields: [matchRequestId], references: [id], onDelete: Cascade)
   foxer        User             @relation("MatchQuoteFoxer", fields: [foxerId], references: [id], onDelete: Cascade)

@@ -43,7 +43,7 @@ import {
   sessionSpan,
   type ServiceSession,
 } from "../service-booking/service-sessions";
-import { PLATFORM_FEE_PERCENT, STRIPE_SECRET_KEY } from "../../config";
+import { STRIPE_SECRET_KEY } from "../../config";
 import { AppError } from "../../utils/errors";
 import { bookingCache } from "../../utils/cache-namespaces";
 import { currencyForCountry, toStripeAmount } from "../../utils/currency";
@@ -170,6 +170,7 @@ interface LoadedBooking {
   total: Prisma.Decimal;
   discount: Prisma.Decimal;
   platformFee: Prisma.Decimal;
+  feePolicyId: string | null;
   voucherId: string | null;
   payments: RefundablePayment[];
   policySnapshot: Prisma.JsonValue | null;
@@ -271,6 +272,7 @@ export default class BookingEditRequestSvc {
         total: b.totalAmount,
         discount: b.discountAmount,
         platformFee: b.platformFeeAmount,
+        feePolicyId: b.feePolicyId,
         voucherId: b.voucherId,
         payments: await itemPayments("asset", b),
         policySnapshot: b.cancellationPolicySnapshot,
@@ -320,6 +322,7 @@ export default class BookingEditRequestSvc {
         total: b.totalAmount,
         discount: b.discountAmount,
         platformFee: b.platformFeeAmount,
+        feePolicyId: b.feePolicyId,
         voucherId: b.voucherId,
         payments: await itemPayments("service", b),
         policySnapshot: b.cancellationPolicySnapshot,
@@ -394,6 +397,7 @@ export default class BookingEditRequestSvc {
       // What the venue was promised is on its line, net of the discount; the
       // rest of the total is the fee that was charged.
       platformFee: b.totalAmount.minus(line.agreedPrice),
+      feePolicyId: b.event.feePolicyId ?? null,
       voucherId: b.event.voucherId ?? null,
       payments: paid
         .filter((p) => p.providerReference?.startsWith("pi_"))
@@ -417,28 +421,27 @@ export default class BookingEditRequestSvc {
     return ["service", request.serviceBookingId!];
   }
 
-  /** Today's fee, resolved as a new booking of the listing would be. */
+  /**
+   * The fee on what a change adds: today's rate under the policy the booking
+   * was made with, so an older booking never moves to the one service fee.
+   */
   private static async feeNow(
     b: LoadedBooking,
   ): Promise<{ percent: number; fixed: number }> {
+    let hasLowerFees = false;
     if (b.kind !== "booking") {
       const { default: PassportSvc } =
         await import("../passport/passport.service");
       const perk = b.kind === "asset" ? "lower_fees" : "service_lower_fees";
-      if (await PassportSvc.hasPerk(b.ownerId, perk)) {
-        return { percent: 0, fixed: 0 };
-      }
+      hasLowerFees = await PassportSvc.hasPerk(b.ownerId, perk);
     }
-    const rule = await PricingSvc.resolvePricingRule({
-      transactionType: b.kind === "booking" ? "venue" : b.kind,
+    const { percent, fixed } = await PricingSvc.directBookingFee({
+      scope: b.kind === "booking" ? "venue" : b.kind,
       category: b.category,
+      hasLowerFees,
+      bookedUnder: b.feePolicyId,
     });
-    return {
-      percent: rule?.percentage
-        ? rule.percentage.toNumber()
-        : PLATFORM_FEE_PERCENT,
-      fixed: rule?.fixedAmount?.toNumber() ?? 0,
-    };
+    return { percent, fixed };
   }
 
   /**

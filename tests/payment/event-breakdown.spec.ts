@@ -14,7 +14,11 @@ import {
 const Decimal = Prisma.Decimal;
 
 vi.mock("../../src/utils/prisma", () => ({
-  prisma: { platformFeeConfig: { findMany: vi.fn() } },
+  prisma: {
+    // No fee policy version: the separate fees apply.
+    feePolicyVersion: { findFirst: async () => null },
+    platformFeeConfig: { findMany: vi.fn() },
+  },
 }));
 
 const findMany = prisma.platformFeeConfig.findMany as unknown as ReturnType<
