@@ -4,6 +4,7 @@ import ChargebackAssessmentCtrl from "../payment/chargeback-assessment.controlle
 import AdminCtrl from "./admin.controller";
 import BookingCtrl from "../booking/booking.controller";
 import PayoutCtrl from "../payout/payout.controller";
+import StripeLedgerCtrl from "../stripe-ledger/stripe-ledger.controller";
 import {
   authenticate,
   requirePermission,
@@ -270,6 +271,19 @@ router.post(
   authenticate,
   requirePermission("payouts:hold"),
   PayoutCtrl.releaseHold,
+);
+// What Stripe charged us by kind (D20), and what doesn't match our records.
+router.get(
+  "/stripe-costs",
+  authenticate,
+  requirePermission("payments:read:all"),
+  StripeLedgerCtrl.costs,
+);
+router.get(
+  "/stripe-mismatches",
+  authenticate,
+  requirePermission("payments:read:all"),
+  StripeLedgerCtrl.mismatches,
 );
 // Stripe chargebacks (charge.dispute.*), recorded by the webhook.
 router.get(
