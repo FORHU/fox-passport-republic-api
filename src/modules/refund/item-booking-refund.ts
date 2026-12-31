@@ -1,6 +1,11 @@
 import { PaymentStatus, Prisma, Refund, RefundStatus } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
-import { queueRefund, sendRefunds, type RefundOrder } from "./refund-outbox";
+import {
+  GIVEN_BACK_KEY,
+  queueRefund,
+  sendRefunds,
+  type RefundOrder,
+} from "./refund-outbox";
 
 /** A gear or service booking's refund; `amount` is all of it, however many payments it came from. */
 export type ItemRefund = Refund;
@@ -88,6 +93,8 @@ export async function itemPayments(
       ...itemKey(kind, booking.id),
       status: { in: [PaymentStatus.paid, PaymentStatus.partially_refunded] },
       providerReference: { startsWith: "pi_" },
+      // A second payment is already on its way back, all of it.
+      refunds: { none: { sendKey: { startsWith: GIVEN_BACK_KEY } } },
     },
     orderBy: { paidAt: "desc" },
     select: { id: true, amount: true, providerReference: true },

@@ -93,9 +93,13 @@ export default class WebhookSvc {
         }),
         tx.payment.findUnique({
           where: { providerReference },
-          select: { status: true },
+          select: { status: true, refunds: { select: { sendKey: true } } },
         }),
       ]);
+      // Given back whole when it landed: the refund sweep finishes that.
+      if (LatePaymentSvc.gaveBack(providerReference, taken?.refunds)) {
+        return null;
+      }
       if (taken && billed && givenBack.includes(billed.status)) return null;
 
       // Cancelled before it landed: all of it goes back, no voucher is used and
@@ -132,7 +136,59 @@ export default class WebhookSvc {
           bookingId,
           tx,
         );
-        return { late: { refund, payerId, bookingId } };
+        return {
+          late: { refund, payerId, bookingId, why: "cancelled" as const },
+        };
+      }
+
+      // Paid once already through another open page of the same invoice: this
+      // one goes back, and the first stays as it is.
+      const settledBefore = ["paid", ...givenBack];
+      const first =
+        billed &&
+        settledBefore.includes(billed.status) &&
+        // One already recorded as paid is the one that was kept.
+        taken?.status !== "paid"
+          ? await tx.payment.findFirst({
+              where: {
+                invoiceId: checkout.invoiceId,
+                providerReference: { not: providerReference },
+                status: { in: ["paid", "partially_refunded", "refunded"] },
+              },
+              select: { id: true },
+            })
+          : null;
+      if (first) {
+        const paid = {
+          status: "paid" as const,
+          amount: amountPaid,
+          method: paymentMethod,
+          paidAt: new Date(),
+        };
+        const payment = await tx.payment.upsert({
+          where: { providerReference },
+          update: paid,
+          create: {
+            ...paid,
+            invoiceId: checkout.invoiceId,
+            provider: checkout.provider,
+            providerReference,
+          },
+        });
+        const { payerId } = await tx.invoice.findUniqueOrThrow({
+          where: { id: checkout.invoiceId },
+          select: { payerId: true },
+        });
+        const refund = await LatePaymentSvc.queue(
+          payment,
+          _currency,
+          null,
+          tx,
+          "duplicate",
+        );
+        return {
+          late: { refund, payerId, bookingId: null, why: "duplicate" as const },
+        };
       }
 
       // 3. Create or update the Payment record with selected method
@@ -224,8 +280,8 @@ export default class WebhookSvc {
 
     if (!settled) return;
     if ("late" in settled && settled.late) {
-      const { refund, payerId, bookingId } = settled.late;
-      await LatePaymentSvc.send(refund, payerId, bookingId);
+      const { refund, payerId, bookingId, why } = settled.late;
+      await LatePaymentSvc.send(refund, payerId, bookingId, why);
       return;
     }
     const { invoiceId } = settled as { invoiceId: string };
@@ -285,6 +341,17 @@ export default class WebhookSvc {
     await prisma.checkout.update({
       where: { id: checkout.id },
       data: { status: "expired" },
+    });
+  }
+
+  /**
+   * A delayed payment that never arrived. The invoice stays open, so the payer
+   * can start again. A checkout that was paid is never undone.
+   */
+  static async handleDelayedPaymentFailure(providerSessionId: string) {
+    await prisma.checkout.updateMany({
+      where: { providerSessionId, status: "active" },
+      data: { status: "failed" },
     });
   }
 

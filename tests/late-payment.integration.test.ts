@@ -437,6 +437,41 @@ describe("a payment that lands after the cancellation (api#964)", () => {
       expect(given(p.id)).toEqual([]);
     });
 
+    it("gives back a second payment and leaves the first, and the owner's part, alone", async () => {
+      const b = await booked("pending");
+      const [first, second] = [taken(b.id, 1000), taken(b.id, 1000)];
+      await webhook(first);
+      await Promise.all([webhook(second), webhook(second)]);
+      await webhook(second);
+      await expect(report(b.id, second)).rejects.toMatchObject({
+        code: "PAID_TWICE",
+      });
+      // Stripe repeats the first one too: it is still the booking's.
+      await webhook(first);
+
+      expect(given(second.id)).toEqual([1000]);
+      expect(given(first.id)).toEqual([]);
+      expect(await report(b.id, first)).toMatchObject({ status: "confirmed" });
+      expect(
+        await prisma.payment.findMany({
+          where: { providerReference: { in: [first.id, second.id] } },
+          orderBy: { createdAt: "asc" },
+          select: { status: true },
+        }),
+      ).toEqual([{ status: "paid" }, { status: "refunded" }]);
+      expect(
+        await prisma.payoutDeduction.count({ where: { sourceId: b.id } }),
+      ).toBe(0);
+    });
+
+    it("keeps one of two that land at the same moment", async () => {
+      const b = await booked("pending");
+      const both = [taken(b.id, 1000), taken(b.id, 1000)];
+      await Promise.all(both.map(webhook));
+      await Promise.all(both.map(webhook));
+      expect(both.flatMap((p) => given(p.id))).toEqual([1000]);
+    });
+
     it("refuses a payment of another booking", async () => {
       const b = await booked("cancelled");
       const other = await booked("pending");

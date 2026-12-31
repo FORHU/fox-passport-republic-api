@@ -1,7 +1,7 @@
 import Stripe from "stripe";
 import { STRIPE_SECRET_KEY } from "../../config";
 import { AppError } from "../../utils/errors";
-import { AppTransactionClient } from "../../utils/prisma";
+import { AppTransactionClient, prisma } from "../../utils/prisma";
 import PayableRepo from "./payable.repository";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
@@ -75,6 +75,18 @@ export default class PaymentAttemptSvc {
     return intentId
       ? this.resolveIntent(bookingId, intentId, tx, keepIntent)
       : null;
+  }
+
+  /**
+   * The same for an invoice that bills no booking (a sponsorship): its earlier
+   * Checkout page is closed at Stripe before a new one opens, so it can't be
+   * paid on both. Saved at once, not in the caller's transaction: the new
+   * checkout is written in one of its own and would wait on it.
+   */
+  static async resolveInvoiceSessions(invoiceId: string): Promise<void> {
+    for (const id of await PayableRepo.openSessions([invoiceId])) {
+      await this.resolveSession(id, prisma);
+    }
   }
 
   /**

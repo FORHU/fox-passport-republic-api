@@ -325,7 +325,10 @@ export default class PaymentController {
             ? VoiceShopService.expire(wallet)
             : VoiceShopService.complete(wallet),
       );
-    } else if (event.type === "checkout.session.completed") {
+    } else if (
+      event.type === "checkout.session.completed" ||
+      event.type === "checkout.session.async_payment_succeeded"
+    ) {
       const session = event.data.object as Stripe.Checkout.Session;
       await WebhookSvc.processEventWithIdempotency(
         "stripe",
@@ -333,6 +336,9 @@ export default class PaymentController {
         event.type,
         event.data.object as unknown as Prisma.InputJsonValue,
         async () => {
+          // A delayed method finishes the page before the money moves. The
+          // checkout stays open until Stripe says how it ended.
+          if (session.payment_status === "unpaid") return;
           const providerReference =
             typeof session.payment_intent === "string"
               ? session.payment_intent
@@ -349,6 +355,15 @@ export default class PaymentController {
             paymentMethod,
           );
         },
+      );
+    } else if (event.type === "checkout.session.async_payment_failed") {
+      const session = event.data.object as Stripe.Checkout.Session;
+      await WebhookSvc.processEventWithIdempotency(
+        "stripe",
+        event.id,
+        event.type,
+        event.data.object as unknown as Prisma.InputJsonValue,
+        () => WebhookSvc.handleDelayedPaymentFailure(session.id),
       );
     } else if (event.type === "checkout.session.expired") {
       const session = event.data.object as Stripe.Checkout.Session;
