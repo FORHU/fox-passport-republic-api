@@ -21,6 +21,10 @@ import { loadTestEnvironment } from "./helpers/test-environment";
 // Guard every spec after both dotenv sources load, before application imports.
 loadTestEnvironment(path.resolve(__dirname, ".."));
 
+// Test databases and mocked/minimal local storage are isolated from live
+// documents. Tests that cover the fail-closed path override this to false.
+process.env.PRIVATE_DOCUMENTS_ACCESS_VERIFIED = "true";
+
 if (!process.env.BETTER_AUTH_SECRET) {
   process.env.BETTER_AUTH_SECRET =
     "ci-better-auth-secret-minimum-32-chars-long";

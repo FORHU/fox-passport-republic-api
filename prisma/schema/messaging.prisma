@@ -78,11 +78,17 @@ model Conversation {
   voicePayingStoppedAt DateTime?
   // An event's group chat (api#888): only its Foxers can send while this is on.
   adminsOnly           Boolean                   @default(false)
+  // A Foxers-only side chat of an Event: a typed group that its Foxers start
+  // whenever they want, open to that Event's Foxers only. Closed (read-only)
+  // once the Event ends or is cancelled, by the event chat sweep.
+  foxerEventId         String?
+  closedAt             DateTime?
   booking              Booking?                  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
   userA                User?                     @relation("ConversationUserA", fields: [userAId], references: [id], onDelete: Cascade)
   userB                User?                     @relation("ConversationUserB", fields: [userBId], references: [id], onDelete: Cascade)
   inboxVenue           Venue?                    @relation(fields: [inboxVenueId], references: [id], onDelete: Cascade)
-  inboxEvent           Event?                    @relation(fields: [inboxEventId], references: [id], onDelete: Cascade)
+  inboxEvent           Event?                    @relation("EventInbox", fields: [inboxEventId], references: [id], onDelete: Cascade)
+  foxerEvent           Event?                    @relation("FoxerSideChats", fields: [foxerEventId], references: [id], onDelete: Cascade)
   guest                User?                     @relation("ConversationGuest", fields: [guestId], references: [id], onDelete: Cascade)
   messages             Message[]
   participants         ConversationParticipant[]
@@ -94,6 +100,7 @@ model Conversation {
   @@index([userAId, status])
   @@index([inboxVenueId])
   @@index([inboxEventId])
+  @@index([foxerEventId])
   @@index([guestId])
   @@map("conversations")
 }
@@ -302,4 +309,19 @@ model EventChatRemoval {
 
   @@id([bookingId, userId])
   @@map("event_chat_removals")
+}
+
+/// A Citizen declined a Foxer's message request: that Foxer can't send them a
+/// new one for a while (REQUEST_COOLDOWN_DAYS). Declining again moves the date.
+model MessageRequestDecline {
+  foxerId    String
+  citizenId  String
+  declinedAt DateTime @default(now())
+
+  foxer   User @relation("MessageRequestDeclinesSent", fields: [foxerId], references: [id], onDelete: Cascade)
+  citizen User @relation("MessageRequestDeclinesReceived", fields: [citizenId], references: [id], onDelete: Cascade)
+
+  @@id([foxerId, citizenId])
+  @@index([citizenId])
+  @@map("message_request_declines")
 }

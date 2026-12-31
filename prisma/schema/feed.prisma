@@ -38,6 +38,9 @@ enum ReportTargetType {
   venue
   /// A public event, by its booking's id (api#601).
   event
+  /// A message in a chat the reporter is in, by the message's id. What it
+  /// said is kept on the report (`snapshot`), in case it is deleted.
+  message
 }
 
 // open: filed, not yet looked at. dismissed: reviewed, no violation found —
@@ -334,6 +337,10 @@ model Report {
   targetId   String
   reason     String
   details    String?
+  /// For a message report: what the message was when it was reported
+  /// (text, attachments, sender, chat), kept so a deleted message can still
+  /// be reviewed.
+  snapshot   Json?
   createdAt  DateTime         @default(now())
 
   status         ReportStatus @default(open)

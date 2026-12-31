@@ -74,6 +74,40 @@ describe("local media bucket", () => {
     ]);
   });
 
+  it("fails closed for private uploads and signed reads until storage is verified", async () => {
+    vi.stubEnv("PRIVATE_DOCUMENTS_ACCESS_VERIFIED", "false");
+    const s3 = await loadS3({});
+
+    await expect(
+      s3.uploadPrivateToS3({
+        key: "users/u1/private/id.pdf",
+        body: Buffer.from("test"),
+        contentType: "application/pdf",
+      }),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "PRIVATE_DOCUMENTS_UNAVAILABLE",
+    });
+    await expect(
+      s3.getPrivateObjectUrl("users/u1/private/id.pdf"),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "PRIVATE_DOCUMENTS_UNAVAILABLE",
+    });
+    expect(sent()).toEqual([]);
+    vi.unstubAllEnvs();
+  });
+
+  it("allows a private signed read after the operator records verification", async () => {
+    vi.stubEnv("PRIVATE_DOCUMENTS_ACCESS_VERIFIED", "true");
+    const s3 = await loadS3({});
+
+    await expect(
+      s3.getPrivateObjectUrl("users/u1/private/id.pdf"),
+    ).resolves.toBe("http://localhost:9000/signed");
+    vi.unstubAllEnvs();
+  });
+
   it("is left as it is when it exists, and checked only once", async () => {
     const s3 = await loadS3({});
     send.mockResolvedValue({});

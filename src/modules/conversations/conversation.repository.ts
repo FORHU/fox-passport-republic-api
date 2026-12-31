@@ -1,5 +1,9 @@
 import { prisma, type AppTransactionClient } from "../../utils/prisma";
-import type { BidStatus, InboxCounterpart } from "@prisma/client";
+import type {
+  BidStatus,
+  ConversationRole,
+  InboxCounterpart,
+} from "@prisma/client";
 import AppointmentAccess from "../appointment/appointment.access";
 
 // `roleType` lets the chat show what each person is on the platform (Venue
@@ -28,6 +32,8 @@ const INBOX_INCLUDE = {
 // inbox from it (Text the Foxers).
 const EVENT_CHAT_INCLUDE = {
   booking: { select: { eventId: true } },
+  // A Foxers-only side chat names its Event.
+  foxerEvent: { select: { id: true, name: true } },
 } as const;
 
 // Small preview, not the full Post shape — just enough for a chat bubble to
@@ -86,6 +92,28 @@ export default class ConversationRepository {
       },
       data: { status: "accepted" },
     });
+  }
+
+  /** Messages someone sent in a chat, leaving out the app's own notices. */
+  static countSentBy(
+    conversationId: string,
+    senderId: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    return db.message.count({
+      where: { conversationId, senderId, type: { not: "system" } },
+    });
+  }
+
+  /**
+   * Holds the conversation's row until the transaction ends, so two sends
+   * that each check something about it before saving go one at a time.
+   * Answers the status it has once held.
+   */
+  static async lockForSend(id: string, db: AppTransactionClient) {
+    const rows = await db.$queryRaw<{ status: string }[]>`
+      SELECT status FROM conversations WHERE id = ${id} FOR UPDATE`;
+    return rows[0]?.status ?? null;
   }
 
   static async findById(id: string) {
@@ -211,6 +239,28 @@ export default class ConversationRepository {
         },
         settings: { where: { userId } },
       },
+    });
+  }
+
+  /** A Foxers-only side chat of an Event, with each member's role. */
+  static async createFoxerChat(data: {
+    eventId: string;
+    creatorId: string;
+    name: string;
+    members: Map<string, ConversationRole>;
+  }) {
+    return prisma.conversation.create({
+      data: {
+        isGroup: true,
+        name: data.name,
+        initiatorId: data.creatorId,
+        status: "accepted",
+        foxerEventId: data.eventId,
+        participants: {
+          create: [...data.members].map(([userId, role]) => ({ userId, role })),
+        },
+      },
+      select: { id: true },
     });
   }
 

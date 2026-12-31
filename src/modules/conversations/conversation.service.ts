@@ -6,9 +6,16 @@ import { AppError, notFound } from "../../utils/errors";
 import { prisma } from "../../utils/prisma";
 import BlockRepo from "../block/block.repository";
 import ConversationRepository from "./conversation.repository";
+import {
+  MESSAGES_WHILE_PENDING,
+  declinedLately,
+  recordDecline,
+  startsAsRequest,
+} from "./message-request";
 import VoiceRequestRepo from "../voice-requests/voice-request.repository";
 import AppointmentAccess from "../appointment/appointment.access";
 import EventChatSvc, { isChatAdmin } from "../event-chat/event-chat.service";
+import FoxerChatSvc, { assertOpen } from "../foxer-chat/foxer-chat.service";
 import { InviteStatus } from "@prisma/client";
 import type {
   ConversationRole,
@@ -26,6 +33,7 @@ import { io } from "../../infrastructure/socket/socket.server";
 import { emitToUser } from "../../infrastructure/socket/socket.utils";
 import { SOCKET_EVENTS } from "../../infrastructure/socket/socket.constants";
 import {
+  notifyMessageRequest,
   notifyMessageRequestAccepted,
   notifyGroupMention,
 } from "../notifications/message-notification";
@@ -190,14 +198,80 @@ async function typingRefusal(
 function assertMaySend(
   conversation: Parameters<typeof isEventChatAdmin>[0] & {
     adminsOnly: boolean;
+    closedAt?: Date | null;
   },
   senderId: string,
 ) {
+  assertOpen(conversation);
   if (conversation.adminsOnly && !isEventChatAdmin(conversation, senderId)) {
     throw new AppError(
       "Only the event's Foxers can send right now.",
       403,
       "CHAT_ADMINS_ONLY",
+    );
+  }
+}
+
+/**
+ * In a group outside an event, only Foxers send. #987 keeps citizens out of
+ * new ones; a citizen still in one made before can read it and leave, but
+ * not send (api#657). Checked at each send, so someone who becomes a Foxer
+ * sends again. An event's side chat has its own members, the event's Foxers,
+ * who may be on its team without a Foxer role.
+ */
+async function assertFoxerMayPost(
+  conversation: {
+    isGroup: boolean;
+    bookingId: string | null;
+    foxerEventId: string | null;
+  },
+  senderId: string,
+) {
+  if (
+    !conversation.isGroup ||
+    conversation.bookingId ||
+    conversation.foxerEventId
+  ) {
+    return;
+  }
+  const sender = await prisma.user.findUnique({
+    where: { id: senderId },
+    select: { roleType: true, systemRole: true },
+  });
+  if (sender && isFoxer(sender)) return;
+  throw new AppError(
+    "Group chats are for Foxers now. You can still read this chat or leave it.",
+    403,
+    "GROUP_FOXERS_ONLY",
+  );
+}
+
+/**
+ * A group outside an event is typed, so it is for Foxers only: a group with a
+ * citizen in it would get around the voice-only rule between citizens
+ * (api#657). Whoever starts or adds to one must be a Foxer, and so must the
+ * people they bring in, with no block between them either way.
+ */
+async function assertFoxerGroup(requesterId: string, userIds: string[]) {
+  const ids = [...new Set([requesterId, ...userIds])];
+  const people = await prisma.user.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, roleType: true, systemRole: true },
+  });
+  if (people.length !== ids.length) throw notFound("User");
+  if (!people.every(isFoxer)) {
+    throw new AppError(
+      "Only Foxers can be in a group chat.",
+      403,
+      "GROUP_FOXERS_ONLY",
+    );
+  }
+  const blocked = await BlockRepo.getBlockedEitherWayIds(requesterId);
+  if (userIds.some((id) => blocked.includes(id))) {
+    throw new AppError(
+      "You can't add one of these people.",
+      403,
+      "GROUP_BLOCKED",
     );
   }
 }
@@ -363,11 +437,22 @@ export default class ConversationService {
       );
     }
 
+    // A Foxer's first message to a Citizen they have no tie with waits in
+    // the Citizen's Requests until they answer it.
+    const request = await startsAsRequest(requesterId, otherUserId);
+    if (request && (await declinedLately(requesterId, otherUserId))) {
+      throw new AppError(
+        "You can't send them a message request right now.",
+        403,
+        "MESSAGE_REQUEST_COOLDOWN",
+      );
+    }
+
     const conversation = await ConversationRepository.create({
       userAId,
       userBId,
       initiatorId: requesterId,
-      status: "accepted",
+      status: request ? "pending" : "accepted",
       contextType: input.contextType,
       contextId: input.contextId,
       contextLabel: input.contextLabel,
@@ -405,9 +490,14 @@ export default class ConversationService {
   // Declining deletes the request outright — same "just goes away" UX as a
   // declined follow request, rather than leaving a rejected thread around.
   static async declineRequest(conversationId: string, userId: string) {
+    const request = await ConversationRepository.findById(conversationId);
     const declined = await VoiceService.declineRequest(conversationId, userId);
     if (!declined) {
       throw new AppError("No pending message request from this citizen", 404);
+    }
+    // A Foxer's request: they can't send this Citizen a new one for a while.
+    if (request && (await startsAsRequest(request.initiatorId, userId))) {
+      await recordDecline(request.initiatorId, userId);
     }
     return { status: "declined" as const };
   }
@@ -435,7 +525,12 @@ export default class ConversationService {
       userA?: ChatPerson | null;
       userB?: ChatPerson | null;
       participants?: {
-        user: { id: string; name: string; imgId: string | null };
+        user: {
+          id: string;
+          name: string;
+          imgId: string | null;
+          roleType?: RoleType[];
+        };
         role?: ConversationRole;
       }[];
       adminsOnly?: boolean;
@@ -452,6 +547,9 @@ export default class ConversationService {
       guestId?: string | null;
       bookingId?: string | null;
       booking?: { eventId: string } | null;
+      foxerEventId?: string | null;
+      foxerEvent?: { id: string; name: string } | null;
+      closedAt?: Date | null;
       inboxWith?: InboxCounterpart | null;
       inboxVenue?: { id: string; name: string } | null;
       inboxEvent?: { id: string; name: string } | null;
@@ -526,10 +624,17 @@ export default class ConversationService {
       const members = everyone
         .filter((p) => p.user.id !== userId)
         .map((p) => ({ ...p.user, role: p.role ?? "member" }));
-      const myRole =
-        everyone.find((p) => p.user.id === userId)?.role ?? "member";
+      const me = everyone.find((p) => p.user.id === userId);
+      const myRole = me?.role ?? "member";
       return {
         ...base,
+        // A citizen in a group outside an event, made before groups were for
+        // Foxers only, reads it but doesn't send (see assertFoxerMayPost).
+        // Read from roleType, which the list has for each participant.
+        ...(!c.bookingId &&
+          !c.foxerEvent &&
+          !!me &&
+          !isFoxer({ roleType: me.user.roleType }) && { readOnly: true }),
         // An event's group chat (api#888): voice only for its citizens; its
         // Foxers (owner, admins) type, send photos and run it.
         voiceOnly: !!c.bookingId && !isChatAdmin(myRole),
@@ -540,6 +645,10 @@ export default class ConversationService {
         bookingId: c.bookingId ?? null,
         // Its Event, whose inbox a citizen texts the Foxers in.
         eventId: c.booking?.eventId ?? null,
+        // A Foxers-only side chat: its Event, and whether it's over and
+        // read-only.
+        foxerEvent: c.foxerEvent ?? null,
+        closed: !!c.closedAt,
         name: c.name ?? members.map((m) => m.name).join(", "),
         imgId: c.imgId ?? null,
         participants: members,
@@ -583,11 +692,17 @@ export default class ConversationService {
         ...(opened?.has(row.id) && { openedByVoiceRequest: true }),
       };
     });
+    // A Foxer's message request reaches its Citizen with its first message,
+    // not when the Foxer opens the chat. (A citizen's voice request is left
+    // as it was.)
+    const shown = formatted.filter(
+      (row) => !(row.isIncomingRequest && !row.lastMessage && !row.voiceOnly),
+    );
     // Pinned threads float to the top (most-recently-pinned first);
     // everything else keeps the query's lastMessageAt/createdAt order —
     // Array.sort is stable, so a plain "pinned before unpinned" comparator
     // doesn't reshuffle the unpinned tail.
-    return formatted.sort((a, b) => {
+    return shown.sort((a, b) => {
       if (a.isPinned === b.isPinned) {
         if (!a.isPinned) return 0;
         return (
@@ -845,10 +960,61 @@ export default class ConversationService {
     );
   }
 
+  /** A Foxers-only side chat of an Event, started by one of its Foxers. */
+  static async createFoxerChat(input: {
+    eventId: string;
+    creatorId: string;
+    name: string;
+    memberIds: string[];
+  }) {
+    const { members } = await FoxerChatSvc.newChatMembers(
+      input.eventId,
+      input.creatorId,
+      input.memberIds,
+    );
+    const made = await ConversationRepository.createFoxerChat({
+      eventId: input.eventId,
+      creatorId: input.creatorId,
+      name: input.name,
+      members,
+    });
+    const creator = await prisma.user.findUnique({
+      where: { id: input.creatorId },
+      select: { name: true },
+    });
+    const notice = await ConversationRepository.createSystemMessage(
+      made.id,
+      input.creatorId,
+      `${creator?.name ?? "Someone"} started this chat`,
+    );
+    await ConversationRepository.touchLastMessage(made.id, new Date());
+    for (const id of members.keys()) {
+      emitToUser(io, id, SOCKET_EVENTS.NEW_MESSAGE, notice);
+      emitToUser(io, id, SOCKET_EVENTS.DATA_INVALIDATE, {
+        queryKey: ["conversations"],
+      });
+    }
+    const row = await ConversationRepository.findByIdWithListShape(
+      made.id,
+      input.creatorId,
+    );
+    return ConversationService.formatConversation(row!, input.creatorId);
+  }
+
+  /** The Event's side chats that this Foxer is in, open or closed. */
+  static async listFoxerChats(eventId: string, userId: string) {
+    await FoxerChatSvc.eventFor(eventId, userId);
+    const all = await ConversationService.getConversationsForUser(userId);
+    return all.filter(
+      (c) => c.isGroup && "foxerEvent" in c && c.foxerEvent?.id === eventId,
+    );
+  }
+
   static async createGroupConversation(input: CreateGroupInput) {
     if (input.participantIds.length < 2) {
       throw new AppError("A group needs at least 2 other participants", 400);
     }
+    await assertFoxerGroup(input.creatorId, input.participantIds);
     const conversation = await ConversationRepository.createGroup(input);
     return ConversationService.formatConversation(
       conversation,
@@ -917,7 +1083,15 @@ export default class ConversationService {
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
-    if (conversation.initiatorId !== requesterId) {
+    if (conversation.foxerEventId) {
+      FoxerChatSvc.assertMayManage(conversation, requesterId);
+      const target = conversation.participants.find(
+        (p) => p.userId === targetUserId,
+      );
+      if (target?.role === "owner") {
+        throw new AppError("Whoever started this chat stays in it", 403);
+      }
+    } else if (conversation.initiatorId !== requesterId) {
       throw new AppError("Only the group creator can remove members", 403);
     }
     if (targetUserId === requesterId) {
@@ -984,6 +1158,10 @@ export default class ConversationService {
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
+    if (conversation.foxerEventId) {
+      assertOpen(conversation);
+      FoxerChatSvc.assertMayManage(conversation, userId);
+    }
     const updated = await ConversationRepository.renameGroup(
       conversationId,
       name,
@@ -1009,6 +1187,11 @@ export default class ConversationService {
     assertNotEventChat(conversation);
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
+    }
+    if (conversation.foxerEventId) {
+      await FoxerChatSvc.assertMayAdd(conversation, requesterId, newUserIds);
+    } else {
+      await assertFoxerGroup(requesterId, newUserIds);
     }
     const [requester, newUsers] = await Promise.all([
       prisma.user.findUnique({
@@ -1213,6 +1396,7 @@ export default class ConversationService {
       senderId,
     );
     assertMaySend(conversation, senderId);
+    await assertFoxerMayPost(conversation, senderId);
     const reason = voice ? null : await typingRefusal(conversation, senderId);
     // A Republic post sent on its own is not typing, so citizens can still
     // share one with each other.
@@ -1256,7 +1440,13 @@ export default class ConversationService {
       }
     }
 
-    const message = await save({
+    // While a Foxer's request waits, they get one message in. (A pending chat
+    // between two citizens is a paid voice request, with rules of its own.)
+    const asking =
+      conversation.status === "pending" &&
+      conversation.initiatorId === senderId &&
+      (await senderIsFoxer(senderId));
+    const data = {
       conversationId,
       senderId,
       content: trimmed,
@@ -1264,7 +1454,32 @@ export default class ConversationService {
       attachmentUrls,
       replyToId,
       isForwarded,
-    });
+    };
+    // The limit is checked and the message saved with the chat's row held, so
+    // two sends at once can't both find nothing sent yet and both get in.
+    const message = asking
+      ? await prisma.$transaction(async (tx) => {
+          const status = await ConversationRepository.lockForSend(
+            conversationId,
+            tx,
+          );
+          if (status === "pending") {
+            const sent = await ConversationRepository.countSentBy(
+              conversationId,
+              senderId,
+              tx,
+            );
+            if (sent >= MESSAGES_WHILE_PENDING) {
+              throw new AppError(
+                "Wait for them to accept your message request.",
+                403,
+                "REQUEST_PENDING",
+              );
+            }
+          }
+          return save(data, tx);
+        })
+      : await save(data);
     // The recipient replying to a pending request is an implicit accept —
     // same as Instagram/Messenger requests — so it doesn't also require a
     // separate explicit "Accept" tap for the conversation to unlock normally.
@@ -1285,6 +1500,25 @@ export default class ConversationService {
           requesterUserId: conversation.initiatorId,
           accepterId: senderId,
           accepterName: accepter?.name ?? "Someone",
+        });
+      }
+    }
+
+    // The request reaches the Citizen with its first message.
+    if (asking) {
+      const otherId =
+        conversation.userAId === senderId
+          ? conversation.userBId
+          : conversation.userAId;
+      const sender = await prisma.user.findUnique({
+        where: { id: senderId },
+        select: { name: true },
+      });
+      if (otherId) {
+        notifyMessageRequest({
+          targetUserId: otherId,
+          requesterId: senderId,
+          requesterName: sender?.name ?? "Someone",
         });
       }
     }
@@ -1381,6 +1615,7 @@ export default class ConversationService {
     );
 
     // Rewording an old message is typing too.
+    await assertFoxerMayPost(conversation, userId);
     const reason = await typingRefusal(conversation, userId);
     if (reason) throw voiceOnly(reason);
 
@@ -1506,6 +1741,10 @@ export default class ConversationService {
     if (!conversation.isGroup) {
       throw new AppError("Not a group conversation", 400);
     }
+    if (conversation.foxerEventId) {
+      assertOpen(conversation);
+      FoxerChatSvc.assertMayManage(conversation, userId);
+    }
     const updated = await ConversationRepository.setGroupPhoto(
       conversationId,
       imgId,
@@ -1623,4 +1862,12 @@ export default class ConversationService {
 
     return { reactions };
   }
+}
+
+async function senderIsFoxer(userId: string) {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { roleType: true, systemRole: true },
+  });
+  return !!user && isFoxer(user);
 }

@@ -10,7 +10,10 @@ import { emitToUser } from "../../infrastructure/socket/socket.utils";
 import { badRequest, forbidden, notFound } from "../../utils/errors";
 import { bookingLink } from "../../utils/notification-links";
 import NotificationService from "../notifications/user-notification.service";
-import EventChatRepo, { type ChatBooking } from "./event-chat.repository";
+import EventChatRepo, {
+  type ChatBooking,
+  type EventFoxers,
+} from "./event-chat.repository";
 
 /**
  * The group chat of a booked event (api#645): the citizen who booked, and the
@@ -239,16 +242,34 @@ function chatMembers(b: ChatBooking): Map<string, ConversationRole> {
   for (const id of [b.userId, ...b.attendees.map((a) => a.userId!)]) {
     if (!out.has(id)) roles.set(id, ConversationRole.member);
   }
-  const e = b.event;
-  const admins = [
-    ...e.appointments.map((a) => a.userId),
-    ...e.venueTransactions.map((t) => t.providerId),
-    ...e.serviceTransactions.map((t) => t.providerId),
-    ...e.assetTransactions.map((t) => t.providerId),
-  ];
-  for (const id of admins) roles.set(id, ConversationRole.admin);
-  roles.set(e.organizerId, ConversationRole.owner);
+  for (const [id, kinds] of eventFoxers(b.event)) {
+    roles.set(
+      id,
+      kinds.includes("organizer")
+        ? ConversationRole.owner
+        : ConversationRole.admin,
+    );
+  }
   return roles;
+}
+
+/** What makes someone one of an Event's Foxers. */
+export type FoxerKind = "organizer" | "team" | "venue" | "service" | "asset";
+
+/** An Event's Foxers, each with what they are on it. */
+export function eventFoxers(e: EventFoxers): Map<string, FoxerKind[]> {
+  const out = new Map<string, FoxerKind[]>();
+  const add = (id: string, kind: FoxerKind) => {
+    const kinds = out.get(id) ?? [];
+    if (!kinds.includes(kind)) kinds.push(kind);
+    out.set(id, kinds);
+  };
+  add(e.organizerId, "organizer");
+  for (const a of e.appointments) add(a.userId, "team");
+  for (const t of e.venueTransactions) add(t.providerId, "venue");
+  for (const t of e.serviceTransactions) add(t.providerId, "service");
+  for (const t of e.assetTransactions) add(t.providerId, "asset");
+  return out;
 }
 
 function isDuplicate(e: unknown) {

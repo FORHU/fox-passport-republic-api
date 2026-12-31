@@ -16,6 +16,29 @@ const SUPPLYING = {
   included: true,
 } as const;
 
+/**
+ * An Event's Foxers (api#888): its organizer, its organizer team, and the
+ * venue and suppliers whose lines are on. They run its group chats and are
+ * the only people in its Foxers-only side chats.
+ */
+export const EVENT_FOXERS = {
+  organizerId: true,
+  appointments: {
+    where: {
+      kind: AppointmentKind.organizer,
+      status: AppointmentStatus.active,
+    },
+    select: { userId: true },
+  },
+  venueTransactions: { where: SUPPLYING, select: { providerId: true } },
+  serviceTransactions: { where: SUPPLYING, select: { providerId: true } },
+  assetTransactions: { where: SUPPLYING, select: { providerId: true } },
+} satisfies Prisma.EventSelect;
+
+export type EventFoxers = Prisma.EventGetPayload<{
+  select: typeof EVENT_FOXERS;
+}>;
+
 const SELECT = {
   id: true,
   userId: true,
@@ -26,17 +49,7 @@ const SELECT = {
       name: true,
       eventStatus: true,
       // Its Foxers, who run the chat (api#888).
-      organizerId: true,
-      appointments: {
-        where: {
-          kind: AppointmentKind.organizer,
-          status: AppointmentStatus.active,
-        },
-        select: { userId: true },
-      },
-      venueTransactions: { where: SUPPLYING, select: { providerId: true } },
-      serviceTransactions: { where: SUPPLYING, select: { providerId: true } },
-      assetTransactions: { where: SUPPLYING, select: { providerId: true } },
+      ...EVENT_FOXERS,
     },
   },
   chatRemovals: { select: { userId: true } },

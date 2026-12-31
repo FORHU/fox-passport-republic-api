@@ -1,5 +1,5 @@
 import { prisma } from "../../utils/prisma";
-import { ReportStatus, ReportTargetType } from "@prisma/client";
+import { Prisma, ReportStatus, ReportTargetType } from "@prisma/client";
 
 export default class ReportsRepo {
   static async create(data: {
@@ -8,6 +8,7 @@ export default class ReportsRepo {
     targetId: string;
     reason: string;
     details?: string;
+    snapshot?: Prisma.InputJsonValue;
   }) {
     return prisma.report.create({ data });
   }
