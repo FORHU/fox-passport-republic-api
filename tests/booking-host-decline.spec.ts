@@ -22,7 +22,10 @@ vi.mock("stripe", () => ({
     paymentIntents = { cancel: db.stripeCancel };
   },
 }));
-vi.mock("../src/config", () => ({ STRIPE_SECRET_KEY: "sk_test" }));
+vi.mock("../src/config", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  STRIPE_SECRET_KEY: "sk_test",
+}));
 vi.mock("../src/modules/booking/booking-guest-notice", () => ({
   tellGuestsCancelled: db.tellGuests,
 }));
