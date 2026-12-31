@@ -31,6 +31,19 @@ type Intent = Pick<Stripe.PaymentIntent, "id" | "amount" | "currency">;
 const keyOf = (intent: string) => `late-payment-${intent}`;
 const REASON = "Paid after it was cancelled";
 
+/** Why a whole payment goes back: what an admin reads, and the payer. */
+const WHY = {
+  cancelled: {
+    reason: REASON,
+    told: "arrived after the cancellation, so you are getting all of it back.",
+  },
+  duplicate: {
+    reason: "Paid twice",
+    told: "was a second payment for something you had already paid, so you are getting all of it back.",
+  },
+};
+type Why = keyof typeof WHY;
+
 /** Tells the payer's screen what happened to the payment it reports. */
 export const paidTooLate = () =>
   new AppError(
@@ -68,9 +81,7 @@ export default class LatePaymentSvc {
       // A cancellation that saw it left a refund on it, also one of nothing.
       // A gear or service booking names the payment it was confirmed with.
       if (found?.refunds.length || booking.paidWith === intent.id) {
-        const late = found?.refunds.some((r) =>
-          r.sendKey?.startsWith(keyOf(intent.id)),
-        );
+        const late = this.gaveBack(intent.id, found?.refunds);
         return late ? "refunded" : "seen";
       }
 
@@ -174,12 +185,21 @@ export default class LatePaymentSvc {
       : null;
   }
 
-  /** Records what goes back of an event checkout's payment. `send` it after. */
+  /** Whether a payment has the refund `queue` records. */
+  static gaveBack(
+    intent: string,
+    refunds: { sendKey: string | null }[] = [],
+  ): boolean {
+    return refunds.some((r) => r.sendKey?.startsWith(keyOf(intent)));
+  }
+
+  /** Records what goes back of a checkout's payment. `send` it after. */
   static queue(
     payment: Payment,
     currency: string,
     bookingId: string | null,
     tx: AppTransactionClient,
+    why: Why = "cancelled",
   ): Promise<Refund> {
     return queueRefund(tx, {
       target: { bookingId },
@@ -187,7 +207,7 @@ export default class LatePaymentSvc {
       intent: payment.providerReference!,
       amount: payment.amount,
       currency: currency.toUpperCase(),
-      reason: REASON,
+      reason: WHY[why].reason,
       sendKey: keyOf(payment.providerReference!),
     });
   }
@@ -197,6 +217,7 @@ export default class LatePaymentSvc {
     refund: Refund,
     userId: string,
     bookingId: string | null,
+    why: Why = "cancelled",
   ): Promise<void> {
     await sendRefund(refund.id).catch((e) =>
       console.error(`Refund ${refund.id} of a late payment not sent`, e),
@@ -207,7 +228,7 @@ export default class LatePaymentSvc {
       userId,
       type: "PAYMENT_REFUNDED",
       title: "Your payment is being refunded",
-      message: `${formatCurrency(refund.amount)} arrived after the cancellation, so you are getting all of it back.`,
+      message: `${formatCurrency(refund.amount)} ${WHY[why].told}`,
       ...(bookingId && { metadata: { link: bookingLink(bookingId) } }),
     }).catch((e) =>
       console.error("Failed to tell a payer about a late payment", e),

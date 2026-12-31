@@ -3,6 +3,7 @@ import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import { partnershipsLink } from "../../utils/notification-links";
 import InvoiceSvc from "./invoice.service";
 import CheckoutSvc from "./checkout.service";
+import PaymentAttemptSvc from "./payment-attempt.service";
 import PromotionSvc from "../promotion/promotion.service";
 import PayoutSvc from "../payout/payout.service";
 import PayoutDeductionRepo from "../payout/payout-deduction.repository";
@@ -95,6 +96,7 @@ export default class PartnershipCheckoutSvc {
           if (
             (REUSABLE_STATUSES as readonly string[]).includes(existing.status)
           ) {
+            await PaymentAttemptSvc.resolveInvoiceSessions(existing.id);
             const checkout = await CheckoutSvc.createCheckout(existing.id);
             return { ...checkout, invoice: existing };
           }

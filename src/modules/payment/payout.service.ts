@@ -28,6 +28,8 @@ export default class PaymentPayoutSvc {
           items: true,
           payments: {
             where: { status: { in: ["paid", "partially_refunded"] } },
+            // A second payment is given back: the first one funds the payout.
+            orderBy: { createdAt: "asc" },
           },
         },
       });

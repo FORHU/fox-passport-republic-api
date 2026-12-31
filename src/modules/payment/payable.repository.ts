@@ -361,20 +361,27 @@ export default class PayableRepo {
       select: { openPaymentIntentId: true },
     });
     const invoiceIds = await PayableRepo.invoiceIdsForBooking(bookingId, tx);
-    const checkouts = invoiceIds.length
-      ? await tx.checkout.findMany({
-          where: {
-            invoiceId: { in: invoiceIds },
-            status: "active",
-            providerSessionId: { not: null },
-          },
-          select: { providerSessionId: true },
-        })
-      : [];
     return {
       intentId: booking?.openPaymentIntentId ?? null,
-      sessionIds: checkouts.map((c) => c.providerSessionId!),
+      sessionIds: await PayableRepo.openSessions(invoiceIds, tx),
     };
+  }
+
+  /** The Stripe Checkout sessions of these invoices that may still be paid. */
+  static async openSessions(
+    invoiceIds: string[],
+    tx: AppTransactionClient = prisma,
+  ): Promise<string[]> {
+    if (invoiceIds.length === 0) return [];
+    const checkouts = await tx.checkout.findMany({
+      where: {
+        invoiceId: { in: invoiceIds },
+        status: "active",
+        providerSessionId: { not: null },
+      },
+      select: { providerSessionId: true },
+    });
+    return checkouts.map((c) => c.providerSessionId!);
   }
 
   /** Remembers the PaymentIntent just made to pay an event booking. */
