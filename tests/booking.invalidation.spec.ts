@@ -95,14 +95,6 @@ const bookingWrites: [string, () => Promise<unknown>][] = [
   ["markConfirmed", () => BookingRepo.markConfirmed("b1")],
   ["cancel", () => BookingRepo.cancel("b1")],
   ["markPaymentCancelled", () => BookingRepo.markPaymentCancelled("p1")],
-  [
-    "setPaymentTransaction",
-    () =>
-      BookingRepo.setPaymentTransaction("p1", {
-        transactionId: "pi_1",
-        method: "stripe",
-      }),
-  ],
   ["markAttendeeCheckedIn", () => BookingRepo.markAttendeeCheckedIn("a1")],
   ["update", () => BookingRepo.update("b1", {})],
   ["addAttendees", () => BookingRepo.addAttendees("b1", [], () => {})],
@@ -132,6 +124,7 @@ const paymentWrites: [string, () => Promise<unknown>][] = [
     () => PaymentRepo.updatePayment("p1", { paymentStatus: "paid" as never }),
   ],
   ["setTransactionId", () => PaymentRepo.setTransactionId("p1", "pi_1")],
+  ["claimForIntent", () => PaymentRepo.claimForIntent("b1", "pi_1")],
   ["markFailed", () => PaymentRepo.markFailed("p1")],
   // `markRefundStatusFromRefunds` writes through this one.
   ["markRefundStatus", () => PaymentRepo.markRefundStatus("p1", false)],

@@ -676,21 +676,6 @@ export default class BookingRepo {
     );
   }
 
-  static async setPaymentTransaction(
-    paymentId: string,
-    data: { transactionId: string; method: string },
-  ) {
-    return this.retiring(
-      prisma.payment.update({
-        where: { id: paymentId },
-        data: {
-          providerReference: data.transactionId,
-          method: data.method,
-        },
-      }),
-    );
-  }
-
   /**
    * Checks a guest in once: null when they were already in, so two scans of
    * the same code at the same moment can't both let someone through.

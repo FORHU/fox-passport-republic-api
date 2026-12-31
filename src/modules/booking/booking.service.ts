@@ -62,7 +62,6 @@ import {
   calculateBillingPeriods,
   formatCurrency,
 } from "../../utils/pricing";
-import { fromStripeAmount } from "../../utils/currency";
 import { bookingLink } from "../../utils/notification-links";
 import { sendBookingCancelledEmail } from "../../utils/emails/cancellation";
 import { tellGuestsCancelled } from "./booking-guest-notice";
@@ -3301,12 +3300,7 @@ export default class BookingSvc {
    * it always stamps `metadata.bookingId`) before trusting anything about
    * it, including its amount.
    *
-   * Three shapes arrive here once verified: the transaction already exists
-   * (Stripe retried, or the client did), there is a pending payment to
-   * complete, or there is neither and the payment has to be created
-   * outright. Keeping them apart is what avoids a unique-constraint
-   * collision on `transactionId` and preserves the deposit -> full payment
-   * transition.
+   * `PaymentSvc.recordIntentPayment` then records it, as the webhook does.
    */
   static async confirmPayment(
     bookingId: string,
@@ -3365,62 +3359,15 @@ export default class BookingSvc {
       );
       throw new AppError("This payment does not cover the booking", 409);
     }
-    const verifiedAmount = fromStripeAmount(
-      paymentIntent.amount,
-      paymentIntent.currency,
+    // Recorded once, whether this or the webhook comes first. Amount and
+    // currency come from Stripe, not the client's report of them.
+    const paymentId = await PaymentSvc.recordIntentPayment(
+      bookingId,
+      paymentIntent,
     );
-    const verifiedCurrency = paymentIntent.currency.toUpperCase();
-
-    const payments = await PaymentSvc.getBookingPayments(bookingId);
-    const pendingPayment = payments.find(
-      (p) => p.status === PaymentStatus.pending,
-    );
-    const existingTransaction = payments.find(
-      (p) => p.providerReference === input.transactionId,
-    );
-
-    let payment;
-
-    if (existingTransaction) {
-      if (existingTransaction.status !== PaymentStatus.paid) {
-        await PaymentSvc.updatePayment(existingTransaction.id, {
-          paymentStatus: PaymentStatus.paid,
-        });
-      }
-
-      await this.linkStripePayment(bookingId, input.transactionId);
-      payment = await PaymentSvc.getPaymentById(existingTransaction.id);
-    } else if (pendingPayment) {
-      // mark pending payment as completed
-      await PaymentSvc.updatePayment(pendingPayment.id, {
-        paymentStatus: PaymentStatus.paid,
-      });
-      // The transaction id Stripe itself confirmed above.
-      await BookingRepo.setPaymentTransaction(pendingPayment.id, {
-        transactionId: input.transactionId,
-        method: "stripe",
-      });
-      await this.linkStripePayment(bookingId, input.transactionId);
-      // Re-fetch payment so the included booking reflects the updated
-      // stripePaymentId
-      payment = await PaymentSvc.getPaymentById(pendingPayment.id);
-    } else {
-      // No pending payment found — create a fresh completed payment record.
-      // Amount and currency come from Stripe, not the client's report of them.
-      payment = await PaymentSvc.createPayment({
-        bookingId,
-        amount: verifiedAmount,
-        currency: verifiedCurrency,
-        method: "stripe",
-        paymentType: "full",
-        paymentStatus: PaymentStatus.paid,
-        transactionId: input.transactionId,
-      });
-
-      await this.linkStripePayment(bookingId, input.transactionId);
-      // Ensure returned payment includes latest booking data
-      payment = await PaymentSvc.getPaymentById(payment.id);
-    }
+    await this.linkStripePayment(bookingId, input.transactionId);
+    // Read last, so its booking has the updated stripePaymentId.
+    const payment = await PaymentSvc.getPaymentById(paymentId);
 
     // Paid, so no longer a payment under way; then confirm the booking and
     // approve its lines, from whichever branch recorded the payment (the
@@ -3439,35 +3386,6 @@ export default class BookingSvc {
     // invalidation moved to the write - this is the one place a stale answer is
     // worst, and it used to depend on remembering a line.
     const booking = await this.getBookingById(bookingId);
-
-    // Record the voucher redemption once payment actually clears — mirrors
-    // AssetBookingSvc/ServiceBookingSvc's confirmPayment. Only ever set by
-    // the direct-venue-booking path (Event.voucherId's schema comment), so
-    // this is a no-op for every template-based Event booking.
-    if (booking.eventId) {
-      prisma.event
-        .findUnique({
-          where: { id: booking.eventId },
-          select: { voucherId: true, discountAmount: true },
-        })
-        .then((event) => {
-          if (!event?.voucherId || event.discountAmount.toNumber() <= 0) return;
-          return prisma.voucherRedemption.create({
-            data: {
-              voucherId: event.voucherId,
-              userId: viewer.userId,
-              eventId: booking.eventId!,
-              discountAmount: event.discountAmount,
-            },
-          });
-        })
-        .catch((e) =>
-          console.error(
-            `Failed to record voucher redemption for booking ${bookingId}`,
-            e,
-          ),
-        );
-    }
 
     const eventHostId = booking.event?.host?.id as string | undefined;
     announceToUser(viewer.userId, "bookings");
