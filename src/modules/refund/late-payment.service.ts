@@ -19,7 +19,7 @@ import {
 } from "../../infrastructure/socket/invalidate";
 import NotificationService from "../notifications/user-notification.service";
 import PaymentRepo from "../payment/payment.repository";
-import { queueRefund, sendRefund } from "./refund-outbox";
+import { GIVEN_BACK_KEY, queueRefund, sendRefund } from "./refund-outbox";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
@@ -28,7 +28,7 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
 type Kind = "event" | "asset" | "service";
 type Intent = Pick<Stripe.PaymentIntent, "id" | "amount" | "currency">;
 
-const keyOf = (intent: string) => `late-payment-${intent}`;
+const keyOf = (intent: string) => `${GIVEN_BACK_KEY}${intent}`;
 const REASON = "Paid after it was cancelled";
 
 /** Why a whole payment goes back: what an admin reads, and the payer. */
@@ -50,6 +50,14 @@ export const paidTooLate = () =>
     "This booking was cancelled before your payment went through. You are getting all of it back.",
     409,
     "PAID_AFTER_CANCELLATION",
+  );
+
+/** The same, for a booking another payment had already paid. */
+const paidTwice = () =>
+  new AppError(
+    "This booking was already paid. You are getting this second payment back.",
+    409,
+    "PAID_TWICE",
   );
 
 /**
@@ -130,6 +138,64 @@ export default class LatePaymentSvc {
       return false;
     }
     return this.giveBack(kind, bookingId, intent);
+  }
+
+  /**
+   * A gear or service booking paid again by another payment (two devices, or a
+   * page left open): the second one goes back whole and the first stays. Throws
+   * what its payer is told; does nothing when it isn't a second payment.
+   */
+  static async refuseSecondItemPayment(
+    kind: "asset" | "service",
+    bookingId: string,
+    transactionId: string,
+  ): Promise<void> {
+    if (!transactionId.startsWith("pi_")) return;
+    const intent = await stripe.paymentIntents.retrieve(transactionId);
+    if (
+      intent.status !== "succeeded" ||
+      intent.metadata.bookingId !== bookingId
+    ) {
+      return;
+    }
+    const done = await prisma.$transaction(async (tx) => {
+      const booking = await this.held(kind, bookingId, tx);
+      if (
+        !booking?.paidWith ||
+        booking.paidWith === intent.id ||
+        booking.status === "cancelled"
+      ) {
+        return null;
+      }
+      const found = await tx.payment.findUnique({
+        where: { providerReference: intent.id },
+        include: { refunds: { select: { sendKey: true } } },
+      });
+      if (this.gaveBack(intent.id, found?.refunds)) return "before";
+      const id = found?.id ?? (await this.record(kind, bookingId, intent, tx));
+      const payment = await tx.payment.update({
+        where: { id },
+        data: {
+          status: PaymentStatus.paid,
+          amount: fromStripeAmount(intent.amount, intent.currency),
+          paidAt: found?.paidAt ?? new Date(),
+        },
+      });
+      // Names no booking: a refund of one is taken off its owner's payout.
+      const refund = await this.queue(
+        payment,
+        intent.currency,
+        null,
+        tx,
+        "duplicate",
+      );
+      return { refund, userId: booking.userId };
+    });
+    if (!done) return;
+    if (done !== "before") {
+      await this.send(done.refund, done.userId, null, "duplicate");
+    }
+    throw paidTwice();
   }
 
   /**

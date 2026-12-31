@@ -27,6 +27,9 @@ const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
  * first looks for the refund by the row's id.
  */
 
+/** Starts the key of a payment given back whole as soon as it landed. */
+export const GIVEN_BACK_KEY = "late-payment-";
+
 const MINUTE = 60_000;
 /** A sender that died with the row lets it go after this long. */
 const LEASE_MS = 10 * MINUTE;

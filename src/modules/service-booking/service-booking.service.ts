@@ -448,6 +448,13 @@ export default class ServiceBookingSvc {
     const sameConfirmed = (b: typeof booking) =>
       b.paymentStatus === "paid" && b.paymentTransactionId === transactionId;
     if (sameConfirmed(booking)) return booking;
+    if (booking.paymentStatus === "paid") {
+      await LatePaymentSvc.refuseSecondItemPayment(
+        "service",
+        id,
+        transactionId,
+      );
+    }
 
     await verifyItemPayment(booking, transactionId, booking.service);
 
@@ -479,6 +486,12 @@ export default class ServiceBookingSvc {
     if (!confirmed) {
       const now = await this.getById(id);
       if (sameConfirmed(now)) return now;
+      // Paid by another payment at the same moment.
+      await LatePaymentSvc.refuseSecondItemPayment(
+        "service",
+        id,
+        transactionId,
+      );
       // Cancelled since it was looked at above.
       const late = await LatePaymentSvc.giveBackItem(
         "service",
