@@ -98,7 +98,8 @@ export default class StripeLedgerRepo {
         UNION SELECT "deltaPaymentIntentId" FROM booking_edit_requests WHERE "deltaPaymentIntentId" IS NOT NULL
       ),
       sent AS (
-        SELECT "providerReference" AS ref, "payoutAmount" AS amount, "paidAt" AS at
+        SELECT "providerReference" AS ref,
+               COALESCE("settledAmount", "payoutAmount") AS amount, "paidAt" AS at
           FROM payouts
          WHERE status = 'paid' AND "providerReference" IS NOT NULL
       )
