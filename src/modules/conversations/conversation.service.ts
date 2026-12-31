@@ -206,6 +206,29 @@ function assertMaySend(
 }
 
 /**
+ * In a group outside an event, only Foxers send. #987 keeps citizens out of
+ * new ones; a citizen still in one made before can read it and leave, but
+ * not send (api#657). Checked at each send, so someone who becomes a Foxer
+ * sends again.
+ */
+async function assertFoxerMayPost(
+  conversation: { isGroup: boolean; bookingId: string | null },
+  senderId: string,
+) {
+  if (!conversation.isGroup || conversation.bookingId) return;
+  const sender = await prisma.user.findUnique({
+    where: { id: senderId },
+    select: { roleType: true, systemRole: true },
+  });
+  if (sender && isFoxer(sender)) return;
+  throw new AppError(
+    "Group chats are for Foxers now. You can still read this chat or leave it.",
+    403,
+    "GROUP_FOXERS_ONLY",
+  );
+}
+
+/**
  * A group outside an event is typed, so it is for Foxers only: a group with a
  * citizen in it would get around the voice-only rule between citizens
  * (api#657). Whoever starts or adds to one must be a Foxer, and so must the
@@ -468,7 +491,12 @@ export default class ConversationService {
       userA?: ChatPerson | null;
       userB?: ChatPerson | null;
       participants?: {
-        user: { id: string; name: string; imgId: string | null };
+        user: {
+          id: string;
+          name: string;
+          imgId: string | null;
+          roleType?: RoleType[];
+        };
         role?: ConversationRole;
       }[];
       adminsOnly?: boolean;
@@ -562,10 +590,16 @@ export default class ConversationService {
       const members = everyone
         .filter((p) => p.user.id !== userId)
         .map((p) => ({ ...p.user, role: p.role ?? "member" }));
-      const myRole =
-        everyone.find((p) => p.user.id === userId)?.role ?? "member";
+      const me = everyone.find((p) => p.user.id === userId);
+      const myRole = me?.role ?? "member";
       return {
         ...base,
+        // A citizen in a group outside an event, made before groups were for
+        // Foxers only, reads it but doesn't send (see assertFoxerMayPost).
+        // Read from roleType, which the list has for each participant.
+        ...(!c.bookingId &&
+          !!me &&
+          !isFoxer({ roleType: me.user.roleType }) && { readOnly: true }),
         // An event's group chat (api#888): voice only for its citizens; its
         // Foxers (owner, admins) type, send photos and run it.
         voiceOnly: !!c.bookingId && !isChatAdmin(myRole),
@@ -1321,6 +1355,7 @@ export default class ConversationService {
       senderId,
     );
     assertMaySend(conversation, senderId);
+    await assertFoxerMayPost(conversation, senderId);
     const reason = voice ? null : await typingRefusal(conversation, senderId);
     // A Republic post sent on its own is not typing, so citizens can still
     // share one with each other.
@@ -1489,6 +1524,7 @@ export default class ConversationService {
     );
 
     // Rewording an old message is typing too.
+    await assertFoxerMayPost(conversation, userId);
     const reason = await typingRefusal(conversation, userId);
     if (reason) throw voiceOnly(reason);
 
