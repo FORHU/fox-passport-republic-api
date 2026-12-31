@@ -347,6 +347,7 @@ export default class EventCheckoutSvc {
    */
   private static async eventCharges(event: {
     commissionPct: Prisma.Decimal | null;
+    feePolicyId: string | null;
     venueTransactions: SnapshotRow[];
     assetTransactions: SnapshotRow[];
     serviceTransactions: SnapshotRow[];
@@ -391,6 +392,7 @@ export default class EventCheckoutSvc {
             unitPrice: row.agreedPrice,
           })),
           commissionPct,
+          { bookedUnder: event.feePolicyId },
         )
       : null;
     const pricedById = new Map(
@@ -737,6 +739,7 @@ export default class EventCheckoutSvc {
           // carries this (corporate/birthday/wedding/social/other), and it's
           // required, so there's nothing to fall back from.
           category: event.eventCategory,
+          feePolicyId: event.feePolicyId,
           voucherCode: blanketCode,
         };
 
@@ -891,6 +894,7 @@ export default class EventCheckoutSvc {
     const pricingContext = {
       transactionType: "event",
       category: event.eventCategory,
+      feePolicyId: event.feePolicyId,
       voucherCode: blanketCode,
       userId: callerId,
     };

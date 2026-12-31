@@ -30,6 +30,8 @@ export default class ServiceBookingRepo {
       notes?: string;
       totalAmount: number;
       platformFeeAmount: number;
+      /** The fee policy it was priced under; null is the older fees. */
+      feePolicyId: string | null;
       discountAmount?: number;
       voucherId?: string | null;
       cancellationPolicySnapshot?: Prisma.InputJsonValue;
@@ -51,6 +53,7 @@ export default class ServiceBookingRepo {
         notes: data.notes,
         totalAmount: data.totalAmount,
         platformFeeAmount: data.platformFeeAmount,
+        feePolicyId: data.feePolicyId,
         discountAmount: data.discountAmount ?? 0,
         voucherId: data.voucherId ?? null,
         cancellationPolicySnapshot: data.cancellationPolicySnapshot,

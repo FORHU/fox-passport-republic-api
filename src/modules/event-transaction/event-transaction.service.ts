@@ -119,12 +119,13 @@ export default class EventTransactionSvc {
             endAt: event.endAt,
             billing: event.packageBilling,
             eventPrice: event.packagePrice,
+            bookedUnder: event.feePolicyId,
           })
         : await PricingSvc.calculateEventBreakdown(
             template,
             commissionPct,
             undefined,
-            { eventFoxerId: template.ownerId },
+            { eventFoxerId: template.ownerId, bookedUnder: event.feePolicyId },
           );
       for (const line of breakdown.lines) {
         if (line.itemId) snapshots.set(line.itemId, lineSnapshot(line));

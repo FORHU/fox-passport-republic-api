@@ -373,6 +373,9 @@ const ALLOW_LIST = new Set([
   // What an added item would cost: the service answers 404 to anyone but the
   // booking's own customer, as adding the item does.
   "booking.routes.ts GET /:id/items/prices",
+  // What a public listing would add to a public, approved package: the same
+  // prices the package and listing pages show, and nothing about a person.
+  "booking.routes.ts GET /package-extra-prices",
   // The applicant withdraws their own open role application (api#367): the
   // service answers 404 for anyone else's request. Self-service, so no
   // capability permission applies.

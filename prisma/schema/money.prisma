@@ -46,6 +46,45 @@ enum PayoutSourceType {
   investor_revenue_share
 }
 
+enum FeePolicyMode {
+  legacy
+  unified
+}
+
+/// How ordinary bookings are charged, one row per decision. The last activated
+/// row is in force; with none, or a `legacy` one, the separate fees of
+/// `PlatformFeeConfig` apply. An activated row never changes (a trigger in the
+/// migration), and at most one row is a draft (a partial unique index).
+model FeePolicyVersion {
+  id                String        @id @default(uuid())
+  version           Int           @unique @default(autoincrement())
+  mode              FeePolicyMode
+  /// The one service fee, in percent. Set exactly when `mode` is unified.
+  percentage        Decimal?      @db.Decimal(5, 2)
+  /// The rates below count only while this is on.
+  overridesEnabled  Boolean       @default(false)
+  eventPercentage   Decimal?      @db.Decimal(5, 2)
+  venuePercentage   Decimal?      @db.Decimal(5, 2)
+  assetPercentage   Decimal?      @db.Decimal(5, 2)
+  servicePercentage Decimal?      @db.Decimal(5, 2)
+  note              String?
+  createdById       String?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  /// Where the owner's approval is recorded. Required to activate.
+  approvalReference String?
+  activatedById     String?
+  activatedAt       DateTime?
+
+  events          Event[]
+  assetBookings   AssetBooking[]
+  serviceBookings ServiceBooking[]
+  matchQuotes     MatchQuote[]
+
+  @@index([activatedAt])
+  @@map("fee_policy_versions")
+}
+
 model PlatformFeeConfig {
   id   String @id @default(uuid())
   name String

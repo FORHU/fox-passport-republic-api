@@ -56,11 +56,7 @@ import RefundSvc from "../refund/refund.service";
 import EventConflictSvc from "../event-transaction/event-conflict.service";
 import WaitlistSvc from "../waitlist/waitlist.service";
 import NotificationService from "../notifications/user-notification.service";
-import {
-  AUTO_BOOK_MATCHED_ONLY,
-  PLATFORM_FEE_PERCENT,
-  STRIPE_SECRET_KEY,
-} from "../../config";
+import { AUTO_BOOK_MATCHED_ONLY, STRIPE_SECRET_KEY } from "../../config";
 import {
   billedQuantity,
   calculateBillingPeriods,
@@ -489,14 +485,14 @@ export default class BookingSvc {
       }
     }
     const discountedItemsTotal = itemsTotal.sub(discountAmount);
-    // Dynamically resolve fee rule from PlatformFeeConfig with fallback to configured rate.
-    const pricingRule = await PricingSvc.resolvePricingRule(voucherContext);
-    const feePct = pricingRule?.percentage
-      ? pricingRule.percentage.toNumber()
-      : PLATFORM_FEE_PERCENT;
-    const fixedFee = pricingRule?.fixedAmount
-      ? pricingRule.fixedAmount.toNumber()
-      : 0;
+    const {
+      percent: feePct,
+      fixed: fixedFee,
+      feePolicyId,
+    } = await PricingSvc.directBookingFee({
+      scope: "venue",
+      category: venue.category,
+    });
     const platformFeeAmount = discountedItemsTotal
       .mul(feePct / 100)
       .add(fixedFee);
@@ -515,6 +511,7 @@ export default class BookingSvc {
       periods,
       feePercent: feePct,
       fixedFee,
+      feePolicyId,
     };
   }
 
@@ -796,6 +793,7 @@ export default class BookingSvc {
             itemsTotal,
             hostMarkupAmount: 0,
             platformFeeAmount,
+            feePolicyId: pricing.feePolicyId,
             discountAmount,
             voucherId,
             requestStatus: "approved",
@@ -2309,6 +2307,7 @@ export default class BookingSvc {
             platformFeeAmount,
             processingFeeAmount,
             commissionPct,
+            feePolicyId: breakdown.feePolicyId ?? null,
             // Kept with the Event, so changing the package later never
             // reprices it (api#858).
             packageBilling: template.billing,
@@ -2599,21 +2598,33 @@ export default class BookingSvc {
 
   /**
    * How an item added after booking is priced (#264 T7): with the Event's own
-   * commission rate and today's fee rule, stored on the row like a template
-   * line, so checkout charges what was quoted. An Event booked before the new
-   * pricing (no stored rate) stores nothing, and checkout prices it the old
-   * way, as it always has.
+   * commission rate and the fee policy it was booked under, stored on the row
+   * like a template line, so checkout charges what was quoted. A venue booked
+   * on its own has no commission rate: its items pay FoxPassport's fee alone.
+   * `feePolicyId` is undefined only for a price shown before any booking.
    */
   private static async adHocSnapshot(
-    eventCommissionPct: Prisma.Decimal | null,
+    event: {
+      commissionPct: Prisma.Decimal | null;
+      feePolicyId: string | null | undefined;
+    },
     line: Parameters<
       typeof PricingSvc.calculateEventBreakdownForLines
-    >[0][number],
+    >[0][number] & { kind: "asset" | "service"; category: string },
+    agreedPrice: Prisma.Decimal,
   ) {
-    if (eventCommissionPct == null) return {};
+    if (event.commissionPct == null) {
+      return PricingSvc.itemOnDirectBooking(
+        line.kind,
+        line.category,
+        agreedPrice,
+        event.feePolicyId ?? null,
+      );
+    }
     const breakdown = await PricingSvc.calculateEventBreakdownForLines(
       [line],
-      commissionPctOf(eventCommissionPct),
+      commissionPctOf(event.commissionPct),
+      { bookedUnder: event.feePolicyId },
     );
     return lineSnapshot(breakdown.lines[0]);
   }
@@ -2629,6 +2640,7 @@ export default class BookingSvc {
       startAt: Date;
       endAt: Date;
       commissionPct: Prisma.Decimal | null;
+      feePolicyId: string | null | undefined;
     },
     kind: "asset" | "service",
     listing: {
@@ -2652,14 +2664,18 @@ export default class BookingSvc {
       agreedPrice,
       billingRate: listing.billingRate,
       periods,
-      ...(await this.adHocSnapshot(event.commissionPct, {
-        kind,
-        listingId: listing.id,
-        category: listing.category,
-        unitPrice: listing.price.mul(periods),
-        quantity,
-        billingRate: listing.billingRate,
-      })),
+      ...(await this.adHocSnapshot(
+        event,
+        {
+          kind,
+          listingId: listing.id,
+          category: listing.category,
+          unitPrice: listing.price.mul(periods),
+          quantity,
+          billingRate: listing.billingRate,
+        },
+        agreedPrice,
+      )),
     };
     return { line, charge: lineCharge(line) };
   }
@@ -2685,28 +2701,7 @@ export default class BookingSvc {
       throw new BookingError("Booking not found", 404);
     }
     const quantity = input.kind === "asset" ? (input.quantity ?? 1) : 1;
-    const select = {
-      id: true,
-      category: true,
-      price: true,
-      billingRate: true,
-      currency: true,
-    } as const;
-    const ids = { in: input.itemIds };
-    const listings =
-      input.kind === "asset"
-        ? await prisma.asset.findMany({
-            where: {
-              id: ids,
-              deletedAt: null,
-              status: { in: ["available", "reserved"] },
-            },
-            select,
-          })
-        : await prisma.service.findMany({
-            where: { id: ids, deletedAt: null, status: "available" },
-            select,
-          });
+    const listings = await this.listingsToPrice(input.kind, input.itemIds);
     return {
       totalAmount: booking.totalAmount.toNumber(),
       items: await Promise.all(
@@ -2726,6 +2721,86 @@ export default class BookingSvc {
         }),
       ),
     };
+  }
+
+  /**
+   * What each listing would add to a package that isn't booked yet, everything
+   * included: the Event Foxer's commission and the fees in force now. Without
+   * dates it is for one of the listing's own units (a day, an hour, once), as
+   * its price is shown.
+   */
+  static async previewPackageExtras(input: {
+    templateId: string;
+    kind: "asset" | "service";
+    itemIds: string[];
+    startAt?: Date;
+    endAt?: Date;
+  }) {
+    const template = await EventTemplateSvc.getPublicTemplateWithItemOwners(
+      input.templateId,
+    );
+    if (!template) {
+      throw new BookingError("Template not found or not approved", 404);
+    }
+    const { startAt, endAt } = input;
+    const listings = await this.listingsToPrice(input.kind, input.itemIds);
+    const event = {
+      startAt: startAt ?? new Date(0),
+      endAt: endAt ?? new Date(0),
+      commissionPct: new Prisma.Decimal(
+        EventTemplateSvc.ownerCommissionPct(template),
+      ),
+      feePolicyId: undefined,
+    };
+    return {
+      items: await Promise.all(
+        listings.map(async (listing) => {
+          const { charge } = await this.priceAddedItem(
+            event,
+            input.kind,
+            // One unit costs the listing's price once.
+            startAt && endAt
+              ? listing
+              : { ...listing, billingRate: "one_time" as const },
+            1,
+          );
+          return {
+            itemId: listing.id,
+            currency: listing.currency,
+            billingRate: listing.billingRate,
+            amount: charge.toNumber(),
+          };
+        }),
+      ),
+    };
+  }
+
+  /** The listings among `itemIds` that can be added to a booking now. */
+  private static async listingsToPrice(
+    kind: "asset" | "service",
+    itemIds: string[],
+  ) {
+    const select = {
+      id: true,
+      category: true,
+      price: true,
+      billingRate: true,
+      currency: true,
+    } as const;
+    const id = { in: itemIds };
+    return kind === "asset"
+      ? prisma.asset.findMany({
+          where: {
+            id,
+            deletedAt: null,
+            status: { in: ["available", "reserved"] },
+          },
+          select,
+        })
+      : prisma.service.findMany({
+          where: { id, deletedAt: null, status: "available" },
+          select,
+        });
   }
 
   private static async executeAddAdHocItem(input: {

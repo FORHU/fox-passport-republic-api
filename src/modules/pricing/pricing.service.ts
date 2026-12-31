@@ -8,6 +8,7 @@ import {
 import { PLATFORM_FEE_PERCENT, PROCESSING_FEE_PERCENT } from "../../config";
 import {
   buildEventBreakdown,
+  percentOf,
   eventTemplateLines,
   type EventBreakdown,
   type EventBreakdownExclusions,
@@ -15,6 +16,13 @@ import {
   type EventTemplateForBreakdown,
 } from "./event-breakdown";
 import { AppError } from "../../utils/errors";
+import {
+  loadFeePolicy,
+  policyIdOf,
+  SERVICE_FEE_NAME,
+  serviceFeePercent,
+  type FeePolicy,
+} from "../fee-policy/fee-policy";
 import { bookingDays } from "../../utils/booking-days";
 import { calculateBillingPeriods } from "../../utils/pricing";
 import { PACKAGE_REPRICE_REQUIRED, settlePackagePrice } from "./package-price";
@@ -41,6 +49,17 @@ export interface PricingContext {
   serviceId?: string;
   venueId?: string;
   hasLowerFees?: boolean;
+  /** The policy of the Event being paid for (`Event.feePolicyId`). */
+  feePolicyId?: string | null;
+}
+
+/**
+ * How one price's fees are found, read once so every line of it is charged
+ * under the same policy. `rules` are only there under the older fees.
+ */
+interface EventFees {
+  policy: FeePolicy;
+  rules: PlatformFeeConfig[];
 }
 
 export interface PricingBreakdown {
@@ -123,7 +142,12 @@ export default class PricingSvc {
   /**
    * Resolves the most specific pricing rule based on context.
    */
-  static async resolvePricingRule(context: PricingContext) {
+  static async resolvePricingRule(
+    context: Pick<
+      PricingContext,
+      "transactionType" | "category" | "subcategory"
+    >,
+  ) {
     const rules = await prisma.platformFeeConfig.findMany({
       where: activeRuleWhere(new Date()),
       orderBy: {
@@ -132,6 +156,83 @@ export default class PricingSvc {
     });
 
     return pickPricingRule(rules, context);
+  }
+
+  /**
+   * FoxPassport's fee on a venue, gear or a service booked on its own. Every
+   * such price comes through here: a new booking, its preview, and what a
+   * change adds to a booking. Under the one service fee no rule is read, so
+   * neither its percentage nor its fixed amount can be added on top.
+   *
+   * `bookedUnder` is an existing booking's `feePolicyId` (see `loadFeePolicy`);
+   * leave it out for a new booking. `feePolicyId` in the answer is what the
+   * booking stores.
+   */
+  static async directBookingFee(input: {
+    scope: "venue" | "asset" | "service";
+    category?: string;
+    /** The Supplier's Passport perk: no fee. */
+    hasLowerFees?: boolean;
+    bookedUnder?: string | null;
+  }): Promise<{ percent: number; fixed: number; feePolicyId: string | null }> {
+    const policy = await loadFeePolicy(input.bookedUnder);
+    const feePolicyId = policyIdOf(policy);
+    if (input.hasLowerFees) return { percent: 0, fixed: 0, feePolicyId };
+    if (policy.mode === "unified") {
+      return {
+        percent: serviceFeePercent(policy, input.scope),
+        fixed: 0,
+        feePolicyId,
+      };
+    }
+    const rule = await this.resolvePricingRule({
+      transactionType: input.scope,
+      category: input.category,
+    });
+    return {
+      percent: rule?.percentage
+        ? rule.percentage.toNumber()
+        : PLATFORM_FEE_PERCENT,
+      fixed: rule?.fixedAmount?.toNumber() ?? 0,
+      feePolicyId,
+    };
+  }
+
+  /**
+   * The fee on gear or a service added to a venue booked on its own (or to an
+   * Event older than per-line prices). Such a booking has no commission and no
+   * processing fee, so the item pays the fee it would pay booked alone.
+   */
+  static async itemOnDirectBooking(
+    kind: "asset" | "service",
+    category: string,
+    price: Decimal,
+    bookedUnder: string | null,
+  ) {
+    const { percent } = await this.directBookingFee({
+      scope: kind,
+      category,
+      bookedUnder,
+    });
+    return {
+      platformFeePct: percent,
+      platformFeeAmount: percentOf(price, percent),
+    };
+  }
+
+  /** The policy an Event is priced under, with its rules when it needs them. */
+  private static async loadEventFees(
+    bookedUnder: string | null | undefined,
+    hasLines: boolean,
+  ): Promise<EventFees> {
+    const policy = await loadFeePolicy(bookedUnder);
+    return {
+      policy,
+      rules:
+        policy.mode === "legacy" && hasLines
+          ? await this.fetchEventItemRules()
+          : [],
+    };
   }
 
   /**
@@ -271,6 +372,7 @@ export default class PricingSvc {
       processingFeePct?: number;
       eventFoxerId?: string;
       days?: number;
+      bookedUnder?: string | null;
     },
   ): Promise<EventBreakdown> {
     const [breakdown] = await this.calculateEventBreakdowns(
@@ -302,7 +404,7 @@ export default class PricingSvc {
       /** How many days the event runs; each line's price is per day. */
       days?: number;
     }[],
-    options?: { processingFeePct?: number },
+    options?: { processingFeePct?: number; bookedUnder?: string | null },
   ): Promise<EventBreakdown[]> {
     const affiliationPrices = await this.fetchAffiliationVenuePrices(entries);
     const linesPerEntry = entries.map((e) => {
@@ -324,12 +426,13 @@ export default class PricingSvc {
             ),
           }));
     });
-    const rules = linesPerEntry.some((lines) => lines.length > 0)
-      ? await this.fetchEventItemRules()
-      : [];
+    const fees = await this.loadEventFees(
+      options?.bookedUnder,
+      linesPerEntry.some((lines) => lines.length > 0),
+    );
     return entries.map((entry, i) =>
-      this.breakdownFromRules(
-        rules,
+      this.breakdownFromFees(
+        fees,
         linesPerEntry[i],
         entry.commissionPct,
         options,
@@ -354,6 +457,8 @@ export default class PricingSvc {
     endAt: Date;
     billing?: PackageBilling | null;
     eventPrice?: Prisma.Decimal.Value | null;
+    /** An existing Event's `feePolicyId`; leave out for a new booking. */
+    bookedUnder?: string | null;
   }): Promise<EventBreakdown> {
     const { template, exclusions, eventFoxerId, startAt, endAt } = input;
     // Also refuses dates the wrong way round and stays over the maximum.
@@ -374,7 +479,7 @@ export default class PricingSvc {
       exclusions,
       eventFoxerId ? agreed.get(eventFoxerId) : undefined,
     );
-    const rules = lines.length > 0 ? await this.fetchEventItemRules() : [];
+    const fees = await this.loadEventFees(input.bookedUnder, lines.length > 0);
     const times = (line: EventBreakdownInputLine, n: number) => ({
       ...line,
       unitPrice: new Prisma.Decimal(line.unitPrice?.toString() ?? 0).mul(n),
@@ -395,16 +500,16 @@ export default class PricingSvc {
 
     const selling = perEvent
       ? null
-      : this.breakdownFromRules(
-          rules,
+      : this.breakdownFromFees(
+          fees,
           lines.map((line) => times(line, days)),
           input.commissionPct,
         );
     // Every Supplier is paid by the day: the price is made of what they earn.
     if (selling && periods.every((n) => n === days)) return selling;
 
-    const costs = this.breakdownFromRules(
-      rules,
+    const costs = this.breakdownFromFees(
+      fees,
       lines.map((line, i) => times(line, periods[i])),
       0,
     );
@@ -464,23 +569,43 @@ export default class PricingSvc {
   /**
    * The breakdown for lines that don't come from a template: a booked Event's
    * transactions, priced at checkout when they have no stored snapshot (an
-   * item added to the booking afterwards, #264 T12.1).
+   * item added to the booking afterwards, #264 T12.1). `bookedUnder` is that
+   * Event's `feePolicyId`, so what is added to it pays the fees it was booked
+   * with; leave it out only for something new.
    */
   static async calculateEventBreakdownForLines(
     lines: readonly EventBreakdownInputLine[],
     commissionPct: number,
-    options?: { processingFeePct?: number },
+    options?: { processingFeePct?: number; bookedUnder?: string | null },
   ): Promise<EventBreakdown> {
-    const rules = lines.length > 0 ? await this.fetchEventItemRules() : [];
-    return this.breakdownFromRules(rules, lines, commissionPct, options);
+    const fees = await this.loadEventFees(
+      options?.bookedUnder,
+      lines.length > 0,
+    );
+    return this.breakdownFromFees(fees, lines, commissionPct, options);
   }
 
-  private static breakdownFromRules(
-    rules: PlatformFeeConfig[],
+  private static breakdownFromFees(
+    { policy, rules }: EventFees,
     lines: readonly EventBreakdownInputLine[],
     commissionPct: number,
     options?: { processingFeePct?: number },
   ): EventBreakdown {
+    if (policy.mode === "unified") {
+      // The one service fee: no rule and no processing fee, whatever is set.
+      const fee = {
+        percentage: serviceFeePercent(policy, "event"),
+        ruleName: SERVICE_FEE_NAME,
+      };
+      return {
+        ...buildEventBreakdown(lines, {
+          commissionPct,
+          platformFees: lines.map(() => fee),
+          processingFeePct: 0,
+        }),
+        feePolicyId: policy.id,
+      };
+    }
     const platformFees = this.feeRatesFromRules(
       rules,
       lines.map((line) => ({
@@ -938,8 +1063,23 @@ export default class PricingSvc {
         amount: 0,
       };
     } else {
-      const resolvedRule = await this.resolvePricingRule(context);
-      if (resolvedRule) {
+      // Sponsorships, and Events with no per-line prices. Only such an Event
+      // booked under the one service fee has a policy; the rest keep the rules.
+      const policy = await loadFeePolicy(context.feePolicyId ?? null);
+      const resolvedRule =
+        policy.mode === "legacy"
+          ? await this.resolvePricingRule(context)
+          : null;
+      if (policy.mode === "unified") {
+        const percentageNum = serviceFeePercent(policy, "event");
+        platformFeeAmount = (discountedSubtotal * percentageNum) / 100;
+        appliedRule = {
+          name: SERVICE_FEE_NAME,
+          percentage: percentageNum,
+          fixedAmount: 0,
+          amount: platformFeeAmount,
+        };
+      } else if (resolvedRule) {
         const percentageNum = resolvedRule.percentage
           ? resolvedRule.percentage.toNumber()
           : 0;

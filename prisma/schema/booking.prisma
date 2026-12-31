@@ -208,6 +208,9 @@ model ServiceBooking {
   providerCancelReason       String?
   createdAt                  DateTime             @default(now())
   updatedAt                  DateTime             @updatedAt
+  /// The fee policy it was priced under; later items use it too. Null: the older separate fees.
+  feePolicyId String?
+  feePolicy   FeePolicyVersion? @relation(fields: [feePolicyId], references: [id], onDelete: Restrict)
   service                    Service              @relation(fields: [serviceId], references: [id])
   user                       User                 @relation(fields: [userId], references: [id])
   editRequests               BookingEditRequest[]
@@ -275,6 +278,9 @@ model AssetBooking {
   providerCancelReason       String?
   createdAt                  DateTime             @default(now())
   updatedAt                  DateTime             @updatedAt
+  /// The fee policy it was priced under; later items use it too. Null: the older separate fees.
+  feePolicyId String?
+  feePolicy   FeePolicyVersion? @relation(fields: [feePolicyId], references: [id], onDelete: Restrict)
   asset                      Asset                @relation(fields: [assetId], references: [id])
   user                       User                 @relation(fields: [userId], references: [id])
   editRequests               BookingEditRequest[]

@@ -23,6 +23,12 @@ router.get(
   authenticate,
   BookingCtrl.previewPackagePrice,
 ); // must be before /:id
+// What listings would add to a package before it is booked.
+router.get(
+  "/package-extra-prices",
+  authenticate,
+  BookingCtrl.previewPackageExtras,
+); // must be before /:id
 router.get(
   "/schedule-conflicts",
   authenticate,

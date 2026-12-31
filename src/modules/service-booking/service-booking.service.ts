@@ -20,7 +20,6 @@ import {
   sessionSpan,
   type ServiceSession,
 } from "./service-sessions";
-import { PLATFORM_FEE_PERCENT } from "../../config";
 import PayoutSvc from "../payout/payout.service";
 import NotificationService from "../notifications/user-notification.service";
 import PricingSvc from "../pricing/pricing.service";
@@ -268,17 +267,15 @@ export default class ServiceBookingSvc {
       service.ownerId,
       "service_lower_fees",
     );
-    const pricingRule = await PricingSvc.resolvePricingRule(voucherContext);
-    const feePct = ownerHasLowerFees
-      ? 0
-      : pricingRule?.percentage
-        ? pricingRule.percentage.toNumber()
-        : PLATFORM_FEE_PERCENT;
-    const fixedFee = ownerHasLowerFees
-      ? 0
-      : pricingRule?.fixedAmount
-        ? pricingRule.fixedAmount.toNumber()
-        : 0;
+    const {
+      percent: feePct,
+      fixed: fixedFee,
+      feePolicyId,
+    } = await PricingSvc.directBookingFee({
+      scope: "service",
+      category: service.category,
+      hasLowerFees: ownerHasLowerFees,
+    });
     const platformFeeAmount = discountedItemsTotal * (feePct / 100) + fixedFee;
     const totalAmount = discountedItemsTotal + platformFeeAmount;
 
@@ -291,6 +288,7 @@ export default class ServiceBookingSvc {
       totalAmount,
       feePercent: feePct,
       fixedFee,
+      feePolicyId,
     };
   }
 
@@ -380,6 +378,7 @@ export default class ServiceBookingSvc {
           notes: data.notes,
           totalAmount: pricing.totalAmount,
           platformFeeAmount: pricing.platformFeeAmount,
+          feePolicyId: pricing.feePolicyId,
           discountAmount: pricing.discountAmount,
           voucherId: pricing.voucherId,
           priceLines: originalPriceLines({

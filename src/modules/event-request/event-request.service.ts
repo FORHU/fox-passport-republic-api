@@ -122,6 +122,9 @@ export default class EventRequestSvc {
         platformFeeAmount,
         processingFeeAmount,
         commissionPct,
+        ...(breakdown.feePolicyId && {
+          feePolicy: { connect: { id: breakdown.feePolicyId } },
+        }),
         // As booked, so changing the package never reprices it (api#858).
         packageBilling: template.billing,
         packagePrice:
