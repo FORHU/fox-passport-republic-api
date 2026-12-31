@@ -72,6 +72,7 @@ vi.mock("../src/utils/prisma", () => ({
     voucherRedemption: {
       count: vi.fn(async () => 0),
     },
+    $queryRaw: vi.fn(async () => [{ all: 0, mine: 0 }]),
     rewardEvent: {
       findMany: vi.fn(async ({ where }: { where: any }) => {
         const matches: any[] = [];

@@ -125,6 +125,8 @@ vi.mock("../src/utils/prisma", () => ({
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
       fn({
         eventVenueTransaction: { create: mocks.eventVenueTxCreate },
+        // A voucher without limits.
+        voucher: { findUnique: async () => null },
       }),
     ),
   },

@@ -347,6 +347,7 @@ export default class ServiceBookingSvc {
     );
 
     const booking = await prisma.$transaction(async (tx) => {
+      await PricingSvc.holdVoucher(tx, pricing.voucherId, data.userId);
       // api#857: each session is checked on its own, so the provider is
       // only reserved for the sessions.
       await AvailabilitySvc.reserve(

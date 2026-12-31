@@ -1,4 +1,4 @@
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import {
   Prisma,
   type BillingRate,
@@ -16,6 +16,7 @@ import {
   type EventTemplateForBreakdown,
 } from "./event-breakdown";
 import { AppError } from "../../utils/errors";
+import PromotionRepo from "../promotion/promotion.repository";
 import {
   loadFeePolicy,
   policyIdOf,
@@ -703,17 +704,16 @@ export default class PricingSvc {
     usageLimit: number | null,
     perUserLimit: number | null,
     userId: string | undefined,
+    db: AppTransactionClient = prisma,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
-    if (usageLimit !== null) {
-      const globalUsage = await prisma.voucherRedemption.count({
-        where: { voucher: { promotionId } },
-      });
-      if (globalUsage >= usageLimit) {
-        return { ok: false, reason: "Voucher usage limit reached." };
-      }
-    }
+    if (usageLimit === null && perUserLimit === null) return { ok: true };
+    const held = await PromotionRepo.unpaidHolds(
+      promotionId,
+      userId ?? null,
+      db,
+    );
     if (perUserLimit !== null && userId) {
-      const userUsage = await prisma.voucherRedemption.count({
+      const userUsage = await db.voucherRedemption.count({
         where: { voucher: { promotionId }, userId },
       });
       if (userUsage >= perUserLimit) {
@@ -722,8 +722,52 @@ export default class PricingSvc {
           reason: "You have reached the usage limit for this voucher.",
         };
       }
+      if (userUsage + held.mine >= perUserLimit) {
+        return {
+          ok: false,
+          reason:
+            "This voucher is on a booking you haven't paid for yet. Pay for that booking, or cancel it to use the voucher here.",
+        };
+      }
+    }
+    if (usageLimit !== null) {
+      const globalUsage = await db.voucherRedemption.count({
+        where: { voucher: { promotionId } },
+      });
+      if (globalUsage + held.all >= usageLimit) {
+        return { ok: false, reason: "Voucher usage limit reached." };
+      }
     }
     return { ok: true };
+  }
+
+  /**
+   * Checks a voucher's limits again as its booking is made, one booking at a
+   * time per promotion: two made at the same moment can't both take the last
+   * use. Call it first in the transaction that creates the booking.
+   */
+  static async holdVoucher(
+    tx: AppTransactionClient,
+    voucherId: string | null,
+    userId: string,
+  ): Promise<void> {
+    if (!voucherId) return;
+    const voucher = await tx.voucher.findUnique({
+      where: { id: voucherId },
+      include: { promotion: true },
+    });
+    const promo = voucher?.promotion;
+    if (!promo || (promo.usageLimit === null && promo.perUserLimit === null))
+      return;
+    await tx.$executeRaw`SELECT id FROM promotions WHERE id = ${promo.id} FOR UPDATE`;
+    const limits = await this.checkVoucherLimits(
+      promo.id,
+      promo.usageLimit,
+      promo.perUserLimit,
+      userId,
+      tx,
+    );
+    if (!limits.ok) throw new Error(limits.reason);
   }
 
   private static calculateDiscountAmount(

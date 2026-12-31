@@ -778,6 +778,7 @@ export default class BookingSvc {
       // locked availability check rejects it, the Event, supplier line,
       // Booking, invoice and pending Payment all roll back together.
       const booking = await prisma.$transaction(async (tx) => {
+        await PricingSvc.holdVoucher(tx, voucherId, userId);
         const event = await EventRepo.create(
           {
             clientId: userId,

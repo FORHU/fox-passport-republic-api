@@ -18,6 +18,8 @@ vi.mock("../../src/utils/prisma", () => ({
     voucherRedemption: {
       count: vi.fn(),
     },
+    // No unpaid booking holds a voucher.
+    $queryRaw: vi.fn(async () => [{ all: 0, mine: 0 }]),
   },
 }));
 

@@ -300,6 +300,7 @@ export default class AssetBookingSvc {
     // is only a fast, non-authoritative pre-check (an obviously-invalid
     // request); this is the real, concurrency-safe availability guarantee.
     const booking = await prisma.$transaction(async (tx) => {
+      await PricingSvc.holdVoucher(tx, pricing.voucherId, data.userId);
       await AvailabilitySvc.reserve(tx, [
         {
           kind: "asset",
