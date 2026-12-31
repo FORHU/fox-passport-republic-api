@@ -1291,21 +1291,7 @@ export default class ConversationService {
       conversation.status === "pending" &&
       conversation.initiatorId === senderId &&
       (await senderIsFoxer(senderId));
-    if (asking) {
-      const sent = await ConversationRepository.countSentBy(
-        conversationId,
-        senderId,
-      );
-      if (sent >= MESSAGES_WHILE_PENDING) {
-        throw new AppError(
-          "Wait for them to accept your message request.",
-          403,
-          "REQUEST_PENDING",
-        );
-      }
-    }
-
-    const message = await save({
+    const data = {
       conversationId,
       senderId,
       content: trimmed,
@@ -1313,7 +1299,32 @@ export default class ConversationService {
       attachmentUrls,
       replyToId,
       isForwarded,
-    });
+    };
+    // The limit is checked and the message saved with the chat's row held, so
+    // two sends at once can't both find nothing sent yet and both get in.
+    const message = asking
+      ? await prisma.$transaction(async (tx) => {
+          const status = await ConversationRepository.lockForSend(
+            conversationId,
+            tx,
+          );
+          if (status === "pending") {
+            const sent = await ConversationRepository.countSentBy(
+              conversationId,
+              senderId,
+              tx,
+            );
+            if (sent >= MESSAGES_WHILE_PENDING) {
+              throw new AppError(
+                "Wait for them to accept your message request.",
+                403,
+                "REQUEST_PENDING",
+              );
+            }
+          }
+          return save(data, tx);
+        })
+      : await save(data);
     // The recipient replying to a pending request is an implicit accept —
     // same as Instagram/Messenger requests — so it doesn't also require a
     // separate explicit "Accept" tap for the conversation to unlock normally.

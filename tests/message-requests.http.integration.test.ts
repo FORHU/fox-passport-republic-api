@@ -21,6 +21,7 @@ describe("message requests from Foxers", () => {
   let guest = "";
   let gearClient = "";
   let decliner = "";
+  let racer = "";
   let eventId = "";
   let serviceId = "";
   const people = () => [
@@ -31,6 +32,7 @@ describe("message requests from Foxers", () => {
     guest,
     gearClient,
     decliner,
+    racer,
   ];
 
   const user = async (tag: string, extra: Record<string, unknown> = {}) =>
@@ -56,9 +58,9 @@ describe("message requests from Foxers", () => {
   beforeAll(async () => {
     foxer = await user("foxer", { roleType: ["eventFoxer"] });
     otherFoxer = await user("otherfoxer", { roleType: ["providerFoxer"] });
-    [stranger, booker, guest, gearClient, decliner] = await Promise.all(
-      ["stranger", "booker", "guest", "gearclient", "decliner"].map((t) =>
-        user(t),
+    [stranger, booker, guest, gearClient, decliner, racer] = await Promise.all(
+      ["stranger", "booker", "guest", "gearclient", "decliner", "racer"].map(
+        (t) => user(t),
       ),
     );
     const startAt = new Date(Date.now() + 48 * HOUR);
@@ -195,6 +197,25 @@ describe("message requests from Foxers", () => {
       where: { userId: stranger, type: "message_request" },
     });
     expect(told).not.toBeNull();
+  });
+
+  it("lets only one of several sends at once through while waiting", async () => {
+    const chat = (await post("/", foxer, { otherUserId: racer })).body.data;
+    const sends = await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        post(`/${chat.id}/messages`, foxer, { content: `Hi ${i}` }),
+      ),
+    );
+    const codes = sends.map((r) => r.status).sort();
+    expect(codes).toEqual([200, 403, 403, 403, 403]);
+    const saved = await prisma.message.count({
+      where: {
+        conversationId: chat.id,
+        senderId: foxer,
+        type: { not: "system" },
+      },
+    });
+    expect(saved).toBe(1);
   });
 
   it("opens once the Citizen replies", async () => {

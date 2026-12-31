@@ -89,10 +89,25 @@ export default class ConversationRepository {
   }
 
   /** Messages someone sent in a chat, leaving out the app's own notices. */
-  static countSentBy(conversationId: string, senderId: string) {
-    return prisma.message.count({
+  static countSentBy(
+    conversationId: string,
+    senderId: string,
+    db: AppTransactionClient = prisma,
+  ) {
+    return db.message.count({
       where: { conversationId, senderId, type: { not: "system" } },
     });
+  }
+
+  /**
+   * Holds the conversation's row until the transaction ends, so two sends
+   * that each check something about it before saving go one at a time.
+   * Answers the status it has once held.
+   */
+  static async lockForSend(id: string, db: AppTransactionClient) {
+    const rows = await db.$queryRaw<{ status: string }[]>`
+      SELECT status FROM conversations WHERE id = ${id} FOR UPDATE`;
+    return rows[0]?.status ?? null;
   }
 
   static async findById(id: string) {
