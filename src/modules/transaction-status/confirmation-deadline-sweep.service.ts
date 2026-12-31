@@ -1,4 +1,5 @@
 import { prisma } from "../../utils/prisma";
+import { bookingCache } from "../../utils/cache-namespaces";
 import TransactionStatusSvc from "./transaction-status.service";
 import { InvalidTransitionError } from "./transaction-status.types";
 import NotificationSvc from "../notifications/user-notification.service";
@@ -75,13 +76,17 @@ export default class ConfirmationDeadlineSweepSvc {
       },
     ) => {
       try {
-        await prisma.$transaction((tx) =>
-          TransactionStatusSvc.transition(tx, {
-            id: row.id,
-            kind,
-            action: "expire",
-          }),
+        await prisma.$transaction(
+          (tx) =>
+            TransactionStatusSvc.transition(tx, {
+              id: row.id,
+              kind,
+              action: "expire",
+            }),
+          // May close a payment opened for the old total, at Stripe.
+          { timeout: 20000 },
         );
+        await bookingCache.invalidateAll();
         expired++;
 
         const itemName =

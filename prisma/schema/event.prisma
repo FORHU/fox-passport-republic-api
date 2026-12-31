@@ -260,6 +260,9 @@ model EventAssetTransaction {
   /// over the time it is reserved. Null: priced before this was recorded.
   billingRate          String?
   periods              Int?
+  /// An added item: whether the booking's stored totals count it. Null for a
+  /// package's own line, or one added before this was recorded.
+  inTotal              Boolean?
   // How this line was priced when it was booked (see EventVenueTransaction).
   category             String?
   commissionPct        Decimal?               @db.Decimal(5, 2)
@@ -311,6 +314,9 @@ model EventServiceTransaction {
   /// over the time it is reserved. Null: priced before this was recorded.
   billingRate          String?
   periods              Int?
+  /// An added item: whether the booking's stored totals count it. Null for a
+  /// package's own line, or one added before this was recorded.
+  inTotal              Boolean?
   // How this line was priced when it was booked (see EventVenueTransaction).
   category             String?
   commissionPct        Decimal?               @db.Decimal(5, 2)

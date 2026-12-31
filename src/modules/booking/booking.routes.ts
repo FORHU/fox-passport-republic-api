@@ -42,6 +42,13 @@ router.post(
   bookingVisible,
   BookingCtrl.addAdHocItem,
 );
+// What each listing would add to the total, everything included.
+router.get(
+  "/:id/items/prices",
+  authenticate,
+  bookingVisible,
+  BookingCtrl.previewAddedItems,
+);
 
 // ========== CANCELLATION & REFUND ROUTES ==========
 router.post(

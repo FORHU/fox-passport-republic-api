@@ -97,9 +97,11 @@ import {
   TransactionStatus,
   type PackageBilling,
   type Refund,
+  type BillingRate,
 } from "@prisma/client";
 import { can } from "../../types/permissions";
 import { bookingCache } from "../../utils/cache-namespaces";
+import { lineCharge, moveAddedItem } from "./added-item-totals";
 import {
   assertFoxerNotBlocked,
   blockedDayKeys,
@@ -2575,6 +2577,7 @@ export default class BookingSvc {
 
     try {
       const result = await this.executeAddAdHocItem(input);
+      await this.invalidateCaches();
       await IdempotencySvc.complete({
         endpoint: "POST /bookings/:id/items",
         idempotencyKey: input.idempotencyKey,
@@ -2615,6 +2618,116 @@ export default class BookingSvc {
     return lineSnapshot(breakdown.lines[0]);
   }
 
+  /**
+   * What adding a listing to this Event costs: its own rate over the event's
+   * dates (api#860, B8: hourly by hours, daily by days, one-time once, flat
+   * gear once in all), with the commission and fees on the whole line. The
+   * price shown before adding and the one stored both come from here.
+   */
+  private static async priceAddedItem(
+    event: {
+      startAt: Date;
+      endAt: Date;
+      commissionPct: Prisma.Decimal | null;
+    },
+    kind: "asset" | "service",
+    listing: {
+      id: string;
+      category: string;
+      price: Prisma.Decimal;
+      billingRate: BillingRate;
+    },
+    quantity: number,
+  ) {
+    const periods = calculateBillingPeriods(
+      event.startAt,
+      event.endAt,
+      listing.billingRate,
+    );
+    const agreedPrice = listing.price
+      .mul(billedQuantity(listing.billingRate, quantity))
+      .mul(periods);
+    assertLineFits(agreedPrice.toNumber());
+    const line = {
+      agreedPrice,
+      billingRate: listing.billingRate,
+      periods,
+      ...(await this.adHocSnapshot(event.commissionPct, {
+        kind,
+        listingId: listing.id,
+        category: listing.category,
+        unitPrice: listing.price.mul(periods),
+        quantity,
+        billingRate: listing.billingRate,
+      })),
+    };
+    return { line, charge: lineCharge(line) };
+  }
+
+  /**
+   * What each listing would add to an unpaid booking's total, everything
+   * included, so the customer sees the full price before adding it. A listing
+   * that isn't offered now is left out. Whether it is free on the event's
+   * dates is checked when it is added.
+   */
+  static async previewAddedItems(input: {
+    bookingId: string;
+    userId: string;
+    kind: "asset" | "service";
+    itemIds: string[];
+    quantity?: number;
+  }) {
+    const booking = await prisma.booking.findUnique({
+      where: { id: input.bookingId },
+      include: { event: true },
+    });
+    if (!booking || booking.userId !== input.userId) {
+      throw new BookingError("Booking not found", 404);
+    }
+    const quantity = input.kind === "asset" ? (input.quantity ?? 1) : 1;
+    const select = {
+      id: true,
+      category: true,
+      price: true,
+      billingRate: true,
+      currency: true,
+    } as const;
+    const ids = { in: input.itemIds };
+    const listings =
+      input.kind === "asset"
+        ? await prisma.asset.findMany({
+            where: {
+              id: ids,
+              deletedAt: null,
+              status: { in: ["available", "reserved"] },
+            },
+            select,
+          })
+        : await prisma.service.findMany({
+            where: { id: ids, deletedAt: null, status: "available" },
+            select,
+          });
+    return {
+      totalAmount: booking.totalAmount.toNumber(),
+      items: await Promise.all(
+        listings.map(async (listing) => {
+          const { charge } = await this.priceAddedItem(
+            booking.event,
+            input.kind,
+            listing,
+            quantity,
+          );
+          return {
+            itemId: listing.id,
+            currency: listing.currency,
+            amount: charge.toNumber(),
+            newTotalAmount: booking.totalAmount.add(charge).toNumber(),
+          };
+        }),
+      ),
+    };
+  }
+
   private static async executeAddAdHocItem(input: {
     bookingId: string;
     userId: string;
@@ -2652,134 +2765,111 @@ export default class BookingSvc {
     );
 
     try {
-      return await prisma.$transaction(async (tx) => {
-        // The booking before its listings, as checkout and a Supplier swap, and
-        // still unpaid: nothing is added to one that just closed (api#930).
-        await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${booking.id} FOR UPDATE`;
-        const now = await tx.booking.findUnique({
-          where: { id: booking.id },
-          select: { status: true },
-        });
-        if (now?.status !== BookingStatus.pending) {
-          throw new BookingError(
-            "Items can only be added while the booking is still pending payment",
-            400,
-          );
-        }
-        await AvailabilitySvc.reserve(tx, [
-          {
-            kind: input.kind,
-            itemId: input.itemId,
-            dateRange,
-            eventId: booking.eventId,
-            quantity:
-              input.kind === "asset" ? (input.quantity ?? 1) : undefined,
-          },
-        ]);
+      return await prisma.$transaction(
+        async (tx) => {
+          // The booking before its listings, as checkout and a Supplier swap, and
+          // still unpaid: nothing is added to one that just closed (api#930).
+          await tx.$executeRaw`SELECT id FROM bookings WHERE id = ${booking.id} FOR UPDATE`;
+          const now = await tx.booking.findUnique({
+            where: { id: booking.id },
+            select: { status: true },
+          });
+          if (now?.status !== BookingStatus.pending) {
+            throw new BookingError(
+              "Items can only be added while the booking is still pending payment",
+              400,
+            );
+          }
+          await AvailabilitySvc.reserve(tx, [
+            {
+              kind: input.kind,
+              itemId: input.itemId,
+              dateRange,
+              eventId: booking.eventId,
+              quantity:
+                input.kind === "asset" ? (input.quantity ?? 1) : undefined,
+            },
+          ]);
 
-        if (input.kind === "asset") {
-          const asset = await tx.asset.findUnique({
+          if (input.kind === "asset") {
+            const asset = await tx.asset.findUnique({
+              where: { id: input.itemId },
+            });
+            if (!asset || asset.deletedAt) {
+              throw new BookingError("Asset not found or unavailable", 404);
+            }
+            // Only gear its owner offers right now (`reserved` stays live).
+            if (asset.status !== "available" && asset.status !== "reserved") {
+              throw new BookingError(
+                "This item isn't currently offered",
+                409,
+                "LISTING_UNAVAILABLE",
+              );
+            }
+            const quantity = input.quantity ?? 1;
+            const { line } = await this.priceAddedItem(
+              booking.event,
+              "asset",
+              asset,
+              quantity,
+            );
+            await moveAddedItem(tx, booking, line, "in");
+            return tx.eventAssetTransaction.create({
+              data: {
+                eventId: booking.eventId,
+                bookingId: booking.id,
+                assetId: asset.id,
+                providerId: asset.ownerId,
+                quantity,
+                ...line,
+                inTotal: true,
+                currency: asset.currency,
+                status: "pending_provider_confirmation",
+                confirmationDeadline,
+                included: true,
+              },
+            });
+          }
+
+          const service = await tx.service.findUnique({
             where: { id: input.itemId },
           });
-          if (!asset || asset.deletedAt) {
-            throw new BookingError("Asset not found or unavailable", 404);
+          if (!service || service.deletedAt) {
+            throw new BookingError("Service not found or unavailable", 404);
           }
-          // Only gear its owner offers right now (`reserved` stays live).
-          if (asset.status !== "available" && asset.status !== "reserved") {
+          // A paused, archived or unapproved service can't be added.
+          if (service.status !== "available") {
             throw new BookingError(
-              "This item isn't currently offered",
+              "This service isn't currently offered",
               409,
               "LISTING_UNAVAILABLE",
             );
           }
-          const quantity = input.quantity ?? 1;
-          // Its own rate over the event's dates (api#860, B8): hourly by
-          // hours, daily by days, one-time once; flat gear once in all.
-          const periods = calculateBillingPeriods(
-            booking.event.startAt,
-            booking.event.endAt,
-            asset.billingRate,
+          const { line } = await this.priceAddedItem(
+            booking.event,
+            "service",
+            service,
+            1,
           );
-          assertLineFits(
-            asset.price.toNumber() *
-              billedQuantity(asset.billingRate, quantity) *
-              periods,
-          );
-          return tx.eventAssetTransaction.create({
+          await moveAddedItem(tx, booking, line, "in");
+          return tx.eventServiceTransaction.create({
             data: {
               eventId: booking.eventId,
               bookingId: booking.id,
-              assetId: asset.id,
-              providerId: asset.ownerId,
-              quantity,
-              // Flat-rate gear is one price whatever the quantity (api#859).
-              agreedPrice:
-                asset.price.toNumber() *
-                billedQuantity(asset.billingRate, quantity) *
-                periods,
-              billingRate: asset.billingRate,
-              periods,
-              ...(await this.adHocSnapshot(booking.event.commissionPct, {
-                kind: "asset",
-                listingId: asset.id,
-                category: asset.category,
-                // The fees are on the whole line, over its periods.
-                unitPrice: asset.price.mul(periods),
-                quantity,
-                billingRate: asset.billingRate,
-              })),
-              currency: asset.currency,
+              serviceId: service.id,
+              providerId: service.ownerId,
+              ...line,
+              inTotal: true,
+              currency: service.currency,
               status: "pending_provider_confirmation",
               confirmationDeadline,
               included: true,
             },
           });
-        }
-
-        const service = await tx.service.findUnique({
-          where: { id: input.itemId },
-        });
-        if (!service || service.deletedAt) {
-          throw new BookingError("Service not found or unavailable", 404);
-        }
-        // A paused, archived or unapproved service can't be added.
-        if (service.status !== "available") {
-          throw new BookingError(
-            "This service isn't currently offered",
-            409,
-            "LISTING_UNAVAILABLE",
-          );
-        }
-        // Its own rate over the event's dates (api#860, B8).
-        const periods = calculateBillingPeriods(
-          booking.event.startAt,
-          booking.event.endAt,
-          service.billingRate,
-        );
-        assertLineFits(service.price.toNumber() * periods);
-        return tx.eventServiceTransaction.create({
-          data: {
-            eventId: booking.eventId,
-            bookingId: booking.id,
-            serviceId: service.id,
-            providerId: service.ownerId,
-            agreedPrice: service.price.mul(periods),
-            billingRate: service.billingRate,
-            periods,
-            ...(await this.adHocSnapshot(booking.event.commissionPct, {
-              kind: "service",
-              listingId: service.id,
-              category: service.category,
-              unitPrice: service.price.mul(periods),
-              billingRate: service.billingRate,
-            })),
-            currency: service.currency,
-            status: "pending_provider_confirmation",
-            confirmationDeadline,
-            included: true,
-          },
-        });
-      });
+        },
+        // May close a payment opened for the old total, at Stripe.
+        { timeout: 20000 },
+      );
     } catch (err) {
       if (err instanceof AvailabilityConflictError) {
         throw new BookingError(err.message, 409, "AVAILABILITY_CONFLICT");

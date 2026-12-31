@@ -146,6 +146,8 @@ interface LineRow {
   quantity: number;
   /** The periods an added item was charged for (api#860); null otherwise. */
   periods: number | null;
+  /** An added item: whether the booking's totals count it (null: older). */
+  inTotal: boolean | null;
   /** The line's full charge as booked: the Supplier's price plus fees. */
   charge: Prisma.Decimal;
   listingId: string;
@@ -196,6 +198,14 @@ const chargeOf = (r: {
     .add(r.platformFeeAmount ?? 0)
     .add(r.processingFeeAmount ?? 0);
 
+/**
+ * Whether the booking's total leaves this added item out: it was turned down
+ * or removed before paying. Its replacement is then paid in full, not for the
+ * difference.
+ */
+const leftOut = (row: Pick<LineRow, "periods" | "inTotal">) =>
+  row.periods != null && row.inTotal === false;
+
 /** Sentinel used to roll back an availability check that passed. */
 class Probe extends Error {}
 
@@ -242,6 +252,7 @@ export default class EventEditSvc {
           status: true,
           quantity: true,
           periods: true,
+          inTotal: true,
           ...PRICED,
           asset: { select: { id: true, category: true, name: true } },
           event: EVENT_FIELDS,
@@ -265,6 +276,7 @@ export default class EventEditSvc {
           bookingId: true,
           status: true,
           periods: true,
+          inTotal: true,
           ...PRICED,
           service: { select: { id: true, category: true, name: true } },
           event: EVENT_FIELDS,
@@ -298,6 +310,7 @@ export default class EventEditSvc {
           ...t,
           quantity: 1,
           periods: null,
+          inTotal: null,
           charge: chargeOf(t),
           listingId: t.venue.id,
           category: t.venue.category,
@@ -657,7 +670,8 @@ export default class EventEditSvc {
    * the Event Foxer's commission, fees) from the old line to its replacement.
    * The commission of an event paid in one payment is paid out from there, so
    * left as it was the Event Foxer would keep a share the new Supplier is now
-   * paid (api#858). An added item is in none of these totals.
+   * paid (api#858). An added item is in these totals too, unless it was added
+   * before that was recorded.
    */
   private static async moveStoredShares(
     tx: Prisma.TransactionClient,
@@ -666,7 +680,8 @@ export default class EventEditSvc {
     bookingId: string,
     snapshot: Awaited<ReturnType<typeof this.priceReplacement>>["snapshot"],
   ) {
-    if (row.periods != null || !("commissionAmount" in snapshot)) return;
+    if (row.periods != null && row.inTotal == null) return;
+    if (!("commissionAmount" in snapshot)) return;
     const args = {
       where: { id: row.id },
       select: {
@@ -676,14 +691,23 @@ export default class EventEditSvc {
         processingFeeAmount: true,
       },
     } as const;
-    const old =
+    const stored =
       kind === "asset"
         ? await tx.eventAssetTransaction.findUniqueOrThrow(args)
         : kind === "service"
           ? await tx.eventServiceTransaction.findUniqueOrThrow(args)
           : await tx.eventVenueTransaction.findUniqueOrThrow(args);
     // Priced before lines stored their parts: nothing to move.
-    if (old.commissionAmount == null) return;
+    if (stored.commissionAmount == null) return;
+    const zero = new Prisma.Decimal(0);
+    const old = leftOut(row)
+      ? {
+          agreedPrice: zero,
+          commissionAmount: zero,
+          platformFeeAmount: zero,
+          processingFeeAmount: zero,
+        }
+      : stored;
     const change = (now: Prisma.Decimal.Value, was: Prisma.Decimal | null) => ({
       increment: new Prisma.Decimal(now).sub(was ?? 0),
     });
@@ -709,6 +733,26 @@ export default class EventEditSvc {
       where: { id: bookingId },
       data: { hostMarkup: commission, platformFee, processingFee },
     });
+  }
+
+  /** Under the booking's lock: the item is in or out of the total as read. */
+  private static async stillCounted(
+    tx: Prisma.TransactionClient,
+    kind: ConflictKind,
+    row: LineRow,
+  ) {
+    const args = { where: { id: row.id }, select: { inTotal: true } } as const;
+    const now =
+      kind === "asset"
+        ? await tx.eventAssetTransaction.findUniqueOrThrow(args)
+        : await tx.eventServiceTransaction.findUniqueOrThrow(args);
+    if (now.inTotal !== row.inTotal) {
+      throw new AppError(
+        "This item changed since the replacement was proposed. Ask your host to propose it again.",
+        409,
+        "PROPOSAL_PRICE_CHANGED",
+      );
+    }
   }
 
   /** The replacement's price and how it is charged, from the server's rates. */
@@ -837,6 +881,7 @@ export default class EventEditSvc {
     }
 
     const { charge } = await this.priceReplacement(input.kind, row, candidate);
+    const current = leftOut(row) ? new Prisma.Decimal(0) : row.charge;
     let proposal;
     try {
       proposal = await prisma.eventEditProposal.create({
@@ -848,9 +893,9 @@ export default class EventEditSvc {
           replacesTransactionId: row.id,
           itemId: candidate.itemId,
           quantity: input.kind === "asset" ? row.quantity || 1 : 1,
-          currentPrice: row.charge,
+          currentPrice: current,
           proposedPrice: charge,
-          priceDelta: charge.sub(row.charge),
+          priceDelta: charge.sub(current),
           note: input.note?.trim() || null,
           expiresAt: new Date(now.getTime() + PROPOSAL_HOURS * 3_600_000),
         },
@@ -1079,6 +1124,7 @@ export default class EventEditSvc {
     proposedById: string;
     itemId: string | null;
     proposedPrice: Prisma.Decimal;
+    currentPrice: Prisma.Decimal;
   }) {
     const p = swapOf(proposal);
     const kind = p.kind as ConflictKind;
@@ -1107,6 +1153,9 @@ export default class EventEditSvc {
     // The citizen agreed to the price they were shown. If the listing's price
     // has moved since, this proposal ends and the host proposes it again.
     if (!charge.equals(p.proposedPrice)) throw priceMoved();
+    // Turned down or removed since: the difference they agreed to is no longer
+    // what the replacement adds.
+    if (leftOut(row) && !p.currentPrice.isZero()) throw priceMoved();
     return { kind, row, candidate, snapshot };
   }
 
@@ -1611,6 +1660,12 @@ export default class EventEditSvc {
         ]);
 
         let line: { id: string; providerId: string };
+        const counted =
+          row.inTotal == null
+            ? {}
+            : await this.stillCounted(tx, kind, row).then(() => ({
+                inTotal: true,
+              }));
         if (kind === "asset") {
           const asset = await tx.asset.findUniqueOrThrow({
             where: { id: candidate.itemId },
@@ -1619,6 +1674,7 @@ export default class EventEditSvc {
           line = await tx.eventAssetTransaction.create({
             data: {
               ...base,
+              ...counted,
               assetId: candidate.itemId,
               providerId: asset.ownerId,
               quantity: p.quantity,
@@ -1640,6 +1696,7 @@ export default class EventEditSvc {
           line = await tx.eventServiceTransaction.create({
             data: {
               ...base,
+              ...counted,
               serviceId: candidate.itemId,
               providerId: service.ownerId,
               currency: service.currency,

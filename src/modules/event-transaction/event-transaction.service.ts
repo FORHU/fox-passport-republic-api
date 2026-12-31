@@ -6,6 +6,7 @@ import PricingSvc from "../pricing/pricing.service";
 import { commissionPctOf, lineSnapshot } from "../pricing/event-breakdown";
 import { SupplierDeclineReason, TransactionStatus } from "@prisma/client";
 import { prisma, AppTransactionClient } from "../../utils/prisma";
+import { bookingCache } from "../../utils/cache-namespaces";
 import { bookingLink } from "../../utils/notification-links";
 import AvailabilitySvc from "../availability/availability.service";
 import TransactionStatusSvc from "../transaction-status/transaction-status.service";
@@ -256,17 +257,21 @@ export default class EventTransactionSvc {
     /** The Supplier's reason and note on reject or decline (api#476). */
     answer?: { reason: SupplierDeclineReason; note?: string },
   ) {
-    const updated = await prisma.$transaction((tx) =>
-      TransactionStatusSvc.transition(tx, {
-        id,
-        kind: type,
-        action,
-        actorId,
-        cause,
-        reason: answer?.reason,
-        note: answer?.note,
-      }),
+    const updated = await prisma.$transaction(
+      (tx) =>
+        TransactionStatusSvc.transition(tx, {
+          id,
+          kind: type,
+          action,
+          actorId,
+          cause,
+          reason: answer?.reason,
+          note: answer?.note,
+        }),
+      // May close a payment opened for the old total, at Stripe.
+      { timeout: 20000 },
     );
+    await bookingCache.invalidateAll();
     if (action === "decline") {
       await this.notifyDeclined(type, updated, cause, answer?.reason).catch(
         (err) =>

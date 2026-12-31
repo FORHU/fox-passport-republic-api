@@ -1,5 +1,6 @@
 import { SupplierDeclineReason, TransactionStatus } from "@prisma/client";
 import { AppTransactionClient } from "../../utils/prisma";
+import { moveAddedItem } from "../booking/added-item-totals";
 import {
   TransactionKind,
   TransactionAction,
@@ -137,6 +138,7 @@ export default class TransactionStatusSvc {
   static async transition(tx: AppTransactionClient, args: TransitionArgs) {
     await this.lockBooking(tx, args);
     const updated = await this.transitionLine(tx, args);
+    await this.dropFromTotal(tx, args, updated);
     const answered =
       args.action === "confirm" ||
       args.action === "reject" ||
@@ -151,6 +153,30 @@ export default class TransactionStatusSvc {
       });
     }
     return updated;
+  }
+
+  /**
+   * An added item its Supplier turned down, or the customer removed, is no
+   * longer paid for. Only while the booking is unpaid: a paid one keeps what
+   * was paid, and refunds are worked out against it.
+   */
+  private static async dropFromTotal(
+    tx: AppTransactionClient,
+    { kind, id, action }: TransitionArgs,
+    line: Awaited<ReturnType<typeof TransactionStatusSvc.transitionLine>>,
+  ) {
+    if (action === "confirm" || kind === "venue") return;
+    if (!("inTotal" in line) || line.inTotal !== true || !line.bookingId)
+      return;
+    const booking = await tx.booking.findUnique({
+      where: { id: line.bookingId },
+      select: { id: true, eventId: true, status: true },
+    });
+    if (booking?.status !== "pending") return;
+    await moveAddedItem(tx, booking, line, "out");
+    const out = { where: { id }, data: { inTotal: false } };
+    if (kind === "asset") await tx.eventAssetTransaction.update(out);
+    else await tx.eventServiceTransaction.update(out);
   }
 
   /**
