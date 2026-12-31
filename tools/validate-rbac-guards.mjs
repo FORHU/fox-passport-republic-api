@@ -370,6 +370,9 @@ const ALLOW_LIST = new Set([
   // The host leaves an unpaid booking (ADR 0011): the service allows only the
   // event's own organizer.
   "booking.routes.ts POST /:id/decline",
+  // What an added item would cost: the service answers 404 to anyone but the
+  // booking's own customer, as adding the item does.
+  "booking.routes.ts GET /:id/items/prices",
   // The applicant withdraws their own open role application (api#367): the
   // service answers 404 for anyone else's request. Self-service, so no
   // capability permission applies.
