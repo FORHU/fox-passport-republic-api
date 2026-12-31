@@ -11,6 +11,8 @@ WORKDIR /app
 # Copy package files, prisma config, and schema first for better caching
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml prisma.config.js ./
 COPY prisma ./prisma/
+# prisma.config.js loads this check, and the install below runs Prisma
+COPY src/utils/database-safety.ts ./src/utils/
 
 # Install dependencies using pnpm
 RUN pnpm install --frozen-lockfile

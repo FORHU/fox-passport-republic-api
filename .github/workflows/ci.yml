@@ -81,3 +81,19 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  # The steps above never build the server image, so a broken Dockerfile used
+  # to show up only when a release was deployed.
+  image:
+    name: Server image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build the image
+        run: docker build -t api-smoke .
+
+      - name: Update a database and start it
+        run: bash tools/smoke-image.sh api-smoke
