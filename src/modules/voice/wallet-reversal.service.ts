@@ -3,9 +3,11 @@ import Stripe from "stripe";
 import type { PurchaseKind, WalletPurchase } from "@prisma/client";
 import { STRIPE_SECRET_KEY } from "../../config";
 import type { AppTransactionClient } from "../../utils/prisma";
+import PaymentDisputeRepo from "../payment/payment-dispute.repository";
 import NotificationService from "../notifications/user-notification.service";
 import VoiceRepo from "./voice.repository";
 import VoiceShopRepo from "./voice-shop.repository";
+import WalletLossRepo from "./wallet-loss.repository";
 
 const stripe = new Stripe(STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-08-27.basil",
@@ -26,9 +28,9 @@ const unitsOf = (p: WalletPurchase) =>
  * undone: a refund the law asks for, a card used without permission, a
  * chargeback. Then what it bought goes back too, as far as it is unspent.
  *
- * What was already spent is not taken from earned Tokens or from later
- * purchases: whether it may be is the owner's decision. It stays on the
- * purchase as `reversedUnits - takenBackUnits`.
+ * What was already spent is never taken from earned Tokens or from later
+ * purchases: FoxPassport bears it (owner's decision D19). It stays on the
+ * purchase as `reversedUnits - takenBackUnits`, and in money in `WalletLoss`.
  */
 export default class WalletReversalSvc {
   /**
@@ -39,8 +41,11 @@ export default class WalletReversalSvc {
    * Tokens or voice messages.
    */
   static async sync(paymentIntentId: string): Promise<boolean> {
-    const purchaseId = (await VoiceShopRepo.findByIntent(paymentIntentId))?.id;
-    if (!purchaseId) return false;
+    const found = await VoiceShopRepo.findByIntent(paymentIntentId);
+    if (!found) return false;
+    const purchaseId = found.id;
+    // A chargeback may be told before the purchase is known by its payment.
+    await PaymentDisputeRepo.linkPurchase(paymentIntentId, found);
     const share = await this.reversedShare(paymentIntentId);
     const change = await VoiceRepo.transaction(async (tx) => {
       const before = await VoiceShopRepo.lockPurchase(tx, purchaseId);
@@ -92,6 +97,7 @@ export default class WalletReversalSvc {
       reversedAt:
         moved !== 0 || !purchase.reversedAt ? new Date() : purchase.reversedAt,
     });
+    await this.recordLoss(tx, saved);
     return { purchase: saved, moved };
   }
 
@@ -112,14 +118,43 @@ export default class WalletReversalSvc {
       const want = Math.min(left, p.reversedUnits - p.takenBackUnits);
       if (want <= 0) continue;
       const taken = await this.take(tx, userId, kind, want);
-      await VoiceShopRepo.setReversal(tx, id, {
+      const saved = await VoiceShopRepo.setReversal(tx, id, {
         reversedUnits: p.reversedUnits,
         takenBackUnits: p.takenBackUnits + taken,
         reversedAt: new Date(),
       });
+      await this.recordLoss(tx, saved);
       left -= taken;
       if (left <= 0) return;
     }
+  }
+
+  /**
+   * Writes down how the loss on a purchase changed, if it did. The purchase must
+   * be locked, so the same change is never written twice.
+   */
+  private static async recordLoss(
+    tx: AppTransactionClient,
+    purchase: WalletPurchase,
+  ) {
+    const total = unitsOf(purchase);
+    if (purchase.status !== "completed" || !purchase.pricePhp || total <= 0) {
+      return;
+    }
+    const units = purchase.reversedUnits - purchase.takenBackUnits;
+    const amount = purchase.pricePhp.mul(units).div(total).toDecimalPlaces(2);
+    const before = await WalletLossRepo.of(tx, purchase.id);
+    const change = {
+      units: units - before.units,
+      amount: amount.sub(before.amount),
+    };
+    if (change.units === 0 && change.amount.isZero()) return;
+    await WalletLossRepo.add(tx, {
+      purchaseId: purchase.id,
+      userId: purchase.userId,
+      paymentIntentId: purchase.paymentIntentId,
+      ...change,
+    });
   }
 
   private static async take(
@@ -163,6 +198,11 @@ export default class WalletReversalSvc {
       type: "reversed",
       key: `reversal:${crypto.randomUUID()}`,
     });
+  }
+
+  /** The loss ledger, for admins. */
+  static losses(page: number, limit: number) {
+    return WalletLossRepo.list(page, limit);
   }
 
   /** How much of the payment is gone, from 0 to 1. */

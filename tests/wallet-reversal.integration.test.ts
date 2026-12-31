@@ -150,6 +150,13 @@ const spend = (userId: string, units: number) =>
     where: { userId },
     data: { purchasedCoins: { decrement: units } },
   });
+const losses = async (purchaseId: string) =>
+  (
+    await prisma.walletLoss.findMany({
+      where: { purchaseId },
+      orderBy: { createdAt: "asc" },
+    })
+  ).map((l) => [l.units, l.amount.toFixed(2)]);
 const row = (id: string) =>
   prisma.walletPurchase.findUniqueOrThrow({ where: { id } });
 
@@ -166,6 +173,7 @@ describe("a Token or voice purchase whose payment is undone", () => {
     await prisma.paymentDispute.deleteMany({
       where: { paymentIntentId: { in: [...h.paid.keys()] } },
     });
+    await prisma.walletLoss.deleteMany({ where: { userId: { in: users } } });
     await prisma.user.deleteMany({ where: { id: { in: users } } });
     vi.restoreAllMocks();
   });
@@ -367,5 +375,145 @@ describe("a Token or voice purchase whose payment is undone", () => {
     await Requests.decline(ben, r.id);
     expect((await tokens(ana)).bought).toBe(0);
     expect((await row(p.id)).takenBackUnits).toBe(250);
+    // The 40 that were out came back, so nothing is lost any more.
+    expect(await losses(p.id)).toEqual([
+      [40, "8.00"],
+      [-40, "-8.00"],
+    ]);
+  });
+
+  describe("what FoxPassport loses (D19)", () => {
+    const admin = async () => {
+      const id = await person();
+      const token = createTestToken(id, `admin_${run}@test.com`, [], "admin");
+      return (path: string) =>
+        request(app)
+          .get(`/api/v1/admin${path}`)
+          .set("Authorization", `Bearer ${token}`);
+    };
+
+    it("writes nothing when everything was unspent", async () => {
+      const p = await purchase(await person());
+      await pay(p);
+      await refund(p.intent, 5000);
+      expect(await losses(p.id)).toEqual([]);
+    });
+
+    it("writes each change once, and undoes it when a chargeback is won", async () => {
+      const ana = await person(30);
+      const p = await purchase(ana);
+      await pay(p);
+      await spend(ana, 200);
+      await dispute(p.intent, "needs_response", "created");
+      await dispute(p.intent, "under_review", "updated");
+      expect(await losses(p.id)).toEqual([[200, "40.00"]]);
+      await dispute(p.intent, "won", "closed");
+      await dispute(p.intent, "won", "closed");
+      expect(await losses(p.id)).toEqual([
+        [200, "40.00"],
+        [-200, "-40.00"],
+      ]);
+      expect(await tokens(ana)).toEqual({ earned: 30, bought: 50 });
+    });
+
+    it("adds up to the exact price over uneven part refunds", async () => {
+      const ana = await person();
+      const p = await purchase(ana, "token_pack", 7);
+      await pay(p);
+      await spend(ana, 7);
+      for (const total of [1, 1667, 3333, 5000]) await refund(p.intent, total);
+      const { _sum } = await prisma.walletLoss.aggregate({
+        where: { purchaseId: p.id },
+        _sum: { units: true, amount: true },
+      });
+      expect(_sum.units).toBe(7);
+      expect(_sum.amount?.toFixed(2)).toBe("50.00");
+    });
+
+    it("writes it once when the same news arrives four times at once", async () => {
+      const ana = await person();
+      const p = await purchase(ana);
+      await pay(p);
+      await spend(ana, 250);
+      h.paid.get(p.intent)!.refunded = 5000;
+      const { default: Svc } =
+        await import("../src/modules/voice/wallet-reversal.service");
+      await Promise.all([1, 2, 3, 4].map(() => Svc.sync(p.intent)));
+      expect(await losses(p.id)).toEqual([[250, "50.00"]]);
+    });
+
+    it("shows admins the loss, and flags chargebacks worth a look", async () => {
+      const get = await admin();
+      const ana = await person();
+      const [a, b] = [await purchase(ana), await purchase(ana)];
+      await pay(a);
+      await pay(b);
+      type Row = { stripeDisputeId: string; flags: string[] };
+      const flags = async (query: string, intent: string) => {
+        const { body } = await get(`/payment-disputes?limit=100${query}`);
+        return (body.data as Row[]).find(
+          (d) => d.stripeDisputeId === `dp_${intent}`,
+        );
+      };
+
+      await dispute(a.intent, "needs_response", "created");
+      expect(await flags("", a.intent)).toMatchObject({
+        payer: { id: ana, name: "Rev" },
+        purchase: { id: a.id, kind: "token_pack", tokens: 250 },
+        loss: null,
+        flags: [],
+        needsReview: false,
+      });
+      expect(await flags("&review=true", a.intent)).toBeUndefined();
+
+      // The first took its 250 back; the second was spent.
+      await spend(ana, 250);
+      await dispute(b.intent, "needs_response", "created");
+      expect(await flags("", a.intent)).toMatchObject({ flags: ["repeated"] });
+      const second = await flags("&review=true", b.intent);
+      expect(second).toMatchObject({
+        flags: ["repeated", "spent_before_dispute"],
+        loss: "50.00",
+        needsReview: true,
+      });
+
+      const ledger = await get("/wallet-losses?limit=100");
+      expect(ledger.status).toBe(200);
+      expect(ledger.body.data.entries).toContainEqual(
+        expect.objectContaining({
+          purchaseId: b.id,
+          userName: "Rev",
+          kind: "token_pack",
+          units: 250,
+        }),
+      );
+
+      // Winning one leaves a single chargeback, and no loss.
+      await dispute(b.intent, "won", "closed");
+      expect(await flags("&review=true", a.intent)).toBeUndefined();
+      expect(await flags("", b.intent)).toMatchObject({
+        flags: [],
+        loss: null,
+      });
+    });
+
+    it("links a chargeback told before its payment was credited", async () => {
+      const ana = await person();
+      const p = await purchase(ana);
+      await dispute(p.intent, "needs_response", "created");
+      await pay(p);
+      expect(
+        await prisma.paymentDispute.findUnique({
+          where: { stripeDisputeId: `dp_${p.intent}` },
+        }),
+      ).toMatchObject({ payerId: ana, walletPurchaseId: p.id });
+    });
+
+    it("isn't shown to someone who isn't an admin", async () => {
+      const res = await request(app)
+        .get("/api/v1/admin/wallet-losses")
+        .set("Authorization", `Bearer ${createTestToken(await person())}`);
+      expect(res.status).toBe(403);
+    });
   });
 });

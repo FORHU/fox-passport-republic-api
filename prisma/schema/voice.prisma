@@ -113,3 +113,23 @@ model WalletPurchase {
   @@index([paymentIntentId])
   @@map("wallet_purchases")
 }
+
+/// What FoxPassport lost on a Token or voice purchase whose payment was undone
+/// after some of it was spent (owner's decision D19). Rows are only added: when
+/// a chargeback is won, or Tokens come back, a negative one is. The sum of a
+/// purchase's rows is its loss now. No foreign keys: it outlives the account.
+model WalletLoss {
+  id              String   @id @default(uuid())
+  purchaseId      String
+  userId          String
+  paymentIntentId String?
+  // Tokens or messages, and what was paid for them.
+  units           Int
+  amount          Decimal  @db.Decimal(12, 2)
+  currency        String   @default("PHP")
+  createdAt       DateTime @default(now())
+
+  @@index([purchaseId])
+  @@index([createdAt])
+  @@map("wallet_losses")
+}
