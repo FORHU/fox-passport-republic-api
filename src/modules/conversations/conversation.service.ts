@@ -216,13 +216,24 @@ function assertMaySend(
  * In a group outside an event, only Foxers send. #987 keeps citizens out of
  * new ones; a citizen still in one made before can read it and leave, but
  * not send (api#657). Checked at each send, so someone who becomes a Foxer
- * sends again.
+ * sends again. An event's side chat has its own members, the event's Foxers,
+ * who may be on its team without a Foxer role.
  */
 async function assertFoxerMayPost(
-  conversation: { isGroup: boolean; bookingId: string | null },
+  conversation: {
+    isGroup: boolean;
+    bookingId: string | null;
+    foxerEventId: string | null;
+  },
   senderId: string,
 ) {
-  if (!conversation.isGroup || conversation.bookingId) return;
+  if (
+    !conversation.isGroup ||
+    conversation.bookingId ||
+    conversation.foxerEventId
+  ) {
+    return;
+  }
   const sender = await prisma.user.findUnique({
     where: { id: senderId },
     select: { roleType: true, systemRole: true },
@@ -621,6 +632,7 @@ export default class ConversationService {
         // Foxers only, reads it but doesn't send (see assertFoxerMayPost).
         // Read from roleType, which the list has for each participant.
         ...(!c.bookingId &&
+          !c.foxerEvent &&
           !!me &&
           !isFoxer({ roleType: me.user.roleType }) && { readOnly: true }),
         // An event's group chat (api#888): voice only for its citizens; its

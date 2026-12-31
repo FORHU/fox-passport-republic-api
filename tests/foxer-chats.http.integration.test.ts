@@ -168,6 +168,20 @@ describe("Foxers-only side chats (HTTP)", () => {
       content: "Doors at 6",
     });
     expect(res.status).toBe(200);
+    const edited = await api(
+      "patch",
+      `/conversations/${chatId}/messages/${res.body.data.id}`,
+      ben,
+    ).send({ content: "Doors at 7" });
+    expect(edited.status).toBe(200);
+  });
+
+  it("isn't read-only for an organizer's team member with no Foxer role", async () => {
+    const res = await api("get", "/conversations", ben);
+    expect(res.status).toBe(200);
+    const chat = res.body.data.find((c: { id: string }) => c.id === chatId);
+    expect(chat).toBeDefined();
+    expect(chat.readOnly).toBeUndefined();
   });
 
   it("lists the chat for its members", async () => {
