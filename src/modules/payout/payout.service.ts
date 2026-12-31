@@ -1834,9 +1834,9 @@ export default class PayoutSvc {
       amount: tx.agreedPrice,
     });
     // A direct venue booking (the only case Event.voucherId is ever set —
-    // see its schema comment) has exactly one venueTransaction and no
-    // asset/service transactions, so the whole event's discount belongs
-    // unambiguously to that one row. `agreedPrice` was already stored net of
+    // see its schema comment) has exactly one venueTransaction, and only added
+    // items besides it, which no voucher covers: the whole discount belongs
+    // to that one row. `agreedPrice` was already stored net of
     // the discount (BookingSvc.createBooking); add it back here only when
     // the voucher was platform-funded, restoring the venue owner's full cut
     // the same way `itemDue` does.
@@ -1869,15 +1869,24 @@ export default class PayoutSvc {
     ];
   }
 
+  /**
+   * A venue booked on its own. Gear and services may have been added to it
+   * since: then it is told from a package or a quotation by having no template
+   * and being organised by the venue's own owner (BookingSvc.createBooking).
+   */
   private static isDirectVenueBooking(booking: {
+    event: { templateId: string | null; organizerId: string };
     assetTransactions: unknown[];
     serviceTransactions: unknown[];
-    venueTransactions: unknown[];
+    venueTransactions: { providerId: string }[];
   }): boolean {
+    const [venue, ...others] = booking.venueTransactions;
+    if (!venue || others.length > 0) return false;
     return (
-      booking.venueTransactions.length === 1 &&
-      booking.assetTransactions.length === 0 &&
-      booking.serviceTransactions.length === 0
+      booking.assetTransactions.length + booking.serviceTransactions.length ===
+        0 ||
+      (booking.event.templateId === null &&
+        booking.event.organizerId === venue.providerId)
     );
   }
 
