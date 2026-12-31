@@ -29,8 +29,10 @@ import RefundSvc from "../refund/refund.service";
 import { verifyItemPayment } from "../payment/item-payment";
 import {
   noticeItemBookingDisputed,
+  noticeItemBookingLapsed,
   noticeItemBookingPaid,
 } from "../payment/item-booking-notices";
+import { PENDING_PAYMENT_TTL_MS } from "../payment/payment.repository";
 import { AppError, notFound } from "../../utils/errors";
 import {
   assertQuotedTotal,
@@ -593,6 +595,33 @@ export default class ServiceBookingSvc {
 
     announceBookingChanged(booking.userId, booking.service?.ownerId);
     return updated;
+  }
+
+  /**
+   * Cancels service bookings nobody paid for in time, so their dates are free
+   * again: the same limit as an event or venue booking. A payment that still
+   * arrives is given back in full (`confirmPayment`). Returns how many.
+   */
+  static async lapseUnpaid(now: Date, take: number): Promise<number> {
+    const startedBefore = new Date(now.getTime() - PENDING_PAYMENT_TTL_MS);
+    let lapsed = 0;
+    for (const b of await ServiceBookingRepo.findUnpaid(
+      startedBefore,
+      now,
+      take,
+    )) {
+      if (!(await ServiceBookingRepo.cancelUnpaid(b.id, startedBefore, now)))
+        continue;
+      lapsed++;
+      await voidOpenChanges("service", b.id);
+      announceBookingChanged(b.userId, b.service.ownerId);
+      noticeItemBookingLapsed("service", {
+        id: b.id,
+        userId: b.userId,
+        name: b.service.name,
+      });
+    }
+    return lapsed;
   }
 
   /**

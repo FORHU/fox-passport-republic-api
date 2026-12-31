@@ -52,6 +52,21 @@ export function noticeItemBookingPaid(
   });
 }
 
+/** The Citizen hears their booking lapsed because it wasn't paid (api#863). */
+export function noticeItemBookingLapsed(
+  kind: Kind,
+  b: { id: string; userId: string; name?: string | null },
+): void {
+  send({
+    userId: b.userId,
+    type: "BOOKING_AUTO_CANCELLED",
+    title: "Booking cancelled",
+    message: `Your booking for ${b.name ?? "a listing"} was cancelled because it wasn't paid in time.`,
+    kind,
+    bookingId: b.id,
+  });
+}
+
 /** The Supplier hears the Citizen reported a problem. */
 export function noticeItemBookingDisputed(
   kind: Kind,
