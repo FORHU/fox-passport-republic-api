@@ -291,6 +291,12 @@ export default class PaymentController {
       return res.status(400).send(`Webhook Error: ${err.message}`);
     }
 
+    // Connected-account payment events belong to that account. This route
+    // handles platform payments and connected-account lifecycle updates only.
+    if (event.account && event.type !== "account.updated") {
+      return res.json({ received: true });
+    }
+
     // Everything the event means is the service's business - see
     // `docs/REDIS-PLAN.md` §0b. What stays here is the part that is genuinely
     // HTTP: the raw body, the signature header, and the 400s above — plus
