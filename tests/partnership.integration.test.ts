@@ -385,6 +385,45 @@ describe("Partnership Integration Tests", () => {
       expect(investment?.ownerAcceptedById).toBe(venueOwner.id);
     });
 
+    it("does not accept proposal shares that exceed the target's 100% limit", async () => {
+      const first = await PartnershipSvc.createProposal(partnerUser.id, {
+        targetEventId: targetEvent.id,
+        partnershipType: PartnershipType.investment,
+        title: "First 70 percent share",
+        description: "First synthetic proposal",
+        proposedAmount: 100000,
+        revenueSharePercent: 70,
+      });
+      const second = await PartnershipSvc.createProposal(partnerUser.id, {
+        targetEventId: targetEvent.id,
+        partnershipType: PartnershipType.investment,
+        title: "Second 70 percent share",
+        description: "Second synthetic proposal",
+        proposedAmount: 100000,
+        revenueSharePercent: 70,
+      });
+
+      await PartnershipSvc.acceptProposal(first.id, eventOwnerAuth);
+      await expect(
+        PartnershipSvc.acceptProposal(second.id, eventOwnerAuth),
+      ).rejects.toMatchObject({ status: 409, code: "REVENUE_SHARE_LIMIT" });
+
+      const accepted = await prisma.partnershipProposal.findUnique({
+        where: { id: second.id },
+      });
+      const investments = await prisma.partnerInvestment.findMany({
+        where: {
+          targetEventId: targetEvent.id,
+          ownerAcceptedAt: { not: null },
+          revenueSharePercent: { gt: 0 },
+        },
+        select: { id: true, revenueSharePercent: true },
+      });
+      expect(accepted?.status).toBe(PartnershipProposalStatus.pending);
+      expect(investments).toHaveLength(1);
+      expect(investments[0]?.revenueSharePercent).toBe(70);
+    });
+
     it("Accepted sponsorship does NOT create PartnerInvestment", async () => {
       const proposal = await PartnershipSvc.createProposal(partnerUser.id, {
         targetEventId: targetEvent.id,
