@@ -58,6 +58,8 @@ let asset = "";
 let service = "";
 let venue = "";
 const events: string[] = [];
+const invoices: string[] = [];
+const payments: string[] = [];
 
 beforeAll(async () => {
   const person = async (tag: string, extra: object = {}) =>
@@ -115,6 +117,8 @@ afterAll(async () => {
   await prisma.paymentDispute.deleteMany({
     where: { stripeDisputeId: { startsWith: `dp_${run}` } },
   });
+  await prisma.payment.deleteMany({ where: { id: { in: payments } } });
+  await prisma.invoice.deleteMany({ where: { id: { in: invoices } } });
   await prisma.payout.deleteMany({ where: { providerId: mine } });
   const eventId = only(...events);
   await prisma.refund.deleteMany({ where: { booking: { userId: mine } } });
@@ -763,6 +767,130 @@ describe("event, venue and package bookings", () => {
   const moveEnd = async (id: string, endAt: Date) => {
     await prisma.booking.update({ where: { id }, data: { endAt } });
   };
+  const additionalBookingPayment = async (bookingId: string, tag: string) => {
+    const invoice = await prisma.invoice.create({
+      data: {
+        payerId: citizen,
+        subtotalAmount: 500,
+        discountedSubtotal: 500,
+        platformFeeAmount: 0,
+        grossAmount: 500,
+        items: {
+          create: {
+            amount: 500,
+            description: "Additional booking payment test",
+            sourceType: "booking",
+            sourceId: bookingId,
+          },
+        },
+      },
+    });
+    invoices.push(invoice.id);
+    const payment = await prisma.payment.create({
+      data: {
+        invoiceId: invoice.id,
+        amount: 500,
+        method: "card",
+        providerReference: `pi_wait_${run}_${tag}`,
+        status: "paid",
+        paidAt: ago(100),
+      },
+    });
+    payments.push(payment.id);
+    return payment;
+  };
+
+  const disputePayment = (
+    payment: { id: string; providerReference: string | null },
+    tag: string,
+  ) =>
+    prisma.paymentDispute.create({
+      data: {
+        stripeDisputeId: `dp_${run}_${tag}`,
+        stripeChargeId: `ch_${run}_${tag}`,
+        paymentIntentId: payment.providerReference,
+        paymentId: payment.id,
+        amount: 500,
+        currency: "php",
+        reason: "fraudulent",
+        status: "needs_response",
+      },
+    });
+
+  it("holds an event line payout for a disputed booking-level payment", async () => {
+    const id = await make({ end: ago(100) });
+    const line = await prisma.eventVenueTransaction.findFirstOrThrow({
+      where: { bookingId: id },
+    });
+    const payment = await additionalBookingPayment(id, "booking-change");
+    const dispute = await disputePayment(payment, "booking-change");
+
+    await complete(id);
+    await prisma.booking.update({
+      where: { id },
+      data: { status: "completed" },
+    });
+    const created = await rows(id);
+    expect(created.length).toBeGreaterThan(0);
+    expect(created.some((p) => p.sourceId === line.id)).toBe(true);
+    expect(created.every((p) => p.status === "pending")).toBe(true);
+    expect(amounts()).toEqual([]);
+    for (const payout of created) {
+      await prisma.$executeRaw`UPDATE payouts SET "updatedAt" = ${ago(1)} WHERE id = ${payout.id}`;
+    }
+    await PayoutSvc.finishSends(500);
+    expect(amounts()).toEqual([]);
+    expect((await rows(id)).every((p) => p.status === "pending")).toBe(true);
+    await expect(
+      PayoutSvc.retryPayout(created[0].id, {
+        userId: owner,
+        email: "owner@example.com",
+      }),
+    ).rejects.toThrow(/payment disputed/);
+
+    await prisma.paymentDispute.update({
+      where: { id: dispute.id },
+      data: { status: "won" },
+    });
+    const released = await rows(id);
+    expect(
+      await Eligibility.of({
+        providerId: owner,
+        sourceId: line.id,
+        sourceType: "event_venue_transaction",
+      }),
+    ).toMatchObject({ delay: null });
+    for (const payout of released) {
+      await PayoutSvc.retryPayout(payout.id, {
+        userId: owner,
+        email: "owner@example.com",
+      });
+    }
+    expect((await rows(id)).every((p) => p.status === "paid")).toBe(true);
+    expect(amounts()).toHaveLength(created.length);
+  });
+
+  it("does not hold one booking's payout for a different booking's dispute", async () => {
+    const first = await make({ end: ago(100) });
+    const other = await make({ end: ago(100) });
+    const payment = await additionalBookingPayment(other, "unrelated");
+    await disputePayment(payment, "unrelated");
+    await prisma.booking.update({
+      where: { id: first },
+      data: { status: "completed" },
+    });
+    const line = await prisma.eventVenueTransaction.findFirstOrThrow({
+      where: { bookingId: first },
+    });
+
+    expect(
+      await Eligibility.of({
+        providerId: owner,
+        sourceId: line.id,
+        sourceType: "event_venue_transaction",
+      }),
+    ).toMatchObject({ delay: null });
+  });
 
   it("checked in on day 1: recorded for everyone, sent to nobody", async () => {
     const id = await make({ end: ago(-24) });
