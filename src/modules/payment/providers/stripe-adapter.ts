@@ -200,6 +200,7 @@ export class StripeAdapter implements PaymentProvider {
   async refund(
     providerReference: string,
     amount?: number,
+    idempotencyKey?: string,
   ): Promise<RefundData> {
     const refundParams: Stripe.RefundCreateParams = {
       payment_intent: providerReference,
@@ -209,7 +210,10 @@ export class StripeAdapter implements PaymentProvider {
       refundParams.amount = Math.round(amount * 100);
     }
 
-    const refund = await stripe.refunds.create(refundParams);
+    const refund = await stripe.refunds.create(
+      refundParams,
+      idempotencyKey ? { idempotencyKey } : undefined,
+    );
 
     let status: RefundData["status"] = "pending";
     if (refund.status === "succeeded") status = "succeeded";

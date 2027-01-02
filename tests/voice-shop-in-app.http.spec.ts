@@ -101,6 +101,7 @@ describe("paying with the payment sheet (HTTP)", () => {
 
   const intent = vi.spyOn(StripeAdapter.prototype, "createWalletIntent");
   const secret = vi.spyOn(StripeAdapter.prototype, "walletIntentSecret");
+  const refund = vi.spyOn(StripeAdapter.prototype, "refund");
 
   beforeAll(() => {
     process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_secret";
@@ -119,6 +120,10 @@ describe("paying with the payment sheet (HTTP)", () => {
     }));
     secret.mockReset();
     secret.mockImplementation(async (id) => `${id}_secret_x`);
+    refund.mockReset().mockResolvedValue({
+      providerReference: "re_orphan_test",
+      status: "succeeded",
+    });
   });
 
   afterAll(async () => {
@@ -196,7 +201,7 @@ describe("paying with the payment sheet (HTTP)", () => {
     expect((await balance(ana)).remaining).toBe(60);
   });
 
-  it("leaves nothing behind when the payment is cancelled or can't start", async () => {
+  it("expires cancelled purchases but keeps and retries a purchase after Stripe times out", async () => {
     const ana = await person();
     const { id } = (await pay(ana, "/token-packs/token-pack-250/pay")).body
       .data;
@@ -206,12 +211,48 @@ describe("paying with the payment sheet (HTTP)", () => {
     ).toMatchObject({ status: "expired" });
     expect((await balance(ana)).tokens).toMatchObject({ bought: 0 });
 
-    intent.mockRejectedValueOnce(new Error("stripe down"));
-    expect((await pay(ana, "/token-packs/token-pack-250/pay")).status).toBe(
-      502,
-    );
+    const key = newKey();
+    intent.mockRejectedValueOnce(new Error("Stripe response timed out"));
     expect(
-      await prisma.walletPurchase.count({ where: { userId: ana.id } }),
-    ).toBe(1);
+      (await pay(ana, "/token-packs/token-pack-250/pay", key)).status,
+    ).toBe(502);
+    const retained = await prisma.walletPurchase.findUnique({
+      where: { key: `${ana.id}:${key}` },
+    });
+    if (!retained) throw new Error("The pending purchase was deleted");
+    expect(retained).toMatchObject({
+      status: "pending",
+      paymentIntentId: null,
+    });
+
+    const retry = await pay(ana, "/token-packs/token-pack-250/pay", key);
+    expect(retry.status).toBe(200);
+    expect(retry.body.data.id).toBe(retained.id);
+    await deliver(retained.id);
+    await deliver(retained.id);
+    expect((await balance(ana)).tokens).toMatchObject({ bought: 250 });
+    expect(
+      await prisma.walletPurchase.findUnique({ where: { id: retained.id } }),
+    ).toMatchObject({ status: "completed" });
+  });
+
+  it("requests one idempotent refund when a successful intent has no purchase", async () => {
+    const orphanId = `missing-${run}`;
+    await deliver(orphanId);
+    await deliver(orphanId);
+
+    expect(refund).toHaveBeenCalledTimes(2);
+    expect(refund).toHaveBeenNthCalledWith(
+      1,
+      `pi_${orphanId}`,
+      undefined,
+      `wallet-orphan:pi_${orphanId}`,
+    );
+    expect(refund).toHaveBeenNthCalledWith(
+      2,
+      `pi_${orphanId}`,
+      undefined,
+      `wallet-orphan:pi_${orphanId}`,
+    );
   });
 });

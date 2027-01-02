@@ -182,7 +182,6 @@ export default class VoiceShopService {
       });
     } catch (e) {
       console.error("Wallet checkout could not be started:", e);
-      await VoiceShopRepo.removePending(purchase.id);
       throw new AppError("Payment couldn't be started. Try again.", 502);
     }
     return receipt(
@@ -262,7 +261,6 @@ export default class VoiceShopService {
       return { ...receipt(saved), clientSecret: intent.clientSecret };
     } catch (e) {
       console.error("In-app payment could not be started:", e);
-      await VoiceShopRepo.removePending(purchase.id);
       throw new AppError("Payment couldn't be started. Try again.", 502);
     }
   }
@@ -332,7 +330,25 @@ export default class VoiceShopService {
   ) {
     const purchase = await VoiceShopRepo.findPurchase(purchaseId);
     if (!purchase) {
-      console.error(`Payment ${paidRef} has no purchase`);
+      console.error(
+        `[PAYMENT-ATTENTION] Payment ${paidRef} has no wallet purchase`,
+      );
+      if (!paymentIntentId) {
+        throw new Error(
+          `Payment ${paidRef} has no purchase or refundable intent`,
+        );
+      }
+      const refund = await stripeAdapter.refund(
+        paymentIntentId,
+        undefined,
+        `wallet-orphan:${paymentIntentId}`,
+      );
+      if (refund.status === "failed") {
+        throw new Error(`Could not refund orphan wallet payment ${paidRef}`);
+      }
+      console.error(
+        `[PAYMENT-ATTENTION] Refund ${refund.providerReference} for orphan wallet payment ${paidRef} is ${refund.status}`,
+      );
       return;
     }
     if (

@@ -256,7 +256,7 @@ describe("buying voice messages and Tokens (HTTP)", () => {
     expect((await wallet(ana)).messages).toBe(60);
   });
 
-  it("leaves nothing behind when a checkout expires or can't start", async () => {
+  it("expires cancelled purchases but keeps and retries a purchase after Stripe times out", async () => {
     const ana = await person();
     const { id } = (await topUp(ana)).body.data;
     await deliver(id, { payment_status: "unpaid" }, "checkout.session.expired");
@@ -264,11 +264,27 @@ describe("buying voice messages and Tokens (HTTP)", () => {
       await prisma.walletPurchase.findUnique({ where: { id } }),
     ).toMatchObject({ status: "expired" });
 
-    session.mockRejectedValueOnce(new Error("stripe down"));
-    expect((await topUp(ana)).status).toBe(502);
+    const key = newKey();
+    session.mockRejectedValueOnce(new Error("Stripe response timed out"));
+    expect((await topUp(ana, key)).status).toBe(502);
+    const retained = await prisma.walletPurchase.findUnique({
+      where: { key: `${ana.id}:${key}` },
+    });
+    if (!retained) throw new Error("The pending purchase was deleted");
+    expect(retained).toMatchObject({
+      status: "pending",
+      stripeSessionId: null,
+    });
+
+    const retry = await topUp(ana, key);
+    expect(retry.status).toBe(200);
+    expect(retry.body.data.id).toBe(retained.id);
+    await deliver(retained.id);
+    await deliver(retained.id);
+    expect((await wallet(ana)).bought).toBe(250);
     expect(
-      await prisma.walletPurchase.count({ where: { userId: ana.id } }),
-    ).toBe(1);
+      await prisma.walletPurchase.findUnique({ where: { id: retained.id } }),
+    ).toMatchObject({ status: "completed" });
   });
 
   it("never lets bought Tokens buy a reward", async () => {
