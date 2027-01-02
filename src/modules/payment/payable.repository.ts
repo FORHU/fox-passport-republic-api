@@ -79,7 +79,13 @@ export default class PayableRepo {
       };
     }
 
-    const paid = { where: { status: PaymentStatus.paid } };
+    const paid = {
+      where: {
+        status: {
+          in: [PaymentStatus.paid, PaymentStatus.partially_refunded],
+        },
+      },
+    };
     const gear = await db.assetBooking.findUnique({
       where: { id },
       select: {
@@ -151,7 +157,9 @@ export default class PayableRepo {
       await tx.payment.findMany({
         where: {
           invoiceId: { in: invoiceIds },
-          status: PaymentStatus.paid,
+          status: {
+            in: [PaymentStatus.paid, PaymentStatus.partially_refunded],
+          },
           ...(exceptReference
             ? {
                 OR: [
