@@ -13,7 +13,7 @@ import { AuthenticatedUser } from "../../types/auth";
 import InvoiceSvc from "../payment/invoice.service";
 import FundingRequestRepo from "../funding-request/funding-request.repository";
 import NotificationService from "../notifications/user-notification.service";
-import { badRequest, forbidden, notFound } from "../../utils/errors";
+import { badRequest, conflict, forbidden, notFound } from "../../utils/errors";
 
 export interface ProposalPayment {
   required: boolean;
@@ -301,9 +301,15 @@ export class PartnershipSvc {
         }
       }
 
-      const updatedProposal = await tx.partnershipProposal.update({
-        where: { id },
+      const transition = await tx.partnershipProposal.updateMany({
+        where: { id, status: PartnershipProposalStatus.pending },
         data: { status: PartnershipProposalStatus.accepted },
+      });
+      if (transition.count !== 1) {
+        throw conflict("Proposal changed. Reload it.");
+      }
+      const updatedProposal = await tx.partnershipProposal.findUniqueOrThrow({
+        where: { id },
       });
 
       // If it's an investment, create PartnerInvestment record conditionally.
@@ -365,10 +371,14 @@ export class PartnershipSvc {
       }
     }
 
-    return prisma.partnershipProposal.update({
-      where: { id },
+    const transition = await prisma.partnershipProposal.updateMany({
+      where: { id, status: PartnershipProposalStatus.pending },
       data: { status: PartnershipProposalStatus.rejected },
     });
+    if (transition.count !== 1) {
+      throw conflict("Proposal changed. Reload it.");
+    }
+    return prisma.partnershipProposal.findUniqueOrThrow({ where: { id } });
   }
 
   static async withdrawProposal(
@@ -392,9 +402,13 @@ export class PartnershipSvc {
       );
     }
 
-    return prisma.partnershipProposal.update({
-      where: { id },
+    const transition = await prisma.partnershipProposal.updateMany({
+      where: { id, status: PartnershipProposalStatus.pending },
       data: { status: PartnershipProposalStatus.withdrawn },
     });
+    if (transition.count !== 1) {
+      throw conflict("Proposal changed. Reload it.");
+    }
+    return prisma.partnershipProposal.findUniqueOrThrow({ where: { id } });
   }
 }
