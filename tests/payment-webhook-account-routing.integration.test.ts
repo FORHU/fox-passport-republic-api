@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 
 const state = vi.hoisted(() => ({
@@ -26,6 +26,7 @@ import PaymentSvc from "../src/modules/payment/payment.service";
 import { prisma } from "../src/utils/prisma";
 
 const run = Math.random().toString(36).slice(2, 10);
+const originalWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 const userIds: string[] = [];
 const eventIds: string[] = [];
 let sequence = 0;
@@ -86,7 +87,16 @@ function post(event: unknown) {
     .send("{}");
 }
 
+beforeAll(() => {
+  process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_secret";
+});
+
 afterAll(async () => {
+  if (originalWebhookSecret === undefined) {
+    delete process.env.STRIPE_WEBHOOK_SECRET;
+  } else {
+    process.env.STRIPE_WEBHOOK_SECRET = originalWebhookSecret;
+  }
   await prisma.paymentProviderEvent.deleteMany({
     where: { provider: "stripe", providerEventId: { in: eventIds } },
   });
