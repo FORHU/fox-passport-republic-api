@@ -21,6 +21,7 @@ type IntentLike = {
   id: string;
   status: string;
   customer?: string | Stripe.Customer | Stripe.DeletedCustomer | null;
+  setup_future_usage?: Stripe.PaymentIntent.SetupFutureUsage | null;
 };
 
 /** States in which Stripe still lets an intent take a customer. */
@@ -92,14 +93,23 @@ export default class SavedCardsService {
   static async withCustomer<T extends IntentLike>(
     intent: T,
     customer: string | null,
+    saveCard = false,
   ): Promise<T> {
-    if (!customer || intent.customer || !OPEN.has(intent.status)) {
+    if (!OPEN.has(intent.status)) {
       return intent;
     }
+    const update: Stripe.PaymentIntentUpdateParams = {};
+    if (!intent.customer && customer) update.customer = customer;
+    if (saveCard && intent.setup_future_usage !== "on_session") {
+      if (!intent.customer && !customer) return intent;
+      update.setup_future_usage = "on_session";
+    }
+    if (Object.keys(update).length === 0) return intent;
     try {
-      return (await stripe.paymentIntents.update(intent.id, {
-        customer,
-      })) as unknown as T;
+      return (await stripe.paymentIntents.update(
+        intent.id,
+        update,
+      )) as unknown as T;
     } catch (e) {
       console.error(`Couldn't give ${intent.id} its customer:`, e);
       return intent;

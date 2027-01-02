@@ -35,6 +35,7 @@ import type { SystemRole } from "@prisma/client";
 import { prisma } from "../src/utils/prisma";
 import { createTestToken } from "./setup";
 import app from "../src/app";
+import PaymentSvc from "../src/modules/payment/payment.service";
 import SavedCardsSvc from "../src/modules/payment/saved-cards.service";
 
 /**
@@ -166,6 +167,28 @@ describe("saved cards (HTTP)", () => {
       expect(await SavedCardsSvc.withCustomer(open, null)).toBe(open);
       expect(stripeApi.updateIntent).not.toHaveBeenCalled();
     });
+
+    it("marks an open payment to save its card when the payer asks", async () => {
+      stripeApi.updateIntent.mockImplementation(async (id, params) => ({
+        id,
+        status: "requires_payment_method",
+        customer: "cus_x",
+        ...params,
+      }));
+      const open = {
+        id: "pi_save_card",
+        status: "requires_payment_method",
+        customer: "cus_x",
+        setup_future_usage: null,
+      };
+
+      const given = await SavedCardsSvc.withCustomer(open, "cus_x", true);
+
+      expect(stripeApi.updateIntent).toHaveBeenCalledWith("pi_save_card", {
+        setup_future_usage: "on_session",
+      });
+      expect(given.setup_future_usage).toBe("on_session");
+    });
   });
 
   describe("GET /payments/cards", () => {
@@ -223,6 +246,37 @@ describe("saved cards (HTTP)", () => {
         },
       ]);
     });
+  });
+
+  it("passes explicit save-card consent through the booking intent route", async () => {
+    const u = await person(`cus_route_${run}`);
+    const create = vi
+      .spyOn(PaymentSvc, "createPaymentIntent")
+      .mockResolvedValue({
+        clientSecret: "pi_test_secret",
+        paymentIntentId: "pi_test",
+        amount: 1000,
+        currency: "PHP",
+      });
+    try {
+      const response = await request(app)
+        .post("/api/v1/payments/create-intent")
+        .set("Authorization", auth(u))
+        .send({
+          bookingId: "00000000-0000-4000-8000-000000000001",
+          saveCard: true,
+        });
+
+      expect(response.status).toBe(200);
+      expect(create).toHaveBeenCalledOnce();
+      expect(create.mock.calls[0]?.[0]).toEqual({
+        bookingId: "00000000-0000-4000-8000-000000000001",
+        saveCard: true,
+      });
+      expect(create.mock.calls[0]?.[1].userId).toBe(u.id);
+    } finally {
+      create.mockRestore();
+    }
   });
 
   describe("DELETE /payments/cards/:id", () => {

@@ -142,6 +142,7 @@ export default class PaymentSvc {
       currency?: string;
       bookingId: string;
       description?: string;
+      saveCard?: boolean;
     },
     viewer: { userId: string },
   ) {
@@ -286,9 +287,16 @@ export default class PaymentSvc {
         // The payer's Stripe customer, so the card can be saved, or a saved
         // one used (api#879).
         const customer = await SavedCardsSvc.customerFor(viewer.userId);
+        if (data.saveCard && !customer) {
+          throw new AppError(
+            "Card saving isn't available right now. Please try again without saving the card.",
+            503,
+            "CARD_SAVING_UNAVAILABLE",
+          );
+        }
         const intent = kept
-          ? await SavedCardsSvc.withCustomer(kept, customer)
-          : await this.makeIntent(data, due, currency, customer);
+          ? await SavedCardsSvc.withCustomer(kept, customer, data.saveCard)
+          : await this.makeIntent(data, due, currency, customer, data.saveCard);
         if (!kept) {
           await PayableRepo.setOpenPaymentIntent(data.bookingId, intent.id, tx);
         }
@@ -368,6 +376,7 @@ export default class PaymentSvc {
     due: number,
     currency: string,
     customer: string | null = null,
+    saveCard = false,
   ): Promise<Stripe.PaymentIntent> {
     const params = {
       amount: due,
@@ -380,6 +389,7 @@ export default class PaymentSvc {
         enabled: true,
       },
       ...(customer ? { customer } : {}),
+      ...(saveCard ? { setup_future_usage: "on_session" as const } : {}),
     };
     // The same booking, amount and wording: the intent already made.
     let idempotencyKey = `booking-pay:${crypto

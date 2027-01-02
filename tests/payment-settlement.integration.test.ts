@@ -33,6 +33,8 @@ type FakeIntent = {
   status: string;
   client_secret: string;
   metadata: Record<string, string>;
+  customer?: string;
+  setup_future_usage?: string;
 };
 type FakeSession = {
   id: string;
@@ -64,6 +66,8 @@ vi.mock("stripe", () => ({
             amount: number;
             currency: string;
             metadata: Record<string, string>;
+            customer?: string;
+            setup_future_usage?: string;
           },
           opts?: { idempotencyKey?: string },
         ) => {
@@ -84,6 +88,8 @@ vi.mock("stripe", () => ({
             status: "requires_payment_method",
             client_secret: `secret_${fake.n}`,
             metadata: params.metadata,
+            customer: params.customer,
+            setup_future_usage: params.setup_future_usage,
           };
           fake.intents.set(intent.id, intent);
           if (opts?.idempotencyKey)
@@ -94,6 +100,11 @@ vi.mock("stripe", () => ({
       retrieve: vi.fn(async (id: string) => {
         if (fake.unreachable) throw new Error("ECONNRESET");
         return { ...fake.intents.get(id)! };
+      }),
+      update: vi.fn(async (id: string, params: Partial<FakeIntent>) => {
+        const intent = fake.intents.get(id)!;
+        Object.assign(intent, params);
+        return { ...intent };
       }),
       cancel: vi.fn(async (id: string) => {
         if (fake.unreachable || fake.cancelFails) throw new Error("ETIMEDOUT");
@@ -880,6 +891,32 @@ describe("taps and races", () => {
     const first = await startIntent(bookingId);
     const second = await startIntent(bookingId);
     expect(second.paymentIntentId).toBe(first.paymentIntentId);
+  });
+
+  it("saves a new card only after consent, including on an open retry", async () => {
+    const { bookingId } = await book();
+    const customer = `cus_${run}_save_card`;
+    await prisma.user.update({
+      where: { id: client },
+      data: { stripeCustomerId: customer },
+    });
+
+    const first = await PaymentSvc.createPaymentIntent(
+      { bookingId },
+      { userId: client },
+    );
+    expect(
+      fake.intents.get(first.paymentIntentId)?.setup_future_usage,
+    ).toBeUndefined();
+
+    const result = await PaymentSvc.createPaymentIntent(
+      { bookingId, saveCard: true },
+      { userId: client },
+    );
+    const intent = fake.intents.get(result.paymentIntentId)!;
+    expect(result.paymentIntentId).toBe(first.paymentIntentId);
+    expect(intent.customer).toBe(customer);
+    expect(intent.setup_future_usage).toBe("on_session");
   });
 
   it("after Pay Now cancelled it, Pay gets a new PaymentIntent, not the cancelled one", async () => {
