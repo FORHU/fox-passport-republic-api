@@ -1,6 +1,6 @@
 import { Prisma, InvestmentType, InventoryCategory } from "@prisma/client";
 import { investmentCache } from "../../utils/cache-namespaces";
-import { prisma } from "../../utils/prisma";
+import { prisma, type AppTransactionClient } from "../../utils/prisma";
 import { totalPages } from "../../utils/pagination";
 
 export function calculateDistanceKm(
@@ -350,8 +350,9 @@ export default class InvestmentRepo {
     at: Date,
     target: { targetVenueId: string } | { targetEventId: string },
     percent: number,
+    db?: AppTransactionClient,
   ) {
-    const result = await prisma.$transaction(async (tx) => {
+    const accept = async (tx: AppTransactionClient) => {
       if ("targetVenueId" in target) {
         await tx.$executeRaw`SELECT 1 FROM "venues" WHERE "id" = ${target.targetVenueId} FOR UPDATE`;
       } else {
@@ -378,7 +379,8 @@ export default class InvestmentRepo {
         data: { ownerAcceptedAt: at, ownerAcceptedById: ownerId },
       });
       return { accepted: count, inForce };
-    });
+    };
+    const result = db ? await accept(db) : await prisma.$transaction(accept);
     await investmentCache.invalidateAll();
     return result;
   }

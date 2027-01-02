@@ -13,7 +13,8 @@ import { AuthenticatedUser } from "../../types/auth";
 import InvoiceSvc from "../payment/invoice.service";
 import FundingRequestRepo from "../funding-request/funding-request.repository";
 import NotificationService from "../notifications/user-notification.service";
-import { badRequest, forbidden, notFound } from "../../utils/errors";
+import InvestmentRepo from "../investment/investment.repository";
+import { AppError, badRequest, forbidden, notFound } from "../../utils/errors";
 
 export interface ProposalPayment {
   required: boolean;
@@ -301,17 +302,19 @@ export class PartnershipSvc {
         }
       }
 
-      const updatedProposal = await tx.partnershipProposal.update({
-        where: { id },
-        data: { status: PartnershipProposalStatus.accepted },
-      });
-
       // If it's an investment, create PartnerInvestment record conditionally.
       // The owner accepting the proposal is their consent to its revenue share
       // (api#537), so the investment starts accepted and pays from then on.
       if (proposal.partnershipType === PartnershipType.investment) {
         const acceptedAt = new Date();
-        await tx.partnerInvestment.create({
+        const target = proposal.targetVenueId
+          ? { targetVenueId: proposal.targetVenueId }
+          : proposal.targetEventId
+            ? { targetEventId: proposal.targetEventId }
+            : null;
+        if (!target) throw badRequest("Investment proposal has no target.");
+
+        const investment = await tx.partnerInvestment.create({
           data: {
             partnerId: proposal.partnerId,
             type: "financial_capital",
@@ -321,13 +324,34 @@ export class PartnershipSvc {
             revenueSharePercent: proposal.revenueSharePercent,
             targetEventId: proposal.targetEventId,
             targetVenueId: proposal.targetVenueId,
-            ownerAcceptedAt: acceptedAt,
-            ownerAcceptedById: caller.userId,
+            ownerAcceptedAt: null,
+            ownerAcceptedById: null,
             status: "active",
           },
         });
+
+        const percent = proposal.revenueSharePercent ?? 0;
+        const { accepted, inForce } = await InvestmentRepo.acceptWithinLimit(
+          investment.id,
+          caller.userId,
+          acceptedAt,
+          target,
+          percent,
+          tx,
+        );
+        if (!accepted) {
+          throw new AppError(
+            `Accepting this ${percent}% share would bring the revenue shares on this ${proposal.targetVenueId ? "venue" : "event"} to ${+(inForce + percent).toFixed(2)}%. Shares already in force total ${+inForce.toFixed(2)}%, so at most ${+Math.max(0, 100 - inForce).toFixed(2)}% can be accepted.`,
+            409,
+            "REVENUE_SHARE_LIMIT",
+          );
+        }
       }
 
+      const updatedProposal = await tx.partnershipProposal.update({
+        where: { id },
+        data: { status: PartnershipProposalStatus.accepted },
+      });
       return updatedProposal;
     });
   }
