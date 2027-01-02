@@ -1519,7 +1519,7 @@ export default class EventCheckoutSvc {
         totalRefunded.toNumber() > 0
           ? `${event.name} was cancelled. ${formatCurrency(totalRefunded.toNumber())} is being refunded.`
           : `${event.name} was cancelled.`,
-      metadata: { link: `/event/${eventId}` },
+      metadata: { link: "/booking" },
     }).catch((e) =>
       console.error("Failed to create event-cancellation notification", e),
     );
