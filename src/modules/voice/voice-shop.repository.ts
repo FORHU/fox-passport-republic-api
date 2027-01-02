@@ -129,12 +129,6 @@ export default class VoiceShopRepo {
     });
   }
 
-  static removePending(id: string) {
-    return prisma.walletPurchase.deleteMany({
-      where: { id, status: "pending" },
-    });
-  }
-
   /** Moves a purchase on once; false when it had already moved. */
   static async move(
     db: Db,

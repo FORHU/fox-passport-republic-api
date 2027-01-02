@@ -41,7 +41,11 @@ export interface PaymentProvider {
   /**
    * Refunds a payment.
    */
-  refund(providerReference: string, amount?: number): Promise<RefundData>;
+  refund(
+    providerReference: string,
+    amount?: number,
+    idempotencyKey?: string,
+  ): Promise<RefundData>;
 
   /**
    * Verifies the signature of an incoming webhook payload.
