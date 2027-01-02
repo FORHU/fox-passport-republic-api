@@ -222,6 +222,37 @@ describe("cancelling a sponsorship (api#956)", () => {
     });
     return { id: proposal.id, invoice: invoice.id, intent };
   };
+  const acceptedProposalForEvent = async (
+    eventStatus: "pending" | "ongoing" | "completed" | "cancelled",
+    endAt: Date,
+  ) => {
+    const event = await prisma.event.create({
+      data: {
+        clientId: host,
+        organizerId: host,
+        name: `Unavailable sponsored event ${run} ${++n}`,
+        description: "x",
+        eventCategory: "corporate",
+        guestCount: 10,
+        totalAmount: 0,
+        eventStatus,
+        startAt: new Date(endAt.getTime() - 3_600_000),
+        endAt,
+      },
+    });
+    const proposal = await prisma.partnershipProposal.create({
+      data: {
+        partnerId: sponsor,
+        targetEventId: event.id,
+        partnershipType: "sponsorship",
+        title: "Stage",
+        description: "x",
+        proposedAmount: 1000,
+        status: "accepted",
+      },
+    });
+    return proposal.id;
+  };
   type Paid = Awaited<ReturnType<typeof paid>>;
   const cancel = (s: Paid) => Sponsorship.cancelSponsorship(s.id, sponsor);
   const allocate = (s: Paid) => Allocation.allocatePayouts(s.invoice);
@@ -367,4 +398,24 @@ describe("cancelling a sponsorship (api#956)", () => {
       refunded: 0,
     });
   });
+
+  it.each([
+    ["cancelled", "cancelled", new Date(Date.now() + 86_400_000)],
+    ["completed", "completed", new Date(Date.now() + 86_400_000)],
+    ["ended", "ongoing", new Date(Date.now() - 3_600_000)],
+  ] as const)(
+    "does not start checkout for a %s event",
+    async (_label, status, endAt) => {
+      const proposalId = await acceptedProposalForEvent(status, endAt);
+
+      await expect(
+        Sponsorship.createSponsorshipCheckout(proposalId, sponsor),
+      ).rejects.toMatchObject({ code: "SPONSORSHIP_EVENT_UNAVAILABLE" });
+      expect(
+        await prisma.invoice.count({
+          where: { items: { some: { sourceId: proposalId } } },
+        }),
+      ).toBe(0);
+    },
+  );
 });

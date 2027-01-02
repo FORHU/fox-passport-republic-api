@@ -64,6 +64,18 @@ export default class PartnershipCheckoutSvc {
     if (!proposal.proposedAmount) {
       throw new AppError("Sponsorship proposal has no payable amount", 400);
     }
+    if (
+      proposal.targetEvent &&
+      (proposal.targetEvent.eventStatus === "cancelled" ||
+        proposal.targetEvent.eventStatus === "completed" ||
+        proposal.targetEvent.endAt.getTime() <= Date.now())
+    ) {
+      throw new AppError(
+        "Sponsorship checkout is unavailable for cancelled or ended events.",
+        409,
+        "SPONSORSHIP_EVENT_UNAVAILABLE",
+      );
+    }
 
     // Same reasoning as EventCheckoutSvc.createEventCheckout: serialize
     // concurrent callers for this proposal so the second one waits for the
