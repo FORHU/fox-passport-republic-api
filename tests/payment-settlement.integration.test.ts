@@ -55,6 +55,8 @@ const fake = vi.hoisted(() => ({
   cancelFails: false,
   /** Stripe can't be reached at all. */
   unreachable: false,
+  /** Updating a card-saving preference fails. */
+  setupUpdateFails: false,
 }));
 
 vi.mock("stripe", () => ({
@@ -102,6 +104,12 @@ vi.mock("stripe", () => ({
         return { ...fake.intents.get(id)! };
       }),
       update: vi.fn(async (id: string, params: Partial<FakeIntent>) => {
+        if (
+          fake.setupUpdateFails &&
+          Object.prototype.hasOwnProperty.call(params, "setup_future_usage")
+        ) {
+          throw new Error("Stripe update failed");
+        }
         const intent = fake.intents.get(id)!;
         Object.assign(intent, params);
         return { ...intent };
@@ -337,6 +345,7 @@ beforeEach(() => {
   notices.email.mockClear();
   fake.cancelFails = false;
   fake.unreachable = false;
+  fake.setupUpdateFails = false;
 });
 
 function expectOneConfirmation(bookingId: string) {
@@ -917,6 +926,54 @@ describe("taps and races", () => {
     expect(result.paymentIntentId).toBe(first.paymentIntentId);
     expect(intent.customer).toBe(customer);
     expect(intent.setup_future_usage).toBe("on_session");
+  });
+
+  it("clears save-card setup when an open payment is retried without consent", async () => {
+    const { bookingId } = await book();
+    await prisma.user.update({
+      where: { id: client },
+      data: { stripeCustomerId: `cus_${run}_undo_save` },
+    });
+    const first = await PaymentSvc.createPaymentIntent(
+      { bookingId, saveCard: true },
+      { userId: client },
+    );
+
+    const retry = await PaymentSvc.createPaymentIntent(
+      { bookingId, saveCard: false },
+      { userId: client },
+    );
+
+    expect(retry.paymentIntentId).toBe(first.paymentIntentId);
+    expect(
+      fake.intents.get(retry.paymentIntentId)?.setup_future_usage ?? null,
+    ).toBeNull();
+  });
+
+  it("refuses an opt-out retry if Stripe could not clear save-card setup", async () => {
+    const { bookingId } = await book();
+    await prisma.user.update({
+      where: { id: client },
+      data: { stripeCustomerId: `cus_${run}_undo_save_failure` },
+    });
+    const first = await PaymentSvc.createPaymentIntent(
+      { bookingId, saveCard: true },
+      { userId: client },
+    );
+    fake.setupUpdateFails = true;
+
+    await expect(
+      PaymentSvc.createPaymentIntent(
+        { bookingId, saveCard: false },
+        { userId: client },
+      ),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "PAYMENT_SETUP_UPDATE_FAILED",
+    });
+    expect(fake.intents.get(first.paymentIntentId)?.setup_future_usage).toBe(
+      "on_session",
+    );
   });
 
   it("after Pay Now cancelled it, Pay gets a new PaymentIntent, not the cancelled one", async () => {
