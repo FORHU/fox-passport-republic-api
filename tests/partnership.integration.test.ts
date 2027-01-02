@@ -4,6 +4,49 @@ import { PartnershipSvc } from "../src/modules/partnership/partnership.service";
 import { PartnershipProposalStatus, PartnershipType } from "@prisma/client";
 import { AuthenticatedUser } from "../src/types/auth";
 
+async function releaseCompetingProposalWrites<T>(
+  proposalId: string,
+  actions: (() => Promise<T>)[],
+) {
+  let signalLocked!: () => void;
+  const locked = new Promise<void>((resolve) => {
+    signalLocked = resolve;
+  });
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const blocker = prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT id FROM "partnership_proposals" WHERE id = ${proposalId} FOR UPDATE`;
+    signalLocked();
+    await hold;
+  });
+  await locked;
+
+  const outcomes = Promise.allSettled(actions.map((action) => action()));
+  let waiting = false;
+  try {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const rows = await prisma.$queryRaw<{ count: bigint }[]>`
+        SELECT count(*) AS count
+        FROM pg_stat_activity
+        WHERE wait_event_type = 'Lock'
+          AND query ILIKE '%UPDATE%partnership_proposals%'
+      `;
+      if (Number(rows[0]?.count ?? 0) >= actions.length) {
+        waiting = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  } finally {
+    release();
+  }
+  await blocker;
+  if (!waiting) throw new Error("Proposal writes did not reach the row lock");
+  return outcomes;
+}
+
 describe("Partnership Integration Tests", () => {
   let partnerUser: any;
   let regularUser: any;
@@ -383,6 +426,78 @@ describe("Partnership Integration Tests", () => {
       expect(investment?.revenueSharePercent).toBe(15);
       expect(investment?.ownerAcceptedAt).toBeInstanceOf(Date);
       expect(investment?.ownerAcceptedById).toBe(venueOwner.id);
+    });
+
+    it("only one of two concurrent accepts can transition a proposal", async () => {
+      const proposal = await PartnershipSvc.createProposal(partnerUser.id, {
+        targetEventId: targetEvent.id,
+        partnershipType: PartnershipType.resource_contribution,
+        title: "Concurrent acceptance",
+        description: "Synthetic race test",
+      });
+
+      const outcomes = await releaseCompetingProposalWrites(proposal.id, [
+        () => PartnershipSvc.acceptProposal(proposal.id, eventOwnerAuth),
+        () => PartnershipSvc.acceptProposal(proposal.id, eventOwnerAuth),
+      ]);
+      const final = await prisma.partnershipProposal.findUniqueOrThrow({
+        where: { id: proposal.id },
+      });
+
+      expect(
+        outcomes.filter((outcome) => outcome.status === "fulfilled"),
+      ).toHaveLength(1);
+      expect(final.status).toBe(PartnershipProposalStatus.accepted);
+    });
+
+    it("accept and withdraw cannot both transition a pending proposal", async () => {
+      const proposal = await PartnershipSvc.createProposal(partnerUser.id, {
+        targetEventId: targetEvent.id,
+        partnershipType: PartnershipType.resource_contribution,
+        title: "Concurrent withdrawal",
+        description: "Synthetic race test",
+      });
+
+      const outcomes = await releaseCompetingProposalWrites(proposal.id, [
+        () => PartnershipSvc.acceptProposal(proposal.id, eventOwnerAuth),
+        () => PartnershipSvc.withdrawProposal(proposal.id, partnerUser.id),
+      ]);
+      const final = await prisma.partnershipProposal.findUniqueOrThrow({
+        where: { id: proposal.id },
+      });
+
+      expect(
+        outcomes.filter((outcome) => outcome.status === "fulfilled"),
+      ).toHaveLength(1);
+      expect([
+        PartnershipProposalStatus.accepted,
+        PartnershipProposalStatus.withdrawn,
+      ]).toContain(final.status);
+    });
+
+    it("accept and reject cannot both transition a pending proposal", async () => {
+      const proposal = await PartnershipSvc.createProposal(partnerUser.id, {
+        targetEventId: targetEvent.id,
+        partnershipType: PartnershipType.resource_contribution,
+        title: "Concurrent rejection",
+        description: "Synthetic race test",
+      });
+
+      const outcomes = await releaseCompetingProposalWrites(proposal.id, [
+        () => PartnershipSvc.acceptProposal(proposal.id, eventOwnerAuth),
+        () => PartnershipSvc.rejectProposal(proposal.id, eventOwnerAuth),
+      ]);
+      const final = await prisma.partnershipProposal.findUniqueOrThrow({
+        where: { id: proposal.id },
+      });
+
+      expect(
+        outcomes.filter((outcome) => outcome.status === "fulfilled"),
+      ).toHaveLength(1);
+      expect([
+        PartnershipProposalStatus.accepted,
+        PartnershipProposalStatus.rejected,
+      ]).toContain(final.status);
     });
 
     it("Accepted sponsorship does NOT create PartnerInvestment", async () => {
