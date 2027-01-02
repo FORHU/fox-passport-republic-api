@@ -259,6 +259,10 @@ export default class PayoutEligibilityRepo {
     // A refund of one line holds up that line, and what is shared of them all.
     const lineIds = lineId ? [lineId] : all;
     const sources = lineId ? lineIds : [...all, id];
+    // The booking's own invoice can also pay a later change or replacement.
+    // Include it when checking disputes for a line's payout, without changing
+    // the line-scoped refund lookup above.
+    const paymentSources = lineId ? [...lineIds, id] : sources;
     return {
       bookingId: id,
       status: b.status,
@@ -279,7 +283,7 @@ export default class PayoutEligibilityRepo {
         },
       ],
       payments: [
-        { invoice: { items: { some: { sourceId: { in: sources } } } } },
+        { invoice: { items: { some: { sourceId: { in: paymentSources } } } } },
       ],
     };
   }
