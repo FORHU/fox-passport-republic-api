@@ -153,6 +153,8 @@ vi.mock("../src/utils/emails/confirmation", () => ({
 
 const PaymentSvc = (await import("../src/modules/payment/payment.service"))
   .default;
+const PayableRepo = (await import("../src/modules/payment/payable.repository"))
+  .default;
 const EventCheckoutSvc = (
   await import("../src/modules/payment/event-checkout.service")
 ).default;
@@ -731,6 +733,35 @@ describe("one balance: paid once, by either way", () => {
     await expect(startPayNow(eventId)).rejects.toMatchObject({
       status: 409,
       code: "PAY_REMAINING_FROM_BOOKING",
+    });
+  });
+
+  it("counts a partially refunded payment as paid on a confirmed booking", async () => {
+    const { eventId, bookingId } = await book();
+    const providerReference = `pi_partial_refund_${bookingId}`;
+    await PaymentSvc.createPayment({
+      bookingId,
+      amount: 500,
+      currency: "PHP",
+      method: "stripe",
+      paymentType: "deposit",
+      paymentStatus: "partially_refunded",
+      transactionId: providerReference,
+    });
+    await prisma.booking.update({
+      where: { id: bookingId },
+      data: { status: "confirmed" },
+    });
+
+    const payable = await PayableRepo.find(bookingId);
+    expect(payable).toMatchObject({ open: false, total: TOTAL, paid: 500 });
+    await expect(startIntent(bookingId)).rejects.toMatchObject({
+      status: 409,
+      code: "NOT_PAYABLE",
+    });
+    await expect(startPayNow(eventId)).rejects.toMatchObject({
+      status: 409,
+      code: "NOT_PAYABLE",
     });
   });
 
