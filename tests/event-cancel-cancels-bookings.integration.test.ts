@@ -11,6 +11,7 @@ import { takesBookingBeforeLines } from "./helpers/lock-order";
 const refundsCreate = vi.hoisted(() =>
   vi.fn(async () => ({ id: "re_test", status: "succeeded" })),
 );
+const notificationCreate = vi.hoisted(() => vi.fn().mockResolvedValue({}));
 vi.mock("stripe", () => ({
   default: class {
     checkout = { sessions: { create: vi.fn() } };
@@ -21,7 +22,7 @@ vi.mock("stripe", () => ({
   },
 }));
 vi.mock("../src/modules/notifications/user-notification.service", () => ({
-  default: { create: vi.fn().mockResolvedValue({}) },
+  default: { create: notificationCreate },
 }));
 
 const EventCheckoutSvc = (
@@ -232,6 +233,7 @@ describe("Cancelling an event cancels its bookings (api#704)", () => {
 
   it("cancels a paid event's confirmed booking, keeps a completed one, and leaves a 0% refund invoice paid", async () => {
     const { eventId, bookingId, doneId, invoiceId } = await setup(true);
+    notificationCreate.mockClear();
 
     const { totalRefunded } = await EventCheckoutSvc.cancelEvent(
       eventId,
@@ -246,6 +248,13 @@ describe("Cancelling an event cancels its bookings (api#704)", () => {
       where: { id: invoiceId },
     });
     expect(invoice.status).toBe("paid");
+    expect(notificationCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: clientId,
+        type: "event_cancelled",
+        metadata: { link: "/booking" },
+      }),
+    );
   });
 
   it("cancels a booking paid on its own invoice through the refunding cancellation", async () => {
