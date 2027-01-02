@@ -238,6 +238,7 @@ export default class PaymentController {
         currency: Joi.string().length(3).uppercase().optional(),
         bookingId: Joi.string().uuid().required(),
         description: Joi.string().optional(),
+        saveCard: Joi.boolean().optional(),
       });
 
       const { error, value } = schema.validate(req.body);
